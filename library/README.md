@@ -5,7 +5,7 @@ Choose a package by task. Its README explains the contract guarantees you can us
 | Area | Packages |
 | --- | --- |
 | [Archives](archive/) | [Archive paths](archive/path/), [Tar](archive/tar/), [PAX](archive/tar/pax/), [ZIP](archive/zip/), [ZIP64](archive/zip/zip64/), [ZIP writer](archive/zip/writer/), [ZIP extraction](archive/zip/extract/) |
-| [Collections](collections/) | [Vec](collections/vec/), [Deque](collections/deque/), [Heap](collections/heap/), [Map](collections/map/), [OwningMap](collections/owning-map/), [OwningSet](collections/owning-set/), [ScalarMap](collections/scalar-map/), [ByteMap](collections/byte-map/), [Sort](collections/sort/), [WordCounts](collections/word-counts/) |
+| [Collections](collections/) | [Vec](collections/vec/), [Deque](collections/deque/), [Heap](collections/heap/), [Map](collections/map/), [OwningMap](collections/owning-map/), [OwningSet](collections/owning-set/), [ScalarMap](collections/scalar-map/), [ByteMap](collections/byte-map/), [Sort](collections/sort/), [Dag](collections/dag/), [WordCounts](collections/word-counts/) |
 | [Compression](compress/) | [DEFLATE](compress/deflate/), [Gzip](compress/gzip/), [Zlib](compress/zlib/) |
 | [Cryptography](crypto/) | [SHA-256](crypto/sha256/), [HMAC-SHA-256](crypto/hmac-sha256/), [PBKDF2-SHA-256](crypto/pbkdf2-sha256/), [System randomness](crypto/random/) |
 | [Database](database/) | [SQL](database/sql/), [SQLite](database/sqlite/), [PostgreSQL](database/postgres/), [Connection pools](database/sql/pool/owned/) |

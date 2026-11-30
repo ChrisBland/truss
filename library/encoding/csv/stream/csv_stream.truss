@@ -1,0 +1,129 @@
+record CsvReadWindow {
+    first: UnsignedWord,
+    last: UnsignedWord,
+    after_comma: Bool,
+    final_input: Bool,
+}
+
+record CsvReadSpan { start: UnsignedWord, end: UnsignedWord, quoted: Bool, more_fields: Bool }
+
+enum CsvReadResult {
+    CsvSpanReady(CsvReadSpan), CsvInputRequired, CsvWindowFull,
+    CsvInputEnd, CsvInputSyntax(UnsignedWord), CsvWindowInvalid,
+}
+
+record CsvWriteWindow {
+    cursor: UnsignedWord,
+    first: UnsignedWord,
+    last: UnsignedWord,
+    opening: Bool,
+    encoded: Bool,
+    more_fields: Bool,
+}
+
+enum CsvWriteTurn { CsvOutputReady, CsvOutputPending, CsvOutputTooSmall, CsvOutputComplete, CsvOutputInvalid }
+
+contract CsvStream {
+    function empty() -> CsvReadWindow
+        ensures result.first == 0 and result.last == 0
+            and result.after_comma == false and result.final_input == false
+        terminates
+
+    // Advance after a complete field. Consume the returned span before compacting.
+    function next(buffer: &Slice<UInt8>, window: &mutable CsvReadWindow) -> CsvReadResult
+        effects { read(buffer), read(window), write(window) }
+        ensures match result {
+            CsvSpanReady(span) => old(window.first) <= span.start and span.start <= span.end
+                and span.end <= window.first and window.first <= window.last
+                and window.last == old(window.last) and window.last <= buffer.len
+                and window.after_comma == span.more_fields and window.final_input == old(window.final_input)
+                and (window.first > old(window.first) or (old(window.final_input) and old(window.after_comma)
+                    and old(window.first) == old(window.last) and window.after_comma == false)),
+            CsvInputRequired => unchanged(window) and window.final_input == false
+                and (window.first > 0 or window.last < buffer.len),
+            CsvWindowFull => unchanged(window) and window.final_input == false
+                and window.first == 0 and window.last == buffer.len,
+            CsvInputEnd => unchanged(window) and window.final_input
+                and window.first == window.last and window.after_comma == false,
+            CsvInputSyntax(at) => unchanged(window) and window.first <= at and at <= window.last,
+            CsvWindowInvalid => unchanged(window) and (window.first > window.last or window.last > buffer.len),
+        }
+        terminates
+
+    // Bring the pending bytes into a disjoint buffer at offset zero.
+    function relocate(source: &Slice<UInt8>, destination: &mutable Slice<UInt8>, window: &mutable CsvReadWindow)
+        -> Bool effects { read(source), write(destination), read(window), write(window) }
+        ensures if result {
+            old(window.first) <= old(window.last) and old(window.last) <= source.len
+                and window.first == 0 and window.last == old(window.last) - old(window.first)
+                and window.last <= destination.len
+                and window.after_comma == old(window.after_comma) and window.final_input == old(window.final_input)
+                and same_bytes(destination, 0, source, old(window.first), window.last)
+                and same_bytes(destination, window.last, old(destination), window.last, destination.len - window.last)
+        } else { unchanged(window) and unchanged(destination) }
+        terminates
+
+    // Record one Stream report for an offered writable tail [window.last, offered_end).
+    // Success means the report is valid, including failure or interruption with no progress.
+    function commit_input(window: &mutable CsvReadWindow, capacity: UnsignedWord, offered_end: UnsignedWord,
+        status: UInt8, count: UnsignedWord, error: UInt32) -> Bool effects { read(window), write(window) }
+        ensures if result {
+            old(window.final_input) == false and old(window.first) <= old(window.last)
+                and old(window.last) <= offered_end and offered_end <= capacity
+                and window.first == old(window.first) and window.after_comma == old(window.after_comma)
+                and window.final_input == (status == 1)
+                and (if status == 0 {
+                    count > 0 and window.last == old(window.last) + count and window.last <= offered_end
+                } else { count == 0 and window.last == old(window.last) })
+                and (if status == 1 { offered_end > old(window.last) } else { true })
+        } else { unchanged(window) }
+        terminates
+
+    // Start one field. Prepare the next field after the current output is complete.
+    function begin_field(more_fields: Bool) -> CsvWriteWindow
+        ensures result.cursor == 0 and result.first == 0 and result.last == 0
+            and result.opening and result.encoded == false and result.more_fields == more_fields
+        terminates
+
+    // Generate a new pending prefix only after the previous one is fully delivered.
+    function fill_output(input: &Slice<UInt8>, scratch: &mutable Slice<UInt8>, window: &mutable CsvWriteWindow)
+        -> CsvWriteTurn effects { read(input), write(scratch), read(window), write(window) }
+        ensures match result {
+            CsvOutputReady => old(window.first) == old(window.last) and old(window.encoded) == false
+                and window.first == 0 and window.last > 0 and window.last <= scratch.len
+                and old(window.cursor) <= window.cursor and window.cursor <= input.len
+                and window.opening == false and window.more_fields == old(window.more_fields)
+                and (old(window.opening) or window.cursor > old(window.cursor) or window.encoded)
+                and (if old(window.opening) { scratch[0] == 34 } else { true })
+                and (if window.encoded {
+                    window.cursor == input.len and (if window.more_fields {
+                        window.last == 2 and scratch[0] == 34 and scratch[1] == ','
+                    } else {
+                        window.last == 3 and scratch[0] == 34 and scratch[1] == 13 and scratch[2] == 10
+                    })
+                } else { true }),
+            CsvOutputPending => unchanged(window) and unchanged(scratch)
+                and window.first < window.last and window.last <= scratch.len,
+            CsvOutputTooSmall => unchanged(window) and unchanged(scratch) and scratch.len < 3,
+            CsvOutputComplete => unchanged(window) and unchanged(scratch)
+                and window.first == window.last and window.encoded and window.cursor == input.len,
+            CsvOutputInvalid => unchanged(window) and unchanged(scratch),
+        }
+        terminates
+
+    // Retire the sink's accepted prefix of the offered pending range.
+    function commit_output(window: &mutable CsvWriteWindow, capacity: UnsignedWord, offered_end: UnsignedWord,
+        status: UInt8, count: UnsignedWord, error: UInt32) -> Bool effects { read(window), write(window) }
+        ensures if result {
+            old(window.first) <= offered_end and offered_end <= old(window.last) and old(window.last) <= capacity
+                and status != 1
+                and (if status == 0 {
+                    count > 0 and old(window.first) + count <= offered_end
+                        and window.cursor == old(window.cursor) and window.opening == old(window.opening)
+                        and window.encoded == old(window.encoded) and window.more_fields == old(window.more_fields)
+                        and window.first == old(window.first) + count
+                        and window.first <= window.last and window.last == old(window.last)
+                } else { count == 0 and unchanged(window) })
+        } else { unchanged(window) }
+        terminates
+}

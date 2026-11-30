@@ -1,0 +1,319 @@
+implementation HashScalarMap of ScalarMap {
+    const MAX_ROWS: UInt64 = 9223372036854775807 / 16
+
+    function empty<Key: Integer, Value: Integer>() -> Result<ScalarTable<Key, Value>, AllocationError> {
+        let rows = try allocate<ScalarEntry<Key, Value>>(0)
+        let buckets = match allocate<ScalarBucket>(0) {
+            Success(owner) => owner,
+            Error(reason) => { release_storage(rows); return Error(reason) },
+        }
+        Success(ScalarTable { rows: rows, buckets: buckets })
+    }
+
+    private function locate_prefix<Key: Integer, Value: Integer>(rows: &Slice<ScalarEntry<Key, Value>>, key: Key, end: UInt64)
+        -> UInt64 imports K = ScalarKeys effects { read(rows) }
+        requires end <= rows.len
+        ensures result <= end and forall(prior, result, rows[prior].key != key)
+            and if result < end { rows[result].key == key } else { true }
+        terminates
+    {
+        let mutable index: UInt64 = 0
+        while index < end
+            invariant index <= end
+            invariant forall(prior, index, rows[prior].key != key)
+            decreases end - index
+        {
+            if K.equal<Key>(rows[index].key, key) { return index }
+            index = index + 1
+        }
+        index
+    }
+
+    private function checked_hint<Key: Integer, Value: Integer>(rows: &Slice<ScalarEntry<Key, Value>>, key: Key, position: UInt64)
+        -> UInt64 imports K = ScalarKeys effects { read(rows) }
+        ensures result <= rows.len and if result < rows.len { rows[result].key == key } else { true }
+        terminates
+    {
+        if position >= rows.len { return rows.len }
+        if K.equal<Key>(rows[position].key, key) { position } else { rows.len }
+    }
+
+    private function bucket_hash<Key: Integer>(key: Key) -> UInt64 terminates {
+        if key < 0 { reinterpret_bits<UInt64>(Int64(key)) } else { UInt64(key) }
+    }
+
+    private function hint<Key: Integer, Value: Integer>(
+        rows: &Slice<ScalarEntry<Key, Value>>, buckets: &Slice<ScalarBucket>, key: Key,
+    ) -> UInt64 imports K = ScalarKeys effects { read(rows), read(buckets) }
+        ensures result <= rows.len and if result < rows.len { rows[result].key == key } else { true }
+        terminates
+    {
+        if buckets.len == 0 { return rows.len }
+        let hash = bucket_hash<Key>(key)
+        let mutable link = buckets[hash modulo buckets.len].head
+        let mutable examined: UInt64 = 0
+        let mutable first = rows.len
+        while examined < rows.len
+            invariant examined <= rows.len
+            decreases rows.len - examined
+        {
+            if link == 0 or link > rows.len or link > buckets.len {
+                return checked_hint<Key, Value>(rows, key, first)
+            }
+            let index = link - 1
+            if index < first and K.equal<Key>(rows[index].key, key) { first = index }
+            link = buckets[index].next
+            examined = examined + 1
+        }
+        checked_hint<Key, Value>(rows, key, first)
+    }
+
+    private function locate<Key: Integer, Value: Integer>(
+        rows: &Slice<ScalarEntry<Key, Value>>, buckets: &Slice<ScalarBucket>, key: Key,
+    ) -> UInt64 effects { read(rows), read(buckets) }
+        ensures result <= rows.len and forall(prior, result, rows[prior].key != key)
+            and if result < rows.len { rows[result].key == key } else { true }
+        terminates
+    {
+        let end = hint<Key, Value>(rows, buckets, key)
+        let checked = locate_prefix<Key, Value>(rows, key, end)
+        if checked < end { return checked }
+        end
+    }
+
+    function lookup<Key: Integer, Value: Integer>(
+        rows: &Slice<ScalarEntry<Key, Value>>, buckets: &Slice<ScalarBucket>, key: Key,
+    ) -> Option<ScalarHit<Value>> {
+        let index = locate<Key, Value>(rows, buckets, key)
+        if index < rows.len { Some(ScalarHit { index: index, value: rows[index].value }) } else { None }
+    }
+
+    function probe<Key: Integer, Value: Integer>(
+        rows: &Slice<ScalarEntry<Key, Value>>, buckets: &Slice<ScalarBucket>, key: Key,
+    ) -> Option<ScalarHit<Value>> {
+        let index = hint<Key, Value>(rows, buckets, key)
+        if index < rows.len { Some(ScalarHit { index: index, value: rows[index].value }) } else { None }
+    }
+
+    private function write_at<Key: Integer, Value: Integer>(
+        rows: &mutable Slice<ScalarEntry<Key, Value>>, index: UInt64, key: Key, value: Value,
+    ) -> () effects { read(rows), write(rows) }
+        requires index < rows.len
+        ensures rows[index].key == key and rows[index].value == value and same_elements_except(rows, index)
+        terminates
+    {
+        rows[index] = ScalarEntry { key: key, value: value }
+    }
+
+    private function reserve_buckets(capacity: UInt64) -> Result<Storage<ScalarBucket>, AllocationError>
+        effects { host_io }
+        ensures match result {
+            Success(owner) => owner.len == capacity and owner.capacity == capacity
+                and forall(bucket, owner.len, owner[bucket].head <= 0),
+            Error(_) => true,
+        }
+    {
+        let mutable slots = try allocate<ScalarBucket>(capacity)
+        let zero = ScalarBucket { head: 0, next: 0 }
+        while slots.len < capacity
+            invariant slots.len <= capacity and slots.capacity == capacity
+            invariant forall(bucket, slots.len, slots[bucket].head <= 0)
+            decreases capacity - slots.len
+        {
+            let added = initialize_next(slots, zero)
+            proof { assert added }
+        }
+        Success(slots)
+    }
+
+    private function prepend<Key: Integer>(slots: &mutable Slice<ScalarBucket>, row: UInt64, key: Key)
+        -> () effects { read(slots), write(slots) }
+        requires row < slots.len
+        terminates
+    {
+        let hash = bucket_hash<Key>(key)
+        let home = hash modulo slots.len
+        let next = slots[home].head
+        let row_head = slots[row].head
+        slots[row] = ScalarBucket { head: row_head, next: next }
+        let home_next = slots[home].next
+        slots[home] = ScalarBucket { head: row + 1, next: home_next }
+    }
+
+    private function prepend_certified(slots: &mutable Slice<ScalarBucket>, row: UInt64, home: UInt64) -> ()
+        effects { read(slots), write(slots) }
+        requires home < slots.len and row < slots.len
+            and forall(bucket, slots.len, slots[bucket].head <= row)
+            and forall(index, row, slots[index].next <= index)
+        ensures (if home == row { slots[row].head == row + 1 } else { slots[home].head == row + 1 })
+            and slots[row].next == old(slots[home].head)
+            and forall(bucket, slots.len, slots[bucket].head <= to_natural(row) + 1)
+            and forall(index, to_natural(row) + 1, slots[index].next <= index)
+        terminates
+    {
+        proof { assert instantiate(bucket, slots.len, slots[bucket].head <= row, home) }
+        proof { assert instantiate(bucket, slots.len, slots[bucket].head <= row, row) }
+        let next = slots[home].head
+        let row_head = slots[row].head
+        slots[row] = ScalarBucket { head: row_head, next: next }
+        if home < row {
+            proof { assert instantiate(index, row, slots[index].next <= index, home) }
+            let home_next = slots[home].next
+            slots[home] = ScalarBucket { head: row + 1, next: home_next }
+            proof { assert slots[row].next == next }
+            proof { assert slots[row].head <= row }
+        } else if home == row {
+            slots[row] = ScalarBucket { head: row + 1, next: next }
+            proof { assert slots[row].next == next }
+            proof { assert slots[row].head <= row + 1 }
+        } else {
+            let home_next = slots[home].next
+            slots[home] = ScalarBucket { head: row + 1, next: home_next }
+            proof { assert slots[row].next == next }
+            proof { assert slots[row].head <= row }
+        }
+    }
+
+    private function index_rows<Key: Integer, Value: Integer>(rows: &Slice<ScalarEntry<Key, Value>>, slots: &mutable Slice<ScalarBucket>)
+        -> () effects { read(rows), read(slots), write(slots) }
+        requires rows.len <= slots.len and forall(bucket, slots.len, slots[bucket].head <= 0)
+        ensures forall(bucket, slots.len, slots[bucket].head <= rows.len)
+            and forall(row, rows.len, slots[row].next <= row)
+        terminates
+    {
+        let mutable index: UInt64 = 0
+        while index < rows.len
+            invariant index <= rows.len
+            invariant forall(bucket, slots.len, slots[bucket].head <= index)
+            invariant forall(row, index, slots[row].next <= row)
+            decreases rows.len - index
+        {
+            let hash = bucket_hash<Key>(rows[index].key)
+            let home = hash modulo slots.len
+            prepend_certified(slots, index, home)
+            index = index + 1
+        }
+    }
+
+    private function rebuild<Key: Integer, Value: Integer>(rows: &Slice<ScalarEntry<Key, Value>>, slots: &mutable Slice<ScalarBucket>)
+        -> () effects { read(rows), read(slots), write(slots) }
+        requires rows.len <= slots.len
+        ensures forall(bucket, slots.len, slots[bucket].head <= rows.len)
+            and forall(row, rows.len, slots[row].next <= row)
+        terminates
+    {
+        let mutable index: UInt64 = 0
+        while index < slots.len
+            invariant index <= slots.len
+            invariant forall(bucket, index, slots[bucket].head <= 0)
+            decreases slots.len - index
+        {
+            slots[index] = ScalarBucket { head: 0, next: 0 }
+            index = index + 1
+        }
+        index_rows<Key, Value>(rows, slots)
+    }
+
+    private function growth(length: UInt64, capacity: UInt64) -> UInt64
+        requires length <= capacity and length < MAX_ROWS and capacity <= MAX_ROWS
+        ensures result >= capacity and result > length and result <= MAX_ROWS
+        terminates
+    {
+        if length < capacity { return capacity }
+        let room = MAX_ROWS - capacity
+        let extra = if capacity < room { capacity } else { room }
+        let doubled = capacity + extra
+        let needed = length + 1
+        if doubled > needed { doubled } else { needed }
+    }
+
+    private function grow<Key: Integer, Value: Integer>(rows: Storage<ScalarEntry<Key, Value>>, buckets: Storage<ScalarBucket>)
+        -> Result<ScalarTable<Key, Value>, ScalarFailure<Key, Value>> imports V = Vec effects { host_io }
+        requires rows.len < MAX_ROWS
+        ensures match result {
+            Success(table) => table.rows.len == old(rows.len) and table.rows.len < table.rows.capacity
+                and table.rows.len < table.buckets.len and same_elements(table.rows, old(rows))
+                and forall(bucket, table.buckets.len, table.buckets[bucket].head <= table.rows.len)
+                and forall(row, table.rows.len, table.buckets[row].next <= row),
+            Error(failure) => same_elements(failure.original, old(rows))
+                and same_allocation(failure.original, old(rows)) and failure.original.capacity == old(rows.capacity)
+                and same_elements(failure.buckets, old(buckets)) and same_allocation(failure.buckets, old(buckets))
+                and failure.buckets.capacity == old(buckets.capacity),
+        }
+    {
+        let capacity = growth(rows.len, rows.capacity)
+        let mutable fresh = match reserve_buckets(capacity) {
+            Success(owner) => owner,
+            Error(reason) => { return Error(ScalarFailure { original: rows, buckets: buckets, reason: reason }) },
+        }
+        let current = match V.grow<ScalarEntry<Key, Value>>(rows, capacity) {
+            Success(owner) => owner,
+            Error(failure) => {
+                release_storage(fresh)
+                return Error(ScalarFailure { original: failure.original, buckets: buckets, reason: failure.reason })
+            },
+        }
+        index_rows<Key, Value>(&current, &mutable fresh)
+        release_storage(buckets)
+        Success(ScalarTable { rows: current, buckets: fresh })
+    }
+
+    function put<Key: Integer, Value: Integer>(
+        rows: Storage<ScalarEntry<Key, Value>>, buckets: Storage<ScalarBucket>, key: Key, value: Value, limit: UInt64,
+    ) -> Result<ScalarPut<Key, Value>, ScalarFailure<Key, Value>>
+    {
+        let mutable current = rows
+        let index = locate<Key, Value>(&current, &buckets, key)
+        if index < current.len {
+            write_at<Key, Value>(&mutable current, index, key, value)
+            return Success(ScalarPut { rows: current, buckets: buckets, index: index, replaced: true })
+        }
+        if current.len >= limit or current.len >= MAX_ROWS {
+            return Error(ScalarFailure { original: current, buckets: buckets, reason: SizeOverflow })
+        }
+        let ready: ScalarTable<Key, Value> = if current.len == current.capacity {
+            match grow<Key, Value>(current, buckets) {
+                Success(table) => table,
+                Error(failure) => { return Error(failure) },
+            }
+        } else { ScalarTable { rows: current, buckets: buckets } }
+        current = ready.rows
+        let mutable updated_buckets = ready.buckets
+        let inserted_at = current.len
+        if inserted_at < updated_buckets.len {
+            prepend<Key>(&mutable updated_buckets, inserted_at, key)
+        }
+        let added = initialize_next(current, ScalarEntry { key: key, value: value })
+        proof {
+            assert added
+            assert inserted_at < current.len
+            assert current[inserted_at].key == key
+            assert current[inserted_at].value == value
+        }
+        Success(ScalarPut { rows: current, buckets: updated_buckets, index: inserted_at, replaced: false })
+    }
+
+    function remove_at<Key: Integer, Value: Integer>(
+        rows: Storage<ScalarEntry<Key, Value>>, buckets: Storage<ScalarBucket>, index: UInt64,
+    ) -> ScalarRemoval<Key, Value>
+    {
+        let mutable current = rows
+        let previous = current[index]
+        let last = current.len - 1
+        if index < last {
+            let moved = current[last]
+            write_at<Key, Value>(&mutable current, index, moved.key, moved.value)
+        }
+        pop_initialized(current);
+        let mutable updated_buckets = buckets
+        if current.len <= updated_buckets.len {
+            rebuild<Key, Value>(&current, &mutable updated_buckets)
+        }
+        ScalarRemoval { rows: current, buckets: updated_buckets, key: previous.key, value: previous.value }
+    }
+
+    function close<Key: Integer, Value: Integer>(table: ScalarTable<Key, Value>) -> () {
+        release_storage(table.rows)
+        release_storage(table.buckets)
+    }
+}

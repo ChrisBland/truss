@@ -1,0 +1,259 @@
+implementation InlinePaxTar of PaxTar {
+    private record MetadataRecord {
+        key_start: UnsignedWord, key_end: UnsignedWord,
+        value_start: UnsignedWord, value_end: UnsignedWord, next: UnsignedWord,
+    }
+
+    private function record_range(input: &Slice<UInt8>) -> Option<MetadataRecord>
+        imports B = Bytes, N = Numbers effects { read(input) }
+        ensures match result {
+            Some(item) => item.key_start < item.key_end and item.key_end < item.value_start
+                and item.value_start <= item.value_end and item.value_end < item.next and item.next <= input.len,
+            None => true,
+        }
+        terminates
+    {
+        let length = N.scan_decimal_prefix(input)
+        if length.overflow or length.consumed == 0 or length.consumed >= input.len { return None }
+        if input[0] == '0' or input[length.consumed] != ' ' { return None }
+        let count = UnsignedWord(length.value)
+        let start = UnsignedWord(length.consumed) + 1
+        if count <= start or count > input.len or count - start < 3 or input[count - 1] != 10 { return None }
+        let end = count - 1
+        let separator = match B.find_byte(&input[start..end], '=') { Some(value) => value, None => { return None } }
+        if separator == 0 or separator >= end - start { return None }
+        let equals = start + separator
+        Some(MetadataRecord { key_start: start, key_end: equals, value_start: equals + 1, value_end: end, next: count })
+    }
+
+    private function key_is(key: &Slice<UInt8>, spelling: &Slice<UInt8>) -> Bool
+        imports B = Bytes effects { read(key), read(spelling) }
+        terminates
+    {
+        key.len == spelling.len and B.starts_with(key, 0, spelling)
+    }
+
+    private function ignored_key(key: &Slice<UInt8>) -> Bool effects { read(key) } terminates {
+        key_is(key, &"mtime") or key_is(key, &"atime") or key_is(key, &"ctime") or key_is(key, &"uid")
+            or key_is(key, &"gid") or key_is(key, &"uname") or key_is(key, &"gname")
+            or key_is(key, &"comment") or key_is(key, &"charset")
+    }
+
+    private function pathname(value: &Slice<UInt8>) -> Bool imports U = Utf8, B = Bytes
+        effects { read(value) } terminates
+    {
+        if U.validate(value).valid == false { return false }
+        match B.find_byte(value, 0) { Some(_) => false, None => true }
+    }
+
+    private function known_size(value: &Slice<UInt8>) -> Result<UnsignedWord, PaxError>
+        imports N = Numbers effects { read(value) }
+        ensures match result { Success(count) => count <= PAX_MEMBER_BYTES, Error(_) => true }
+        terminates
+    {
+        match N.parse_decimal(value) {
+            NumberParsed(count) => {
+                if count > PAX_MEMBER_BYTES { return Error(PaxLimit) }
+                Success(UnsignedWord(count))
+            },
+            NumberOverflow(_) => Error(PaxLimit),
+            NumberEmpty => Error(PaxMalformed),
+            NumberInvalidByte(_) => Error(PaxMalformed),
+        }
+    }
+
+    function decode_metadata(input: &Slice<UInt8>) -> Result<PaxMetadata, PaxError> {
+        if input.len == 0 { return Error(PaxMalformed) }
+        if input.len > PAX_METADATA_BYTES { return Error(PaxLimit) }
+        let mutable at: UnsignedWord = 0
+        let mutable records: UnsignedWord = 0
+        let mutable path_start: UnsignedWord = 0
+        let mutable path_end: UnsignedWord = 0
+        let mutable has_size = false
+        let mutable size: UnsignedWord = 0
+        while at < input.len
+            invariant at <= input.len and records <= PAX_METADATA_RECORDS
+                and path_start <= path_end and path_end <= at and path_end - path_start <= PAX_PATH_BYTES
+                and (if path_start == path_end { path_end == 0 } else { true })
+                and (if has_size { size <= PAX_MEMBER_BYTES } else { size == 0 })
+            decreases input.len - at
+        {
+            if records == PAX_METADATA_RECORDS { return Error(PaxLimit) }
+            let item = match record_range(&input[at..input.len]) {
+                Some(value) => value, None => { return Error(PaxMalformed) },
+            }
+            let key_start = at + item.key_start
+            let key_end = at + item.key_end
+            let first = at + item.value_start
+            let last = at + item.value_end
+            if key_is(&input[key_start..key_end], &"path") {
+                if path_end != 0 { return Error(PaxDuplicatePath) }
+                if first == last { return Error(PaxMalformed) }
+                if last - first > PAX_PATH_BYTES { return Error(PaxLimit) }
+                if pathname(&input[first..last]) == false { return Error(PaxMalformed) }
+                path_start = first
+                path_end = last
+            } else if key_is(&input[key_start..key_end], &"size") {
+                if has_size { return Error(PaxDuplicateSize) }
+                size = try known_size(&input[first..last])
+                has_size = true
+            } else if ignored_key(&input[key_start..key_end]) == false {
+                return Error(PaxUnsupportedKey)
+            }
+            at = at + item.next
+            records = records + 1
+        }
+        Success(PaxMetadata { path_start: path_start, path_end: path_end, has_size: has_size, size: size })
+    }
+
+    // Tar.read_header has already checked the extension magic and checksum.
+    private function extension_size(field: &Slice<UInt8>) -> Result<UnsignedWord, PaxError>
+        effects { read(field) }
+        ensures match result { Success(value) => 0 < value and value <= PAX_METADATA_BYTES, Error(_) => true }
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        let mutable size: UnsignedWord = 0
+        let mutable digits = false
+        let mutable padding = false
+        while at < field.len
+            invariant at <= field.len and size <= PAX_METADATA_BYTES
+            decreases field.len - at
+        {
+            let byte = field[at]
+            if byte >= '0' and byte <= '7' {
+                if padding { return Error(PaxMalformed) }
+                let next = 8 * size + UnsignedWord(byte - '0')
+                if next > PAX_METADATA_BYTES { return Error(PaxLimit) }
+                size = next
+                digits = true
+            } else if byte == 0 or byte == ' ' {
+                if digits or byte == 0 { padding = true }
+            } else {
+                return Error(PaxMalformed)
+            }
+            at = at + 1
+        }
+        if size == 0 { return Error(PaxMalformed) }
+        Success(size)
+    }
+
+    private function entry(limit: UnsignedWord, start: UnsignedWord, header: &T.TarHeader,
+        metadata: &PaxMetadata) -> PaxPrefixRead imports T = Tar effects { read(header), read(metadata) }
+        ensures match result {
+            PaxPrefixEntry(found) => 512 <= found.body_start and found.body_start <= limit
+                and found.body_start <= PAX_PREFIX_BYTES and found.body_start <= found.body_end
+                and found.body_end <= found.next and found.next - found.body_end < 512
+                and found.body_end - found.body_start <= PAX_MEMBER_BYTES
+                and (if found.directory { found.body_start == found.body_end } else { true })
+                and found.path_start < found.path_end and found.path_end <= found.body_start
+                and found.path_end - found.path_start <= PAX_PATH_BYTES
+                and found.prefix_start <= found.prefix_end and found.prefix_end <= found.body_start
+                and found.prefix_end - found.prefix_start <= 155,
+            PaxPrefixEnd => false,
+            PaxPrefixNeed(_) => false,
+            PaxPrefixRejected(_) => true,
+        }
+        terminates
+    {
+        if start > limit or limit - start < 512 { return PaxPrefixRejected(PaxIncomplete) }
+        if start > PAX_PREFIX_BYTES - 512 { return PaxPrefixRejected(PaxLimit) }
+        if header.name_bytes == 0 or header.name_bytes > 100 or header.prefix_bytes > 155 { return PaxPrefixRejected(PaxMalformed) }
+        let size = if metadata.has_size { metadata.size } else { header.size }
+        if size > PAX_MEMBER_BYTES { return PaxPrefixRejected(PaxLimit) }
+        if header.directory and size != 0 { return PaxPrefixRejected(PaxMalformed) }
+        let body_start = start + 512
+        let body = match T.body_extent(size, body_start, 18446744073709551615) {
+            Some(value) => value, None => { return PaxPrefixRejected(PaxLimit) },
+        }
+        if body.next modulo 512 != 0 { return PaxPrefixRejected(PaxMalformed) }
+        let overridden = metadata.path_end != 0
+        let path_start = if overridden { metadata.path_start } else { start }
+        let path_end = if overridden { metadata.path_end } else { start + header.name_bytes }
+        let prefix_start = if overridden { 0 } else { start + 345 }
+        let prefix_end = if overridden { 0 } else { start + 345 + header.prefix_bytes }
+        if path_end <= path_start or path_end > body_start or path_end - path_start > PAX_PATH_BYTES {
+            return PaxPrefixRejected(PaxMalformed)
+        }
+        PaxPrefixEntry(PaxTarEntry { prefix_start: prefix_start, prefix_end: prefix_end,
+            path_start: path_start, path_end: path_end, body_start: body_start, body_end: body.end, next: body.next,
+            directory: header.directory })
+    }
+
+    private function extended(input: &Slice<UInt8>) -> PaxPrefixRead
+        imports T = Tar effects { read(input) }
+        requires input.len >= 512
+        ensures match result {
+            PaxPrefixEntry(found) => 512 <= found.body_start and found.body_start <= input.len
+                and found.body_start <= PAX_PREFIX_BYTES and found.body_start <= found.body_end
+                and found.body_end <= found.next and found.next - found.body_end < 512
+                and found.body_end - found.body_start <= PAX_MEMBER_BYTES
+                and (if found.directory { found.body_start == found.body_end } else { true })
+                and found.path_start < found.path_end and found.path_end <= found.body_start
+                and found.path_end - found.path_start <= PAX_PATH_BYTES
+                and found.prefix_start <= found.prefix_end and found.prefix_end <= found.body_start
+                and found.prefix_end - found.prefix_start <= 155,
+            PaxPrefixEnd => false,
+            PaxPrefixNeed(count) => input.len < count and 512 <= count and count <= PAX_PREFIX_BYTES,
+            PaxPrefixRejected(_) => true,
+        }
+        terminates
+    {
+        let size = match extension_size(&input[124..136]) {
+            Success(value) => value, Error(reason) => { return PaxPrefixRejected(reason) },
+        }
+        let span = match T.body_extent(size, 512, PAX_PREFIX_BYTES - 1024) {
+            Some(value) => value, None => { return PaxPrefixRejected(PaxLimit) },
+        }
+        let at = span.next
+        if input.len < at { return PaxPrefixNeed(at + 512) }
+        let metadata = match decode_metadata(&input[512..span.end]) {
+            Success(value) => value, Error(reason) => { return PaxPrefixRejected(reason) },
+        }
+        let absolute = if metadata.path_end != 0 {
+            PaxMetadata { path_start: 512 + metadata.path_start, path_end: 512 + metadata.path_end,
+                has_size: metadata.has_size, size: metadata.size }
+        } else { metadata }
+        if input.len - at < 512 { return PaxPrefixNeed(at + 512) }
+        match T.read_header(&input[at..input.len]) {
+            TarHeaderReady(header) => entry(input.len, at, &header, &absolute),
+            TarEnd => PaxPrefixRejected(PaxIncomplete),
+            TarIncomplete => {
+                if input.len - at < 1024 { PaxPrefixNeed(at + 1024) } else { PaxPrefixRejected(PaxIncomplete) }
+            },
+            TarMalformed => PaxPrefixRejected(PaxMalformed),
+            TarChecksumMismatch => PaxPrefixRejected(PaxChecksumMismatch),
+            TarUnsupported(kind) => PaxPrefixRejected(PaxUnsupportedType(kind)),
+        }
+    }
+
+    function prefix(input: &Slice<UInt8>) -> PaxPrefixRead imports T = Tar {
+        if input.len < 512 { return PaxPrefixNeed(512) }
+        match T.read_header(input) {
+            TarHeaderReady(header) => {
+                let metadata = PaxMetadata { path_start: 0, path_end: 0, has_size: false, size: 0 }
+                entry(input.len, 0, &header, &metadata)
+            },
+            TarEnd => PaxPrefixEnd,
+            TarIncomplete => {
+                if input.len < 1024 { PaxPrefixNeed(1024) } else { PaxPrefixRejected(PaxIncomplete) }
+            },
+            TarMalformed => PaxPrefixRejected(PaxMalformed),
+            TarChecksumMismatch => PaxPrefixRejected(PaxChecksumMismatch),
+            TarUnsupported(kind) => {
+                if kind == 'x' { extended(input) } else { PaxPrefixRejected(PaxUnsupportedType(kind)) }
+            },
+        }
+    }
+
+    function next(input: &Slice<UInt8>) -> PaxTarRead {
+        match prefix(input) {
+            PaxPrefixEntry(found) => {
+                if found.next <= input.len { PaxEntryReady(found) } else { PaxRejected(PaxIncomplete) }
+            },
+            PaxPrefixEnd => PaxEnd,
+            PaxPrefixNeed(_) => PaxRejected(PaxIncomplete),
+            PaxPrefixRejected(reason) => PaxRejected(reason),
+        }
+    }
+}

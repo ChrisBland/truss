@@ -1,0 +1,353 @@
+implementation ScriptedSql of Sql {
+    const PHASE_IDLE: UInt8 = 0
+    const PHASE_BINDING: UInt8 = 1
+    const PHASE_ROWS: UInt8 = 2
+    const PHASE_COMPLETE: UInt8 = 3
+    const PHASE_RETIRED: UInt8 = 4
+
+    const AUTOCOMMIT: UInt8 = 0
+    const TRANSACTION_ACTIVE: UInt8 = 1
+    const TRANSACTION_UNKNOWN: UInt8 = 2
+
+    // Statement and test mode bits share the byte with three bind flags.
+    const ECHO: UInt8 = 32
+    const READ_COUNTER: UInt8 = 64
+    const WRITE_COUNTER: UInt8 = 96
+    const STATEMENT_MASK: UInt8 = 96
+    const LOSE_COMMIT: UInt8 = 16
+    const BLOB: UInt8 = 8
+    const FIRST_BOUND: UInt8 = 1
+    const SECOND_BOUND: UInt8 = 2
+    const THIRD_BOUND: UInt8 = 4
+    const ALL_BOUND: UInt8 = 7
+    const BYTE_CAPACITY: UnsignedWord = 8
+
+    private record ScriptState {
+        payload: UInt64,
+        payload_length: UnsignedWord,
+        phase_code: UInt8,
+        transaction_code: UInt8,
+        flags: UInt8,
+        integer: Int64,
+        committed: Int64,
+        pending: Int64,
+    }
+
+    representation Connection { state: Storage<ScriptState> }
+
+    model predicate idle(connection: &Connection) {
+        connection.state.len == 0 or connection.state[0].phase_code == 0
+    }
+    model predicate binding(connection: &Connection) {
+        connection.state.len > 0 and connection.state[0].phase_code == 1
+    }
+    model predicate row_ready(connection: &Connection) {
+        connection.state.len > 0 and connection.state[0].phase_code == 2
+    }
+    model predicate complete(connection: &Connection) {
+        connection.state.len > 0 and connection.state[0].phase_code == 3
+    }
+    model predicate retired(connection: &Connection) {
+        connection.state.len > 0 and connection.state[0].phase_code >= 4
+    }
+    model predicate autocommit(connection: &Connection) {
+        connection.state.len == 0 or connection.state[0].transaction_code == 0
+    }
+    model predicate transaction_active(connection: &Connection) {
+        connection.state.len > 0 and connection.state[0].transaction_code == 1
+    }
+    model predicate transaction_unknown(connection: &Connection) {
+        connection.state.len > 0 and connection.state[0].transaction_code >= 2
+    }
+
+    private function command(input: &Slice<UInt8>, expected: &Slice<UInt8>) -> Bool
+        imports B = Bytes effects { read(input), read(expected) } terminates
+    {
+        input.len == expected.len and B.starts_with(input, 0, expected)
+    }
+
+    function open(target: &Slice<UInt8>) -> Result<Connection, SqlOpenError> {
+        let lose_commit = command(target, &":commit-unknown:")
+        if lose_commit == false and command(target, &":memory:") == false {
+            return Error(SqlInvalidTarget)
+        }
+        let capacity: UInt64 = if lose_commit { 2 } else { 1 }
+        let state = match allocate<ScriptState>(capacity) {
+            Success(storage) => storage,
+            Error(_) => { return Error(SqlOpenFailed) },
+        }
+        Success(Connection { state: state })
+    }
+
+    function close(connection: Connection) -> () {
+        release_storage(connection.state)
+    }
+
+    function prepare(connection: Connection, sql: &Slice<UInt8>) -> SqlChange {
+        let mutable state = connection.state
+        if state.len > 0 and state[0].phase_code != PHASE_IDLE {
+            return SqlInvalidState(Connection { state: state })
+        }
+        let statement: UInt8 = if command(sql, &"SELECT ?1, ?2, ?3") {
+            ECHO
+        } else if command(sql, &"SELECT value FROM counter") {
+            READ_COUNTER
+        } else if command(sql, &"UPDATE counter SET value = ?1") {
+            WRITE_COUNTER
+        } else {
+            return SqlRejected(Connection { state: state })
+        }
+        if state.len == 0 {
+            if state.capacity == 0 { return SqlInvalidState(Connection { state: state }) }
+            let flags = if state.capacity == 2 { bitwise_or(statement, LOSE_COMMIT) } else { statement }
+            let initial = ScriptState { payload: 0, payload_length: 0, phase_code: PHASE_BINDING,
+                transaction_code: AUTOCOMMIT, flags: flags, integer: 0, committed: 0, pending: 0 }
+            let added = initialize_next(state, initial)
+            proof {
+                assert added
+                assert state.len == 1
+                assert state[0].phase_code == 1
+            }
+            return SqlApplied(Connection { state: state })
+        }
+        let mutable next = state[0]
+        next.phase_code = PHASE_BINDING
+        next.flags = bitwise_or(bitwise_and(next.flags, LOSE_COMMIT), statement)
+        next.payload_length = 0
+        state[0] = next
+        proof { assert state[0].phase_code == 1 }
+        SqlApplied(Connection { state: state })
+    }
+
+    function parameter_count(connection: &Connection) -> UInt32 {
+        parameter_count_of(&connection.state)
+    }
+
+    private function parameter_count_of(state: &Slice<ScriptState>) -> UInt32
+        effects { read(state) }
+        terminates
+    {
+        if state.len == 0 { return 0 }
+        let current = state[0]
+        if bitwise_and(current.flags, STATEMENT_MASK) == ECHO { return 3 }
+        if bitwise_and(current.flags, STATEMENT_MASK) == WRITE_COUNTER { return 1 }
+        0
+    }
+
+    function bind_scalar(connection: Connection, index: UInt32, value: SqlScalar) -> SqlChange {
+        let mutable state = connection.state
+        if state.len == 0 { return SqlInvalidState(Connection { state: state }) }
+        let mutable next = state[0]
+        if next.phase_code != PHASE_BINDING { return SqlInvalidState(Connection { state: state }) }
+        match value {
+            SqlNull => {
+                if bitwise_and(next.flags, STATEMENT_MASK) != ECHO or index != 0 { return SqlInvalidParameter(Connection { state: state }) }
+                next.flags = bitwise_or(next.flags, FIRST_BOUND)
+            },
+            SqlInteger(integer) => {
+                let slot = if bitwise_and(next.flags, STATEMENT_MASK) == ECHO and index == 1 {
+                    SECOND_BOUND
+                } else if bitwise_and(next.flags, STATEMENT_MASK) == WRITE_COUNTER and index == 0 {
+                    FIRST_BOUND
+                } else {
+                    return SqlInvalidParameter(Connection { state: state })
+                }
+                next.integer = integer
+                next.flags = bitwise_or(next.flags, slot)
+            },
+        }
+        state[0] = next
+        proof { assert state[0].phase_code == 1 }
+        SqlApplied(Connection { state: state })
+    }
+
+    private function pack(input: &Slice<UInt8>) -> UInt64
+        imports B = Bytes, E = ByteOrder effects { read(input) }
+        requires input.len <= BYTE_CAPACITY
+        terminates
+    {
+        let mutable scratch: [UInt8; 8] = [0; 8]
+        B.copy(&mutable scratch, 0, input, 0, input.len)
+        E.read_little_64(&scratch)
+    }
+
+    function bind_bytes(connection: Connection, index: UInt32, kind: SqlBytes,
+        input: &Slice<UInt8>) -> SqlChange
+    {
+        let mutable state = connection.state
+        if state.len == 0 { return SqlInvalidState(Connection { state: state }) }
+        let mutable next = state[0]
+        if next.phase_code != PHASE_BINDING { return SqlInvalidState(Connection { state: state }) }
+        if bitwise_and(next.flags, STATEMENT_MASK) != ECHO or index != 2 { return SqlInvalidParameter(Connection { state: state }) }
+        if input.len > BYTE_CAPACITY { return SqlLimit(Connection { state: state }) }
+        next.payload = pack(input)
+        next.payload_length = input.len
+        let kind_flags: UInt8 = match kind { SqlText => 0, SqlBlob => BLOB }
+        next.flags = bitwise_or(bitwise_and(next.flags, bitwise_not(BLOB)),
+            bitwise_or(THIRD_BOUND, kind_flags))
+        state[0] = next
+        proof { assert state[0].phase_code == 1 }
+        SqlApplied(Connection { state: state })
+    }
+
+    function step(connection: Connection, cancelled: Bool) -> SqlAdvance {
+        let mutable state = connection.state
+        if state.len == 0 { return SqlStepInvalidState(Connection { state: state }) }
+        let mutable next = state[0]
+        if next.phase_code != PHASE_BINDING and next.phase_code != PHASE_ROWS {
+            return SqlStepInvalidState(Connection { state: state })
+        }
+        if cancelled { return SqlStepCancelled(Connection { state: state }) }
+        if next.phase_code == PHASE_ROWS {
+            next.phase_code = PHASE_COMPLETE
+            state[0] = next
+            proof { assert state[0].phase_code == 3 }
+            return SqlStepDone(Connection { state: state })
+        }
+        if bitwise_and(next.flags, STATEMENT_MASK) == ECHO and bitwise_and(next.flags, ALL_BOUND) != ALL_BOUND {
+            return SqlStepNeedParameter(Connection { state: state })
+        }
+        if bitwise_and(next.flags, STATEMENT_MASK) == WRITE_COUNTER {
+            if bitwise_and(next.flags, ALL_BOUND) != FIRST_BOUND { return SqlStepNeedParameter(Connection { state: state }) }
+            if next.transaction_code == TRANSACTION_ACTIVE {
+                next.pending = next.integer
+            } else {
+                next.committed = next.integer
+            }
+            next.phase_code = PHASE_COMPLETE
+            state[0] = next
+            proof { assert state[0].phase_code == 3 }
+            return SqlStepDone(Connection { state: state })
+        }
+        next.phase_code = PHASE_ROWS
+        state[0] = next
+        proof { assert state[0].phase_code == 2 }
+        SqlStepRow(Connection { state: state })
+    }
+
+    function column(connection: &Connection, index: UInt32) -> SqlColumn {
+        column_of(&connection.state, index)
+    }
+
+    private function column_of(state: &Slice<ScriptState>, index: UInt32) -> SqlColumn
+        effects { read(state) }
+        terminates
+    {
+        if state.len == 0 { return SqlColumnMissing }
+        let current = state[0]
+        if bitwise_and(current.flags, STATEMENT_MASK) == READ_COUNTER and index == 0 {
+            return SqlColumnInteger(if current.transaction_code == TRANSACTION_ACTIVE {
+                current.pending
+            } else { current.committed })
+        }
+        if bitwise_and(current.flags, STATEMENT_MASK) != ECHO { return SqlColumnMissing }
+        if index == 0 { return SqlColumnNull }
+        if index == 1 { return SqlColumnInteger(current.integer) }
+        if index == 2 {
+            return if bitwise_and(current.flags, BLOB) != 0 {
+                SqlColumnBlob(current.payload_length)
+            } else { SqlColumnText(current.payload_length) }
+        }
+        SqlColumnMissing
+    }
+
+    function column_byte(connection: &Connection, index: UInt32, offset: UnsignedWord) -> Option<UInt8> {
+        column_byte_of(&connection.state, index, offset)
+    }
+
+    private function column_byte_of(state: &Slice<ScriptState>, index: UInt32, offset: UnsignedWord)
+        -> Option<UInt8> effects { read(state) } terminates
+    {
+        if state.len == 0 { return None }
+        let current = state[0]
+        if bitwise_and(current.flags, STATEMENT_MASK) != ECHO or index != 2 { return None }
+        if offset >= BYTE_CAPACITY or offset >= current.payload_length { return None }
+        let selected = shift_right(current.payload, offset * 8)
+        let byte = bitwise_and(selected, UInt64(255))
+        if byte > 255 { return None }
+        Some(UInt8(byte))
+    }
+
+    function finish(connection: Connection) -> SqlChange {
+        let mutable state = connection.state
+        if state.len == 0 { return SqlInvalidState(Connection { state: state }) }
+        let mutable next = state[0]
+        if next.phase_code == PHASE_IDLE or next.phase_code == PHASE_RETIRED {
+            return SqlInvalidState(Connection { state: state })
+        }
+        next.phase_code = PHASE_IDLE
+        next.flags = bitwise_and(next.flags, LOSE_COMMIT)
+        next.payload_length = 0
+        state[0] = next
+        proof { assert state[0].phase_code == 0 }
+        SqlApplied(Connection { state: state })
+    }
+
+    function begin(connection: Connection) -> SqlChange {
+        let mutable state = connection.state
+        if state.len == 0 {
+            if state.capacity == 0 { return SqlInvalidState(Connection { state: state }) }
+            let flags: UInt8 = if state.capacity == 2 { LOSE_COMMIT } else { 0 }
+            let initial = ScriptState { payload: 0, payload_length: 0, phase_code: PHASE_IDLE,
+                transaction_code: TRANSACTION_ACTIVE, flags: flags, integer: 0, committed: 0, pending: 0 }
+            let added = initialize_next(state, initial)
+            proof {
+                assert added
+                assert state.len == 1
+                assert state[0].phase_code == 0 and state[0].transaction_code == 1
+            }
+            return SqlApplied(Connection { state: state })
+        }
+        let mutable next = state[0]
+        if next.phase_code != PHASE_IDLE or next.transaction_code != AUTOCOMMIT {
+            return SqlInvalidState(Connection { state: state })
+        }
+        next.pending = next.committed
+        next.transaction_code = TRANSACTION_ACTIVE
+        state[0] = next
+        proof { assert state[0].phase_code == 0 and state[0].transaction_code == 1 }
+        SqlApplied(Connection { state: state })
+    }
+
+    function commit(connection: Connection) -> SqlChange {
+        let mutable state = connection.state
+        if state.len == 0 { return SqlInvalidState(Connection { state: state }) }
+        let mutable next = state[0]
+        if next.phase_code != PHASE_IDLE or next.transaction_code != TRANSACTION_ACTIVE {
+            return SqlInvalidState(Connection { state: state })
+        }
+        if bitwise_and(next.flags, LOSE_COMMIT) != 0 {
+            next.phase_code = PHASE_RETIRED
+            next.transaction_code = TRANSACTION_UNKNOWN
+            state[0] = next
+            proof { assert state[0].phase_code == 4 and state[0].transaction_code == 2 }
+            return SqlOutcomeUnknown(Connection { state: state })
+        }
+        next.committed = next.pending
+        next.transaction_code = AUTOCOMMIT
+        state[0] = next
+        proof { assert state[0].phase_code == 0 and state[0].transaction_code == 0 }
+        SqlApplied(Connection { state: state })
+    }
+
+    function rollback(connection: Connection) -> SqlChange {
+        let mutable state = connection.state
+        if state.len == 0 { return SqlInvalidState(Connection { state: state }) }
+        let mutable next = state[0]
+        if next.phase_code != PHASE_IDLE or next.transaction_code != TRANSACTION_ACTIVE {
+            return SqlInvalidState(Connection { state: state })
+        }
+        next.transaction_code = AUTOCOMMIT
+        state[0] = next
+        proof { assert state[0].phase_code == 0 and state[0].transaction_code == 0 }
+        SqlApplied(Connection { state: state })
+    }
+
+    function copy_cancel_token(connection: &Connection, output: &mutable Slice<UInt8>) -> UnsignedWord {
+        0
+    }
+
+    function request_cancel(target: &Slice<UInt8>, token: &Slice<UInt8>) -> SqlCancelDispatch {
+        SqlCancelUnavailable
+    }
+}

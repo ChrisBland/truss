@@ -1,0 +1,283 @@
+// Copyright Bret Taylor
+
+const RECORD_INDEX_LOAD: UnsignedWord = 51
+const RECORD_INDEX_STORE: UnsignedWord = 52
+const RECORD_SLICE_VIEW: UnsignedWord = 53
+const RECORD_ARRAY_REPEAT: UnsignedWord = 54
+const RECORD_ARRAY_LITERAL: UnsignedWord = 55
+const HEAP_OWNER_INDEX_LOAD: UnsignedWord = 60
+const HEAP_OWNER_INDEX_STORE: UnsignedWord = 61
+const HEAP_TRANSFER: UnsignedWord = 63
+const A64_LOAD_BYTE: UnsignedWord = 960495616
+
+// Type tags occupy the high byte. Payloads are representation-sized IDs,
+// rather than a layout-table capacity. Arrays intern their (element, length)
+// pair in the parser instead of multiplying either value by a fixed radix.
+const TYPE_TAG_SPAN: UnsignedWord = 72057594037927936
+const AGGREGATE_TYPE_BASE: UnsignedWord = TYPE_TAG_SPAN
+const REFERENCE_TYPE_BASE: UnsignedWord = 2 * TYPE_TAG_SPAN
+const RECORD_SLICE_BASE: UnsignedWord = 3 * TYPE_TAG_SPAN
+const ARRAY_TYPE_BASE: UnsignedWord = 4 * TYPE_TAG_SPAN
+// The aggregate type tag encodes its local width in four bits.
+const MAX_AGGREGATE_WORDS: UnsignedWord = 15
+const MAX_VARIANT_FIELDS: UnsignedWord = MAX_AGGREGATE_WORDS - 1
+const LAYOUT_VARIANT_WORDS: UnsignedWord = 2 + MAX_VARIANT_FIELDS
+const REGISTER_ABI_WORDS: UnsignedWord = 8
+const MAX_FUNCTION_PARAMETERS: UnsignedWord = 8
+const MAX_CALL_ARGUMENT_WORDS: UnsignedWord = MAX_FUNCTION_PARAMETERS * MAX_AGGREGATE_WORDS
+// Function headers use this bit above the argument word count.
+const NATIVE_INDIRECT_RESULT: UnsignedWord = 128
+const MAX_RECORD_SEQUENCE_WORDS: UnsignedWord = 8
+
+function slice_type(ty: UnsignedWord) -> Bool { ty >= 256 and ty < 1024 or record_slice(ty) }
+function record_slice(ty: UnsignedWord) -> Bool { ty >= RECORD_SLICE_BASE and ty < RECORD_SLICE_BASE + TYPE_TAG_SPAN }
+function record_reference(ty: UnsignedWord) -> Bool { ty >= REFERENCE_TYPE_BASE and ty < REFERENCE_TYPE_BASE + TYPE_TAG_SPAN }
+
+function mutable_borrow(ty: UnsignedWord) -> Bool {
+    if record_reference(ty) { return ty modulo 2 != 0 }
+    if record_slice(ty) { return ty modulo 2 != 0 }
+    slice_type(ty) and ty >= 512
+}
+
+function aggregate_type(ty: UnsignedWord) -> Bool { ty >= AGGREGATE_TYPE_BASE and ty < AGGREGATE_TYPE_BASE + TYPE_TAG_SPAN }
+function aggregate_id(ty: UnsignedWord) -> UnsignedWord { (ty - AGGREGATE_TYPE_BASE) / 16 }
+function record_storage_width(ty: UnsignedWord) -> UnsignedWord { ty modulo 16 }
+
+function native_record_type(ty: UnsignedWord) -> Bool {
+    let width = record_storage_width(ty)
+    aggregate_type(ty) and width > 0 and width <= MAX_RECORD_SEQUENCE_WORDS
+}
+
+function valid_storage_transfer(source: UnsignedWord, dest: UnsignedWord, stride: UnsignedWord, locals: UnsignedWord)
+    -> Bool
+{
+    source <= locals and locals - source >= 3 and dest <= locals and locals - dest >= 3
+        and (dest + 3 <= source or source + 3 <= dest)
+        and (stride == 1 or stride == 2 or stride == 4 or (stride <= 64 and stride >= 8 and stride modulo 8 == 0))
+}
+
+function a64_storage_transfer(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    source: UnsignedWord, dest: UnsignedWord, stride: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_frame_address(code, state, source + 1)
+    a64_write(code, state, a64_registers(A64_LOAD, 3, 10))
+    a64_frame_address(code, state, dest + 1)
+    a64_write(code, state, a64_registers(A64_LOAD, 5, 10))
+    a64_frame_address(code, state, dest + 2)
+    a64_write(code, state, a64_registers(A64_LOAD, 6, 10))
+    a64_write(code, state, a64_three_registers(A64_SUBS, 6, 6, 5))
+    a64_check(code, state, 2)
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, 3, 6))
+    a64_check(code, state, 9)
+    let empty = state.position
+    a64_write(code, state, A64_CBZ + 3)
+    a64_frame_address(code, state, source)
+    a64_write(code, state, a64_registers(A64_LOAD, 2, 10))
+    a64_frame_address(code, state, dest)
+    a64_write(code, state, a64_registers(A64_LOAD, 4, 10))
+    a64_move_immediate(code, state, 9, stride)
+    a64_write(code, state, a64_three_registers(A64_MUL, 8, 5, 9))
+    a64_write(code, state, a64_three_registers(A64_ADD, 4, 4, 8))
+    let lane = if stride >= 8 { 8 } else { stride }
+    a64_move_immediate(code, state, 9, stride / lane)
+    a64_write(code, state, a64_three_registers(A64_MUL, 7, 3, 9))
+    let copy = state.position
+    let read_op = if lane == 8 { A64_LOAD } else if lane == 4 { A64_LOAD_W }
+        else if lane == 2 { A64_LOAD_HALF } else { A64_LOAD_BYTE }
+    let write_op = if lane == 8 { A64_STORE } else if lane == 4 { A64_STORE_W }
+        else if lane == 2 { A64_STORE_HALF } else { A64_STORE_BYTE }
+    a64_write(code, state, a64_registers(read_op, 8, 2))
+    a64_write(code, state, a64_registers(write_op, 8, 4))
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 2, 2, lane))
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 4, 4, lane))
+    a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE, 7, 7, 1))
+    a64_write(code, state, A64_CONDITIONAL + 32 * (A64_IMM19_RANGE - (state.position - copy)) + 1)
+    if state.exhausted == false and state.counting == false { code[empty] = A64_CBZ + 32 * (state.position - empty) + 3 }
+}
+
+function emit_storage_transfer_assembly(source: UnsignedWord, dest: UnsignedWord, stride: UnsignedWord)
+    -> () effects { write_stdout }
+{
+    let mutable code: [UnsignedWord; 64] = [0; 64]
+    let mutable state = a64_encoder(false)
+    a64_storage_transfer(&mutable code, &mutable state, source, dest, stride)
+    emit_encoded_instructions(&code, state.position)
+}
+
+// A slice descriptor retains a length in elements. Its base points to an
+// ascending sequence of records, each with one word per value slot.
+function a64_record_address(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, width: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_move_immediate(code, state, 10, width * 8)
+    a64_write(code, state, a64_three_registers(A64_MUL, 3, 3, 10))
+    a64_write(code, state, a64_three_registers(A64_ADD, 2, 2, 3))
+}
+
+function a64_record_index(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    operation: UnsignedWord, width: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    if operation == RECORD_INDEX_STORE {
+        a64_write(code, state, a64_immediate(A64_LOAD, 3, 31, 2 * width))
+        a64_write(code, state, a64_immediate(A64_LOAD, 1, 31, 2 * (width + 1)))
+        a64_write(code, state, a64_immediate(A64_LOAD, 2, 31, 2 * (width + 2)))
+        a64_index_check(code, state)
+        a64_record_address(code, state, width)
+        let mutable remaining = width
+        while remaining != 0 {
+            remaining = remaining - 1
+            a64_pop(code, state, 0)
+            a64_write(code, state, a64_immediate(A64_STORE, 0, 2, remaining))
+        }
+        a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 31, 31, 48))
+    } else {
+        a64_pop(code, state, 3)
+        a64_pop(code, state, 1)
+        a64_pop(code, state, 2)
+        a64_index_check(code, state)
+        a64_record_address(code, state, width)
+        let mutable slot: UnsignedWord = 0
+        while slot < width {
+            a64_write(code, state, a64_immediate(A64_LOAD, 0, 2, slot))
+            a64_push(code, state, 0)
+            slot = slot + 1
+        }
+    };
+}
+
+function a64_record_slice(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, width: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_pop(code, state, 4)
+    a64_pop(code, state, 3)
+    a64_pop(code, state, 1)
+    a64_pop(code, state, 2)
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, 3, 4))
+    a64_check(code, state, 9)
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, 4, 1))
+    a64_check(code, state, 9)
+    a64_write(code, state, a64_three_registers(A64_SUB, 0, 4, 3))
+    a64_record_address(code, state, width)
+    a64_push(code, state, 2)
+    a64_push(code, state, 0)
+}
+
+function a64_record_array(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    operation: UnsignedWord, first: UnsignedWord, count: UnsignedWord, width: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    let size = 8 * count * width
+    a64_move_immediate(code, state, 10, 8 * first + size)
+    a64_write(code, state, a64_three_registers(A64_SUB, 2, 29, 10))
+    let repeat = operation == RECORD_ARRAY_REPEAT
+    if count != 0 {
+        a64_move_immediate(code, state, 10, size)
+        a64_write(code, state, a64_three_registers(A64_ADD, 9, 2, 10))
+        a64_move_immediate(code, state, 11, count)
+        let mutable field: UnsignedWord = 0
+        while field < width {
+            if repeat {
+                a64_write(code, state, a64_immediate(A64_LOAD, 0, 31, 2 * field))
+            } else { a64_pop(code, state, 0) };
+            a64_write(code, state, a64_registers(A64_STORE_PREINDEXED + 3221225472 + 4096 * 504, 0, 9))
+            field = field + 1
+        }
+        a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE, 11, 11, 1))
+        a64_write(code, state, A64_CONDITIONAL + 32 * (A64_IMM19_RANGE - (2 * width + 1)) + 1)
+    }
+    if repeat { a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 31, 31, 16 * width)) }
+    a64_push(code, state, 2)
+    a64_move_immediate(code, state, 0, count)
+    a64_push(code, state, 0)
+}
+
+function emit_record_memory(op: &Slice<UInt8>, base: UnsignedWord, offset: UnsignedWord) -> ()
+    effects { read(op), write_stdout }
+{
+    emit_assembly_text(op)
+    emit_assembly_text(&"[")
+    if base == 31 { emit_assembly_text(&"sp") } else { emit_native_register(base) };
+    emit_assembly_text(&", #")
+    emit_assembly_number(offset)
+    emit_assembly_text(&"]\n")
+}
+
+function emit_record_address(width: UnsignedWord) -> () effects { write_stdout } {
+    emit_native_immediate(10, width * 8)
+    emit_assembly_text(&"    mul x3, x3, x10\n    add x2, x2, x3\n")
+}
+
+function emit_record_index(operation: UnsignedWord, width: UnsignedWord) -> () effects { write_stdout } {
+    if operation == RECORD_INDEX_STORE {
+        emit_record_memory(&"    ldr x3, ", 31, 16 * width)
+        emit_record_memory(&"    ldr x1, ", 31, 16 * (width + 1))
+        emit_record_memory(&"    ldr x2, ", 31, 16 * (width + 2))
+        emit_native_index_check()
+        emit_record_address(width)
+        let mutable remaining = width
+        while remaining != 0 {
+            remaining = remaining - 1
+            emit_native_pop(0)
+            emit_record_memory(&"    str x0, ", 2, remaining * 8)
+        }
+        emit_assembly_text(&"    add sp, sp, #48\n")
+    } else {
+        emit_native_pop(3)
+        emit_native_pop(1)
+        emit_native_pop(2)
+        emit_native_index_check()
+        emit_record_address(width)
+        let mutable field: UnsignedWord = 0
+        while field < width {
+            emit_record_memory(&"    ldr x0, ", 2, field * 8)
+            emit_native_push(0)
+            field = field + 1
+        }
+    };
+}
+
+function emit_record_slice(width: UnsignedWord) -> () effects { write_stdout } {
+    emit_native_pop(4)
+    emit_native_pop(3)
+    emit_native_pop(1)
+    emit_native_pop(2)
+    emit_assembly_text(&"    cmp x3, x4\n    b.ls 1f\n    b Ltruss_compiled_trap\n1:\n")
+    emit_assembly_text(&"    cmp x4, x1\n    b.ls 1f\n    b Ltruss_compiled_trap\n1:\n")
+    emit_assembly_text(&"    sub x0, x4, x3\n")
+    emit_record_address(width)
+    emit_native_push(2)
+    emit_native_push(0)
+}
+
+function emit_record_array(operation: UnsignedWord, first: UnsignedWord, count: UnsignedWord, width: UnsignedWord)
+    -> () effects { write_stdout }
+{
+    let size = 8 * count * width
+    emit_native_immediate(10, 8 * first + size)
+    emit_assembly_text(&"    sub x2, x29, x10\n")
+    let repeat = operation == RECORD_ARRAY_REPEAT
+    if count != 0 {
+        emit_native_immediate(10, size)
+        emit_assembly_text(&"    add x9, x2, x10\n")
+        emit_native_immediate(11, count)
+        emit_assembly_text(&"1:\n")
+        let mutable field: UnsignedWord = 0
+        while field < width {
+            if repeat { emit_record_memory(&"    ldr x0, ", 31, 16 * field) }
+            else { emit_native_pop(0) };
+            emit_assembly_text(&"    str x0, [x9, #-8]!\n")
+            field = field + 1
+        }
+        emit_assembly_text(&"    subs x11, x11, #1\n    b.ne 1b\n")
+    }
+    if repeat {
+        emit_assembly_text(&"    add sp, sp, #")
+        emit_assembly_number(16 * width)
+        write_byte(10)
+    }
+    emit_native_push(2)
+    emit_native_immediate(0, count)
+    emit_native_push(0)
+}

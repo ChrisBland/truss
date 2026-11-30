@@ -1,0 +1,219 @@
+// Copyright Bret Taylor
+
+// Scalar constant expressions use an explicit Pratt continuation stack. The
+// evaluator keeps machine-word bit patterns and reuses the checked integer
+// operations; only traversal storage changes with source nesting.
+const CONSTANT_FRAME_WORDS: UnsignedWord = 16
+const CONSTANT_START: UnsignedWord = 1
+const CONSTANT_OPERATORS: UnsignedWord = 2
+const CONSTANT_RIGHT: UnsignedWord = 3
+const CONSTANT_PAREN: UnsignedWord = 4
+const CONSTANT_NEGATE: UnsignedWord = 5
+const CONSTANT_CAST: UnsignedWord = 6
+const CONSTANT_IF_TEST: UnsignedWord = 7
+const CONSTANT_IF_YES: UnsignedWord = 8
+const CONSTANT_IF_NO: UnsignedWord = 9
+const CONSTANT_ATOM: UnsignedWord = 10
+
+record ConstantStart { kind: UnsignedWord, ty: UnsignedWord, value: UnsignedWord }
+
+function constant_start_value(value: ConstantValue) -> ConstantStart {
+    ConstantStart { kind: CONSTANT_ATOM, ty: value.ty, value: value.value }
+}
+
+function constant_start_child(kind: UnsignedWord, ty: UnsignedWord) -> ConstantStart {
+    ConstantStart { kind: kind, ty: ty, value: 0 }
+}
+
+function constant_read_start(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, expected: UnsignedWord,
+) -> ConstantStart effects { read(input), read(tokens), read(state), write(state) } {
+    let at = state[0]
+    let kind = current_token(tokens, &state)
+    if accept(tokens, state, '-') {
+        if current_token(tokens, &state) == 2 {
+            let ty = if signed_integer_type(expected) { expected } else { SIGNED_INTEGER_BASE + 64 }
+            let magnitude = decimal_value(input, tokens, state[0])
+            if magnitude > integer_sign_bit(integer_bits(ty)) { return constant_start_value(constant_error(state, at)) }
+            state[0] = state[0] + 1
+            return constant_start_value(ConstantValue { ty: ty, value: negative_literal_bits(magnitude, ty) })
+        }
+        return constant_start_child(CONSTANT_NEGATE, expected)
+    }
+    if kind == 2 or kind == 4 {
+        let ty = if integer_type(expected) { expected } else { 64 }
+        let value = if kind == 2 { decimal_value(input, tokens, at) } else { character_value(input, tokens, at) }
+        if literal_fits(value, ty) == false { return constant_start_value(constant_error(state, at)) }
+        state[0] = at + 1
+        return constant_start_value(ConstantValue { ty: ty, value: value })
+    }
+    if accept(tokens, state, '(') { return constant_start_child(CONSTANT_PAREN, expected) }
+    if accept(tokens, state, 1) == false { return constant_start_value(constant_error(state, at)) }
+    if token_is(input, tokens, at, &"true") { return constant_start_value(ConstantValue { ty: 2, value: 1 }) }
+    if token_is(input, tokens, at, &"false") { return constant_start_value(ConstantValue { ty: 2, value: 0 }) }
+    if token_is(input, tokens, at, &"if") { return constant_start_child(CONSTANT_IF_TEST, 2) }
+    let cast = scalar_type(input, tokens, at)
+    if integer_type(cast) and accept(tokens, state, '(') { return constant_start_child(CONSTANT_CAST, cast) }
+    let named = find_constant(input, tokens, &state, at)
+    if named == 0 { return constant_start_value(constant_error(state, at)) }
+    constant_start_value(evaluate_constant(input, tokens, state, named - 1))
+}
+
+function constant_schedule(state: &mutable Slice<UnsignedWord>, previous: UnsignedWord,
+    minimum: UnsignedWord, expected: UnsignedWord,
+) -> UnsignedWord effects { read(state), write(state) } {
+    let frame = parser_allocate_scratch(state, CONSTANT_FRAME_WORDS)
+    if frame == 0 { return 0 }
+    state[frame] = previous
+    state[frame + 1] = CONSTANT_START
+    state[frame + 2] = minimum
+    state[frame + 3] = expected
+    state[frame + 4] = state[0]
+    frame
+}
+
+function constant_accept_primary(tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    frame: UnsignedWord, value: ConstantValue,
+) -> () effects { read(tokens), read(state), write(state) } {
+    let start = state[frame + 4]
+    let kind = state[frame + 5]
+    let negative = kind == '-' and state[0] == start + 2 and token_kind(tokens, state[1], start + 1) == 2
+    let literal = negative or state[0] == start + 1 and (kind == 2 or kind == 4)
+    state[frame + 1] = CONSTANT_OPERATORS
+    state[frame + 6] = value.ty
+    state[frame + 7] = value.value
+    state[frame + 8] = if literal { 1 } else { 0 }
+}
+
+function constant_combine_right(state: &mutable Slice<UnsignedWord>, frame: UnsignedWord,
+    right: ConstantValue,
+) -> ConstantValue effects { read(state), write(state) } {
+    let active = state[frame + 11]
+    state[23] = active
+    let at = state[frame + 10]
+    let mutable left = ConstantValue { ty: state[frame + 6], value: state[frame + 7] }
+    if right.ty != left.ty {
+        if state[frame + 8] == 0 or integer_type(right.ty) == false { return constant_error(state, at) }
+        left = integer_encoded(integer_mathematical(left.value, left.ty), right.ty)
+        if left.ty == 0 { return constant_error(state, at) }
+    }
+    let result = compute_constant(state[frame + 9], left.ty, left.value, right.value, active != 0)
+    if result.ty == 0 { return constant_error(state, at) }
+    state[frame + 1] = CONSTANT_OPERATORS
+    state[frame + 6] = result.ty
+    state[frame + 7] = result.value
+    state[frame + 8] = 0
+    result
+}
+
+function constant_walk(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    minimum: UnsignedWord, expected: UnsignedWord,
+) -> ConstantValue effects { read(input), read(tokens), read(state), write(state) } {
+    let mutable frame = constant_schedule(state, 0, minimum, expected)
+    if frame == 0 { return invalid_constant() }
+    let mutable returning = false
+    let mutable value = invalid_constant()
+    while frame != 0 {
+        let phase = state[frame + 1]
+        if returning {
+            if value.ty == 0 { return value }
+            if phase == CONSTANT_RIGHT {
+                value = constant_combine_right(state, frame, value)
+                if value.ty == 0 { return value }
+                returning = false
+            } else if phase == CONSTANT_PAREN {
+                if accept(tokens, state, ')') == false { return constant_error(state, state[0]) }
+                constant_accept_primary(tokens, state, frame, value)
+                returning = false
+            } else if phase == CONSTANT_NEGATE {
+                if signed_integer_type(value.ty) == false { return constant_error(state, state[frame + 4]) }
+                value = if state[23] == 0 { ConstantValue { ty: value.ty, value: 0 } }
+                else { integer_encoded(proof_integer_negate(integer_mathematical(value.value, value.ty)), value.ty) }
+                if value.ty == 0 { return value }
+                constant_accept_primary(tokens, state, frame, value)
+                returning = false
+            } else if phase == CONSTANT_CAST {
+                if integer_type(value.ty) == false { return constant_error(state, state[frame + 4]) }
+                accept(tokens, state, ',');
+                if accept(tokens, state, ')') == false { return constant_error(state, state[0]) }
+                let cast = state[frame + 9]
+                value = if state[23] == 0 { ConstantValue { ty: cast, value: 0 } }
+                else { integer_encoded(integer_mathematical(value.value, value.ty), cast) }
+                if value.ty == 0 { return value }
+                constant_accept_primary(tokens, state, frame, value)
+                returning = false
+            } else if phase == CONSTANT_IF_TEST {
+                if value.ty != 2 or accept(tokens, state, '{') == false { return constant_error(state, state[0]) }
+                state[frame + 11] = state[23]
+                state[frame + 12] = value.value
+                if value.value == 0 { state[23] = 0 }
+                state[frame + 1] = CONSTANT_IF_YES
+                frame = constant_schedule(state, frame, 0, state[frame + 3])
+                if frame == 0 { return invalid_constant() }
+                returning = false
+            } else if phase == CONSTANT_IF_YES {
+                if accept(tokens, state, '}') == false or token_is(input, tokens, state[0], &"else") == false {
+                    return constant_error(state, state[0])
+                }
+                state[0] = state[0] + 1
+                state[frame + 13] = value.ty
+                state[frame + 14] = value.value
+                state[23] = state[frame + 11]
+                if state[frame + 12] != 0 { state[23] = 0 }
+                let braced = accept(tokens, state, '{')
+                if braced == false and token_is(input, tokens, state[0], &"if") == false { return constant_error(state, state[0]) }
+                state[frame + 15] = if braced { 1 } else { 0 }
+                state[frame + 1] = CONSTANT_IF_NO
+                frame = constant_schedule(state, frame, 0, value.ty)
+                if frame == 0 { return invalid_constant() }
+                returning = false
+            } else if phase == CONSTANT_IF_NO {
+                state[23] = state[frame + 11]
+                if value.ty != state[frame + 13]
+                    or state[frame + 15] != 0 and accept(tokens, state, '}') == false
+                { return constant_error(state, state[0]) }
+                if state[frame + 12] != 0 { value = ConstantValue { ty: state[frame + 13], value: state[frame + 14] } }
+                constant_accept_primary(tokens, state, frame, value)
+                returning = false
+            } else { return constant_error(state, state[0]) };
+        } else if phase == CONSTANT_START {
+            state[frame + 5] = current_token(tokens, &state)
+            let head = constant_read_start(input, tokens, state, state[frame + 3])
+            if head.kind == CONSTANT_ATOM {
+                value = ConstantValue { ty: head.ty, value: head.value }
+                if value.ty == 0 { return value }
+                constant_accept_primary(tokens, state, frame, value)
+            } else {
+                state[frame + 1] = head.kind
+                state[frame + 9] = head.ty
+                let rank: UnsignedWord = if head.kind == CONSTANT_NEGATE { 7 } else { 0 }
+                let hint = if head.kind == CONSTANT_CAST { 0 } else { head.ty }
+                frame = constant_schedule(state, frame, rank, hint)
+                if frame == 0 { return invalid_constant() }
+            };
+        } else if phase == CONSTANT_OPERATORS {
+            let operation = operator_at(input, tokens, &state)
+            if operation != 0 and precedence(operation) >= state[frame + 2] {
+                let at = state[0]
+                state[0] = at + 1
+                let left = ConstantValue { ty: state[frame + 6], value: state[frame + 7] }
+                let expected_type = state[frame + 3]
+                let hint = if state[frame + 8] != 0 and integer_type(expected_type) { expected_type } else { left.ty }
+                state[frame + 9] = operation
+                state[frame + 10] = at
+                state[frame + 11] = state[23]
+                if left.ty == 2 and (operation == 40 and left.value == 0 or operation == 41 and left.value == 1) { state[23] = 0 }
+                state[frame + 1] = CONSTANT_RIGHT
+                frame = constant_schedule(state, frame, precedence(operation) + 1, hint)
+                if frame == 0 { return invalid_constant() }
+            } else {
+                value = ConstantValue { ty: state[frame + 6], value: state[frame + 7] }
+                let previous = state[frame]
+                parser_release_scratch(state, frame)
+                frame = previous
+                returning = true
+            };
+        } else { return constant_error(state, state[0]) };
+    }
+    value
+}

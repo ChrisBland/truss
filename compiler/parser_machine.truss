@@ -1,0 +1,105 @@
+// Copyright Bret Taylor
+
+// Executable syntax uses linked continuations in the parser's heap arena.
+// A frame is also its LIFO scratch checkpoint. Child completion releases only
+// the child's frame and extras; the parent's captures and loans remain live.
+
+// Membership is explicit: reserved holes never dispatch to a neighboring
+// handler, and a caller cannot schedule an undersized or unknown frame.
+function pm_action_group(action: UnsignedWord) -> UnsignedWord {
+    if action >= PM_EXPR and action <= PM_BINARY_RIGHT
+        or action >= PM_OPERAND and action <= PM_OPERAND_INDEX
+        or action >= PM_PRIMARY and action <= PM_ERASED_CALL
+        or action >= PM_BORROW and action <= PM_BORROW_END
+        or action >= PM_ARRAY and action <= PM_ARRAY_VALUE
+        or action >= PM_RECORD and action <= PM_RECORD_VALUE
+        or action >= PM_VARIANT and action <= PM_VARIANT_VALUE
+        or action >= PM_ICONVERT and action <= PM_ICONVERT_VALUE
+        or action >= PM_IINTRINSIC and action <= PM_IINTRINSIC_FINISH
+        or action >= PM_BITINTRINSIC and action <= PM_BITINTRINSIC_FINISH
+    { return PM_EXPR }
+    if action >= PM_BLOCK and action <= PM_TRY_VALUE { return PM_BLOCK }
+    if action >= PM_CALL and action <= PM_CALL_ARGUMENT_DONE
+        or action == PM_QUALIFIED_CALL
+        or action >= PM_CONSUME and action <= PM_CAST_DONE
+        or action >= PM_STORAGE_ALLOCATE and action <= PM_STORAGE_INITIALIZE_DONE
+        or action >= PM_CHANNEL_CREATE and action <= PM_CHANNEL_CLOSE_DONE
+        or action >= PM_MUTEX_CREATE and action <= PM_MUTEX_RELEASE_DONE
+        or action >= PM_SCOPED_SPAWN and action <= PM_CANCELLATION_REQUESTED_DONE
+    { return PM_CALL }
+    0
+}
+
+function pm_frame(state: &Slice<UnsignedWord>) -> UnsignedWord effects { read(state) } { state[PM_TOP] }
+function pm_result(state: &Slice<UnsignedWord>) -> UnsignedWord effects { read(state) } { state[PM_VALUE] }
+
+function pm_push(state: &mutable Slice<UnsignedWord>, action: UnsignedWord, count: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(state) } {
+    if count != PM_FRAME_WORDS or pm_action_group(action) == 0 { return 0 }
+    let frame = parser_allocate_scratch(state, count)
+    if frame == 0 { return 0 }
+    state[frame + PM_FRAME_PREVIOUS] = state[PM_TOP]
+    state[frame + PM_FRAME_WORD_COUNT] = count
+    state[frame + PM_ACTION] = action
+    state[frame + PM_RESERVED] = 0
+    state[PM_TOP] = frame
+    state[PM_VIEW_ORIGIN] = 0
+    frame
+}
+
+function pm_finish(state: &mutable Slice<UnsignedWord>, result: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(state) } {
+    let frame = state[PM_TOP]
+    if frame == 0 { return 0 }
+    let previous = state[frame + PM_FRAME_PREVIOUS]
+    parser_release_scratch(state, frame)
+    state[PM_TOP] = previous
+    state[PM_VALUE] = result
+    if slice_type(result) == false { state[PM_VIEW_ORIGIN] = 0 }
+    1
+}
+
+function pm_child(state: &mutable Slice<UnsignedWord>, action: UnsignedWord, continuation: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(state) } {
+    if pm_action_group(action) == 0 or pm_action_group(continuation) == 0 { return 0 }
+    state[state[PM_TOP] + PM_ACTION] = continuation
+    if pm_push(state, action, PM_FRAME_WORDS) == 0 { 0 } else { 1 }
+}
+
+function pm_tail(state: &mutable Slice<UnsignedWord>, action: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(state) } {
+    if pm_action_group(action) == 0 { return 0 }
+    let frame = state[PM_TOP]
+    state[frame + PM_ACTION] = action
+    state[frame + PM_RESERVED] = 0
+    1
+}
+
+function pm_run(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let previous = state[PM_TOP]
+    let checkpoint = state[PARSER_SCRATCH_USED]
+    let entry = state[PM_ENTRY]
+    state[PM_TOP] = 0
+    state[PM_VALUE] = 0
+    if pm_push(state, entry, PM_FRAME_WORDS) == 0 { state[PM_TOP] = previous; return 0 }
+    while state[PM_TOP] != 0 {
+        let action = state[state[PM_TOP] + PM_ACTION]
+        let group = pm_action_group(action)
+        let status = if group == PM_EXPR { pm_expression_step(input, tokens, words, state) }
+            else if group == PM_BLOCK { pm_blocks_step(input, tokens, words, state) }
+            else if group == PM_CALL { pm_calls_step(input, tokens, words, state) }
+            else { 0 }
+        if status == 0 {
+            state[PARSER_SCRATCH_USED] = checkpoint
+            state[PM_TOP] = previous
+            return 0
+        }
+    }
+    let result = state[PM_VALUE]
+    state[PARSER_SCRATCH_USED] = checkpoint
+    state[PM_TOP] = previous
+    result
+}

@@ -1,0 +1,112 @@
+// Copyright Bret Taylor
+
+// Select the checked application entry and its direct call closure before
+// encoding. The bound Files and Process providers also contain unrelated host
+// operations, which stay outside this application profile.
+function build_sized_elf_entry_profile(words: &Slice<UnsignedWord>, length: UnsignedWord,
+    identities: &Slice<UInt8>, profile: UnsignedWord) -> BuiltExecutable imports Storage = Memory
+    effects { host_io, read(words), read(identities), write_stderr } {
+    let mutable selected = match workspace_words(length) {
+        Success(owner) => owner,
+        Error(_) => { return BuiltExecutable { image: Storage.reserve(0), length: 0 } },
+    }
+    defer release_storage(selected)
+    let used = elf_scoped_entry_words(words, length, &mutable selected, profile)
+    if used == 0 {
+        compiler_error_text(&"truss: Linux dynamic profile rejected a reachable host operation or invalid program\n")
+        return BuiltExecutable { image: Storage.reserve(0), length: 0 }
+    }
+    build_sized_elf_sqlite_candidate(&selected[0..used], used, identities, profile)
+}
+
+function elf_scoped_entry_words(words: &Slice<UnsignedWord>, length: UnsignedWord,
+    selected: &mutable Slice<UnsignedWord>, profile: UnsignedWord) -> UnsignedWord
+    effects { host_io, read(words), write(selected) } {
+    if length > selected.len or valid_native_program(words, length, 0) == false { return 0 }
+    let slots = native_function_slots(words, length)
+    if slots == 0 { return 0 }
+    let mutable starts = match workspace_words(slots) { Success(owner) => owner, Error(_) => { return 0 } }
+    defer release_storage(starts)
+    let mutable retained = match workspace_words(slots) { Success(owner) => owner, Error(_) => { return 0 } }
+    defer release_storage(retained)
+    let mutable pending = match workspace_words(slots) { Success(owner) => owner, Error(_) => { return 0 } }
+    defer release_storage(pending)
+    let mutable at: UnsignedWord = 0
+    while at < length {
+        if words[at] == 1 {
+            let id = words[at + 1]
+            if id >= slots or starts[id] != 0 { return 0 }
+            starts[id] = at + 1
+        };
+        at = at + 4
+    }
+    if starts[0] == 0 { return 0 }
+    let mutable next: UnsignedWord = 0
+    let mutable count: UnsignedWord = 1
+    pending[0] = 0
+    retained[0] = 1
+    while next < count {
+        at = starts[pending[next]] + 3 // First instruction after the definition header.
+        while at < length and words[at] != 1 {
+            let op = words[at]
+            let operand = words[at + 1]
+            if op == 10 {
+                if operand >= slots or starts[operand] == 0 { return 0 }
+                if retained[operand] == 0 {
+                    retained[operand] = 1
+                    pending[count] = operand
+                    count = count + 1
+                };
+            } else if elf_scoped_entry_checked_operation(op, operand, profile) == false { return 0 };
+            at = at + 4
+        }
+        next = next + 1
+    }
+    at = 0
+    let mutable used: UnsignedWord = 0
+    let mutable keep = false
+    while at < length {
+        if words[at] == 1 { keep = retained[words[at + 1]] != 0 }
+        if keep {
+            selected[used] = words[at]
+            selected[used + 1] = words[at + 1]
+            selected[used + 2] = words[at + 2]
+            selected[used + 3] = words[at + 3]
+            used = used + 4
+        };
+        at = at + 4
+    }
+    used
+}
+
+function elf_scoped_entry_checked_operation(op: UnsignedWord, operand: UnsignedWord, profile: UnsignedWord) -> Bool {
+    if op == 37 {
+        if profile == NATIVE_ELF_SQLITE_SHARED { return elf_sqlite_operation(operand, profile) }
+        if operand == HOST_PROCESS_ARGC or operand == HOST_PROCESS_COPY_ARG or operand == HOST_WRITE { return true }
+        if native_elf_tls_profile(profile) {
+            // Check logical operations here, before the encoder merges address
+            // families or maps typed allocation and worker waits to local calls.
+            return operand == HOST_CLOCK_MONOTONIC or amd64_tls_host_slot(operand) != 0
+                or operand == HOST_OPEN_CHECKED or operand == HOST_BIND or operand == HOST_BIND_IPV6
+                or operand == HOST_LISTEN or operand == HOST_ACCEPT or operand == HOST_SOCKET_CONNECT_IPV6
+                or operand == HOST_GETSOCKNAME or operand == HOST_GETSOCKNAME_IPV6
+                or operand == HOST_SETSOCKOPT or operand == HOST_SET_IPV6_ONLY
+                or operand == HOST_SOCKET_SHUTDOWN_WRITE or operand == HOST_LINUX_POLL_BATCH
+                or operand == HOST_READ or operand == HOST_CLOSE
+                or operand == HOST_STORE_OPEN or operand == HOST_REGULAR_FILE_LENGTH or operand == HOST_FILE_READ_AT
+                or operand == HOST_SOCKET or operand == HOST_RECV or operand == HOST_SEND
+                or operand == HOST_SOCKET_POLL or operand == HOST_SOCKET_CONNECT or operand == HOST_SOCKET_PENDING_ERROR
+                or operand == HOST_MEMORY_MAP or operand == HOST_MEMORY_UNMAP or operand == HOST_ENTROPY
+                or operand == HOST_PROCESS_TERMINATE or operand == HOST_PROCESS_IDENTITY or operand == HOST_PROCESS_WAIT
+                or operand == HOST_PROCESS_BLOCK_TERMINATION or operand == HOST_PROCESS_TERMINATION_PENDING
+                or operand == HOST_LINUX_PROCESS_PAUSE
+                or operand == HOST_PROCESS_FORK or operand == HOST_PROCESS_PARENT
+                or operand == HOST_PIPE_CREATE or operand == HOST_LINUX_PIPE_WRITE
+        }
+        return elf_sqlite_operation(operand, NATIVE_ELF_SQLITE_TOOL)
+    }
+    op != 11 and op != 12 and op != 26 and op != NATIVE_PARALLEL_EACH
+        and (op < NATIVE_SPAWN_TASK or op > NATIVE_REQUEST_CANCELLATION)
+        and (op < NATIVE_MUTEX_CREATE or op > NATIVE_MUTEX_RELEASE)
+        and native_channel_operation(op) == false
+}

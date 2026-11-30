@@ -1,0 +1,146 @@
+// Copyright Bret Taylor
+
+const PACKAGE_AFFINE_LEAF_MAX: UnsignedWord = 65535
+const PACKAGE_AFFINE_BINDING_BYTES: UnsignedWord = PATH_CAPACITY + 104 + 32 * PACKAGE_PROOF_ROOT_LIMIT
+
+function package_affine_family(subject: &Slice<UInt8>) -> Bool effects { read(subject) } {
+    subject.len >= PORTABLE_BUNDLE_HEADER and source_path_matches(subject, 0, 8, &"TRAFAM1\0")
+}
+
+function package_affine_finish(name: &Slice<UInt8>, identities: &Slice<UInt8>, leaves: &Slice<UInt8>,
+    roots: &mutable Slice<UnsignedWord>, subject: &mutable Slice<UInt8>, digest: &mutable Slice<UInt8>)
+    -> UnsignedWord effects { read(name), read(identities), read(leaves), read(roots), write(roots), write(subject), write(digest) } {
+    if identities.len != 64 or name.len >= PATH_CAPACITY or subject.len < PORTABLE_BUNDLE_HEADER { return 0 }
+    let count = roots[1]
+    package_proof_order(leaves, &mutable roots[2..2 + count * PACKAGE_PROOF_ORDER_WORDS])
+    proof_cache_copy_bytes(subject, 0, &"TRAFAM1\0", 8)
+    proof_cache_write_word(subject, 40, 2, count)
+    let domain = "truss-package-affine-provider-v1\0"
+    let mutable seal: [UInt8; PACKAGE_AFFINE_BINDING_BYTES] = [0; PACKAGE_AFFINE_BINDING_BYTES]
+    proof_cache_copy_bytes(&mutable seal, 0, &domain, domain.len)
+    proof_cache_copy_bytes(&mutable seal, domain.len, &identities[32..64], 32)
+    let name_at = domain.len + 36
+    proof_cache_write_word(&mutable seal, domain.len + 32, 4, name.len)
+    proof_cache_copy_bytes(&mutable seal, name_at, name, name.len)
+    proof_cache_write_word(&mutable seal, name_at + name.len, 4, count)
+    let key_at = name_at + name.len + 4
+    let mutable index: UnsignedWord = 0
+    let mutable at = PORTABLE_BUNDLE_HEADER
+    while index < count {
+        let row = 2 + index * PACKAGE_PROOF_ORDER_WORDS
+        let first = roots[row]
+        let end = roots[row + 2]
+        let size = end - first
+        if size > PACKAGE_AFFINE_LEAF_MAX or at > subject.len or size + 2 > subject.len - at { return 0 }
+        proof_cache_write_word(subject, at, 2, size)
+        proof_cache_copy_bytes(subject, at + 2, &leaves[first..end], size)
+        proof_cache_copy_bytes(&mutable seal, key_at + 32 * index, &leaves[first..first + 32], 32)
+        at = at + 2 + size
+        index = index + 1
+    }
+    if sha256(&seal, 0, key_at + 32 * count, digest, 0) == false { return 0 }
+    at
+}
+
+function package_affine_subject(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, id: UnsignedWord,
+    name: &Slice<UInt8>, identities: &Slice<UInt8>, subject: &mutable Slice<UInt8>, digest: &mutable Slice<UInt8>,
+    transfers: &Slice<UnsignedWord>) -> UnsignedWord imports Storage = Memory
+    effects { host_io, read(state), read(words), read(name), read(identities), read(subject), write(subject), write(digest), read(transfers) } {
+    let mutable local: [UnsignedWord; PACKAGE_AFFINE_INLINE_PLAN_WORDS] = [0; PACKAGE_AFFINE_INLINE_PLAN_WORDS]
+    let inline = package_affine_plan(state, words, id, &mutable local, transfers)
+    if inline.extent != 0 {
+        return package_affine_planned_subject(state, id, name, identities, &local, &inline, subject, digest)
+    }
+    if local[PACKAGE_AFFINE_PLAN_WORDS] == 0 { return 0 }
+    let mutable plan = match workspace_words(PACKAGE_AFFINE_LARGE_PLAN_WORDS) {
+        Success(values) => values, Error(_) => { return 0 },
+    }
+    defer release_storage(plan)
+    let machine = package_affine_plan(state, words, id, &mutable plan, transfers)
+    if machine.extent == 0 { return 0 }
+    package_affine_planned_subject(state, id, name, identities, &plan, &machine, subject, digest)
+}
+
+const PACKAGE_AFFINE_INLINE_PLAN_WORDS: UnsignedWord = PACKAGE_AFFINE_PLAN_WORDS + 1
+const PACKAGE_AFFINE_LARGE_PLAN_WORDS: UnsignedWord = 4 * PACKAGE_AFFINE_PLAN_WORDS + 1
+
+function package_affine_planned_subject(state: &Slice<UnsignedWord>, id: UnsignedWord, name: &Slice<UInt8>,
+    identities: &Slice<UInt8>, plan: &Slice<UnsignedWord>, machine: &PackageAffinePlan,
+    subject: &mutable Slice<UInt8>, digest: &mutable Slice<UInt8>)
+    -> UnsignedWord imports Storage = Memory
+    effects { host_io, read(state), read(name), read(identities), read(plan), read(machine),
+        read(subject), write(subject), write(digest) } {
+    // Only a newly distinct leaf exceeding the budget enables projection.
+    let ordinary = PackageAffineAttempt { id: id, compact: false }
+    let first = package_affine_try_plan(state, name, identities, plan, machine, subject, digest, &ordinary)
+    if first != FILE_FAILURE { return first }
+    let reduced = PackageAffineAttempt { id: id, compact: true }
+    let second = package_affine_try_plan(state, name, identities, plan, machine, subject, digest, &reduced)
+    if second != FILE_FAILURE { return second }
+    package_affine_expanded_plan(state, name, identities, plan, machine, subject, digest, id)
+}
+
+const PACKAGE_AFFINE_ROOT_OPTIONS: UnsignedWord = PACKAGE_AFFINE_ROOT_WORDS + 1
+
+record PackageAffineAttempt { id: UnsignedWord, compact: Bool }
+
+function package_affine_try_plan(state: &Slice<UnsignedWord>, name: &Slice<UInt8>,
+    identities: &Slice<UInt8>, plan: &Slice<UnsignedWord>, machine: &PackageAffinePlan,
+    subject: &mutable Slice<UInt8>, digest: &mutable Slice<UInt8>, attempt: &PackageAffineAttempt)
+    -> UnsignedWord imports Storage = Memory
+    effects { host_io, read(state), read(name), read(identities), read(plan), read(machine),
+        read(subject), write(subject), write(digest), read(attempt) } {
+    let mutable leaves = Storage.reserve(subject.len)
+    defer Storage.release(leaves)
+    if leaves.len != subject.len { return 0 }
+    let mutable roots: [UnsignedWord; PACKAGE_AFFINE_ROOT_OPTIONS] = [0; PACKAGE_AFFINE_ROOT_OPTIONS]
+    if attempt.compact { roots[PACKAGE_AFFINE_ROOT_WORDS] = 1 };
+    if package_affine_attempt(state, plan, machine, attempt.id, &mutable leaves, &mutable roots) == false {
+        return if roots[PACKAGE_AFFINE_ROOT_WORDS] == 2 { FILE_FAILURE } else { 0 }
+    }
+    if package_affine_word_call_plan(plan, machine.extent)
+        and package_affine_subsume_roots(&leaves, &mutable roots, true) == false { return 0 }
+    package_affine_finish(name, identities, &leaves, &mutable roots, subject, digest)
+}
+
+function package_affine_word_call_plan(plan: &Slice<UnsignedWord>, end: UnsignedWord)
+    -> Bool effects { read(plan) } {
+    if end > plan.len { return false }
+    let mutable word = false
+    let mutable checked_call = false
+    let mutable at: UnsignedWord = 0
+    while at < end and (word and checked_call) == false {
+        word = word or plan[at] == PACKAGE_AFFINE_WORD_FRAME_MARK
+        checked_call = checked_call or plan[at] == PACKAGE_AFFINE_CALL
+        at = at + 4
+    }
+    word and checked_call
+}
+
+function package_affine_attempt(state: &Slice<UnsignedWord>, plan: &Slice<UnsignedWord>,
+    machine: &PackageAffinePlan, id: UnsignedWord, leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>)
+    -> Bool effects { host_io, read(state), read(plan), read(machine), read(leaves), write(leaves), read(roots), write(roots) } {
+    let mutable rows = match workspace_words(PACKAGE_AFFINE_COUNT + 1) {
+        Success(values) => values, Error(_) => { return false },
+    }
+    defer release_storage(rows)
+    let mutable world: [UnsignedWord; PACKAGE_AFFINE_WORLD] = [0; PACKAGE_AFFINE_WORLD]
+    package_affine_init(state, id, machine, &mutable world, &mutable rows)
+        and package_affine_run(&plan[0..machine.extent], machine.symbols, &mutable world, &mutable rows, leaves, roots, 0)
+}
+
+function package_affine_expanded_plan(state: &Slice<UnsignedWord>, name: &Slice<UInt8>, identities: &Slice<UInt8>,
+    plan: &Slice<UnsignedWord>, machine: &PackageAffinePlan, subject: &mutable Slice<UInt8>,
+    digest: &mutable Slice<UInt8>, id: UnsignedWord)
+    -> UnsignedWord imports Storage = Memory
+    effects { host_io, read(state), read(name), read(identities), read(plan), read(machine),
+        read(subject), write(subject), write(digest) } {
+    let mutable leaves = Storage.reserve(2 * subject.len)
+    defer Storage.release(leaves)
+    if leaves.len != 2 * subject.len { return 0 }
+    let mutable roots: [UnsignedWord; PACKAGE_AFFINE_PLANNED_ROOT_OPTIONS] = [0; PACKAGE_AFFINE_PLANNED_ROOT_OPTIONS]
+    roots[PACKAGE_AFFINE_PLANNED_ROOT_WORDS] = 1
+    if package_affine_attempt(state, plan, machine, id, &mutable leaves, &mutable roots) == false
+        or package_affine_subsume_roots(&leaves, &mutable roots, false) == false { return 0 }
+    package_affine_finish(name, identities, &leaves, &mutable roots, subject, digest)
+}

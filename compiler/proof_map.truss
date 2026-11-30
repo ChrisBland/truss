@@ -1,0 +1,204 @@
+// Copyright Bret Taylor
+
+// A mapped range is directional. Its kind refers to an operation row that
+// binds the checked scalar function and the arguments common to all points.
+const PROOF_MAPPED_RANGE_BASE: UnsignedWord = 1024
+const PROOF_MAP_ROW_CAPACITY: UnsignedWord = 2 * LINEAR_SYMBOLS
+const PROOF_MAP_ROW_WORDS: UnsignedWord = MAX_FUNCTION_PARAMETERS + 3
+
+function proof_map_range(kind: UnsignedWord) -> Bool {
+    kind >= PROOF_MAPPED_RANGE_BASE and kind < PROOF_MAPPED_RANGE_BASE + PROOF_MAP_ROW_CAPACITY
+}
+
+function proof_map_function(parser: &Slice<UnsignedWord>, wire: UnsignedWord, element: UnsignedWord)
+    -> Bool effects { read(parser) }
+{
+    if wire == 0 or wire > parser[3] or wire == parser[PARSER_ENTRY_FUNCTION]
+        or integer_type(element) == false { return false }
+    let signature = function_record(wire - 1)
+    let arity = parser[signature + 1]
+    let clauses = proof_function_row(parser, wire - 1)
+    if arity == 0 or arity > MAX_FUNCTION_PARAMETERS or parser[signature + 2] != element
+        or parser[signature + 3] == 0 or parser[signature + 5] != 0
+        or parser[signature + 6] != 0 or parser[signature + 7] != 0
+        or parser[clauses] != 0 or parser[clauses + 2] == 0 or parser[clauses + 5] == 0
+    { return false }
+    let mutable at: UnsignedWord = 0
+    while at < arity {
+        if parser[signature + 8 + at] != element { return false }
+        at = at + 1
+    }
+    true
+}
+
+function proof_map_row(id: UnsignedWord) -> UnsignedWord {
+    PROOF_MAP_ROWS + 1 + PROOF_MAP_ROW_WORDS * id
+}
+
+function proof_map_record(
+    wire: UnsignedWord, args: &Slice<UnsignedWord>, result: UnsignedWord,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(args), read(engine), write(engine) } {
+    let count = engine[PROOF_MAP_ROWS]
+    let mutable id: UnsignedWord = 0
+    while id < count {
+        let row = proof_map_row(id)
+        if engine[row] == wire and engine[row + 1] == result and engine[row + 2] == args.len {
+            let mutable at: UnsignedWord = 0
+            while at < args.len and (engine[row + 3 + at] == args[at]
+                    or proof_term_same(engine[row + 3 + at], args[at], &engine)) { at = at + 1 }
+            if at == args.len { return PROOF_MAPPED_RANGE_BASE + id }
+        }
+        id = id + 1
+    }
+    if count >= PROOF_MAP_ROW_CAPACITY or args.len > MAX_FUNCTION_PARAMETERS {
+        return proof_budget_exhausted(engine)
+    }
+    let row = proof_map_row(count)
+    engine[row] = wire
+    engine[row + 1] = result
+    engine[row + 2] = args.len
+    let mutable at: UnsignedWord = 0
+    while at < args.len {
+        engine[row + 3 + at] = args[at]
+        at = at + 1
+    }
+    engine[PROOF_MAP_ROWS] = count + 1
+    PROOF_MAPPED_RANGE_BASE + count
+}
+
+function proof_mark_map_call(
+    wire: UnsignedWord, parser: &Slice<UnsignedWord>, callee: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(parser), read(callee), read(engine), write(engine) } {
+    if engine[PROOF_MAP_TRACK] == 0 { return true }
+    let signature = function_record(wire - 1)
+    let element = parser[signature + 2]
+    if proof_map_function(parser, wire, element) == false { return true }
+    let result = callee[proof_result_base(callee)]
+    proof_map_record(wire, &callee[PROOF_LOCAL_BASE..PROOF_LOCAL_BASE + parser[signature + 1]], result, engine) != 0
+}
+
+function proof_map_arguments(
+    left: UnsignedWord, right: UnsignedWord, offset: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    if engine[left] != engine[right] or engine[left + 2] != engine[right + 2] { return false }
+    let mutable at = offset
+    while at < engine[left + 2] {
+        if proof_bytes_compare(30, engine[left + 3 + at], engine[right + 3 + at], flow, engine) == false {
+            return false
+        }
+        at = at + 1
+    }
+    true
+}
+
+function proof_map_point(
+    range: &ProofByteRange, element: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    let value = proof_bytes_read(range.destination, range.start, element, flow, engine, false)
+    if value == 0 { return false }
+    let operation = proof_map_row(range.kind - PROOF_MAPPED_RANGE_BASE)
+    let mutable id = engine[PROOF_MAP_ROWS]
+    while id != 0 {
+        let call = proof_map_row(id - 1)
+        if engine[call + 1] == value and proof_map_arguments(call, operation, 1, flow, engine) {
+            let original = proof_bytes_read(range.source, range.offset, element, flow, engine, false)
+            return proof_bytes_compare(30, original, engine[call + 3], flow, engine)
+        }
+        id = id - 1
+    }
+    false
+}
+
+function proof_map_prefix(
+    range: &ProofByteRange, available: &ProofByteRange, element: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(range), read(available), read(flow), read(engine), write(engine) } {
+    if proof_map_range(available.kind) == false or range.destination != available.destination
+        or proof_frame_guard(available.guard, flow, engine) == false { return 0 }
+    let known = proof_map_row(available.kind - PROOF_MAPPED_RANGE_BASE)
+    let wanted = proof_map_row(range.kind - PROOF_MAPPED_RANGE_BASE)
+    if proof_map_arguments(known, wanted, 1, flow, engine) == false { return 0 }
+    let shift = proof_term_arithmetic(21, range.start, available.start, engine)
+    let length = proof_term_arithmetic(21, available.length, shift, engine)
+    let offset = proof_term_arithmetic(20, available.offset, shift, engine)
+    let zero = proof_term_constant(0, engine)
+    if proof_bytes_compare(35, shift, zero, flow, engine) == false
+        or proof_bytes_compare(35, length, zero, flow, engine) == false
+        or proof_bytes_compare(30, offset, range.offset, flow, engine) == false { return 0 }
+    if range.source != available.source {
+        let frame = ProofByteRange {
+            destination: available.source, start: offset, source: range.source, offset: range.offset,
+            length: length, kind: proof_elements_frame_kind(element), guard: 0,
+        }
+        if proof_elements_frame_holds(&frame, flow, engine) == false { return 0 }
+    }
+    length
+}
+
+function proof_map_holds(
+    range: &ProofByteRange, element: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    let zero = proof_term_constant(0, engine)
+    let one = proof_term_constant(1, engine)
+    if proof_bytes_compare(30, range.length, zero, flow, engine) { return true }
+    let base = proof_bytes_facts(flow)
+    let count = flow[base]
+    let mutable i = count
+    while i != 0 {
+        let prefix = proof_bytes_fact(flow[base + i], &engine)
+        let covered = proof_map_prefix(range, &prefix, element, flow, engine)
+        if covered != 0 {
+            if proof_bytes_compare(35, covered, range.length, flow, engine) { return true }
+            let remaining = proof_term_arithmetic(21, range.length, covered, engine)
+            if proof_bytes_compare(35, remaining, zero, flow, engine) {
+                let suffix = ProofByteRange {
+                    destination: range.destination, start: proof_term_arithmetic(20, range.start, covered, engine),
+                    source: range.source, offset: proof_term_arithmetic(20, range.offset, covered, engine),
+                    length: remaining, kind: range.kind, guard: 0,
+                }
+                if proof_bytes_compare(30, remaining, one, flow, engine) and proof_map_point(&suffix, element, flow, engine) {
+                    return true
+                }
+                let mutable j = count
+                while j != 0 {
+                    let candidate = proof_bytes_fact(flow[base + j], &engine)
+                    let tail = proof_map_prefix(&suffix, &candidate, element, flow, engine)
+                    if tail != 0 and proof_bytes_compare(35, tail, remaining, flow, engine) { return true }
+                    j = j - 1
+                }
+            }
+        }
+        i = i - 1
+    }
+    proof_bytes_compare(30, range.length, one, flow, engine) and proof_map_point(range, element, flow, engine)
+}
+
+function proof_map_clause_operation(
+    descriptor: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { host_io, read(parser), read(flow), read(engine), write(engine) } {
+    let detail = proof_node_row(parser, parser[proof_node_row(parser, descriptor) + 1])
+    let wire = parser[detail + 1]
+    let element = parser[detail + 3]
+    if proof_map_function(parser, wire, element) == false { return 0 }
+    let mutable args: [UnsignedWord; MAX_FUNCTION_PARAMETERS] = [0; MAX_FUNCTION_PARAMETERS]
+    let mutable count: UnsignedWord = 1
+    let mutable next = parser[detail + 2]
+    while next != 0 {
+        if count >= MAX_FUNCTION_PARAMETERS { return 0 }
+        let row = proof_node_row(parser, next)
+        let argument = proof_expression(parser[row + 1], parser, flow, engine, false)
+        let width = proof_width_predicate(argument, element, engine)
+        if width == 0 or proof_establish(flow, width, true, engine) == false { return 0 }
+        args[count] = argument
+        count = count + 1
+        next = parser[row + 2]
+    }
+    if count != parser[function_record(wire - 1) + 1] { return 0 }
+    proof_map_record(wire, &args[0..count], 0, engine)
+}

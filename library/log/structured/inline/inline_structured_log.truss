@@ -1,0 +1,313 @@
+implementation InlineStructuredLog of StructuredLog {
+    const MAX_RECORD: UnsignedWord = 8192
+    const MAX_FIELDS: UnsignedWord = 32
+    const VALUE_STRING: UInt64 = 0
+    const VALUE_NUMBER: UInt64 = 1
+    const VALUE_NEGATIVE: UInt64 = 2
+    const VALUE_BOOLEAN: UInt64 = 3
+    const VALUE_NULL: UInt64 = 4
+
+    function string_field(key: LogSpan, value: LogSpan) -> LogField {
+        LogField { key: key, value: LogValue { kind: VALUE_STRING, span: value, magnitude: 0 } }
+    }
+
+    function unsigned_field(key: LogSpan, value: UInt64) -> LogField {
+        number_field(key, value, false)
+    }
+
+    function signed_field(key: LogSpan, value: Int64) -> LogField {
+        if value >= 0 { return number_field(key, UInt64(value), false) }
+        // Adding one before negating keeps the minimum Int64 in range.
+        number_field(key, UInt64(-(value + 1)) + 1, true)
+    }
+
+    function boolean_field(key: LogSpan, value: Bool) -> LogField {
+        let magnitude = if value { UInt64(1) } else { UInt64(0) }
+        LogField {
+            key: key,
+            value: LogValue { kind: VALUE_BOOLEAN, span: LogSpan { start: 0, end: 0 }, magnitude: magnitude },
+        }
+    }
+
+    function null_field(key: LogSpan) -> LogField {
+        LogField { key: key, value: LogValue { kind: VALUE_NULL, span: LogSpan { start: 0, end: 0 }, magnitude: 0 } }
+    }
+
+    private function number_field(key: LogSpan, magnitude: UInt64, negative: Bool) -> LogField effects {} terminates {
+        let kind = if negative { VALUE_NEGATIVE } else { VALUE_NUMBER }
+        LogField {
+            key: key,
+            value: LogValue { kind: kind, span: LogSpan { start: 0, end: 0 }, magnitude: magnitude },
+        }
+    }
+
+    function store_field(row: &mutable Slice<UInt64>, field: LogField) -> () {
+        row[0] = field.key.start
+        row[1] = field.key.end
+        row[2] = field.value.kind
+        row[3] = field.value.span.start
+        row[4] = field.value.span.end
+        row[5] = field.value.magnitude
+    }
+
+    function format(style: LogFormat, level: LogLevel, message: &Slice<UInt8>, data: &Slice<UInt8>,
+        fields: &Slice<UInt64>, output: &mutable Slice<UInt8>) -> LogResult
+    {
+        format_record(style, level, LogUntimed, message, data, fields, output)
+    }
+
+    function format_record(style: LogFormat, level: LogLevel, timestamp: LogTimestamp,
+        message: &Slice<UInt8>, data: &Slice<UInt8>, fields: &Slice<UInt64>, output: &mutable Slice<UInt8>)
+        -> LogResult imports B = Bytes
+    {
+        if fields.len > MAX_FIELDS * LOG_FIELD_WORDS or message.len >= MAX_RECORD { return LogLimit }
+        let mutable line: [UInt8; 8192] = [0; 8192]
+        let written = match render(style, level, timestamp, message, data, fields, &mutable line) {
+            LogWritten(end) => end,
+            LogInvalid => { return LogInvalid },
+            LogLimit => { return LogLimit },
+            LogNoSpace(_) => { return LogLimit },
+        }
+        if written >= MAX_RECORD { return LogLimit }
+        let count = written + 1
+        if count > output.len { return LogNoSpace(count) }
+        proof { assert same_bytes(output, count, old(output), count, output.len - count) }
+        B.copy(&mutable output[0..written], 0, &line, 0, written);
+        output[written] = 10
+        LogWritten(count)
+    }
+
+    private function render(style: LogFormat, level: LogLevel, timestamp: LogTimestamp,
+        message: &Slice<UInt8>, data: &Slice<UInt8>, fields: &Slice<UInt64>, line: &mutable Slice<UInt8>) -> LogResult
+        effects { read(message), read(data), read(fields), write(line) }
+        ensures match result {
+            LogWritten(count) => count > 0 and count <= line.len,
+            LogInvalid => true,
+            LogLimit => true,
+            LogNoSpace(_) => false,
+        }
+        terminates
+    {
+        let header = match write_header(style, level, timestamp, message, line) {
+            LogWritten(end) => end,
+            LogInvalid => { return LogInvalid },
+            LogLimit => { return LogLimit },
+            LogNoSpace(_) => { return LogLimit },
+        }
+        let mutable end = header
+        let mutable offset: UnsignedWord = 0
+        while offset < fields.len
+            invariant offset <= fields.len
+            invariant 0 < end and end <= line.len
+            decreases fields.len - offset
+        {
+            if fields.len - offset < LOG_FIELD_WORDS { return LogInvalid }
+            let field = read_field(&fields[offset..offset + LOG_FIELD_WORDS])
+            match write_field(style, data, field, line, end, offset == 0) {
+                LogWritten(next) => { end = next },
+                LogInvalid => { return LogInvalid },
+                LogLimit => { return LogLimit },
+                LogNoSpace(_) => { return LogLimit },
+            }
+            offset = offset + LOG_FIELD_WORDS
+        }
+        let written = if style == LogFormat.LogJson { append(line, end, &"]}") } else { end }
+        if written == 0 { LogLimit } else { LogWritten(written) }
+    }
+
+    private function read_field(row: &Slice<UInt64>) -> LogField
+        effects { read(row) } requires row.len == LOG_FIELD_WORDS terminates
+    {
+        LogField {
+            key: LogSpan { start: row[0], end: row[1] },
+            value: LogValue { kind: row[2], span: LogSpan { start: row[3], end: row[4] }, magnitude: row[5] },
+        }
+    }
+
+    private function write_header(style: LogFormat, level: LogLevel, timestamp: LogTimestamp, message: &Slice<UInt8>,
+        line: &mutable Slice<UInt8>) -> LogResult
+        effects { read(message), write(line) }
+        ensures match result {
+            LogWritten(count) => count > 0 and count <= line.len,
+            LogInvalid => true,
+            LogLimit => true,
+            LogNoSpace(_) => false,
+        }
+        terminates
+    {
+        let begin = write_prefix(style, timestamp, line)
+        if begin == 0 { return LogLimit }
+        let severity = write_level(line, begin, level)
+        if severity == 0 { return LogLimit }
+        let message_at = if style == LogFormat.LogJson { append(line, severity, &"\",\"msg\":") }
+            else { append(line, severity, &" msg=") }
+        if message_at == 0 { return LogLimit }
+        let message_end = match quoted(line, message_at, message) {
+            LogWritten(end) => end,
+            LogInvalid => { return LogInvalid },
+            LogLimit => { return LogLimit },
+            LogNoSpace(_) => { return LogLimit },
+        }
+        let end = if style == LogFormat.LogJson { append(line, message_end, &",\"fields\":[") }
+            else { message_end }
+        if end == 0 { LogLimit } else { LogWritten(end) }
+    }
+
+    private function write_prefix(style: LogFormat, timestamp: LogTimestamp, line: &mutable Slice<UInt8>)
+        -> UnsignedWord effects { write(line) }
+        ensures result <= line.len
+        terminates
+    {
+        let json = style == LogFormat.LogJson
+        match timestamp {
+            LogUntimed => if json { append(line, 0, &"{\"level\":\"") } else { append(line, 0, &"level=") },
+            LogUnixSeconds(seconds) => {
+                let at = if json { append(line, 0, &"{\"time\":") } else { append(line, 0, &"time=") }
+                if at == 0 { return 0 }
+                let end = write_unsigned(line, at, seconds)
+                if end == 0 { return 0 }
+                if json { append(line, end, &",\"level\":\"") } else { append(line, end, &" level=") }
+            },
+        }
+    }
+
+    private function write_level(line: &mutable Slice<UInt8>, at: UnsignedWord, level: LogLevel) -> UnsignedWord
+        effects { write(line) }
+        ensures result <= line.len
+        terminates
+    {
+        match level {
+            LogDebug => append(line, at, &"debug"),
+            LogInfo => append(line, at, &"info"),
+            LogWarn => append(line, at, &"warn"),
+            LogError => append(line, at, &"error"),
+        }
+    }
+
+    private function write_field(style: LogFormat, data: &Slice<UInt8>, field: LogField,
+        line: &mutable Slice<UInt8>, at: UnsignedWord, first: Bool) -> LogResult
+        effects { read(data), write(line) }
+        ensures match result {
+            LogWritten(end) => at < end and end <= line.len,
+            LogInvalid => true,
+            LogLimit => true,
+            LogNoSpace(_) => false,
+        }
+        terminates
+    {
+        if field.key.start > field.key.end or field.key.end > data.len { return LogInvalid }
+        let key_at = if style == LogFormat.LogJson {
+            if first { append(line, at, &"[") } else { append(line, at, &",[") }
+        } else { append(line, at, &" ") }
+        if key_at == 0 { return LogLimit }
+        let key_end = match quoted(line, key_at, &data[field.key.start..field.key.end]) {
+            LogWritten(end) => end,
+            LogInvalid => { return LogInvalid },
+            LogLimit => { return LogLimit },
+            LogNoSpace(_) => { return LogLimit },
+        }
+        let value_at = if style == LogFormat.LogJson { append(line, key_end, &",") }
+            else { append(line, key_end, &"=") }
+        if value_at == 0 { return LogLimit }
+        let value_end = match write_value(line, value_at, data, field.value) {
+            LogWritten(end) => end,
+            LogInvalid => { return LogInvalid },
+            LogLimit => { return LogLimit },
+            LogNoSpace(_) => { return LogLimit },
+        }
+        if style == LogFormat.LogText { return LogWritten(value_end) }
+        let end = append(line, value_end, &"]")
+        if end == 0 { LogLimit } else { LogWritten(end) }
+    }
+
+    private function write_value(line: &mutable Slice<UInt8>, at: UnsignedWord, data: &Slice<UInt8>,
+        value: LogValue) -> LogResult
+        effects { read(data), write(line) }
+        ensures match result {
+            LogWritten(end) => at < end and end <= line.len,
+            LogInvalid => true,
+            LogLimit => true,
+            LogNoSpace(_) => false,
+        }
+        terminates
+    {
+        if value.kind == VALUE_STRING {
+            let span = value.span
+            if span.start > span.end or span.end > data.len { return LogInvalid }
+            return quoted(line, at, &data[span.start..span.end])
+        }
+        let end = if value.kind == VALUE_NUMBER or value.kind == VALUE_NEGATIVE {
+            write_number(line, at, value.magnitude, value.kind == VALUE_NEGATIVE)
+        }
+        else if value.kind == VALUE_BOOLEAN {
+            if value.magnitude > 1 { return LogInvalid }
+            if value.magnitude == 1 { append(line, at, &"true") } else { append(line, at, &"false") }
+        } else if value.kind == VALUE_NULL { append(line, at, &"null") }
+        else { return LogInvalid }
+        if end == 0 { LogLimit } else { LogWritten(end) }
+    }
+
+    private function quoted(line: &mutable Slice<UInt8>, at: UnsignedWord, input: &Slice<UInt8>)
+        -> LogResult imports U = Utf8, J = Json
+        effects { read(input), write(line) }
+        ensures match result {
+            LogWritten(end) => at < end and end <= line.len,
+            LogInvalid => true,
+            LogLimit => true,
+            LogNoSpace(_) => false,
+        }
+        terminates
+    {
+        if at >= line.len { return LogLimit }
+        line[at] = 34
+        let mutable end = at + 1
+        let mutable offset: UnsignedWord = 0
+        while offset < input.len
+            invariant offset <= input.len
+            invariant at < end and end <= line.len
+            decreases input.len - offset
+        {
+            let scalar = U.next_scalar(input, offset)
+            if scalar.valid == false { return LogInvalid }
+            let count = J.write_string_scalar(scalar.scalar, &mutable line[end..line.len])
+            if count == 0 { return LogLimit }
+            end = end + count
+            offset = scalar.next
+        }
+        if end == line.len { return LogLimit }
+        line[end] = 34
+        LogWritten(end + 1)
+    }
+
+    private function write_number(line: &mutable Slice<UInt8>, at: UnsignedWord, magnitude: UInt64,
+        negative: Bool) -> UnsignedWord
+        effects { write(line) }
+        ensures result == 0 or (at < result and result <= line.len)
+        terminates
+    {
+        if negative == false or magnitude == 0 { return write_unsigned(line, at, magnitude) }
+        if at >= line.len { return 0 }
+        line[at] = 45
+        write_unsigned(line, at + 1, magnitude)
+    }
+
+    private function write_unsigned(line: &mutable Slice<UInt8>, at: UnsignedWord, value: UInt64) -> UnsignedWord
+        imports N = Numbers effects { write(line) }
+        ensures result == 0 or (at < result and result <= line.len)
+        terminates
+    {
+        if at >= line.len { return 0 }
+        let count = N.format_canonical_decimal(value, &mutable line[at..line.len])
+        if count == 0 { 0 } else { at + count }
+    }
+
+    private function append(line: &mutable Slice<UInt8>, at: UnsignedWord, bytes: &Slice<UInt8>) -> UnsignedWord
+        imports B = Bytes effects { read(bytes), write(line) }
+        ensures result == 0 or (at <= result and result <= line.len
+                and to_natural(result) == to_natural(at) + to_natural(bytes.len))
+        terminates
+    {
+        let copied = B.copy(line, at, bytes, 0, bytes.len)
+        if copied.ok { copied.next } else { 0 }
+    }
+}

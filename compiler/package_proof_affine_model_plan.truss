@@ -1,0 +1,352 @@
+// Copyright Bret Taylor
+
+// Lower a typed bounded formula to nodes whose free values are resolved
+// by the existing affine interpreter at the use site.
+const PACKAGE_AFFINE_MODEL_NODE: UnsignedWord = 172
+const PACKAGE_AFFINE_MODEL_SCALAR: UnsignedWord = 173
+const PACKAGE_AFFINE_MODEL_VIEW: UnsignedWord = 174
+const PACKAGE_AFFINE_MODEL_TRUTH: UnsignedWord = 175
+const PACKAGE_MODEL_VALUE: UnsignedWord = 4096
+const PACKAGE_MODEL_BACKING: UnsignedWord = 4097
+
+record AffineModelScope { ghost: PackageAffineGhost, binders: UnsignedWord, depth: UnsignedWord, open: UnsignedWord }
+
+function package_model_node(plan: &mutable Slice<UnsignedWord>, first: UnsignedWord,
+    kind: UnsignedWord, arity: UnsignedWord, detail: UnsignedWord)
+    -> UnsignedWord effects { write(plan) } {
+    let next = package_affine_instruction(plan, first, PACKAGE_AFFINE_MODEL_NODE, kind)
+    if next != 0 {
+        plan[first + 2] = arity
+        plan[first + 3] = detail
+    };
+    next
+}
+
+function package_model_view_plan(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>, scope: &PackageAffineGhost,
+    first: UnsignedWord, raw_slot: UnsignedWord, result: Bool, element: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(plan), read(scope) } {
+    let borrowed = package_affine_resource_view(state, scope.id, raw_slot)
+    if borrowed.ty != 0 {
+        if result or storage_element(borrowed.ty) != element { return 0 }
+        let view = package_affine_resource_view_plan(plan, &borrowed, first)
+        if view == 0 { return 0 }
+        return package_affine_instruction(plan, view, PACKAGE_AFFINE_MODEL_VIEW, element)
+    }
+    let prior = scope.snapshot or raw_slot >= PROOF_ENTRY_SLOT
+    let slot = raw_slot modulo PROOF_ENTRY_SLOT
+    if result and prior { return 0 }
+    let limit = if result { MAX_AGGREGATE_WORDS } else { scope.slots }
+    if slot >= limit or limit - slot < 2 { return 0 }
+    let operation = if result { PACKAGE_AFFINE_RESULT }
+        else if scope.current and prior == false { 4 } else { PACKAGE_AFFINE_ARGUMENT }
+    let start = if operation == PACKAGE_AFFINE_ARGUMENT { slot + 1 } else { slot }
+    let pointer = package_affine_instruction(plan, first, operation, start)
+    if pointer == 0 { return 0 }
+    let length = package_affine_instruction(plan, pointer, operation, start + 1)
+    if length == 0 { return 0 }
+    let next = package_affine_instruction(plan, length, PACKAGE_AFFINE_MODEL_VIEW, element)
+    if next != 0 { plan[length + 2] = if prior { 1 } else { 0 } }
+    next
+}
+
+function package_model_tree(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &AffineModelScope, source: UnsignedWord, first: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    if source == 0 or source > state[PARSER_PROOF_NODE_COUNT] or scope.depth >= SCOPED_LEMMA_DEPTH {
+        return 0
+    }
+    let row = proof_node_row(state, source)
+    let kind = state[row]
+    let a = state[row + 1]
+    let b = state[row + 2]
+    let c = state[row + 3]
+    let nested = AffineModelScope { ghost: scope.ghost, binders: scope.binders, depth: scope.depth + 1, open: scope.open }
+    if kind == PROOF_LOGIC_TERM_CLAIM {
+        return package_model_tree(state, plan, &nested, a, first)
+    }
+    if kind == PROOF_OLD or kind == PROOF_LOGIC_OLD {
+        let entry = PackageAffineGhost { id: scope.ghost.id, slots: scope.ghost.slots,
+            current: false, snapshot: true, bound: false, projected: scope.ghost.projected }
+        let prior = AffineModelScope { ghost: entry, binders: scope.binders, depth: nested.depth, open: scope.open }
+        return package_model_tree(state, plan, &prior, a, first)
+    }
+    if kind == PROOF_LITERAL or kind == PROOF_LOCAL or kind == PROOF_RESULT or kind == PROOF_BORROWED_FIELD {
+        let used = package_affine_ghost(state, plan, source, first, 0, &scope.ghost)
+        if used == 0 { return 0 }
+        return package_affine_instruction(plan, used, PACKAGE_AFFINE_MODEL_SCALAR, 0)
+    }
+    if kind == PROOF_TRUTH and a <= 1 {
+        return package_model_node(plan, first, PROOF_TRUTH, 0, a)
+    }
+    if kind == PROOF_QUANTIFIED_INDEX {
+        if a == 0 or a > scope.binders { return 0 }
+        if a <= scope.open {
+            let value = package_affine_instruction(plan, first, PACKAGE_AFFINE_RECORD_BINDING, a)
+            return if value == 0 { 0 } else { package_affine_instruction(plan, value, PACKAGE_AFFINE_MODEL_SCALAR, 0) }
+        }
+        return package_model_node(plan, first, PROOF_QUANTIFIED_INDEX, 0, scope.binders - a)
+    }
+    if package_affine_readonly_model_views(state, scope.ghost.id)
+        and (kind == PROOF_RECORD_INDEX or kind == PROOF_ENTRY_RECORD_INDEX or kind == PROOF_INDEX or kind == PROOF_ENTRY_INDEX) {
+        let slot = a modulo PROOF_ENTRY_SLOT
+        let direct = package_affine_parameter_at_slot(state, scope.ghost.id, slot)
+        let record_field = kind == PROOF_RECORD_INDEX or kind == PROOF_ENTRY_RECORD_INDEX
+        if mutable_borrow(direct) { return 0 }
+        let element = if record_field { package_affine_record_slice(state, direct) }
+            else { package_affine_slice_element(state, direct) }
+        if element == 0 or (if record_field { package_affine_record_selection(state, element, c) == 0 }
+            else { portable_store_word(c) == false or element != c }) { return 0 }
+        let prior = kind == PROOF_ENTRY_RECORD_INDEX or kind == PROOF_ENTRY_INDEX or a >= PROOF_ENTRY_SLOT
+        let observed = slot + (if prior { PROOF_ENTRY_SLOT } else { 0 })
+        let view = package_model_view_plan(state, plan, &scope.ghost, first, observed, false, element)
+        if view == 0 { return 0 }
+        let index = package_model_tree(state, plan, &nested, b, view)
+        if index == 0 { return 0 }
+        return package_model_node(plan, index, PROOF_LOGIC_SEQUENCE_READ, 2, if record_field { c + PROOF_RECORD_FIELD_STRIDE } else { c })
+    }
+    if kind == PROOF_RECORD_INDEX or kind == PROOF_ENTRY_RECORD_INDEX or kind == PROOF_RESULT_RECORD_INDEX {
+        let signature = function_record(scope.ghost.id)
+        let result = kind == PROOF_RESULT_RECORD_INDEX
+        let borrowed = package_affine_resource_view(state, scope.ghost.id, a)
+        let owner = if result {
+            package_affine_owner_result_type_in_scope(state, state[signature + 2], a, state[signature + 7])
+        } else { borrowed.ty }
+        let element = package_affine_record_storage_element(state, owner)
+        if element != 0 {
+            if package_affine_record_selection(state, element, c) == 0 { return 0 }
+        } else if result or package_affine_scoped_owner_product(state, signature) == false { return 0 };
+        let observed = if kind == PROOF_ENTRY_RECORD_INDEX { a modulo PROOF_ENTRY_SLOT + PROOF_ENTRY_SLOT } else { a }
+        let view = package_model_view_plan(state, plan, &scope.ghost, first, observed, result, element)
+        if view == 0 { return 0 }
+        let index = package_model_tree(state, plan, &nested, b, view)
+        if index == 0 { return 0 }
+        return package_model_node(plan, index, PROOF_LOGIC_SEQUENCE_READ, 2, c + PROOF_RECORD_FIELD_STRIDE)
+    }
+    if kind == PROOF_LOGIC_SEQUENCE_VIEW {
+        if b > 1 or (integer_type(c) == false and native_record_type(c) == false) { return 0 }
+        return package_model_view_plan(state, plan, &scope.ghost, first, a, b == 1, c)
+    }
+    if kind == PROOF_RANKED_APPLICATION {
+        let context = state[function_record(scope.ghost.id) + 7]
+        if a == 0 or c == 0 or scope_interface_published(state, state[a + 1]) == false
+            or scope_binding(state[a + 1]) != scope_binding(context) { return 0 }
+        let arguments = package_model_tree(state, plan, &nested, b, first)
+        if arguments == 0 { return 0 }
+        let premise = package_model_tree(state, plan, &nested, c, arguments)
+        if premise == 0 { return 0 }
+        return package_model_node(plan, premise, kind, 2, a)
+    }
+    if kind == PROOF_RANKED_ARGUMENT {
+        if a == 0 { return if b == 0 and c == 0 { package_model_node(plan, first, kind, 0, 0) } else { 0 } }
+        let value = package_model_tree(state, plan, &nested, a, first)
+        if value == 0 { return 0 }
+        if b == 0 { return package_model_node(plan, value, kind, 1, c) }
+        let rest = package_model_tree(state, plan, &nested, b, value)
+        return if rest == 0 { 0 } else { package_model_node(plan, rest, kind, 2, c) }
+    }
+    if kind == PROOF_RANKED_PREMISE {
+        let required = if a == 0 { package_model_node(plan, first, PROOF_TRUTH, 0, 1) }
+            else { package_model_tree(state, plan, &nested, a, first) }
+        if required == 0 { return 0 }
+        let measure = package_model_tree(state, plan, &nested, b, required)
+        return if measure == 0 { 0 } else { package_model_node(plan, measure, kind, 2, c) }
+    }
+    let quantifier = proof_logic_quantifier(kind)
+    let binary = kind >= 20 and kind <= 22 or kind >= 30 and kind <= 35 or kind == 40 or kind == 41
+        or kind == PROOF_BYTES_AND or kind == PROOF_LOGIC_SEQUENCE_READ or kind == PROOF_LOGIC_SEQUENCE_EQUAL
+        or kind == PROOF_LOGIC_SEQUENCE_CONCAT
+        or proof_logic_word_operator(kind)
+    let ternary = kind == PROOF_IF or kind == PROOF_BYTES_IF or kind == PROOF_IF_INTEGER or kind == PROOF_LOGIC_SEQUENCE_SLICE
+        or kind == PROOF_LOGIC_SEQUENCE_UPDATE
+    let unary = kind == PROOF_LOGIC_SEQUENCE_LENGTH or kind == PROOF_LOGIC_TYPED_TERM
+    if quantifier == false and binary == false and ternary == false and unary == false { return 0 }
+    let left = package_model_tree(state, plan, &nested, a, first)
+    if left == 0 { return 0 }
+    if unary { return package_model_node(plan, left, kind, 1, if kind == PROOF_LOGIC_TYPED_TERM { b } else { 0 }) }
+    if quantifier and (c != scope.binders + 1 or c > PROOF_LOGIC_BINDER_LIMIT) { return 0 }
+    let branch = AffineModelScope { ghost: scope.ghost, binders: if quantifier { c } else { scope.binders },
+        depth: nested.depth, open: scope.open }
+    let right = package_model_tree(state, plan, &branch, b, left)
+    if right == 0 { return 0 }
+    if ternary {
+        let last = package_model_tree(state, plan, &nested, c, right)
+        if last == 0 { return 0 }
+        return package_model_node(plan, last, if kind == PROOF_BYTES_IF { PROOF_IF } else { kind }, 3, 0)
+    }
+    package_model_node(plan, right, if kind == PROOF_BYTES_AND { 40 } else { kind }, 2,
+        if kind == PROOF_LOGIC_SEQUENCE_READ or proof_logic_word_operator(kind) { c } else { 0 })
+}
+
+function package_affine_model_plan(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, source: UnsignedWord, first: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    package_affine_model_plan_in(state, plan, scope, source, first, 0)
+}
+
+function package_affine_model_plan_in(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, source: UnsignedWord, first: UnsignedWord, open: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    let ghost = PackageAffineGhost { id: scope.id, slots: scope.slots, current: scope.current,
+        snapshot: scope.snapshot, bound: scope.bound, projected: scope.projected }
+    let prototype = AffineModelScope { ghost: ghost, binders: open, depth: 0, open: open }
+    let used = package_model_tree(state, plan, &prototype, source, first)
+    if used == 0 { return 0 }
+    package_affine_instruction(plan, used, PACKAGE_AFFINE_MODEL_TRUTH, 0)
+}
+
+function package_affine_model_view_length(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, view: UnsignedWord, first: UnsignedWord, depth: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(plan), read(scope) } {
+    if depth >= SCOPED_LEMMA_DEPTH or view == 0 or view > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+    let row = proof_node_row(state, view)
+    let kind = state[row]
+    if kind == PROOF_OLD or kind == PROOF_LOGIC_OLD {
+        let before = PackageAffineGhost { id: scope.id, slots: scope.slots, current: false,
+            snapshot: true, bound: false, projected: scope.projected }
+        return package_affine_model_view_length(state, plan, &before, state[row + 1], first, depth + 1)
+    }
+    if kind != PROOF_LOGIC_SEQUENCE_VIEW { return 0 }
+    let raw = state[row + 1]
+    let result = state[row + 2] == 1
+    let slot = raw modulo PROOF_ENTRY_SLOT
+    let prior = scope.snapshot or raw >= PROOF_ENTRY_SLOT
+    let borrowed = package_affine_resource_view(state, scope.id, raw)
+    if borrowed.ty != 0 {
+        if result or state[row + 3] != storage_element(borrowed.ty) { return 0 }
+        return package_affine_record_term(plan, first, borrowed.slot, borrowed.offset + 1, 1)
+    }
+    let limit = if result { MAX_AGGREGATE_WORDS } else { scope.slots }
+    if slot >= limit or limit - slot < 2 or result and prior or state[row + 2] > 1 { return 0 }
+    let opcode = if result { PACKAGE_AFFINE_RESULT }
+        else if scope.current and prior == false { 4 } else { PACKAGE_AFFINE_ARGUMENT }
+    let operand = if opcode == PACKAGE_AFFINE_ARGUMENT { slot + 2 } else { slot + 1 }
+    package_affine_instruction(plan, first, opcode, operand)
+}
+
+function package_affine_model_contains_quantifier(state: &Slice<UnsignedWord>, source: UnsignedWord, depth: UnsignedWord)
+    -> Bool effects { read(state) } {
+    if source == 0 or source > state[PARSER_PROOF_NODE_COUNT] or depth >= SCOPED_LEMMA_DEPTH { return false }
+    let row = proof_node_row(state, source)
+    let kind = state[row]
+    if proof_logic_quantifier(kind) { return true }
+    if kind == PROOF_LOGIC_TERM_CLAIM or kind == PROOF_LOGIC_OLD or kind == PROOF_OLD {
+        return package_affine_model_contains_quantifier(state, state[row + 1], depth + 1)
+    }
+    if kind == PROOF_IF or kind == PROOF_BYTES_IF {
+        return package_affine_model_contains_quantifier(state, state[row + 2], depth + 1)
+            or package_affine_model_contains_quantifier(state, state[row + 3], depth + 1)
+    }
+    (kind == 40 or kind == 41 or kind == PROOF_BYTES_AND)
+        and (package_affine_model_contains_quantifier(state, state[row + 1], depth + 1)
+                or package_affine_model_contains_quantifier(state, state[row + 2], depth + 1))
+}
+
+const PACKAGE_MODEL_ROW_PREFIX: UnsignedWord = 4098
+
+function package_model_row_field_plan(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, field: UnsignedWord, first: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    if field == 0 or field > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+    let outer = proof_node_row(state, field)
+    let snapshot = state[outer] == PROOF_OLD
+    let row = if snapshot { proof_node_row(state, state[outer + 1]) } else { outer }
+    let result = state[row] == PROOF_RESULT_RECORD_INDEX
+    if result == false and state[row] != PROOF_RECORD_INDEX { return 0 }
+    let raw_slot = state[row + 1]
+    let prior = scope.snapshot or snapshot or raw_slot >= PROOF_ENTRY_SLOT
+    if result and prior { return 0 }
+    let slot = raw_slot modulo PROOF_ENTRY_SLOT
+    let index = proof_node_row(state, state[row + 2])
+    if state[index] != PROOF_QUANTIFIED_INDEX or state[index + 3] == 0 { return 0 }
+    let signature = function_record(scope.id)
+    let routine = state[signature + 2]
+    let element = if result {
+        let storage = if slot == 0 and package_affine_record_storage_element(state, routine) != 0 { routine }
+            else { package_affine_owner_result_type_in_scope(state, routine, slot, state[signature + 7]) }
+        package_affine_record_storage_element(state, storage)
+    } else {
+        let typed = package_affine_parameter_at_slot(state, scope.id, slot)
+        let borrowed = package_affine_record_slice(state, typed)
+        let owner_element = package_affine_record_storage_element(state, package_affine_owner_parameter(state, scope.id, slot))
+        if borrowed != 0 { borrowed }
+        else if owner_element != 0 { owner_element }
+        else if scope.current and prior == false { package_affine_single_record_parameter(state, signature) }
+        else { 0 }
+    }
+    let lane = state[row + 3]
+    if package_affine_record_selection(state, element, lane) == 0 { return 0 }
+    let view = package_model_view_plan(state, plan, scope, first, slot + (if prior { PROOF_ENTRY_SLOT } else { 0 }), result, element)
+    if view == 0 { return 0 }
+    let coordinate = package_model_node(plan, view, PROOF_QUANTIFIED_INDEX, 0, 0)
+    if coordinate == 0 { return 0 }
+    package_model_node(plan, coordinate, PROOF_LOGIC_SEQUENCE_READ, 2, lane + PROOF_RECORD_FIELD_STRIDE)
+}
+
+function package_model_row_prefix_plan(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, prefix: UnsignedWord, first: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    let signature = function_record(scope.id)
+    let storage_effect = state[proof_function_row(state, scope.id) + PROOF_STORAGE_EFFECTS]
+    if (storage_effect != PROOF_STORAGE_RELEASES and bitwise_and(storage_effect, PROOF_STORAGE_CALL_CREATES) == 0)
+        or package_affine_allocating_owner_product(state, signature) == false { return 0 }
+    let node = proof_node_row(state, prefix)
+    let claim = proof_node_row(state, state[node + 1])
+    let fields = state[node + 3] == PROOF_ROW_PREFIX_FIELDS
+    if fields and state[claim] != 30 or fields == false and state[node + 3] != PROOF_ROW_PREFIX_BYTES { return 0 }
+    let extent = package_affine_ghost(state, plan, state[node + 2], first, 0, scope)
+    if extent == 0 { return 0 }
+    let scalar = package_affine_instruction(plan, extent, PACKAGE_AFFINE_MODEL_SCALAR, 0)
+    if scalar == 0 { return 0 }
+    if fields == false {
+        let bytes = package_model_row_bytes_plan(state, plan, scope, claim, scalar)
+        return if bytes == 0 { 0 } else { package_model_node(plan, bytes, PACKAGE_MODEL_ROW_PREFIX, 2, 0) }
+    }
+    let left = package_model_row_field_plan(state, plan, scope, state[claim + 1], scalar)
+    if left == 0 { return 0 }
+    let right = package_model_row_field_plan(state, plan, scope, state[claim + 2], left)
+    if right == 0 { return 0 }
+    let body = package_model_node(plan, right, 30, 2, 0)
+    if body == 0 { return 0 }
+    package_model_node(plan, body, PACKAGE_MODEL_ROW_PREFIX, 2, 0)
+}
+
+const PACKAGE_MODEL_ROW_WINDOW: UnsignedWord = 4099
+const PACKAGE_MODEL_ROW_BYTES: UnsignedWord = 4100
+
+function package_model_row_window_plan(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, operand: UnsignedWord, at: UnsignedWord, first: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    if operand == 0 or operand > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+    let node = proof_node_row(state, operand)
+    let mode = state[node + 2]
+    if state[node] != PROOF_BYTES_OPERAND or mode > 2 { return 0 }
+    let slot = state[node + 1] + (if mode == 1 { PROOF_ENTRY_SLOT } else { 0 })
+    let view = package_model_view_plan(state, plan, scope, first, slot, mode == 2, 8)
+    if view == 0 { return 0 }
+    let extent = state[node + 3]
+    let length = if extent == 0 {
+        let duplicate = package_affine_instruction(plan, view, 15, 0)
+        if duplicate == 0 { 0 } else { package_model_node(plan, duplicate, PROOF_LOGIC_SEQUENCE_LENGTH, 1, 0) }
+    } else { package_affine_ghost(state, plan, extent, view, 0, scope) }
+    if length == 0 { return 0 }
+    let encoded = if extent == 0 { length } else { package_affine_instruction(plan, length, PACKAGE_AFFINE_MODEL_SCALAR, 0) }
+    if encoded == 0 { return 0 }
+    let position = package_model_row_field_plan(state, plan, scope, at, encoded)
+    if position == 0 { return 0 }
+    package_model_node(plan, position, PACKAGE_MODEL_ROW_WINDOW, 3, 0)
+}
+
+function package_model_row_bytes_plan(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, claim: UnsignedWord, first: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    if state[claim] != PROOF_BYTES_EQUAL { return 0 }
+    let window = proof_node_row(state, state[claim + 1])
+    if state[window] != PROOF_BYTES_WINDOW { return 0 }
+    let left = package_model_row_window_plan(state, plan, scope, state[window + 1], state[window + 2], first)
+    if left == 0 { return 0 }
+    let right = package_model_row_window_plan(state, plan, scope, state[window + 3], state[claim + 2], left)
+    if right == 0 { return 0 }
+    let length = package_model_row_field_plan(state, plan, scope, state[claim + 3], right)
+    if length == 0 { return 0 }
+    package_model_node(plan, length, PACKAGE_MODEL_ROW_BYTES, 3, 0)
+}

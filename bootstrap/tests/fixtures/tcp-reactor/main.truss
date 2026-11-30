@@ -1,0 +1,135 @@
+function deadline() -> UnsignedWord imports C = Clock effects { host_io } {
+    match C.monotonic_nanoseconds() {
+        Reading(now) => if now <= 18446744072709551615 { now + 1000000000 } else { now },
+        ClockUnavailable => 0,
+    }
+}
+
+function accept(reactor: &mutable R.Reactor) -> R.ReactorToken
+    imports R = TcpReactor effects { host_io, read(reactor), write(reactor) } {
+    let invalid = R.ReactorToken { slot: 0, generation: 0 }
+    let batch = R.wait(&reactor, 50, false)
+    if batch.state != WaitReady or batch.listener == false { return invalid }
+    match R.accept(&mutable reactor) {
+        Accepted(slot, generation) => R.ReactorToken { slot: slot, generation: generation },
+        AcceptWouldBlock => invalid, AcceptFull => invalid, AcceptInterrupted => invalid, AcceptFailed(_) => invalid,
+    }
+}
+
+function full(reactor: &mutable R.Reactor) -> Bool
+    imports R = TcpReactor effects { host_io, read(reactor), write(reactor) } {
+    match R.accept(&mutable reactor) {
+        AcceptFull => true, Accepted(_, _) => false, AcceptWouldBlock => false,
+        AcceptInterrupted => false, AcceptFailed(_) => false,
+    }
+}
+
+function client_opened(stream: &T.Stream) -> Bool imports T = Tcp effects { read(stream) } {
+    match T.connect_status(stream) {
+        ConnectionOpened => true, ConnectTimedOut => false, ConnectFailed(_) => false,
+    }
+}
+
+function client_send(stream: &mutable T.Stream, message: &Slice<UInt8>) -> Bool
+    imports T = Tcp effects { host_io, read(stream), write(stream), read(message) } {
+    match T.send_until(&mutable stream, message, deadline()) {
+        Transferred(count) => count == message.len, PeerClosed => false,
+        TransferTimedOut => false, TransferFailed(_) => false,
+    }
+}
+
+function client_echo(stream: &mutable T.Stream) -> Bool
+    imports T = Tcp effects { host_io, read(stream), write(stream) } {
+    let mutable data: [UInt8; 1] = [0]
+    match T.receive_until(&mutable stream, &mutable data, deadline()) {
+        Transferred(count) => count == 1 and data[0] == 69, PeerClosed => false,
+        TransferTimedOut => false, TransferFailed(_) => false,
+    }
+}
+
+function read_expected(reactor: &R.Reactor, token: R.ReactorToken, byte: UInt8) -> Bool
+    imports R = TcpReactor effects { host_io, read(reactor) } {
+    let mutable data: [UInt8; 2] = [95; 2]
+    match R.receive(reactor, token, &mutable data) {
+        Progress(count) => count == 1 and data[0] == byte and data[1] == 95,
+        Idle => false, End => false, WouldBlock => false, Interrupted => false,
+        StaleToken => false, TransferFailed(_) => false,
+    }
+}
+
+function write_echo(reactor: &R.Reactor, token: R.ReactorToken) -> Bool
+    imports R = TcpReactor effects { host_io, read(reactor) } {
+    match R.send(reactor, token, &"E") {
+        Progress(count) => count == 1,
+        Idle => false, End => false, WouldBlock => false, Interrupted => false,
+        StaleToken => false, TransferFailed(_) => false,
+    }
+}
+
+function second_progress(reactor: &mutable R.Reactor, second: &mutable T.Stream, token: R.ReactorToken) -> Bool
+    imports R = TcpReactor, T = Tcp effects { host_io, read(reactor), write(reactor), read(second), write(second) } {
+    if full(&mutable reactor) == false or client_send(&mutable second, &"B") == false { return false }
+    let batch = R.wait(&reactor, 50, false)
+    if batch.state != WaitReady or batch.listener or batch.first != 0 or batch.second != 1
+        or batch.second_generation != token.generation {
+        return false
+    }
+    if read_expected(&reactor, token, 66) == false or R.interest(&mutable reactor, token, false, true) == false {
+        return false
+    }
+    let writable = R.wait(&reactor, 50, false)
+    writable.state == WaitReady and writable.first == 0 and writable.second == 2
+        and write_echo(&reactor, token) and R.interest(&mutable reactor, token, true, false) and client_echo(&mutable second)
+}
+
+function stale(reactor: &mutable R.Reactor, token: R.ReactorToken) -> Bool
+    imports R = TcpReactor effects { host_io, read(reactor), write(reactor) } {
+    if R.retire(&mutable reactor, token) or R.interest(&mutable reactor, token, true, true) { return false }
+    let mutable data: [UInt8; 1] = [95]
+    match R.receive(&reactor, token, &mutable data) {
+        StaleToken => data[0] == 95,
+        Progress(_) => false, Idle => false, End => false, WouldBlock => false,
+        Interrupted => false, TransferFailed(_) => false,
+    }
+}
+
+function reuse_slot(reactor: &mutable R.Reactor, previous: R.ReactorToken, port: UInt16) -> Bool
+    imports R = TcpReactor, T = Tcp effects { host_io, read(reactor), write(reactor) } {
+    if R.retire(&mutable reactor, previous) == false { return false }
+    let mutable third = T.connect_ipv4(T.ipv4(127, 0, 0, 1), port, deadline())
+    let token = accept(&mutable reactor)
+    let correct = client_opened(&third) and token.slot == previous.slot and token.generation == 2
+        and stale(&mutable reactor, previous) and client_send(&mutable third, &"C")
+    let batch = R.wait(&reactor, 50, false)
+    let transferred = correct and batch.state == WaitReady and batch.first == 1
+        and batch.first_generation == token.generation and read_expected(&reactor, token, 67)
+    let client_closed = T.close_stream(third)
+    transferred and client_closed
+}
+
+function main() -> UInt8 imports R = TcpReactor, T = Tcp effects { host_io } {
+    let address = R.ReactorAddress { first: 127, second: 0, third: 0, fourth: 1 }
+    let mutable reactor = R.listen_ipv4(address, 0)
+    if R.listener_error(&reactor) != 0 { R.close(reactor); return 1 }
+    let port = R.local_port(&reactor)
+    let idle = R.wait(&reactor, 2, false)
+    let cancelled = R.wait(&reactor, 50, true)
+    if port == 0 or idle.state != WaitIdle or cancelled.state != WaitCancelled { R.close(reactor); return 2 }
+
+    let first = T.connect_ipv4(T.ipv4(127, 0, 0, 1), port, deadline())
+    let first_token = accept(&mutable reactor)
+    let mutable second = T.connect_ipv4(T.ipv4(127, 0, 0, 1), port, deadline())
+    let second_token = accept(&mutable reactor)
+    let attached = client_opened(&first) and client_opened(&second) and first_token.slot == 1
+        and first_token.generation == 1 and second_token.slot == 2 and second_token.generation == 1
+    let progress = attached and second_progress(&mutable reactor, &mutable second, second_token)
+    let reused = progress and reuse_slot(&mutable reactor, first_token, port)
+    let first_closed = T.close_stream(first)
+    let second_closed = T.close_stream(second)
+    let reactor_closed = R.close(reactor)
+    if attached == false { return 3 }
+    if progress == false { return 4 }
+    if reused == false { return 5 }
+    if first_closed == false or second_closed == false or reactor_closed == false { return 6 }
+    0
+}

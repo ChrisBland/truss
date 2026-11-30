@@ -1,0 +1,146 @@
+record ChunkLedger { committed: UnsignedWord, payload: UnsignedWord, source: UnsignedWord, status: UInt8 }
+
+function ledger_chunk_offer(output: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+    cursor: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>, watch: UnsignedWord) -> ChunkLedger
+    imports C = HttpClient, X = Bytes
+    effects { read(output), write(output), read(input), read(cursor), write(cursor), read(line), write(line) }
+    requires input.len <= output.len and cursor.line_used <= line.len
+    requires byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+    ensures result.payload <= result.committed and result.committed <= input.len
+        and (if result.status == ChunkOfferExhausted { result.committed == input.len } else { true })
+        and to_natural(result.payload) + to_natural(cursor.body_left) == to_natural(old(cursor.body_left))
+        and to_natural(result.committed) + to_natural(cursor.framing_left)
+        == to_natural(old(cursor.framing_left)) + to_natural(result.payload)
+        and same_bytes(output, result.payload, old(output), result.payload, output.len - result.payload)
+        and cursor.line_used <= line.len
+        and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+        and (if watch < result.payload {
+            result.source < result.committed and output[watch] == input[result.source]
+        } else { result.source == 0 })
+    terminates
+{
+    if input.len == 0 {
+        let paused = C.step_chunk_body(cursor, line, input, false)
+        let status = if paused.status == ClientBodyWaiting { ChunkOfferExhausted } else { observed_chunk_status(paused.status) }
+        return ChunkLedger { committed: 0, payload: 0, source: 0, status: status }
+    }
+    let mutable used: UnsignedWord = 0
+    let mutable delivered: UnsignedWord = 0
+    let mutable source: UnsignedWord = 0
+    while used < input.len
+        invariant delivered <= used and used <= input.len
+        invariant to_natural(delivered) + to_natural(cursor.body_left) == to_natural(old(cursor.body_left))
+        invariant to_natural(used) + to_natural(cursor.framing_left)
+            == to_natural(old(cursor.framing_left)) + to_natural(delivered)
+        invariant same_bytes(output, delivered, old(output), delivered, output.len - delivered)
+        invariant cursor.line_used <= line.len
+        invariant byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+        invariant if watch < delivered { source < used and output[watch] == input[source] } else { source == 0 }
+        decreases input.len - used
+    {
+        let step = C.step_chunk_body(cursor, line, &input[used..input.len], false)
+        let end = delivered + step.payload
+        proof { assert same_bytes(output, end, old(output), end, output.len - end) }
+        X.copy(&mutable output[delivered..end], 0, input, used, step.payload);
+        if watch >= delivered and watch < end {
+            let origin = used + (watch - delivered)
+            proof {
+                assert same_bytes(output, delivered, input, used, step.payload)
+                assert output[watch] == input[origin]
+            }
+            source = origin
+        }
+        used = used + step.consumed
+        delivered = end
+        let status = observed_chunk_status(step.status)
+        if status != ChunkOfferExhausted {
+            return ChunkLedger { committed: used, payload: delivered, source: source, status: status }
+        }
+        if step.consumed == 0 {
+            return ChunkLedger { committed: used, payload: delivered, source: source, status: ChunkUnexpectedPause }
+        }
+    }
+    ChunkLedger { committed: used, payload: delivered, source: source, status: ChunkOfferExhausted }
+}
+
+function ledger_next_offer(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>, limit: UnsignedWord,
+    cursor: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>, watch: UnsignedWord, prior: ChunkLedger)
+    -> ChunkLedger imports C = HttpClient
+    effects { read(output), write(output), read(wire), read(cursor), write(cursor), read(line), write(line) }
+    requires prior.payload <= prior.committed and prior.committed <= limit and limit <= wire.len
+    requires wire.len <= output.len and cursor.line_used <= line.len
+    requires byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+    requires if watch < prior.payload { prior.source < prior.committed and output[watch] == wire[prior.source] } else { true }
+    ensures prior.committed <= result.committed and result.committed <= limit
+        and prior.payload <= result.payload and result.payload <= result.committed
+        and (if result.status == ChunkOfferExhausted { result.committed == limit } else { true })
+        and cursor.line_used <= line.len
+        and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+        and (if watch < result.payload {
+            result.source < result.committed and output[watch] == wire[result.source]
+        } else { result.source == 0 })
+    terminates
+{
+    let relative = if watch < prior.payload { 0 } else { watch - prior.payload }
+    let step = ledger_chunk_offer(&mutable output[prior.payload..output.len], &wire[prior.committed..limit], cursor, line, relative)
+    let committed = prior.committed + step.committed
+    let delivered = prior.payload + step.payload
+    let source = if watch < prior.payload { prior.source } else if relative < step.payload {
+        let origin = prior.committed + step.source
+        proof { assert output[watch] == wire[origin] }
+        origin
+    } else { 0 }
+    ChunkLedger { committed: committed, payload: delivered, source: source, status: step.status }
+}
+
+function ledger_chunk_transcript(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    cursor: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>, watch: UnsignedWord) -> ChunkLedger imports C = HttpClient
+    effects { read(output), write(output), read(wire), read(widths), read(cursor), write(cursor), read(line), write(line) }
+    requires wire.len <= output.len and cursor.line_used <= line.len
+    requires byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+    ensures result.payload <= result.committed and result.committed <= wire.len
+        and result.status != ChunkOfferExhausted
+        and same_bytes(wire, result.committed, old(wire), result.committed, wire.len - result.committed)
+        and (if watch < result.payload {
+            result.source < result.committed and output[watch] == wire[result.source]
+        } else { result.source == 0 })
+    terminates
+{
+    let mutable prior = ChunkLedger { committed: 0, payload: 0, source: 0, status: ChunkUnexpectedPause }
+    let mutable next: UnsignedWord = 0
+    while next < widths.len
+        invariant next <= widths.len and prior.payload <= prior.committed and prior.committed <= wire.len
+        invariant cursor.line_used <= line.len
+        invariant byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+        invariant if watch < prior.payload { prior.source < prior.committed and output[watch] == wire[prior.source] } else { true }
+        decreases widths.len - next
+    {
+        let count = fixed_offer(wire.len - prior.committed, widths[next])
+        prior = ledger_next_offer(output, wire, prior.committed + count, cursor, line, watch, prior)
+        if prior.status != ChunkOfferExhausted { return prior }
+        next = next + 1
+    }
+    let end = ledger_next_offer(output, wire, wire.len, cursor, line, watch, prior)
+    if end.status != ChunkOfferExhausted { return end }
+    let last = C.step_chunk_body(cursor, line, &wire[end.committed..end.committed], true)
+    let status = observed_chunk_status(last.status)
+    ChunkLedger { committed: end.committed, payload: end.payload, source: end.source,
+        status: if status == ChunkOfferExhausted { ChunkUnexpectedPause } else { status } }
+}
+
+function check_chunk_ledger() -> Bool imports C = HttpClient {
+    let wire = "2\r\nab\r\n3\r\nxyz\r\n0\r\nX-End: value\r\n\r\nnext"
+    let response = C.parse_response(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", ClientGet)
+    let mutable a = C.begin_body(response, 5, 64)
+    let mutable b = C.begin_body(response, 5, 64)
+    let mutable out_a: [UInt8; 64] = [17; 64]
+    let mutable out_b: [UInt8; 64] = [18; 64]
+    let mutable line_a: [UInt8; 24] = [147; 24]
+    let mutable line_b: [UInt8; 24] = [148; 24]
+    let widths: [UnsignedWord; 11] = [0, 1, 0, 1, 2, 1, 5, 0, 1, 2, 1]
+    let x = ledger_chunk_transcript(&mutable out_a, &wire, &widths, &mutable a, &mutable line_a, 3)
+    let y = ledger_chunk_transcript(&mutable out_b, &wire, &widths[0..0], &mutable b, &mutable line_b, 3)
+    x.status == ChunkComplete and y.status == ChunkComplete and x.payload == 5 and y.payload == 5
+        and x.committed == wire.len - 4 and y.committed == x.committed and x.source == 11 and y.source == 11
+        and out_a[3] == 'y' and out_b[3] == 'y'
+}

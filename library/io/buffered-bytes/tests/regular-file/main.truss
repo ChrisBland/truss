@@ -1,0 +1,86 @@
+function dispose_file(file: F.File) -> () imports F = Files effects { host_io } { F.close(file); }
+
+function file_drain(output: &F.File, window: &mutable B.BufferWindow, data: &Slice<UInt8>) -> UInt8
+    imports F = Files, B = BufferedBytes effects { host_io, read(output), read(window), write(window), read(data) }
+{
+    while window.first < window.last {
+        if window.last > data.len { return 22 }
+        let width = if window.last - window.first > 2 { 2 } else { window.last - window.first }
+        proof { assert width <= window.last - window.first }
+        let stopped = F.buffered_write(output, &data[window.first..window.first + width], true)
+        if stopped.status != FileBufferCancelled or stopped.count != 0 { return 23 }
+        let step = F.buffered_write(output, &data[window.first..window.first + width], false)
+        if step.status != FileBufferProgress or step.count == 0 or step.count > width { return 24 }
+        if step.count > window.last - window.first { return 24 }
+        B.discard(window, step.count)
+    }
+    0
+}
+
+function file_transfer(input: &F.File, output: &F.File) -> UInt8 imports F = Files, B = BufferedBytes
+    effects { host_io, read(input), read(output) }
+{
+    let mutable window = B.filled(0)
+    let mutable data: [UInt8; 4] = [165; 4]
+    let idle = F.buffered_read(input, &mutable data[0..0], false)
+    let cancelled = F.buffered_read(input, &mutable data, true)
+    if idle.status != FileBufferIdle or idle.count != 0 or cancelled.status != FileBufferCancelled
+        or cancelled.count != 0 or data[0] != 165 { return 20 }
+    while window.first == window.last and window.last <= data.len {
+        proof { assert window.first <= window.last and window.last <= data.len }
+        let filled = F.buffered_read(input, &mutable data, false)
+        if filled.status != FileBufferProgress {
+            if filled.status == FileBufferEnded and window.first == window.last and filled.count == 0 { return 0 }
+            return 21
+        }
+        if B.commit_input(&mutable window, data.len, filled.count) == false { return 22 }
+        if window.first > window.last or window.last > data.len { return 22 }
+        let drained = file_drain(output, &mutable window, &data)
+        if drained != 0 { return drained }
+    }
+    25
+}
+
+function matches(file: &F.File, expected: &Slice<UInt8>) -> Bool
+    imports F = Files effects { host_io, read(file), read(expected) }
+{
+    let mutable bytes: [UInt8; 16] = [165; 16]
+    match F.read_at(file, 0, &mutable bytes) {
+        Progress(count) => { if count != expected.len or count >= bytes.len { return false } },
+        EndOfInput => { return false },
+        Interrupted => { return false },
+        Failed(_) => { return false },
+    };
+    let mutable at: UnsignedWord = 0
+    while at < expected.len and at < bytes.len {
+        if bytes[at] != expected[at] { return false }
+        at = at + 1
+    }
+    at == expected.len and at < bytes.len and bytes[at] == 165
+}
+
+function main() -> UInt8 imports F = Files effects { host_io } {
+    let payload = "a\r\nbcdefghi"
+    let mutable input_path = "/tmp/truss-buffered-input-XXXXXX\0"
+    let incoming = F.create_temporary(&mutable input_path)
+    let ready = F.open_error(&incoming) == 0 and F.write_all(&incoming, &payload)
+    let closed = F.close(incoming)
+    if ready == false or closed == false {
+        F.remove(&input_path);
+        return 26
+    }
+    let input = F.open_read(&input_path)
+    defer dispose_file(input)
+    if F.remove(&input_path) == false or F.open_error(&input) != 0 { return 27 }
+    let failed = F.buffered_write(&input, &"X", false)
+    if failed.status != FileBufferFailed or failed.count != 0 { return 28 }
+
+    let mutable output_path = "/tmp/truss-buffered-output-XXXXXX\0"
+    let output = F.create_temporary(&mutable output_path)
+    defer dispose_file(output)
+    if F.open_error(&output) != 0 or F.remove(&output_path) == false { return 29 }
+    let transferred = file_transfer(&input, &output)
+    if transferred != 0 { return transferred }
+    if matches(&input, &payload) == false or matches(&output, &payload) == false { return 30 }
+    0
+}

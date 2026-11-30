@@ -1,0 +1,335 @@
+// Copyright Bret Taylor
+
+// Allocate complete scalar slots in bounded framed loops. A frame with
+// no physical calls can also retain two read-only incoming words in X16/X17.
+// Reject local address formation, direct field updates, and adapter frames.
+const A64_FIRST_CALLEE_SAVE: UnsignedWord = 19
+const A64_FRAME_REGISTER_LIMIT: UnsignedWord = 10
+const A64_FRAME_CALL_FREE_LIMIT: UnsignedWord = 15
+const A64_FIRST_VOLATILE_LOCAL: UnsignedWord = 4
+const A64_FRAME_REGISTER_RECORD_LIMIT: UnsignedWord = 512
+const A64_FRAME_REGISTER_SLOTS: UnsignedWord = 32
+
+record A64FrameRegisters {
+    count: UnsignedWord,
+    low: UnsignedWord,
+    high: UnsignedWord,
+    incoming16: UnsignedWord,
+    incoming17: UnsignedWord,
+    loop_bound: UnsignedWord,
+}
+
+function a64_empty_frame_registers() -> A64FrameRegisters {
+    A64FrameRegisters { count: 0, low: 0, high: 0, incoming16: 0, incoming17: 0, loop_bound: 0 }
+}
+
+function a64_frame_register(plan: &A64FrameRegisters, slot: UnsignedWord)
+    -> UnsignedWord effects { read(plan) } {
+    if slot >= A64_FRAME_REGISTER_SLOTS { return 0 }
+    if plan.incoming16 == slot + 1 { return 16 }
+    if plan.incoming17 == slot + 1 { return 17 }
+    if plan.count == 0 { return 0 }
+    let packed = if slot < 16 { plan.low } else { plan.high }
+    let ordinal = bitwise_and(shift_right(packed, 4 * (slot modulo 16)), UnsignedWord(15))
+    if ordinal == 0 { return 0 }
+    if ordinal <= A64_FRAME_REGISTER_LIMIT { return A64_FIRST_CALLEE_SAVE + ordinal - 1 }
+    A64_FIRST_VOLATILE_LOCAL + ordinal - A64_FRAME_REGISTER_LIMIT - 1
+}
+
+function a64_frame_saved_registers(plan: &A64FrameRegisters) -> UnsignedWord effects { read(plan) } {
+    if plan.count < A64_FRAME_REGISTER_LIMIT { plan.count } else { A64_FRAME_REGISTER_LIMIT }
+}
+
+function a64_frame_uses_call_free_registers(plan: &A64FrameRegisters) -> Bool effects { read(plan) } {
+    plan.count > A64_FRAME_REGISTER_LIMIT or plan.incoming16 != 0 or plan.incoming17 != 0
+}
+
+// These scalar encodings leave X4–X8 and X16/X17 intact outside calls.
+// Excluding address formation also keeps promoted slots unaliased.
+function a64_frame_register_operand(operation: UnsignedWord, first: UnsignedWord,
+    second: UnsignedWord, third: UnsignedWord,
+) -> Bool {
+    if operation == 2 { return first <= 1 }
+    if operation == 10 { return second <= REGISTER_ABI_WORDS and third <= 1 }
+    if operation == 18 { return second == 0 and third == 0 }
+    operation >= 3 and operation <= 9 or operation >= 13 and operation <= 15
+        or operation == 17 or operation >= 19 and operation <= 24
+        or operation >= 30 and operation <= 36 or native_bit_operation(operation)
+        or operation == NATIVE_NEGATE or operation == NATIVE_WRAPPING_INTEGER
+        or operation == NATIVE_MASKED_MODULO or operation == INDEXED_STORE_GUARD
+}
+
+function a64_frame_loop_header(
+    words: &Slice<UnsignedWord>, body: UnsignedWord, branch: UnsignedWord,
+) -> UnsignedWord effects { read(words) } {
+    let label = words[branch + 1]
+    let mutable at = body
+    while at < branch {
+        if words[at] == 7 and words[at + 1] == label { return at }
+        at = at + 4
+    }
+    branch
+}
+
+function a64_frame_preferred_slot(
+    weights: &Slice<UnsignedWord>, kinds: &Slice<UInt8>, first: UnsignedWord, end: UnsignedWord,
+    kind: UInt8, minimum: UnsignedWord,
+) -> UnsignedWord effects { read(weights), read(kinds) } {
+    let mutable chosen = end
+    let mutable best = minimum
+    let mutable slot = first
+    while slot < end {
+        if kinds[slot] == kind and weights[slot] > best {
+            best = weights[slot]
+            chosen = slot
+        }
+        slot = slot + 1
+    }
+    chosen
+}
+
+function a64_frame_bind_slot(
+    plan: &mutable A64FrameRegisters, slot: UnsignedWord, ordinal: UnsignedWord,
+) -> () effects { read(plan), write(plan) } {
+    if ordinal > plan.count { plan.count = ordinal }
+    let packed = shift_left(ordinal, 4 * (slot modulo 16))
+    if slot < 16 { plan.low = plan.low + packed }
+    else { plan.high = plan.high + packed };
+}
+
+function a64_frame_note_access(
+    words: &Slice<UnsignedWord>, at: UnsignedWord, start: UnsignedWord, end: UnsignedWord,
+    first: &mutable Slice<UnsignedWord>, last: &mutable Slice<UnsignedWord>,
+) -> () effects { read(words), read(first), write(first), read(last), write(last) } {
+    if words[at] != 4 and words[at] != 5 { return }
+    let slot = words[at + 1]
+    if start < first[slot] { first[slot] = start }
+    if end > last[slot] { last[slot] = end }
+}
+
+// The header is the only branch destination inside the loop. Each transfer
+// before the latch either falls through or exits the loop.
+function a64_frame_has_linear_loop_body(words: &Slice<UnsignedWord>, header: UnsignedWord,
+    latch: UnsignedWord,
+) -> Bool effects { read(words) } {
+    if words.len - latch < 8 or words[latch + 4] != 7 { return false }
+    let exit = words[latch + 5]
+    let mutable at = header + 4
+    while at < latch {
+        let operation = words[at]
+        if operation == 7 or (operation == 8 or operation == 9 or operation == 14) and words[at + 1] != exit {
+            return false
+        }
+        at = at + 4
+    }
+    true
+}
+
+// Extend live values across the backward edge. A value created and consumed
+// inside a straight-line iteration can use its ordinary interval.
+function a64_frame_live_bounds(
+    words: &Slice<UnsignedWord>, body: UnsignedWord,
+    first: &mutable Slice<UnsignedWord>, last: &mutable Slice<UnsignedWord>,
+) -> () effects { read(words), read(first), write(first), read(last), write(last) } {
+    let mutable at = body
+    while at < words.len and words[at] != 1 {
+        a64_frame_note_access(words, at, at, at + 4, first, last)
+        at = at + 4
+    }
+    let end = at
+    at = body
+    while at < end {
+        let operation = words[at]
+        if operation == 8 or operation == 9 or operation == 14 {
+            let start = a64_frame_loop_header(words, body, at)
+            let linear = start < at and a64_frame_has_linear_loop_body(words, start, at)
+            let mutable within = start
+            while within < at {
+                if words[within] == 4 or words[within] == 5 {
+                    let slot = words[within + 1]
+                    let iteration_local = linear and first[slot] > start and last[slot] <= at
+                        and words[first[slot]] == 5
+                    if iteration_local == false {
+                        a64_frame_note_access(words, within, start, at + 4, first, last)
+                    }
+                }
+                within = within + 4
+            }
+        }
+        at = at + 4
+    }
+}
+
+record A64FrameRegisterRange { first: UnsignedWord, count: UnsignedWord, ordinal: UnsignedWord }
+
+function a64_frame_available_ordinal(
+    plan: &A64FrameRegisters, chosen: UnsignedWord,
+    first: &Slice<UnsignedWord>, last: &Slice<UnsignedWord>, locals: UnsignedWord, range: A64FrameRegisterRange,
+) -> UnsignedWord effects { read(plan), read(first), read(last) } {
+    let mutable used: UnsignedWord = 0
+    let mutable slot: UnsignedWord = 0
+    while slot < locals {
+        let physical = a64_frame_register(plan, slot)
+        if physical >= range.first and physical < range.first + range.count
+            and first[slot] < last[chosen] and first[chosen] < last[slot] {
+            used = bitwise_or(used, shift_left(UnsignedWord(1), physical - range.first))
+        }
+        slot = slot + 1
+    }
+    let mutable candidate: UnsignedWord = 0
+    while candidate < range.count {
+        if bitwise_and(used, shift_left(UnsignedWord(1), candidate)) == 0 {
+            return range.ordinal + candidate
+        }
+        candidate = candidate + 1
+    }
+    0
+}
+
+// These read-only arguments live from the prologue through their last use.
+// A saved register can hold an argument before the first write of its later local.
+function a64_frame_pin_early_reads(
+    plan: &mutable A64FrameRegisters, weights: &mutable Slice<UnsignedWord>, kinds: &Slice<UInt8>,
+    first: &mutable Slice<UnsignedWord>, last: &Slice<UnsignedWord>, body: UnsignedWord,
+    parameters: UnsignedWord, locals: UnsignedWord,
+) -> () effects { read(plan), write(plan), read(weights), write(weights), read(kinds), read(first), write(first), read(last) } {
+    let range = A64FrameRegisterRange { first: A64_FIRST_CALLEE_SAVE, count: a64_frame_saved_registers(&plan), ordinal: 1 }
+    while true {
+        let chosen = a64_frame_preferred_slot(&weights[0..weights.len], kinds, 0, parameters, 0, 1)
+        if chosen == parameters { return }
+        if a64_frame_register(&plan, chosen) == 0 {
+            first[chosen] = body
+            let ordinal = a64_frame_available_ordinal(&plan, chosen, &first[0..first.len], last, locals, range)
+            if ordinal != 0 { a64_frame_bind_slot(plan, chosen, ordinal) }
+        };
+        weights[chosen] = 0
+    }
+}
+
+function a64_frame_volatile_plan(
+    words: &Slice<UnsignedWord>, body: UnsignedWord, parameters: UnsignedWord, locals: UnsignedWord,
+    weights: &mutable Slice<UnsignedWord>, kinds: &Slice<UInt8>, plan: &mutable A64FrameRegisters,
+) -> () effects { read(words), read(weights), write(weights), read(kinds), read(plan), write(plan) } {
+    let mutable first: [UnsignedWord; A64_FRAME_REGISTER_SLOTS] = [NATIVE_WORD_MAX; A64_FRAME_REGISTER_SLOTS]
+    let mutable last: [UnsignedWord; A64_FRAME_REGISTER_SLOTS] = [0; A64_FRAME_REGISTER_SLOTS]
+    a64_frame_live_bounds(words, body, &mutable first, &mutable last)
+    let range = A64FrameRegisterRange { first: A64_FIRST_VOLATILE_LOCAL,
+        count: A64_FRAME_CALL_FREE_LIMIT - A64_FRAME_REGISTER_LIMIT, ordinal: A64_FRAME_REGISTER_LIMIT + 1 }
+    let saved = A64FrameRegisterRange {
+        first: A64_FIRST_CALLEE_SAVE, count: a64_frame_saved_registers(&plan), ordinal: 1,
+    }
+    while true {
+        let chosen = a64_frame_preferred_slot(&weights[0..weights.len], kinds, parameters, locals, 1, 1)
+        if chosen == locals {
+            a64_frame_pin_early_reads(plan, weights, kinds, &mutable first, &last, body, parameters, locals)
+            return
+        }
+        let volatile = a64_frame_available_ordinal(&plan, chosen, &first, &last, locals, range)
+        let ordinal = if volatile != 0 { volatile }
+            else { a64_frame_available_ordinal(&plan, chosen, &first, &last, locals, saved) }
+        if ordinal != 0 { a64_frame_bind_slot(plan, chosen, ordinal) }
+        weights[chosen] = 0
+    }
+}
+
+// A physical call preserves X19–X28. Retain hot read-only incoming
+// words in remaining saved registers, even for one use per loop.
+function a64_frame_save_incoming(
+    plan: &mutable A64FrameRegisters, weights: &mutable Slice<UnsignedWord>,
+    kinds: &Slice<UInt8>, parameters: UnsignedWord,
+) -> () effects { read(plan), write(plan), read(weights), write(weights), read(kinds) } {
+    let mutable cached: UnsignedWord = 0
+    while cached < 3 and plan.count < A64_FRAME_REGISTER_LIMIT {
+        let chosen = a64_frame_preferred_slot(&weights[0..weights.len], kinds, 0, parameters, 0, 0)
+        if chosen == parameters { return }
+        let ordinal = plan.count + 1
+        a64_frame_bind_slot(plan, chosen, ordinal)
+        weights[chosen] = 0
+        cached = cached + 1
+    }
+}
+
+function a64_frame_register_plan(
+    words: &Slice<UnsignedWord>, function_start: UnsignedWord, rotates: &Slice<UnsignedWord>,
+) -> A64FrameRegisters effects { read(words), read(rotates) } {
+    let empty = a64_empty_frame_registers()
+    let locals = words[function_start + 2]
+    let parameters = words[function_start + 3]
+    if locals <= parameters or locals > A64_FRAME_REGISTER_SLOTS or parameters > REGISTER_ABI_WORDS {
+        return empty
+    }
+    let body = function_start + 4
+    let mutable at = body
+    let mutable weights: [UnsignedWord; A64_FRAME_REGISTER_SLOTS] = [0; A64_FRAME_REGISTER_SLOTS]
+    let mutable kinds: [UInt8; A64_FRAME_REGISTER_SLOTS] = [0; A64_FRAME_REGISTER_SLOTS]
+    let mutable call_free = true
+    let mutable bound_slot = locals
+    while at < words.len and words[at] != 1 {
+        if (at - body) / 4 >= A64_FRAME_REGISTER_RECORD_LIMIT { return empty }
+        let operation = words[at]
+        let first = words[at + 1]
+        let second = words[at + 2]
+        if a64_frame_register_operand(operation, first, second, words[at + 3]) == false { return empty }
+        if operation == 10 and a64_rotate_call_width(words, at, rotates) == 0 {
+            call_free = false
+        }
+        if operation == 5 {
+            if native_width(second) and kinds[first] != 2 { kinds[first] = 1 }
+            else { kinds[first] = 2 };
+        }
+        if operation == 8 {
+            let mutable within = a64_frame_loop_header(words, body, at)
+            if bound_slot == locals and within < at {
+                let limit = a64_frame_loop_literal(words, within)
+                if a64_frame_loop_needs_register(limit) {
+                    let slot = words[within + 5]
+                    let latch = a64_frame_loop_latch(words, within, slot, limit)
+                    if latch != within and latch + 16 == at { bound_slot = slot }
+                }
+            }
+            while within < at {
+                if words[within] == 4 or words[within] == 5 {
+                    let slot = words[within + 1]
+                    weights[slot] = weights[slot] + 1
+                }
+                within = within + 4
+            }
+        }
+        at = at + 4
+    }
+
+    let mutable plan = empty
+    if call_free {
+        // Kind zero means no body record writes that slot. Incoming words
+        // retain the value placed in them by the ordinary prologue.
+        let first = a64_frame_preferred_slot(&weights, &kinds, 0, parameters, 0, 1)
+        if first != parameters {
+            plan.incoming16 = first + 1
+            weights[first] = 0
+            let second = a64_frame_preferred_slot(&weights, &kinds, 0, parameters, 0, 1)
+            if second != parameters { plan.incoming17 = second + 1 }
+        }
+    }
+    while plan.count < A64_FRAME_REGISTER_LIMIT {
+        let chosen = a64_frame_preferred_slot(&weights, &kinds, parameters, locals, 1, 1)
+        if chosen == locals {
+            if call_free == false {
+                a64_frame_save_incoming(&mutable plan, &mutable weights, &kinds, parameters)
+                if plan.count < A64_FRAME_REGISTER_LIMIT and bound_slot < locals
+                    and a64_frame_register(&plan, bound_slot) != 0
+                {
+                    plan.loop_bound = A64_FIRST_CALLEE_SAVE + plan.count
+                    plan.count = plan.count + 1
+                }
+            }
+            return plan
+        }
+        let ordinal = plan.count + 1
+        a64_frame_bind_slot(&mutable plan, chosen, ordinal)
+        weights[chosen] = 0
+    }
+    if call_free {
+        a64_frame_volatile_plan(words, body, parameters, locals, &mutable weights, &kinds, &mutable plan)
+    }
+    plan
+}

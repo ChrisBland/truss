@@ -1,0 +1,503 @@
+implementation NativeRootedZip of RootedZip {
+    const MISSING_ENTRY: UInt32 = 2
+    const WRITE_CHUNK: UnsignedWord = 4096
+    const WRITE_INTERRUPTS: UInt8 = 64
+    const MEMBER_LIMIT: UnsignedWord = 32
+    const COMPONENT_LIMIT: UInt16 = 8
+
+    private record EntryPublication {
+        status: RootedZipStatus, error: UInt32, complete: Bool, bytes: UnsignedWord,
+    }
+
+    private function publication_failed(status: RootedZipStatus, error: UInt32) -> EntryPublication
+        ensures result.error == error and result.complete == false and result.bytes == 0
+        terminates
+    {
+        EntryPublication { status: status, error: error, complete: false, bytes: 0 }
+    }
+
+    // Each positive rooted write acknowledges the next exact offered prefix.
+    private function write_payload(file: &R.File, input: &Slice<UInt8>) -> UnsignedWord
+        imports R = RootedDirectories effects { host_io, read(file), read(input) }
+        ensures result <= input.len
+    {
+        let mutable at: UnsignedWord = 0
+        let mutable interruptions: UInt8 = 0
+        while at < input.len invariant at <= input.len and interruptions <= WRITE_INTERRUPTS {
+            let available = input.len - at
+            let offered = if available <= WRITE_CHUNK { available } else { WRITE_CHUNK }
+            match R.write(file, &input[at..at + offered]) {
+                WriteProgress(count) => {
+                    at = at + count
+                    interruptions = 0
+                },
+                WriteInterrupted => {
+                    if interruptions == WRITE_INTERRUPTS { return at }
+                    interruptions = interruptions + 1
+                },
+                WriteIdle => { return at },
+                WriteFailed(_) => { return at },
+            };
+        }
+        at
+    }
+
+    private function clear_stage(parent: &R.Directory, stage: &Slice<UInt8>) -> Bool
+        imports R = RootedDirectories effects { host_io, read(parent), read(stage) }
+    {
+        R.remove(parent, stage) == 0 and R.sync_directory(parent) == 0
+    }
+
+    private record Destination { status: UInt32, closed: Bool }
+
+    private function check_destination(parent: &R.Directory, leaf: &Slice<UInt8>) -> Destination
+        imports R = RootedDirectories effects { host_io, read(parent), read(leaf) }
+    {
+        let existing = R.open_file(parent, leaf)
+        let status = R.file_error(&existing)
+        let closed = R.close_file(existing) == 0
+        Destination { status: status, closed: closed }
+    }
+
+    private function install(parent: &R.Directory, leaf: &Slice<UInt8>, input: &Slice<UInt8>) -> EntryPublication
+        imports R = RootedDirectories, M = Bytes effects { host_io, read(parent), read(leaf), read(input) }
+        ensures if result.complete { result.bytes == input.len and result.error == 0 } else { result.bytes == 0 }
+    {
+        let stage = ".truss-archive-stage"
+        if leaf.len == stage.len and M.starts_with(leaf, 0, &stage) { return publication_failed(RootedZipUnsafeName, 0) }
+        let file = R.create_new(parent, &stage)
+        let error = R.file_error(&file)
+        if error != 0 {
+            let closed = R.close_file(file) == 0
+            return if closed { publication_failed(RootedZipStageFailed, error) } else { publication_failed(RootedZipCleanupUncertain, 0) }
+        }
+        let destination = check_destination(parent, leaf)
+        if destination.closed == false or destination.status != MISSING_ENTRY {
+            let closed = R.close_file(file) == 0
+            let cleared = clear_stage(parent, &stage)
+            return if destination.closed and closed and cleared {
+                publication_failed(RootedZipDestinationBlocked, destination.status)
+            } else { publication_failed(RootedZipCleanupUncertain, 0) }
+        }
+        let written = write_payload(&file, input)
+        let ready = written == input.len and R.sync_file(&file) == 0
+        let closed = R.close_file(file) == 0
+        if ready == false or closed == false {
+            let cleared = clear_stage(parent, &stage)
+            return if cleared and closed { publication_failed(RootedZipWriteFailed, 0) } else { publication_failed(RootedZipCleanupUncertain, 0) }
+        }
+        let renamed = R.rename(parent, &stage, leaf)
+        if renamed != 0 {
+            return if clear_stage(parent, &stage) { publication_failed(RootedZipRenameFailed, renamed) } else { publication_failed(RootedZipCleanupUncertain, 0) }
+        }
+        if R.sync_directory(parent) != 0 { return publication_failed(RootedZipPublicationUncertain, 0) }
+        EntryPublication { status: RootedZipComplete, error: 0, complete: true, bytes: written }
+    }
+
+    private function component_end(name: &Slice<UInt8>, at: UnsignedWord) -> UnsignedWord
+        imports M = Bytes effects { read(name) }
+        requires at <= name.len
+        ensures at <= result and result <= name.len
+        terminates
+    {
+        match M.find_byte(&name[at..name.len], '/') {
+            Some(found) => at + found,
+            None => name.len,
+        }
+    }
+
+    private function first_component_end(name: &Slice<UInt8>, maximum: UInt16) -> UnsignedWord
+        imports A = ArchivePath effects { read(name) }
+        ensures result <= name.len
+        terminates
+    {
+        match A.next(name, false, maximum, 0) {
+            ArchiveComponentReady(part) => part.end,
+            ArchivePathEnd => 0,
+            ArchivePathRejected => 0,
+            ArchivePathTooLong => 0,
+            ArchivePathTooDeep => 0,
+            ArchiveCursorInvalid => 0,
+        }
+    }
+
+    private function regular_file(root: &Slice<UInt8>, name: &Slice<UInt8>, input: &Slice<UInt8>,
+        max_components: UInt16) -> EntryPublication imports R = RootedDirectories
+        effects { host_io, read(root), read(name), read(input) }
+        requires max_components <= COMPONENT_LIMIT
+        ensures if result.complete { result.bytes == input.len and result.error == 0 } else { result.bytes == 0 }
+    {
+        let mutable end = first_component_end(name, max_components)
+        if end == 0 { return publication_failed(RootedZipUnsafeName, 0) }
+        let mutable parent = R.open_root(root)
+        let root_error = R.open_error(&parent)
+        if root_error != 0 {
+            let closed = R.close(parent) == 0
+            return if closed { publication_failed(RootedZipDirectoryFailed, root_error) } else { publication_failed(RootedZipCleanupUncertain, 0) }
+        }
+        let mutable at: UnsignedWord = 0
+        // Each transition retains the next descriptor and closes the prior one.
+        // The checked eight-component profile bounds the seven parent steps.
+        if end < name.len {
+            let child = R.open_child(&parent, &name[at..end])
+            if R.close(parent) != 0 {
+                R.close(child);
+                return publication_failed(RootedZipCleanupUncertain, 0)
+            }
+            parent = child
+            at = end + 1
+            end = component_end(name, at)
+        };
+        if end < name.len {
+            let child = R.open_child(&parent, &name[at..end])
+            if R.close(parent) != 0 {
+                R.close(child);
+                return publication_failed(RootedZipCleanupUncertain, 0)
+            }
+            parent = child
+            at = end + 1
+            end = component_end(name, at)
+        };
+        if end < name.len {
+            let child = R.open_child(&parent, &name[at..end])
+            if R.close(parent) != 0 {
+                R.close(child);
+                return publication_failed(RootedZipCleanupUncertain, 0)
+            }
+            parent = child
+            at = end + 1
+            end = component_end(name, at)
+        };
+        if end < name.len {
+            let child = R.open_child(&parent, &name[at..end])
+            if R.close(parent) != 0 {
+                R.close(child);
+                return publication_failed(RootedZipCleanupUncertain, 0)
+            }
+            parent = child
+            at = end + 1
+            end = component_end(name, at)
+        };
+        if end < name.len {
+            let child = R.open_child(&parent, &name[at..end])
+            if R.close(parent) != 0 {
+                R.close(child);
+                return publication_failed(RootedZipCleanupUncertain, 0)
+            }
+            parent = child
+            at = end + 1
+            end = component_end(name, at)
+        };
+        if end < name.len {
+            let child = R.open_child(&parent, &name[at..end])
+            if R.close(parent) != 0 {
+                R.close(child);
+                return publication_failed(RootedZipCleanupUncertain, 0)
+            }
+            parent = child
+            at = end + 1
+            end = component_end(name, at)
+        };
+        if end < name.len {
+            let child = R.open_child(&parent, &name[at..end])
+            if R.close(parent) != 0 {
+                R.close(child);
+                return publication_failed(RootedZipCleanupUncertain, 0)
+            }
+            parent = child
+            at = end + 1
+            end = component_end(name, at)
+        };
+        if end != name.len {
+            R.close(parent);
+            return publication_failed(RootedZipCleanupUncertain, 0)
+        }
+        let final_error = R.open_error(&parent)
+        if final_error != 0 {
+            let closed = R.close(parent) == 0
+            return if closed { publication_failed(RootedZipDirectoryFailed, final_error) } else { publication_failed(RootedZipCleanupUncertain, 0) }
+        }
+        let installed = install(&parent, &name[at..end], input)
+        if R.close(parent) == 0 { return installed }
+        if installed.complete or installed.status == RootedZipPublicationUncertain {
+            return publication_failed(RootedZipPublicationUncertain, 0)
+        }
+        publication_failed(RootedZipCleanupUncertain, 0)
+    }
+
+    private function report(status: RootedZipStatus, members: UnsignedWord, bytes: UnsignedWord, error: UInt32)
+        -> RootedZipReport
+        ensures result.members == members and result.bytes == bytes
+            and result.host_error == error
+        terminates
+    {
+        RootedZipReport { status: status, members: members, bytes: bytes, host_error: error }
+    }
+
+    private function regular_metadata(archive: &Slice<UInt8>, at: UnsignedWord) -> Bool
+        effects { read(archive) } terminates
+    {
+        if at > archive.len or archive.len - at < 46 { return false }
+        // PKWARE APPNOTE central header. Admit FAT and Unix/Darwin regular files.
+        let creator = archive[at + 5]
+        if bitwise_and(archive[at + 38], UInt8(24)) != 0 { return false }
+        if creator == 0 { return archive[at + 39] == 0 and archive[at + 40] == 0 and archive[at + 41] == 0 }
+        if creator != 3 and creator != 19 { return false }
+        let kind = archive[at + 41] / 16
+        kind == 0 or kind == 8
+    }
+
+    private function safe_name(name: &Slice<UInt8>, maximum: UInt16) -> Bool
+        imports A = ArchivePath, M = Bytes effects { read(name) } terminates
+    {
+        let stage = ".truss-archive-stage"
+        if name.len >= stage.len {
+            let at = name.len - stage.len
+            if (at == 0 or name[at - 1] == '/') and M.starts_with(name, at, &stage) { return false }
+        }
+        match A.next(name, false, maximum, 0) {
+            ArchiveComponentReady(_) => true,
+            ArchivePathEnd => false, ArchivePathRejected => false, ArchivePathTooLong => false,
+            ArchivePathTooDeep => false, ArchiveCursorInvalid => false,
+        }
+    }
+
+    private function path_prefix(first: &Slice<UInt8>, second: &Slice<UInt8>) -> Bool
+        imports M = Bytes effects { read(first), read(second) } terminates
+    {
+        if first.len > second.len { return false }
+        if first.len < second.len and second[first.len] != '/' { return false }
+        M.starts_with(second, 0, first)
+    }
+
+    private function conflicting(archive: &Slice<UInt8>, earlier: &Z.Zip64Entry, candidate: &Z.Zip64Entry) -> RootedZipStatus
+        imports Z = Zip64 effects { read(archive), read(earlier), read(candidate) }
+        terminates
+    {
+        if earlier.name_start >= earlier.name_end or earlier.name_end > archive.len
+            or candidate.name_start >= candidate.name_end or candidate.name_end > archive.len {
+            return RootedZipInvalidArchive
+        }
+        if path_prefix(&archive[earlier.name_start..earlier.name_end], &archive[candidate.name_start..candidate.name_end])
+            or path_prefix(&archive[candidate.name_start..candidate.name_end], &archive[earlier.name_start..earlier.name_end]) {
+            return RootedZipNameConflict
+        }
+        if earlier.data_start < earlier.data_end and candidate.data_start < candidate.data_end
+            and earlier.data_start < candidate.data_end and candidate.data_start < earlier.data_end {
+            return RootedZipDataOverlap
+        }
+        RootedZipComplete
+    }
+
+    private function earlier_conflict(archive: &Slice<UInt8>, start: Z.Zip64Cursor,
+        candidate: &Z.Zip64Entry, members: UnsignedWord) -> RootedZipStatus
+        imports Z = Zip64 effects { read(archive), read(candidate) } terminates
+    {
+        let mutable cursor = start
+        let mutable index: UnsignedWord = 0
+        while index < members invariant index <= members decreases members - index {
+            match Z.next(archive, cursor) {
+                Zip64EntryReady(item) => {
+                    let earlier = item.entry
+                    let status = conflicting(archive, &earlier, candidate)
+                    if status != RootedZipComplete { return status }
+                    cursor = item.rest
+                },
+                Zip64End => { return RootedZipInvalidArchive },
+                Zip64EntryMalformed => { return RootedZipInvalidArchive },
+                Zip64EntryUnsupported => { return RootedZipUnsupported },
+            };
+            index = index + 1
+        }
+        RootedZipComplete
+    }
+
+    private function validate_data(archive: &Slice<UInt8>, entry: Z.Zip64Entry, scratch: &mutable Slice<UInt8>)
+        -> RootedZipStatus imports Z = Zip64 effects { read(archive), read(scratch), write(scratch) } terminates
+    {
+        match Z.decode(archive, entry, scratch) {
+            Zip64Decoded(_) => RootedZipComplete,
+            Zip64ShortOutput => RootedZipShortScratch,
+            Zip64BadEntry => RootedZipInvalidArchive,
+            Zip64BadData => RootedZipBadData,
+            Zip64CrcMismatch => RootedZipBadCrc,
+        }
+    }
+
+    private function preflight_entry(archive: &Slice<UInt8>, initial: Z.Zip64Cursor, at: UnsignedWord,
+        entry: Z.Zip64Entry, members: UnsignedWord, components: UInt16,
+        scratch: &mutable Slice<UInt8>) -> RootedZipStatus
+        imports Z = Zip64 effects { read(archive), read(scratch), write(scratch) } terminates
+    {
+        if regular_metadata(archive, at) == false { return RootedZipUnsupported }
+        if entry.name_start >= entry.name_end or entry.name_end > archive.len { return RootedZipInvalidArchive }
+        if safe_name(&archive[entry.name_start..entry.name_end], components) == false { return RootedZipUnsafeName }
+        let status = earlier_conflict(archive, initial, &entry, members)
+        if status != RootedZipComplete { return status }
+        validate_data(archive, entry, scratch)
+    }
+
+    private record PreflightOutcome { complete: Bool, bytes: UnsignedWord, status: RootedZipStatus }
+
+    private function preflight_failure(status: RootedZipStatus) -> PreflightOutcome
+        ensures result.complete == false and result.bytes == 0
+        terminates
+    {
+        PreflightOutcome { complete: false, bytes: 0, status: status }
+    }
+
+    const MEMBER_WORDS: UnsignedWord = 7
+    const PLAN_WORDS: UnsignedWord = MEMBER_WORDS * MEMBER_LIMIT
+
+    private function remember_entry(fields: &mutable Slice<UnsignedWord>, entry: Z.Zip64Entry) -> ()
+        imports Z = Zip64 effects { write(fields) }
+        requires fields.len == MEMBER_WORDS
+        requires entry.method == 0 or entry.method == 8
+        ensures fields[0] == entry.name_start and fields[1] == entry.name_end
+            and fields[2] == entry.data_start and fields[3] == entry.data_end
+            and fields[4] == entry.size and fields[5] == entry.crc32 and fields[6] == entry.method
+        terminates
+    {
+        fields[0] = entry.name_start
+        fields[1] = entry.name_end
+        fields[2] = entry.data_start
+        fields[3] = entry.data_end
+        fields[4] = entry.size
+        fields[5] = UnsignedWord(entry.crc32)
+        fields[6] = UnsignedWord(entry.method)
+    }
+
+    private function planned_entry(fields: &Slice<UnsignedWord>) -> Z.Zip64Entry
+        imports Z = Zip64 effects { read(fields) }
+        requires fields.len == MEMBER_WORDS
+        ensures result.name_start == fields[0] and result.name_end == fields[1]
+            and result.data_start == fields[2] and result.data_end == fields[3] and result.size == fields[4]
+            and (if fields[5] <= 4294967295 { result.crc32 == fields[5] } else { result.crc32 == 0 })
+            and (if fields[6] == 0 { result.method == 0 } else { result.method == 8 })
+        terminates
+    {
+        let crc: UInt32 = if fields[5] <= 4294967295 { UInt32(fields[5]) } else { 0 }
+        let method: UInt16 = if fields[6] == 0 { 0 } else { 8 }
+        Z.Zip64Entry { name_start: fields[0], name_end: fields[1], data_start: fields[2],
+            data_end: fields[3], size: fields[4], crc32: crc, method: method }
+    }
+
+    private function preflight_finish(archive: &Slice<UInt8>, cursor: Z.Zip64Cursor, total: UnsignedWord)
+        -> PreflightOutcome imports Z = Zip64 effects { read(archive) }
+        ensures if result.complete { result.bytes == total } else { result.bytes == 0 }
+        terminates
+    {
+        match Z.next(archive, cursor) {
+            Zip64End => PreflightOutcome { complete: true, bytes: total, status: RootedZipComplete },
+            Zip64EntryReady(_) => preflight_failure(RootedZipInvalidArchive), Zip64EntryMalformed => preflight_failure(RootedZipInvalidArchive),
+            Zip64EntryUnsupported => preflight_failure(RootedZipUnsupported),
+        }
+    }
+
+    // Retain the exact central-directory entries already admitted by preflight.
+    // Publication walks this plan in the same order instead of rescanning the archive.
+    private function preflight(archive: &Slice<UInt8>, initial: Z.Zip64Cursor, limits: RootedZipLimits,
+        scratch: &mutable Slice<UInt8>, plan: &mutable Slice<UnsignedWord>) -> PreflightOutcome
+        imports Z = Zip64 effects { read(archive), read(scratch), write(scratch), write(plan) }
+        requires initial.remaining <= MEMBER_LIMIT and plan.len == MEMBER_WORDS * initial.remaining
+        ensures result.bytes <= limits.bytes
+            and (if initial.remaining == 0 { result.bytes == 0 } else { true })
+        terminates
+    {
+        let mutable cursor = initial
+        let mutable members: UnsignedWord = 0
+        let mutable total: UnsignedWord = 0
+        while members < initial.remaining
+            invariant members <= initial.remaining and total <= limits.bytes
+            invariant to_natural(cursor.remaining) + members == initial.remaining
+            invariant cursor.start == initial.start and cursor.end == initial.end
+            invariant if members == 0 { total == 0 } else { true }
+            decreases initial.remaining - members
+        {
+            let item = match Z.next(archive, cursor) {
+                Zip64EntryReady(item) => item,
+                Zip64End => { return preflight_failure(RootedZipInvalidArchive) },
+                Zip64EntryMalformed => { return preflight_failure(RootedZipInvalidArchive) },
+                Zip64EntryUnsupported => { return preflight_failure(RootedZipUnsupported) },
+            }
+            if item.entry.size > limits.bytes - total { return preflight_failure(RootedZipBudget) }
+            let progression = preflight_entry(archive, initial, cursor.at, item.entry, members, limits.components, scratch)
+            if progression != RootedZipComplete { return preflight_failure(progression) }
+            let at = members * MEMBER_WORDS
+            remember_entry(&mutable plan[at..at + MEMBER_WORDS], item.entry)
+            total = total + item.entry.size
+            members = members + 1
+            cursor = item.rest
+        }
+        preflight_finish(archive, cursor, total)
+    }
+
+    private function publish_entry(root: &Slice<UInt8>, archive: &Slice<UInt8>, entry: Z.Zip64Entry,
+        scratch: &mutable Slice<UInt8>, components: UInt16) -> EntryPublication
+        imports Z = Zip64 effects { host_io, read(root), read(archive), read(scratch), write(scratch) }
+        requires components <= COMPONENT_LIMIT
+        ensures if result.complete { result.bytes == entry.size and result.error == 0 } else { result.bytes == 0 }
+    {
+        if entry.name_start >= entry.name_end or entry.name_end > archive.len {
+            return publication_failed(RootedZipInvalidArchive, 0)
+        }
+        match Z.decode(archive, entry, scratch) {
+            Zip64Decoded(count) => regular_file(root, &archive[entry.name_start..entry.name_end], &scratch[0..count], components),
+            Zip64ShortOutput => publication_failed(RootedZipShortScratch, 0),
+            Zip64BadEntry => publication_failed(RootedZipInvalidArchive, 0),
+            Zip64BadData => publication_failed(RootedZipBadData, 0),
+            Zip64CrcMismatch => publication_failed(RootedZipBadCrc, 0),
+        }
+    }
+
+    private function publish_all(root: &Slice<UInt8>, archive: &Slice<UInt8>, plan: &Slice<UnsignedWord>,
+        scratch: &mutable Slice<UInt8>, count: UnsignedWord, bytes: UnsignedWord, components: UInt16) -> RootedZipReport
+        imports Z = Zip64 effects { host_io, read(root), read(archive), read(plan), read(scratch), write(scratch) }
+        requires count <= MEMBER_LIMIT and plan.len == MEMBER_WORDS * count and components <= COMPONENT_LIMIT
+        requires if count == 0 { bytes == 0 } else { true }
+        ensures result.members <= count and result.bytes <= bytes
+            and (if result.members == 0 { result.bytes == 0 } else { true })
+            and (if result.members == count { result.bytes == bytes } else { true })
+    {
+        let mutable members: UnsignedWord = 0
+        let mutable total: UnsignedWord = 0
+        while members < count
+            invariant members <= count and total <= bytes
+            invariant if members == 0 { total == 0 } else { true }
+            invariant if members == count { total == bytes } else { true }
+        {
+            let at = members * MEMBER_WORDS
+            let entry = planned_entry(&plan[at..at + MEMBER_WORDS])
+            let available = bytes - total
+            if entry.size > available or (members + 1 == count and entry.size != available) {
+                return report(RootedZipBudget, members, total, 0)
+            }
+            let installed = publish_entry(root, archive, entry, scratch, components)
+            if installed.complete == false { return report(installed.status, members, total, installed.error) }
+            total = total + installed.bytes
+            members = members + 1
+        }
+        report(RootedZipComplete, members, total, 0)
+    }
+
+    function extract(root: &Slice<UInt8>, archive: &Slice<UInt8>, scratch: &mutable Slice<UInt8>,
+        limits: RootedZipLimits) -> RootedZipReport imports Z = Zip64
+    {
+        if limits.members > MEMBER_LIMIT or limits.components == 0 or limits.components > COMPONENT_LIMIT {
+            return report(RootedZipBudget, 0, 0, 0)
+        }
+        let initial = match Z.open(archive) {
+            Zip64Opened(cursor) => cursor,
+            Zip64DirectoryMissing => { return report(RootedZipInvalidArchive, 0, 0, 0) },
+            Zip64DirectoryMalformed => { return report(RootedZipInvalidArchive, 0, 0, 0) },
+            Zip64DirectoryUnsupported => { return report(RootedZipUnsupported, 0, 0, 0) },
+        }
+        if initial.remaining > limits.members { return report(RootedZipBudget, 0, 0, 0) }
+        let count = initial.remaining
+        let end = MEMBER_WORDS * count
+        let mutable plan: [UnsignedWord; PLAN_WORDS] = [0; PLAN_WORDS]
+        let checked = preflight(archive, initial, limits, scratch, &mutable plan[0..end])
+        if checked.complete == false { return report(checked.status, 0, 0, 0) }
+        publish_all(root, archive, &plan[0..end], scratch, count, checked.bytes, limits.components)
+    }
+}

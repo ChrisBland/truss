@@ -1,0 +1,466 @@
+// Copyright Bret Taylor
+
+// Replay uses canonical affine leaves and checks literal/exact inequalities
+// while collecting them. It never enters the legacy proof engine.
+function scoped_lemma_linear_kind(nodes: &Slice<UnsignedWord>, id: UnsignedWord, depth: UnsignedWord)
+    -> Bool effects { read(nodes) } {
+    if depth >= SCOPED_LEMMA_DEPTH { return false }
+    let row = scoped_lemma_get(nodes, id)
+    if row.kind == SCOPED_LEMMA_ARGUMENT or row.kind == SCOPED_LEMMA_ARBITRARY or row.kind == SCOPED_LEMMA_LITERAL {
+        return true
+    }
+    if row.kind == SCOPED_LEMMA_LENGTH {
+        let view = scoped_lemma_get(nodes, row.a)
+        return view.kind == SCOPED_LEMMA_VIEW or view.kind == SCOPED_LEMMA_SLICE
+            and scoped_lemma_linear_kind(nodes, view.b, depth + 1) and scoped_lemma_linear_kind(nodes, view.c, depth + 1)
+    }
+    if row.kind == SCOPED_LEMMA_READ or row.kind == SCOPED_LEMMA_LEX or row.kind == SCOPED_LEMMA_QUOTIENT { return true }
+    if row.kind == SCOPED_LEMMA_SCALE { return scoped_lemma_linear_kind(nodes, row.a, depth + 1) }
+    (row.kind == 20 or row.kind == 21)
+        and scoped_lemma_linear_kind(nodes, row.a, depth + 1) and scoped_lemma_linear_kind(nodes, row.b, depth + 1)
+}
+
+function scoped_lemma_numeric(nodes: &Slice<UnsignedWord>, row: &ScopedLemmaNode) -> Bool
+    effects { read(nodes), read(row) } {
+    (row.kind == 30 or row.kind == 32 or row.kind == 33)
+        and scoped_lemma_linear_kind(nodes, row.a, 0) and scoped_lemma_linear_kind(nodes, row.b, 0)
+}
+
+function scoped_lemma_symbol_index(nodes: &Slice<UnsignedWord>, row: &ScopedLemmaNode)
+    -> UnsignedWord effects { read(nodes), read(row) } {
+    if row.kind == SCOPED_LEMMA_LENGTH { return scoped_lemma_get(nodes, row.a).a }
+    row.a
+}
+
+function scoped_lemma_symbol_before(nodes: &Slice<UnsignedWord>, id: UnsignedWord, next: &ScopedLemmaNode)
+    -> Bool effects { read(nodes), read(next) } {
+    let row = scoped_lemma_get(nodes, id)
+    if (row.kind == SCOPED_LEMMA_READ or row.kind == SCOPED_LEMMA_LEX or row.kind == SCOPED_LEMMA_QUOTIENT)
+        and next.kind == row.kind {
+        return scoped_lemma_value_order(nodes, &row, next, 0) == 1
+    }
+    row.kind < next.kind or row.kind == next.kind
+        and scoped_lemma_symbol_index(nodes, &row) < scoped_lemma_symbol_index(nodes, next)
+}
+
+function scoped_lemma_mark(nodes: &Slice<UnsignedWord>, id: UnsignedWord, symbols: &mutable Slice<UnsignedWord>,
+    count: UnsignedWord, depth: UnsignedWord) -> UnsignedWord effects { read(nodes), read(symbols), write(symbols) } {
+    if depth >= SCOPED_LEMMA_DEPTH { return FILE_FAILURE }
+    let row = scoped_lemma_get(nodes, id)
+    if row.kind == SCOPED_LEMMA_LITERAL { return count }
+    if row.kind == SCOPED_LEMMA_SCALE { return scoped_lemma_mark(nodes, row.a, symbols, count, depth + 1) }
+    if row.kind == SCOPED_LEMMA_LENGTH {
+        let view = scoped_lemma_get(nodes, row.a)
+        if view.kind == SCOPED_LEMMA_SLICE {
+            let first = scoped_lemma_mark(nodes, view.c, symbols, count, depth + 1)
+            if first == FILE_FAILURE { return first }
+            return scoped_lemma_mark(nodes, view.b, symbols, first, depth + 1)
+        }
+    };
+    if row.kind == 20 or row.kind == 21 {
+        let first = scoped_lemma_mark(nodes, row.a, symbols, count, depth + 1)
+        if first == FILE_FAILURE { return first }
+        return scoped_lemma_mark(nodes, row.b, symbols, first, depth + 1)
+    }
+    if row.kind != SCOPED_LEMMA_ARGUMENT and row.kind != SCOPED_LEMMA_ARBITRARY and row.kind != SCOPED_LEMMA_LENGTH
+        and row.kind != SCOPED_LEMMA_READ and row.kind != SCOPED_LEMMA_LEX and row.kind != SCOPED_LEMMA_QUOTIENT {
+        return FILE_FAILURE
+    }
+    let inputs = if row.kind == SCOPED_LEMMA_QUOTIENT {
+        scoped_lemma_mark(nodes, row.a, symbols, count, depth + 1)
+    } else { count }
+    if inputs == FILE_FAILURE { return FILE_FAILURE }
+    let mutable index: UnsignedWord = 0
+    while index < inputs and scoped_lemma_symbol_before(nodes, symbols[index], &row) {
+        index = index + 1
+    }
+    if index < inputs and symbols[index] == id { return inputs }
+    if inputs >= symbols.len { return FILE_FAILURE }
+    let mutable move_at = inputs
+    while move_at > index {
+        symbols[move_at] = symbols[move_at - 1]
+        move_at = move_at - 1
+    }
+    symbols[index] = id
+    inputs + 1
+}
+
+function scoped_lemma_linear(nodes: &Slice<UnsignedWord>, id: UnsignedWord, symbols: &Slice<UnsignedWord>,
+    rows: &mutable Slice<UnsignedWord>, depth: UnsignedWord) -> UnsignedWord
+    effects { read(nodes), read(symbols), read(rows), write(rows) } {
+    if depth >= SCOPED_LEMMA_DEPTH { return 0 }
+    let row = scoped_lemma_get(nodes, id)
+    if row.kind == SCOPED_LEMMA_LITERAL { return package_affine_literal(rows, symbols.len, row.a) }
+    if row.kind == SCOPED_LEMMA_LENGTH {
+        let view = scoped_lemma_get(nodes, row.a)
+        if view.kind == SCOPED_LEMMA_SLICE {
+            let end = scoped_lemma_linear(nodes, view.c, symbols, rows, depth + 1)
+            let first = scoped_lemma_linear(nodes, view.b, symbols, rows, depth + 1)
+            if end == 0 or first == 0 { return 0 }
+            return package_affine_new_row(rows, symbols.len, end, first, true, proof_integer(0), false)
+        }
+    };
+    if row.kind == SCOPED_LEMMA_SCALE {
+        let value = scoped_lemma_linear(nodes, row.a, symbols, rows, depth + 1)
+        let factor = package_affine_literal(rows, symbols.len, row.b)
+        if value == 0 or factor == 0 { return 0 }
+        return package_affine_product(rows, symbols.len, value, factor)
+    }
+    if row.kind == 20 or row.kind == 21 {
+        let left = scoped_lemma_linear(nodes, row.a, symbols, rows, depth + 1)
+        let right = scoped_lemma_linear(nodes, row.b, symbols, rows, depth + 1)
+        if left == 0 or right == 0 { return 0 }
+        return package_affine_new_row(rows, symbols.len, left, right, row.kind == 21, proof_integer(0), false)
+    }
+    let mutable index: UnsignedWord = 0
+    while index < symbols.len {
+        if symbols[index] == id { return index + 1 }
+        index = index + 1
+    }
+    0
+}
+
+record ScopedLemmaInequality {
+    first: UnsignedWord,
+    second: UnsignedWord,
+}
+
+function scoped_lemma_inequalities(nodes: &Slice<UnsignedWord>, comparison: &ScopedLemmaNode,
+    symbols: &Slice<UnsignedWord>, rows: &mutable Slice<UnsignedWord>) -> ScopedLemmaInequality
+    effects { read(nodes), read(comparison), read(symbols), read(rows), write(rows) } {
+    let left = scoped_lemma_linear(nodes, comparison.a, symbols, rows, 0)
+    let right = scoped_lemma_linear(nodes, comparison.b, symbols, rows, 0)
+    if left == 0 or right == 0 { return ScopedLemmaInequality { first: 0, second: 0 } }
+    let shift = if comparison.kind == 32 { proof_integer_negate(proof_integer(1)) } else { proof_integer(0) }
+    let first = package_affine_new_row(rows, symbols.len, right, left, true, shift, false)
+    let second = if comparison.kind == 30 {
+        package_affine_new_row(rows, symbols.len, left, right, true, proof_integer(0), false)
+    } else { 0 }
+    ScopedLemmaInequality { first: if comparison.kind == 30 and second == 0 { 0 } else { first }, second: second }
+}
+
+function scoped_lemma_direct_row(rows: &Slice<UnsignedWord>, symbols: UnsignedWord, path: &Slice<UnsignedWord>,
+    goal: UnsignedWord) -> Bool effects { read(rows), read(path) } {
+    if goal == 0 { return false }
+    let bound = linear_coefficient(rows, goal, 0)
+    if linear_constant_row(rows, goal, symbols) and proof_integer_negative(bound) == false { return true }
+    let mutable index: UnsignedWord = 0
+    while index < path.len {
+        let premise = path[index]
+        let prior = linear_coefficient(rows, premise, 0)
+        if proof_integer_order(prior, bound) != 2 {
+            let mutable column: UnsignedWord = 1
+            while column <= symbols and proof_integer_order(linear_coefficient(rows, premise, column),
+                linear_coefficient(rows, goal, column)) == 0 {
+                column = column + 1
+            }
+            if column > symbols { return true }
+        };
+        index = index + 1
+    }
+    false
+}
+
+function scoped_lemma_natural_row(nodes: &Slice<UnsignedWord>, rows: &Slice<UnsignedWord>,
+    symbols: &Slice<UnsignedWord>, goal: UnsignedWord) -> Bool effects { read(nodes), read(rows), read(symbols) } {
+    if goal == 0 or proof_integer_negative(linear_coefficient(rows, goal, 0)) { return false }
+    let mutable col: UnsignedWord = 0
+    while col < symbols.len {
+        let amount = linear_coefficient(rows, goal, col + 1)
+        if proof_integer_zero(amount) == false and (proof_integer_negative(amount)
+                or scoped_lemma_get(nodes, symbols[col]).kind != SCOPED_LEMMA_ARBITRARY) { return false }
+        col = col + 1
+    }
+    true
+}
+
+function scoped_lemma_emit(rows: &Slice<UnsignedWord>, symbols: UnsignedWord, path: &Slice<UnsignedWord>,
+    goal: UnsignedWord, leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>, mixed: Bool) -> Bool
+    effects { read(rows), read(path), read(leaves), write(leaves), read(roots), write(roots) } {
+    scoped_lemma_direct_row(rows, symbols, path, goal)
+        or package_affine_collect_rows_in(rows, symbols, path, goal, leaves, roots, mixed)
+}
+
+function scoped_lemma_live_column(rows: &Slice<UnsignedWord>, path: &Slice<UnsignedWord>,
+    goals: &ScopedLemmaInequality, column: UnsignedWord) -> Bool
+    effects { read(rows), read(path), read(goals) } {
+    if proof_integer_zero(linear_coefficient(rows, goals.first, column)) == false
+        or goals.second != 0 and proof_integer_zero(linear_coefficient(rows, goals.second, column)) == false { return true }
+    let mutable index: UnsignedWord = 0
+    while index < path.len {
+        if proof_integer_zero(linear_coefficient(rows, path[index], column)) == false { return true }
+        index = index + 1
+    }
+    false
+}
+
+// The two stages take the union of nonzero variables in the actual
+// comparison rows. A term such as x - x must not shift later identities.
+function scoped_lemma_compact(rows: &mutable Slice<UnsignedWord>, path: &Slice<UnsignedWord>,
+    goals: &ScopedLemmaInequality, symbols: &mutable Slice<UnsignedWord>, slots: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(rows), write(rows), read(path), read(goals), read(symbols), write(symbols), write(slots) } {
+    let mutable source_column: UnsignedWord = 1
+    let mutable target_column: UnsignedWord = 1
+    while source_column <= symbols.len {
+        if scoped_lemma_live_column(&rows, path, goals, source_column) {
+            if source_column != target_column {
+                let mutable row: UnsignedWord = 0
+                while row < rows[PACKAGE_AFFINE_COUNT] {
+                    let value = linear_coefficient(&rows, row, source_column)
+                    if linear_set_coefficient(rows, row, target_column, value) == false { return FILE_FAILURE }
+                    row = row + 1
+                }
+            };
+            symbols[target_column - 1] = symbols[source_column - 1]
+            slots[target_column - 1] = source_column
+            target_column = target_column + 1
+        };
+        source_column = source_column + 1
+    }
+    target_column - 1
+}
+
+function scoped_lemma_affine(nodes: &Slice<UnsignedWord>, facts: &Slice<UnsignedWord>, goal: &ScopedLemmaNode,
+    rows: &mutable Slice<UnsignedWord>, leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(nodes), read(facts), read(goal), read(rows), write(rows), read(leaves), write(leaves), read(roots), write(roots) } {
+    scoped_lemma_affine_construct(nodes, facts, goal, rows, leaves, roots, false)
+}
+
+// A checked positive constant divisor fixes the unsigned quotient by
+// 0 <= numerator - divisor * quotient < divisor.
+function scoped_lemma_quotient_range(nodes: &Slice<UnsignedWord>, symbols: &Slice<UnsignedWord>,
+    index: UnsignedWord, rows: &mutable Slice<UnsignedWord>) -> ScopedLemmaInequality
+    effects { read(nodes), read(symbols), read(rows), write(rows) } {
+    let invalid = ScopedLemmaInequality { first: 0, second: 0 }
+    let quotient = scoped_lemma_get(nodes, symbols[index])
+    if quotient.kind != SCOPED_LEMMA_QUOTIENT or quotient.b == 0 { return invalid }
+    let value = scoped_lemma_linear(nodes, quotient.a, symbols, rows, 0)
+    let divisor = package_affine_literal(rows, symbols.len, quotient.b)
+    if value == 0 or divisor == 0 { return invalid }
+    let multiple = package_affine_product(rows, symbols.len, index + 1, divisor)
+    if multiple == 0 { return invalid }
+    let lower = package_affine_new_row(rows, symbols.len, value, multiple, true, proof_integer(0), false)
+    if lower == 0 { return invalid }
+    let upper = package_affine_new_row(rows, symbols.len, multiple, value, true, proof_integer(quotient.b - 1), false)
+    ScopedLemmaInequality { first: lower, second: upper }
+}
+
+function scoped_lemma_affine_construct(nodes: &Slice<UnsignedWord>, facts: &Slice<UnsignedWord>, goal: &ScopedLemmaNode,
+    rows: &mutable Slice<UnsignedWord>, leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>, direct: Bool) -> Bool
+    effects { read(nodes), read(facts), read(goal), read(rows), write(rows), read(leaves), write(leaves), read(roots), write(roots) } {
+    if scoped_lemma_numeric(nodes, goal) == false { return false }
+    let mutable symbols: [UnsignedWord; PACKAGE_AFFINE_MAX_SYMBOLS] = [0; PACKAGE_AFFINE_MAX_SYMBOLS]
+    let mut_first = scoped_lemma_mark(nodes, goal.a, &mutable symbols, 0, 0)
+    if mut_first == FILE_FAILURE { return false }
+    let mutable count = scoped_lemma_mark(nodes, goal.b, &mutable symbols, mut_first, 0)
+    if count == FILE_FAILURE { return false }
+    let mutable index: UnsignedWord = 0
+    while index < facts.len {
+        let premise = scoped_lemma_get(nodes, facts[index])
+        if scoped_lemma_numeric(nodes, &premise) {
+            let first = scoped_lemma_mark(nodes, premise.a, &mutable symbols, count, 0)
+            if first == FILE_FAILURE { return false }
+            count = scoped_lemma_mark(nodes, premise.b, &mutable symbols, first, 0)
+            if count == FILE_FAILURE { return false }
+        };
+        index = index + 1
+    }
+    if scoped_lemma_initialize_rows(rows, count) == false { return false }
+    let mutable path: [UnsignedWord; PACKAGE_AFFINE_PREMISES] = [0; PACKAGE_AFFINE_PREMISES]
+    let mutable used: UnsignedWord = 0
+    index = 0
+    while index < facts.len {
+        let premise = scoped_lemma_get(nodes, facts[index])
+        if scoped_lemma_numeric(nodes, &premise) {
+            let inequalities = scoped_lemma_inequalities(nodes, &premise, &symbols[0..count], rows)
+            if inequalities.first == 0 or used + (if inequalities.second == 0 { 1 } else { 2 }) > path.len { return false }
+            path[used] = inequalities.first
+            used = used + 1
+            if inequalities.second != 0 { path[used] = inequalities.second; used = used + 1 };
+        };
+        index = index + 1
+    }
+    let wanted = scoped_lemma_inequalities(nodes, goal, &symbols[0..count], rows)
+    if wanted.first == 0 { return false }
+    if direct {
+        let first = scoped_lemma_direct_row(&rows, count, &path[0..used], wanted.first)
+            or scoped_lemma_natural_row(nodes, &rows, &symbols[0..count], wanted.first)
+        let second = wanted.second == 0 or scoped_lemma_direct_row(&rows, count, &path[0..used], wanted.second)
+            or scoped_lemma_natural_row(nodes, &rows, &symbols[0..count], wanted.second)
+        return first and second
+    }
+    index = 0
+    while index < count {
+        if scoped_lemma_get(nodes, symbols[index]).kind == SCOPED_LEMMA_QUOTIENT {
+            if used > path.len or path.len - used < 2 { return false }
+            let range = scoped_lemma_quotient_range(nodes, &symbols[0..count], index, rows)
+            if range.first == 0 or range.second == 0 { return false }
+            path[used] = range.first
+            path[used + 1] = range.second
+            used = used + 2
+        };
+        index = index + 1
+    }
+    let mutable slots: [UnsignedWord; PACKAGE_AFFINE_MAX_SYMBOLS] = [0; PACKAGE_AFFINE_MAX_SYMBOLS]
+    count = scoped_lemma_compact(rows, &path[0..used], &wanted, &mutable symbols[0..count], &mutable slots)
+    if count == FILE_FAILURE { return false }
+    index = 0
+    while index < count {
+        let symbol = scoped_lemma_get(nodes, symbols[index])
+        if symbol.kind != SCOPED_LEMMA_LEX {
+            if used == path.len { return false }
+            path[used] = slots[index]
+            used = used + 1
+        };
+        if symbol.kind != SCOPED_LEMMA_ARBITRARY and symbol.kind != SCOPED_LEMMA_LEX {
+            let width = if symbol.kind == SCOPED_LEMMA_LENGTH { 64 }
+                else if symbol.kind == SCOPED_LEMMA_READ { symbol.c modulo PROOF_RECORD_FIELD_STRIDE } else { symbol.b }
+            let maximum = if symbol.kind == SCOPED_LEMMA_QUOTIENT { proof_maximum(symbol.c) / symbol.b }
+                else { proof_maximum(width) }
+            let bound = package_affine_new_row(rows, count, 0, slots[index], true, proof_integer(maximum), false)
+            if bound == 0 or used == path.len { return false }
+            path[used] = bound
+            used = used + 1
+        };
+        index = index + 1
+    }
+    if scoped_lemma_clear_tail(rows, wanted.first, count) == false
+        or wanted.second != 0 and scoped_lemma_clear_tail(rows, wanted.second, count) == false {
+        return false
+    }
+    let mixed = nodes.len > SCOPED_RUNTIME_VIEW_PROFILE and nodes[SCOPED_RUNTIME_VIEW_PROFILE] == 2
+    scoped_lemma_emit(&rows, count, &path[0..used], wanted.first, leaves, roots, mixed)
+        and (wanted.second == 0 or scoped_lemma_emit(&rows, count, &path[0..used], wanted.second, leaves, roots, mixed))
+}
+
+function scoped_lemma_defined(nodes: &mutable Slice<UnsignedWord>, facts: &Slice<UnsignedWord>, id: UnsignedWord,
+    rows: &mutable Slice<UnsignedWord>, leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord) -> UnsignedWord
+    effects { read(nodes), write(nodes), read(facts), read(rows), write(rows), read(leaves), write(leaves), read(roots), write(roots) } {
+    if depth >= SCOPED_LEMMA_DEPTH { return 0 }
+    let row = scoped_lemma_get(&nodes, id)
+    if row.kind == SCOPED_MODEL_WORD or row.kind == SCOPED_MODEL_CALL {
+        return scoped_model_defined(nodes, facts, &row, rows, leaves, roots, depth + 1)
+    }
+    if row.kind == SCOPED_LEMMA_NARROW {
+        let value = scoped_lemma_defined(nodes, facts, row.a, rows, leaves, roots, depth + 1)
+        if scoped_model_word_width(&nodes, value) != 0 {
+            return if scoped_model_word_width(&nodes, value) <= row.b { value } else { 0 }
+        }
+        let zero = scoped_lemma_intern(nodes, SCOPED_LEMMA_LITERAL, 0, 0, 0)
+        let cap = scoped_lemma_intern(nodes, SCOPED_LEMMA_LITERAL, proof_maximum(row.b), 0, 0)
+        let lower = ScopedLemmaNode { kind: 33, a: zero, b: value, c: 0 }
+        let upper = ScopedLemmaNode { kind: 33, a: value, b: cap, c: 0 }
+        if scoped_lemma_affine(&nodes, facts, &lower, rows, leaves, roots) == false
+            or scoped_lemma_affine(&nodes, facts, &upper, rows, leaves, roots) == false { return 0 }
+        return value
+    }
+    if row.kind == SCOPED_LEMMA_SCALE {
+        let value = scoped_lemma_defined(nodes, facts, row.a, rows, leaves, roots, depth + 1)
+        if value == 0 { return 0 }
+        return scoped_lemma_intern(nodes, row.kind, value, row.b, 0)
+    }
+    if row.kind == SCOPED_LEMMA_LENGTH and scoped_lemma_get(&nodes, row.a).kind == SCOPED_LEMMA_SLICE {
+        return scoped_lemma_defined_view(nodes, facts, row.a, rows, leaves, roots, depth + 1).extent
+    }
+    if row.kind == SCOPED_LEMMA_READ or row.kind == SCOPED_LEMMA_LEX {
+        if row.kind == SCOPED_LEMMA_LEX and scoped_lemma_get(&nodes, row.a).kind != SCOPED_LEMMA_VIEW { return 0 }
+        let view = scoped_lemma_defined_view(nodes, facts, row.a, rows, leaves, roots, depth + 1)
+        if view.root == 0 { return 0 }
+        let stored_view = nodes[SCOPED_WORD_STORE_VIEW]
+        let store = scoped_lemma_get(&nodes, stored_view)
+        if row.kind == SCOPED_LEMMA_READ and row.c == 64 and store.kind == SCOPED_LEMMA_WRITTEN
+            and (row.a == store.a or row.a == stored_view) and scoped_lemma_point(nodes, row.b) == store.b {
+            // Both observations have the same length. The checked store
+            // already established the bounds of this exact coordinate.
+            return if row.a == stored_view { store.c }
+                else { scoped_lemma_intern(nodes, row.kind, store.a, store.b, row.c) }
+        }
+        let index = scoped_lemma_defined(nodes, facts, row.b, rows, leaves, roots, depth + 1)
+        let zero = scoped_lemma_intern(nodes, SCOPED_LEMMA_LITERAL, 0, 0, 0)
+        let lower = ScopedLemmaNode { kind: 33, a: zero, b: index, c: 0 }
+        let upper = ScopedLemmaNode { kind: 32, a: index, b: view.extent, c: 0 }
+        let lower_facts = scoped_lemma_pair(nodes, lower.kind, lower.a, lower.b)
+        let upper_facts = scoped_lemma_pair(nodes, upper.kind, upper.a, upper.b)
+        let nonnegative = scoped_lemma_known(nodes, facts, lower_facts)
+            or scoped_lemma_affine(&nodes, facts, &lower, rows, leaves, roots)
+        let in_view = scoped_lemma_known(nodes, facts, upper_facts)
+            or scoped_lemma_affine(&nodes, facts, &upper, rows, leaves, roots)
+        if nonnegative == false or in_view == false { return 0 }
+        let point = if view.origin == zero { index } else { scoped_lemma_pair(nodes, 20, view.origin, index) }
+        if point == 0 { return 0 }
+        if scoped_lemma_get(&nodes, view.root).kind == SCOPED_LEMMA_WRITTEN {
+            return scoped_word_store_reduce(nodes, facts, view.root, point, row.c)
+        }
+        return scoped_lemma_intern(nodes, row.kind, view.root, point, row.c)
+    }
+    if row.kind == 20 or row.kind == 21 {
+        let left = scoped_lemma_defined(nodes, facts, row.a, rows, leaves, roots, depth + 1)
+        let right = scoped_lemma_defined(nodes, facts, row.b, rows, leaves, roots, depth + 1)
+        return scoped_lemma_pair(nodes, row.kind, left, right)
+    }
+    id
+}
+
+record ScopedLemmaView { root: UnsignedWord, origin: UnsignedWord, extent: UnsignedWord }
+
+function scoped_lemma_defined_view(nodes: &mutable Slice<UnsignedWord>, facts: &Slice<UnsignedWord>, id: UnsignedWord,
+    rows: &mutable Slice<UnsignedWord>, leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord) -> ScopedLemmaView
+    effects { read(nodes), write(nodes), read(facts), read(rows), write(rows), read(leaves), write(leaves), read(roots), write(roots) } {
+    let invalid = ScopedLemmaView { root: 0, origin: 0, extent: 0 }
+    if depth >= SCOPED_LEMMA_DEPTH { return invalid }
+    let row = scoped_lemma_get(&nodes, id)
+    let zero = scoped_lemma_intern(nodes, SCOPED_LEMMA_LITERAL, 0, 0, 0)
+    if row.kind == SCOPED_LEMMA_VIEW or row.kind == SCOPED_LEMMA_WRITTEN {
+        let base = if row.kind == SCOPED_LEMMA_WRITTEN { row.a } else { id }
+        let extent = scoped_lemma_intern(nodes, SCOPED_LEMMA_LENGTH, base, 0, 0)
+        return ScopedLemmaView { root: id, origin: zero, extent: extent }
+    }
+    if row.kind != SCOPED_LEMMA_SLICE { return invalid }
+    let parent = scoped_lemma_defined_view(nodes, facts, row.a, rows, leaves, roots, depth + 1)
+    let first = scoped_lemma_defined(nodes, facts, row.b, rows, leaves, roots, depth + 1)
+    let end = scoped_lemma_defined(nodes, facts, row.c, rows, leaves, roots, depth + 1)
+    if parent.root == 0 or first == 0 or end == 0 { return invalid }
+    let start_bound = ScopedLemmaNode { kind: 33, a: zero, b: first, c: 0 }
+    let order = ScopedLemmaNode { kind: 33, a: first, b: end, c: 0 }
+    let end_bound = ScopedLemmaNode { kind: 33, a: end, b: parent.extent, c: 0 }
+    if scoped_lemma_affine(&nodes, facts, &start_bound, rows, leaves, roots) == false
+        or scoped_lemma_affine(&nodes, facts, &order, rows, leaves, roots) == false
+        or scoped_lemma_affine(&nodes, facts, &end_bound, rows, leaves, roots) == false { return invalid }
+    let origin = if parent.origin == zero { first } else { scoped_lemma_pair(nodes, 20, parent.origin, first) }
+    let extent = scoped_lemma_pair(nodes, 21, end, first)
+    if origin == 0 or extent == 0 { return invalid }
+    ScopedLemmaView { root: parent.root, origin: origin, extent: extent }
+}
+
+function scoped_lemma_initialize_rows(rows: &mutable Slice<UnsignedWord>, count: UnsignedWord) -> Bool
+    effects { read(rows), write(rows) } {
+    // The dense workspace is borrowed across queries. Reset the zero row
+    // and new identity rows before starting another compact system.
+    let mutable row: UnsignedWord = 0
+    while row <= count {
+        let mutable col: UnsignedWord = 0
+        while col <= count {
+            let identity = row != 0 and row == col
+            if linear_set_coefficient(rows, row, col, proof_integer(if identity { 1 } else { 0 })) == false {
+                return false
+            }
+            col = col + 1
+        }
+        row = row + 1
+    }
+    rows[PACKAGE_AFFINE_COUNT] = count + 1
+    true
+}
+
+// Reused rows can have live columns left by a wider earlier judgment.
+function scoped_lemma_clear_tail(rows: &mutable Slice<UnsignedWord>, id: UnsignedWord, width: UnsignedWord)
+    -> Bool effects { write(rows) } {
+    let mutable column = width + 1
+    while column <= LINEAR_SYMBOLS {
+        if linear_set_coefficient(rows, id, column, proof_integer(0)) == false { return false }
+        column = column + 1
+    }
+    true
+}

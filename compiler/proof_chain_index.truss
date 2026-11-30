@@ -1,0 +1,386 @@
+// Copyright Bret Taylor
+
+// Newest-first collision chains use one-based row markers. A cursor
+// certifies that any matching row lies at or below its current marker.
+const PROOF_CHAIN_INDEX: UnsignedWord = 124
+const PROOF_CHAIN_PREPEND: UnsignedWord = 125
+const PROOF_CHAIN_REFRESH: UnsignedWord = 126
+const PROOF_CHAIN_CURSOR: UnsignedWord = 127
+const PROOF_CHAIN_ADVANCE: UnsignedWord = 128
+const PROOF_CHAIN_ABSENT: UnsignedWord = 129
+const PROOF_CHAIN_OR_EMPTY: UnsignedWord = 130
+const PROOF_RANGE_CHAIN_INDEX: UnsignedWord = 319
+const PROOF_RANGE_CHAIN_CURSOR: UnsignedWord = 320
+const PROOF_RANGE_CHAIN_OR_EMPTY: UnsignedWord = 321
+const PROOF_CHAIN_CONTEXT_WORDS: UnsignedWord = 10
+const PROOF_CHAIN_CONTEXT_CAPACITY: UnsignedWord = 48
+
+function proof_chain_operation(operation: UnsignedWord) -> Bool {
+    operation >= PROOF_CHAIN_INDEX and operation <= PROOF_CHAIN_OR_EMPTY
+}
+
+function proof_chain_name(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, token: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(tokens) } {
+    if token_is(input, tokens, token, &"chain_index_or_empty") { return PROOF_CHAIN_OR_EMPTY }
+    if token_is(input, tokens, token, &"chain_index") { return PROOF_CHAIN_INDEX }
+    if token_is(input, tokens, token, &"chain_index_prepend") { return PROOF_CHAIN_PREPEND }
+    if token_is(input, tokens, token, &"chain_index_refresh") { return PROOF_CHAIN_REFRESH }
+    if token_is(input, tokens, token, &"chain_cursor") { return PROOF_CHAIN_CURSOR }
+    if token_is(input, tokens, token, &"chain_cursor_advance") { return PROOF_CHAIN_ADVANCE }
+    if token_is(input, tokens, token, &"chain_cursor_absence") { return PROOF_CHAIN_ABSENT }
+    0
+}
+
+function proof_chain_element(operand: UnsignedWord, parser: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(parser) } {
+    let ty = parser[proof_node_row(parser, operand) + 3]
+    let element = if storage_type(ty) { storage_element(ty) }
+        else if record_slice(ty) { sequence_element(parser, ty) } else { 0 }
+    if aggregate_type(element) == false or owned_type(parser, element)
+        or opaque_visible(parser, element) == false { 0 } else { element }
+}
+
+function parse_proof_chain_argument(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, ',') == false { return 0 }
+    let value = parse_proof_expression(input, tokens, state, 0)
+    if value.sort == 1 { value.node } else { 0 }
+}
+
+function parse_proof_chain_index(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, operation: UnsignedWord,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    let plain_index = operation == PROOF_CHAIN_INDEX or operation == PROOF_CHAIN_OR_EMPTY
+    let cursor = operation >= PROOF_CHAIN_CURSOR and operation <= PROOF_CHAIN_ABSENT
+    let rule = plain_index == false and operation != PROOF_CHAIN_CURSOR
+    if state[PARSER_PROOF_MODEL_SCOPE] != 0 and plain_index == false or rule and state[PARSER_PROOF_ASSERT_MODE] == 0
+        or accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let rows = parse_proof_probe_operand(input, tokens, state, false)
+    if rows == 0 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let buckets = parse_proof_probe_operand(input, tokens, state, false)
+    if buckets == 0 { return proof_invalid(state) }
+    let row_type = proof_chain_element(rows, &state)
+    let bucket_type = proof_chain_element(buckets, &state)
+    if row_type == 0 or bucket_type == 0 { return proof_invalid(state) }
+    let row_fields = aggregate_layout(&state, aggregate_id(row_type))
+    let bucket_fields = aggregate_layout(&state, aggregate_id(bucket_type))
+    let key_lane = proof_lex_field(input, tokens, &state, row_fields, &"key")
+    let head_lane = proof_lex_field(input, tokens, &state, bucket_fields, &"head")
+    let next_lane = proof_lex_field(input, tokens, &state, bucket_fields, &"next")
+    if key_lane == 0 or head_lane == 0 or next_lane == 0 { return proof_invalid(state) }
+    let used = parse_proof_chain_argument(input, tokens, state)
+    if used == 0 { return proof_invalid(state) }
+
+    let key = if cursor { parse_proof_chain_argument(input, tokens, state) } else { 0 }
+    let position = if plain_index == false { parse_proof_chain_argument(input, tokens, state) } else { 0 }
+    let previous = if operation == PROOF_CHAIN_ADVANCE { parse_proof_chain_argument(input, tokens, state) } else { 0 }
+    let link = if operation == PROOF_CHAIN_CURSOR or operation == PROOF_CHAIN_ADVANCE {
+        parse_proof_chain_argument(input, tokens, state)
+    } else { 0 }
+    if cursor and key == 0 or plain_index == false and position == 0
+        or operation == PROOF_CHAIN_ADVANCE and previous == 0
+        or (operation == PROOF_CHAIN_CURSOR or operation == PROOF_CHAIN_ADVANCE) and link == 0
+        or accept(tokens, state, ')') == false { return proof_invalid(state) }
+
+    let signature = state[PROOF_SIGNATURE_MODE] != 0
+    let owner = if signature { state[SCOPE_SIGNATURE_OWNER] - 1 } else { state[4] }
+    let row = proof_function_row(&state, owner)
+    let rank = if signature { 2 } else { 1 }
+    if state[row + PROOF_INDEXED_READS] < rank { state[row + PROOF_INDEXED_READS] = rank }
+    if state[row + PROOF_RECORD_READS] < rank { state[row + PROOF_RECORD_READS] = rank }
+    state[row + PROOF_USES_ELEMENTS] = 1
+    let lanes = (key_lane - 1) + 8 * (head_lane - 1) + 64 * (next_lane - 1)
+    let types = add_proof_node(state, PROOF_PROBE_ARGUMENTS, row_type, bucket_type, lanes)
+    let views = add_proof_node(state, PROOF_PROBE_ARGUMENTS, rows, buckets, types)
+    let step = add_proof_node(state, PROOF_PROBE_ARGUMENTS, position, link, previous)
+    let detail = add_proof_node(state, PROOF_PROBE_ARGUMENTS, used, key, step)
+    ParsedProof { node: add_proof_node(state, operation, views, detail, 0), sort: PROOF_BYTES_SORT }
+}
+
+record ChainIndexViews {
+    rows: ProofByteWindow,
+    buckets: ProofByteWindow,
+    row_type: UnsignedWord,
+    bucket_type: UnsignedWord,
+    lanes: UnsignedWord,
+}
+
+record ChainEvidence {
+    used: UnsignedWord,
+    key: UnsignedWord,
+    home: UnsignedWord,
+    link: UnsignedWord,
+}
+
+function proof_chain_context_row(index: UnsignedWord) -> UnsignedWord {
+    PROOF_CHAIN_CONTEXTS + 1 + PROOF_CHAIN_CONTEXT_WORDS * index
+}
+
+function proof_chain_context(view: &ChainIndexViews, cursor: &ChainEvidence, engine: &mutable Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(view), read(cursor), read(engine), write(engine) } {
+    let count = engine[PROOF_CHAIN_CONTEXTS]
+    let mutable i: UnsignedWord = 0
+    while i < count and i < PROOF_CHAIN_CONTEXT_CAPACITY {
+        let row = proof_chain_context_row(i)
+        if engine[row] == view.rows.content and engine[row + 2] == view.buckets.content
+            and engine[row + 5] == view.row_type and engine[row + 6] == view.bucket_type and engine[row + 7] == view.lanes
+            and proof_term_same(engine[row + 1], view.rows.start, &engine)
+            and proof_term_same(engine[row + 3], view.buckets.start, &engine)
+            and proof_term_same(engine[row + 4], view.buckets.extent, &engine)
+            and (engine[row + 8] == 0 and cursor.key == 0
+                    or proof_term_same(engine[row + 8], cursor.key, &engine)
+                    and proof_term_same(engine[row + 9], cursor.home, &engine)) { return i + 1 }
+        i = i + 1
+    }
+    if count >= PROOF_CHAIN_CONTEXT_CAPACITY { return proof_budget_exhausted(engine) }
+    let row = proof_chain_context_row(count)
+    engine[row] = view.rows.content
+    engine[row + 1] = view.rows.start
+    engine[row + 2] = view.buckets.content
+    engine[row + 3] = view.buckets.start
+    engine[row + 4] = view.buckets.extent
+    engine[row + 5] = view.row_type
+    engine[row + 6] = view.bucket_type
+    engine[row + 7] = view.lanes
+    engine[row + 8] = cursor.key
+    engine[row + 9] = cursor.home
+    engine[PROOF_CHAIN_CONTEXTS] = count + 1
+    count + 1
+}
+
+function proof_chain_frame(
+    live: &ProofByteWindow, old_root: UnsignedWord, old_start: UnsignedWord, start: UnsignedWord, length: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(live), read(flow), read(engine), write(engine) } {
+    if proof_bytes_compare(30, live.start, old_start, flow, engine) == false { return false }
+    if live.content == old_root { return true }
+    let frame = ProofByteRange {
+        destination: live.content, source: old_root, kind: PROOF_RANGE_UNCHANGED_ELEMENTS,
+        start: proof_term_arithmetic(20, live.start, start, engine),
+        offset: proof_term_arithmetic(20, old_start, start, engine), length: length, guard: 0,
+    }
+    proof_elements_frame_holds(&frame, flow, engine)
+}
+
+function proof_chain_frame_except(
+    live: &ProofByteWindow, old_root: UnsignedWord, old_start: UnsignedWord, length: UnsignedWord,
+    first: UnsignedWord, last: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(live), read(flow), read(engine), write(engine) } {
+    let zero = proof_term_constant(0, engine)
+    let one = proof_term_constant(1, engine)
+    let inner = proof_term_arithmetic(20, first, one, engine)
+    let end = proof_term_arithmetic(20, last, one, engine)
+    proof_chain_frame(live, old_root, old_start, zero, first, flow, engine)
+        and (proof_bytes_compare(30, first, last, flow, engine)
+                or proof_chain_frame(live, old_root, old_start, inner,
+                    proof_term_arithmetic(21, last, inner, engine), flow, engine))
+        and proof_chain_frame(live, old_root, old_start, end,
+            proof_term_arithmetic(21, length, end, engine), flow, engine)
+}
+
+function proof_chain_field(
+    root: UnsignedWord, start: UnsignedWord, index: UnsignedWord, lane: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    let address = SequenceAddress { root: root, index: proof_term_arithmetic(20, start, index, engine) }
+    proof_record_field_value(address, lane * PROOF_RECORD_FIELD_STRIDE + 64, 0, flow, engine)
+}
+
+function proof_chain_home(
+    key: UnsignedWord, slots: UnsignedWord, home: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    let origin = proof_integer_operation_origin(home, &engine)
+    if origin != 0 and engine[origin + 1] == 24 and engine[origin + 2] == 64 {
+        let dividend = engine[origin + 3]
+        let divisor = engine[origin + 4]
+        return proof_bytes_compare(30, dividend, key, flow, engine) and proof_bytes_compare(30, divisor, slots, flow, engine)
+            and proof_bytes_bounds(home, proof_term_constant(1, engine), slots, flow, engine)
+    }
+    let dividend = proof_term_value(key, &engine)
+    let divisor = proof_term_value(slots, &engine)
+    if dividend.valid == false or divisor.valid == false or dividend.high != 0 or divisor.high != 0
+        or divisor.low == 0 { return false }
+    proof_bytes_compare(30, home, proof_term_constant(dividend.low modulo divisor.low, engine), flow, engine)
+}
+
+function proof_chain_same_field(
+    live: &ProofByteWindow, old_root: UnsignedWord, old_start: UnsignedWord, index: UnsignedWord, lane: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(live), read(flow), read(engine), write(engine) } {
+    let before = proof_chain_field(old_root, old_start, index, lane, flow, engine)
+    let after = proof_chain_field(live.content, live.start, index, lane, flow, engine)
+    proof_bytes_compare(30, before, after, flow, engine)
+}
+
+function proof_chain_prepend(
+    view: &ChainIndexViews, old: UnsignedWord, row: UnsignedWord, home: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(view), read(flow), read(engine), write(engine) } {
+    let key_lane = view.lanes modulo 8
+    let head_lane = view.lanes / 8 modulo 8
+    let next_lane = view.lanes / 64
+    let key = proof_chain_field(view.rows.content, view.rows.start, row, key_lane, flow, engine)
+    let head = proof_chain_field(view.buckets.content, view.buckets.start, home, head_lane, flow, engine)
+    let marker = proof_term_arithmetic(20, row, proof_term_constant(1, engine), engine)
+    if proof_chain_home(key, view.buckets.extent, home, flow, engine) == false
+        or proof_bytes_compare(30, head, marker, flow, engine) == false { return false }
+    let earlier = proof_bytes_compare(33, home, row, flow, engine)
+    if earlier == false and proof_bytes_compare(33, row, home, flow, engine) == false { return false }
+    let low = if earlier { home } else { row }
+    let high = if earlier { row } else { home }
+    let old_root = engine[old + 2]
+    let old_start = engine[old + 3]
+    if proof_chain_frame_except(&view.buckets, old_root, old_start, view.buckets.extent, low, high, flow, engine)
+        == false { return false }
+    let previous_head = proof_chain_field(old_root, old_start, home, head_lane, flow, engine)
+    let next = proof_chain_field(view.buckets.content, view.buckets.start, row, next_lane, flow, engine)
+    proof_bytes_compare(30, next, previous_head, flow, engine)
+        and (proof_bytes_compare(30, home, row, flow, engine)
+                or proof_chain_same_field(&view.buckets, old_root, old_start, row, head_lane, flow, engine)
+                and proof_chain_same_field(&view.buckets, old_root, old_start, home, next_lane, flow, engine))
+}
+
+function proof_chain_prior(
+    view: &ChainIndexViews, wanted: &ChainEvidence, operation: UnsignedWord, position: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(view), read(wanted), read(flow), read(engine), write(engine) } {
+    let base = proof_bytes_facts(flow)
+    let zero = proof_term_constant(0, engine)
+    let mutability = operation == PROOF_CHAIN_PREPEND or operation == PROOF_CHAIN_REFRESH
+    let mutable i = flow[base]
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], &engine)
+        if (wanted.key == 0 and (known.kind == PROOF_RANGE_CHAIN_INDEX
+                or known.kind == PROOF_RANGE_CHAIN_OR_EMPTY and mutability == false
+                and (operation == PROOF_CHAIN_OR_EMPTY
+                        or proof_bytes_compare(34, view.buckets.extent, zero, flow, engine)))
+                or wanted.key != 0 and known.kind == PROOF_RANGE_CHAIN_CURSOR)
+            and known.source > 0 and known.source <= engine[PROOF_CHAIN_CONTEXTS] {
+            let context = proof_chain_context_row(known.source - 1)
+            if engine[context + 5] == view.row_type and engine[context + 6] == view.bucket_type
+                and engine[context + 7] == view.lanes and proof_frame_guard(known.guard, flow, engine)
+                and proof_bytes_compare(30, known.length, wanted.used, flow, engine)
+                and proof_bytes_compare(30, engine[context + 4], view.buckets.extent, flow, engine)
+                and (wanted.key == 0 or proof_bytes_compare(30, engine[context + 8], wanted.key, flow, engine)
+                        and proof_bytes_compare(30, engine[context + 9], wanted.home, flow, engine)
+                        and proof_bytes_compare(30, known.offset, wanted.link, flow, engine)) {
+                let old_rows = engine[context]
+                let old_row_start = engine[context + 1]
+                let old_buckets = engine[context + 2]
+                let old_bucket_start = engine[context + 3]
+                if operation == PROOF_CHAIN_REFRESH {
+                    if proof_chain_frame(&view.buckets, old_buckets, old_bucket_start, zero, view.buckets.extent, flow, engine)
+                        and proof_chain_frame_except(&view.rows, old_rows, old_row_start, wanted.used, position, position, flow, engine)
+                        and proof_chain_same_field(&view.rows, old_rows, old_row_start, position, view.lanes modulo 8, flow, engine) { return true }
+                } else if proof_chain_frame(&view.rows, old_rows, old_row_start, zero, wanted.used, flow, engine) {
+                    if operation == PROOF_CHAIN_PREPEND {
+                        if proof_chain_prepend(view, context, wanted.used, position, flow, engine) { return true }
+                    } else if proof_chain_frame(&view.buckets, old_buckets, old_bucket_start, zero, view.buckets.extent, flow, engine) {
+                        return true
+                    }
+                }
+            }
+        }
+        i = i - 1
+    }
+    false
+}
+
+function proof_chain_formula(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let operation = parser[row]
+    let plain_index = operation == PROOF_CHAIN_INDEX or operation == PROOF_CHAIN_OR_EMPTY
+    let cursor = operation >= PROOF_CHAIN_CURSOR and operation <= PROOF_CHAIN_ABSENT
+    let views = proof_node_row(parser, parser[row + 1])
+    let types = proof_node_row(parser, parser[views + 3])
+    let detail = proof_node_row(parser, parser[row + 2])
+    let step = proof_node_row(parser, parser[detail + 3])
+    let zero = proof_term_constant(0, engine)
+    let one = proof_term_constant(1, engine)
+    let rows = proof_owner_window(parser[views + 1], zero, parser, flow, engine)
+    let buckets = proof_owner_window(parser[views + 2], zero, parser, flow, engine)
+    let view = ChainIndexViews { rows: rows, buckets: buckets, row_type: parser[types + 1],
+        bucket_type: parser[types + 2], lanes: parser[types + 3] }
+    let used = proof_expression(parser[detail + 1], parser, &flow, engine, false)
+    let key = if cursor { proof_expression(parser[detail + 2], parser, &flow, engine, false) } else { 0 }
+    let position = if plain_index == false { proof_expression(parser[step + 1], parser, &flow, engine, false) } else { 0 }
+    let previous = if operation == PROOF_CHAIN_ADVANCE { proof_expression(parser[step + 3], parser, &flow, engine, false) } else { 0 }
+    let link = if operation == PROOF_CHAIN_CURSOR or operation == PROOF_CHAIN_ADVANCE {
+        proof_expression(parser[step + 2], parser, &flow, engine, false)
+    } else { zero }
+    if used == 0 or rows.content == 0 or buckets.content == 0 or rows.start == 0 or buckets.start == 0
+        or cursor and key == 0 or plain_index == false and position == 0
+        or operation == PROOF_CHAIN_ADVANCE and previous == 0 or link == 0 { return false }
+    let count = if operation == PROOF_CHAIN_PREPEND { proof_term_arithmetic(20, used, one, engine) } else { used }
+    let wanted = ChainEvidence { used: count, key: key, home: position, link: link }
+    if guard != 0 {
+        let row_fit = proof_probe_fit(count, rows.extent, engine)
+        let fits = if operation == PROOF_CHAIN_OR_EMPTY { row_fit } else {
+            proof_predicate_combine(40, row_fit, proof_probe_fit(count, buckets.extent, engine), engine)
+        }
+        if proof_fact(flow, proof_predicate_combine(41, proof_predicate_negate(guard, engine), fits, engine), true) == false { return false }
+        if operation == PROOF_CHAIN_ABSENT {
+            let absence = ProofByteRange { destination: rows.content, start: rows.start, length: used,
+                source: PROOF_RECORD_FIELD_STRIDE * (1 + view.lanes modulo 8) + 64, offset: key, kind: 31, guard: guard }
+            return proof_bytes_add(&absence, flow, engine)
+        }
+        if operation == PROOF_CHAIN_INDEX {
+            let heads = ProofByteRange { destination: buckets.content, start: buckets.start, length: buckets.extent,
+                source: PROOF_RECORD_FIELD_STRIDE * (1 + view.lanes / 8 modulo 8) + 64, offset: used, kind: 33, guard: guard }
+            let lane = PROOF_RECORD_FIELD_STRIDE * (1 + view.lanes / 64) + 64
+            let links = ProofByteRange { destination: buckets.content, start: buckets.start, length: used,
+                source: bitwise_or(lane, PROOF_PREFIX_RELATIVE_KEY), offset: buckets.start, kind: 33, guard: guard }
+            if proof_bytes_add(&heads, flow, engine) == false or proof_bytes_add(&links, flow, engine) == false { return false }
+        }
+        let context = proof_chain_context(&view, &wanted, engine)
+        if context == 0 { return false }
+        let fact = ProofByteRange { destination: rows.content, start: rows.start, length: count,
+            source: context, offset: link, guard: guard,
+            kind: if operation == PROOF_CHAIN_OR_EMPTY { PROOF_RANGE_CHAIN_OR_EMPTY }
+            else if key == 0 { PROOF_RANGE_CHAIN_INDEX } else { PROOF_RANGE_CHAIN_CURSOR } }
+        return proof_bytes_add(&fact, flow, engine)
+    }
+
+    if proof_bytes_bounds(zero, count, rows.extent, &flow, engine) == false { return false }
+    if proof_chain_prior(&view, &wanted, if operation == PROOF_CHAIN_OR_EMPTY { operation } else { PROOF_CHAIN_INDEX },
+        0, &flow, engine) { return true }
+    if operation == PROOF_CHAIN_OR_EMPTY and proof_bytes_compare(30, buckets.extent, zero, &flow, engine) {
+        return true
+    }
+    if proof_bytes_bounds(zero, count, buckets.extent, &flow, engine) == false { return false }
+    if plain_index {
+        let heads = ProofByteRange { destination: buckets.content, start: buckets.start, length: buckets.extent,
+            source: PROOF_RECORD_FIELD_STRIDE * (1 + view.lanes / 8 modulo 8) + 64, offset: zero, kind: 33, guard: 0 }
+        return proof_bytes_compare(30, used, zero, &flow, engine) and proof_prefix_coverage(&heads, &flow, engine)
+    }
+    if operation == PROOF_CHAIN_PREPEND {
+        let before = ChainEvidence { used: used, key: 0, home: 0, link: zero }
+        return proof_chain_prior(&view, &before, operation, position, &flow, engine)
+    }
+    if operation == PROOF_CHAIN_REFRESH {
+        return proof_bytes_bounds(position, one, used, &flow, engine)
+            and proof_chain_prior(&view, &wanted, operation, position, &flow, engine)
+    }
+    if operation == PROOF_CHAIN_CURSOR {
+        let index = ChainEvidence { used: used, key: 0, home: 0, link: zero }
+        let head = proof_chain_field(buckets.content, buckets.start, position, view.lanes / 8 modulo 8, &flow, engine)
+        return proof_chain_prior(&view, &index, PROOF_CHAIN_INDEX, 0, &flow, engine)
+            and proof_chain_home(key, buckets.extent, position, &flow, engine)
+            and proof_bytes_compare(30, head, link, &flow, engine)
+    }
+    if operation == PROOF_CHAIN_ADVANCE {
+        let before = ChainEvidence { used: used, key: key, home: position, link: previous }
+        let selected = proof_term_arithmetic(21, previous, one, engine)
+        let value = proof_chain_field(rows.content, rows.start, selected, view.lanes modulo 8, &flow, engine)
+        let next = proof_chain_field(buckets.content, buckets.start, selected, view.lanes / 64, &flow, engine)
+        return proof_bytes_bounds(selected, one, used, &flow, engine)
+            and proof_chain_prior(&view, &before, PROOF_CHAIN_INDEX, 0, &flow, engine)
+            and proof_bytes_compare(31, value, key, &flow, engine)
+            and proof_bytes_compare(30, next, link, &flow, engine)
+    }
+    false
+}

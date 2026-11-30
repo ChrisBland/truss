@@ -1,0 +1,279 @@
+// Copyright Bret Taylor
+
+// Canonical lock serialization from the resolved package graph. Package
+// coordinates sort lexicographically by ID, then by release spelling.
+
+record ResolutionLockWriter {
+    cursor: UnsignedWord,
+}
+
+function resolution_lock(
+    state: &Slice<UnsignedWord>, data: &Slice<UInt8>, output: &mutable Slice<UInt8>
+) -> UnsignedWord effects { host_io, read(state), read(data), write(output) } {
+    if state.len < 2 or state[0] == 0 or state[0] > data.len / RESOLUTION_PACKAGE_DIGEST_BYTES
+        or state[0] > state.len / RESOLUTION_PACKAGE_WORDS or state[1] > state.len / 5
+    { return 0 }
+    let scopes = state[0]
+    let bindings = state[1]
+    if resolution_package_row(scopes - 1) + 6 >= state.len
+        or bindings > 0 and resolution_binding_row(bindings - 1, state) + 4 >= state.len
+    { return 0 }
+    let root_row = resolution_package_row(0)
+    let mutable writer = ResolutionLockWriter { cursor: 0 }
+    let mutable scope: UnsignedWord = 0
+    while scope < scopes {
+        let row = resolution_package_row(scope)
+        if state[row + 1] == 0 or state[row] > data.len or state[row + 1] > data.len - state[row]
+        { return 0 }
+        if scope != 0 {
+            if state[row + 3] == 0 or state[row + 2] > data.len
+                or state[row + 3] > data.len - state[row + 2]
+            { return 0 }
+        };
+        scope = scope + 1
+    }
+    let mutable index: UnsignedWord = 0
+    while index < bindings {
+        let row = resolution_binding_row(index, state)
+        if state[row] >= scopes or state[row + 1] > data.len or state[row + 2] == 0
+            or state[row + 2] > data.len - state[row + 1]
+            or state[row + 3] == 0 or state[row + 3] >= scopes or state[row + 4] >= scopes
+            or state[row + 4] == 0 and state[row] != 0
+        { return 0 }
+        index = index + 1
+    }
+
+    writer.cursor = resolution_lock_header(output, resolution_target_triple(state[RESOLUTION_NATIVE_OPTIONS]))
+    writer.cursor = filesystem_append(output, writer.cursor, data, state[root_row], state[root_row + 1])
+    writer.cursor = resolution_lock_byte(output, writer.cursor, ' ')
+    writer.cursor = package_lock_digest(output, writer.cursor, &data[0..32])
+    writer.cursor = resolution_lock_byte(output, writer.cursor, '\n')
+    let mutable order = match workspace_words(scopes - 1) {
+        Success(words) => words,
+        Error(_) => { return 0 },
+    }
+    defer release_storage(order)
+    let mutable ordered: UnsignedWord = 0
+    while ordered < order.len { order[ordered] = ordered + 1; ordered = ordered + 1 }
+    resolution_lock_sort(&mutable order, state, data)
+    let mutable pass: UnsignedWord = 0
+    while pass < 2 {
+        if resolution_lock_owner(state, data, output, &mutable writer, 0, pass == 1) == false { return 0 }
+        ordered = 0
+        while ordered < order.len {
+            if resolution_lock_owner(state, data, output, &mutable writer, order[ordered], pass == 1) == false { return 0 }
+            ordered = ordered + 1
+        }
+        pass = pass + 1
+    }
+    ordered = 0
+    while ordered < order.len {
+        let pinned_scope = order[ordered]
+        let row = resolution_package_row(pinned_scope)
+        if state[row + RESOLUTION_PACKAGE_PROOF_PRESENT] != 0 {
+            let digest = pinned_scope * RESOLUTION_PACKAGE_DIGEST_BYTES + RESOLUTION_PACKAGE_PROOF_DIGEST
+            let prefix = "proof "
+            writer.cursor = filesystem_append(output, writer.cursor, &prefix, 0, prefix.len)
+            writer.cursor = resolution_lock_coordinate(output, writer.cursor, state, data, pinned_scope)
+            writer.cursor = package_lock_digest(output, writer.cursor, &data[digest..digest + 32])
+            writer.cursor = resolution_lock_byte(output, writer.cursor, '\n')
+            if writer.cursor == FILE_FAILURE { return 0 }
+        }
+        ordered = ordered + 1
+    }
+    writer.cursor
+}
+
+function resolution_lock_byte(output: &mutable Slice<UInt8>, at: UnsignedWord, byte: UInt8)
+    -> UnsignedWord effects { write(output) }
+{
+    if at >= output.len { return FILE_FAILURE }
+    output[at] = byte
+    at + 1
+}
+
+// Return 0, 1 or 2 for less, equal or greater respectively.
+function resolution_lock_order(
+    data: &Slice<UInt8>, left: UnsignedWord, left_length: UnsignedWord,
+    right: UnsignedWord, right_length: UnsignedWord,
+) -> UnsignedWord effects { read(data) } {
+    let mutable i: UnsignedWord = 0
+    while i < left_length and i < right_length {
+        if data[left + i] < data[right + i] { return 0 }
+        if data[left + i] > data[right + i] { return 2 }
+        i = i + 1
+    }
+    if left_length < right_length { return 0 }
+    if left_length > right_length { return 2 }
+    1
+}
+
+function resolution_lock_before(
+    state: &Slice<UnsignedWord>, data: &Slice<UInt8>, left: UnsignedWord, right: UnsignedWord,
+) -> Bool effects { read(state), read(data) } {
+    let a = resolution_package_row(left)
+    let b = resolution_package_row(right)
+    let order = resolution_lock_order(data, state[a], state[a + 1], state[b], state[b + 1])
+    if order != 1 { return order == 0 }
+    resolution_lock_order(data, state[a + 2], state[a + 3], state[b + 2], state[b + 3]) == 0
+}
+
+function resolution_lock_coordinate(
+    output: &mutable Slice<UInt8>, at: UnsignedWord, state: &Slice<UnsignedWord>,
+    data: &Slice<UInt8>, scope: UnsignedWord,
+) -> UnsignedWord effects { read(state), read(data), write(output) } {
+    let row = resolution_package_row(scope)
+    let id_end = filesystem_append(output, at, data, state[row], state[row + 1])
+    let release_start = resolution_lock_byte(output, id_end, ' ')
+    let release_end = filesystem_append(output, release_start, data, state[row + 2], state[row + 3])
+    resolution_lock_byte(output, release_end, ' ')
+}
+
+function resolution_lock_owner(
+    state: &Slice<UnsignedWord>, data: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+    writer: &mutable ResolutionLockWriter, scope: UnsignedWord, implemented: Bool,
+) -> Bool effects { read(state), read(data), write(output), read(writer), write(writer) } {
+    if writer.cursor == FILE_FAILURE { return false }
+    let coordinate_row = resolution_package_row(scope)
+    let first = state[coordinate_row + 7]
+    let end = first + state[coordinate_row + 6]
+    let mutable index = first
+    while index < end {
+        let row = resolution_binding_row(index, state)
+        if state[row] != scope { return false }
+        if (state[row + 4] == scope) == implemented {
+            if resolution_lock_binding(state, data, output, writer, row) == false { return false }
+        }
+        index = index + 1
+    }
+    true
+}
+
+function resolution_lock_binding(
+    state: &Slice<UnsignedWord>, data: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+    writer: &mutable ResolutionLockWriter, row: UnsignedWord,
+) -> Bool effects { read(state), read(data), write(output), read(writer), write(writer) } {
+    let owner = state[row]
+    let implemented = state[row + 4] == owner
+    let roles = if implemented { 1 } else { 2 }
+    let mutable role: UnsignedWord = 0
+    let mutable at = writer.cursor
+    while role < roles {
+        if owner != 0 {
+            let prefix = "dependency "
+            at = filesystem_append(output, at, &prefix, 0, prefix.len)
+            at = resolution_lock_coordinate(output, at, state, data, owner)
+        }
+        if implemented {
+            let prefix = "implemented-contract "
+            at = filesystem_append(output, at, &prefix, 0, prefix.len)
+        } else if role == 0 {
+            let prefix = "contract "
+            at = filesystem_append(output, at, &prefix, 0, prefix.len)
+        } else {
+            let prefix = "provider "
+            at = filesystem_append(output, at, &prefix, 0, prefix.len)
+        };
+        at = filesystem_append(output, at, data, state[row + 1], state[row + 2])
+        at = resolution_lock_byte(output, at, ' ')
+        let scope = state[row + 3 + role]
+        at = resolution_lock_coordinate(output, at, state, data, scope)
+        let manifest = scope * RESOLUTION_PACKAGE_DIGEST_BYTES
+        at = package_lock_digest(output, at, &data[manifest..manifest + 32])
+        at = resolution_lock_byte(output, at, ' ')
+        at = package_lock_digest(output, at, &data[manifest + 32..manifest + 64])
+        at = resolution_lock_byte(output, at, '\n')
+        if at == FILE_FAILURE { return false }
+        role = role + 1
+    }
+    writer.cursor = at
+    true
+}
+
+function resolution_lock_sift(
+    order: &mutable Slice<UnsignedWord>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+    first: UnsignedWord, count: UnsignedWord,
+) -> () effects { read(order), write(order), read(state), read(data) } {
+    let mutable parent = first
+    while parent < count / 2 {
+        let mutable child = parent * 2 + 1
+        if child + 1 < count and resolution_lock_before(state, data, order[child], order[child + 1]) {
+            child = child + 1
+        }
+        if resolution_lock_before(state, data, order[parent], order[child]) == false { return }
+        let saved = order[parent]
+        order[parent] = order[child]
+        order[child] = saved
+        parent = child
+    }
+}
+
+function resolution_lock_sort(
+    order: &mutable Slice<UnsignedWord>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+) -> () effects { read(order), write(order), read(state), read(data) } {
+    let mutable parent = order.len / 2
+    while parent > 0 { parent = parent - 1; resolution_lock_sift(order, state, data, parent, order.len) }
+    let mutable remaining = order.len
+    while remaining > 1 {
+        remaining = remaining - 1
+        let saved = order[0]
+        order[0] = order[remaining]
+        order[remaining] = saved
+        resolution_lock_sift(order, state, data, 0, remaining)
+    }
+}
+
+function resolution_lock_header(output: &mutable Slice<UInt8>, target: PackageTargetTriple)
+    -> UnsignedWord effects { write(output) } {
+    let prefix = "truss-bootstrap-lock-v2\ntarget "
+    let start = filesystem_append(output, 0, &prefix, 0, prefix.len)
+    let end = package_target_name(output, start, target)
+    filesystem_append(output, end, &"\npackage ", 0, 9)
+}
+
+// Exact byte count for the canonical serialization. It is independent of
+// dependency ordering and checked before allocating the output region.
+function resolution_lock_size(state: &Slice<UnsignedWord>) -> UnsignedWord effects { read(state) } {
+    let mutable prefix: [UInt8; 96] = [0; 96]
+    let prefix_length = resolution_lock_header(&mutable prefix, resolution_target_triple(state[RESOLUTION_NATIVE_OPTIONS]))
+    let root = resolution_package_row(0)
+    let mutable size = package_size_add(prefix_length, state[root + 1])
+    size = package_size_add(size, 66)
+    let mutable index: UnsignedWord = 0
+    while index < state[1] {
+        let row = resolution_binding_row(index, state)
+        let owner = state[row]
+        let implemented = state[row + 4] == owner
+        let roles = if implemented { 1 } else { 2 }
+        let mutable role: UnsignedWord = 0
+        while role < roles {
+            if owner != 0 {
+                let coordinate_row = resolution_package_row(owner)
+                size = package_size_add(size, 13)
+                size = package_size_add(size, state[coordinate_row + 1])
+                size = package_size_add(size, state[coordinate_row + 3])
+            }
+            let coordinate_row = resolution_package_row(state[row + 3 + role])
+            // Nine prefix bytes, a contract name and a coordinate separated
+            // by spaces, two 64-byte digest spellings, and the final newline.
+            size = package_size_add(size, if implemented { 154 } else { 142 })
+            size = package_size_add(size, state[row + 2])
+            size = package_size_add(size, state[coordinate_row + 1])
+            size = package_size_add(size, state[coordinate_row + 3])
+            if size == FILE_FAILURE { return FILE_FAILURE }
+            role = role + 1
+        }
+        index = index + 1
+    }
+    let mutable scope: UnsignedWord = 1
+    while scope < state[0] {
+        let row = resolution_package_row(scope)
+        if state[row + RESOLUTION_PACKAGE_PROOF_PRESENT] != 0 {
+            size = package_size_add(size, 73)
+            size = package_size_add(size, state[row + 1])
+            size = package_size_add(size, state[row + 3])
+        }
+        scope = scope + 1
+    }
+    size
+}

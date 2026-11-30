@@ -1,0 +1,369 @@
+// Copyright Bret Taylor
+
+// A returning call contributes typed implications. Capture their actual
+// values once without forking every previously checked postcondition branch.
+const PACKAGE_AFFINE_DEFER_START: UnsignedWord = 121
+const PACKAGE_AFFINE_DEFER_LEFT: UnsignedWord = 122
+const PACKAGE_AFFINE_DEFER_ATOM: UnsignedWord = 123
+const PACKAGE_AFFINE_DEFER_END: UnsignedWord = 124
+const PACKAGE_AFFINE_DEFER_GUARDS: UnsignedWord = 8
+const PACKAGE_AFFINE_DEFER_LIMIT: UnsignedWord = 32
+const PACKAGE_AFFINE_DEFER_ATOM_LIMIT: UnsignedWord = 160
+const PACKAGE_AFFINE_DEFER_ATOM_WIDTH: UnsignedWord = 5
+const PACKAGE_AFFINE_DEFER_CLAUSE_WIDTH: UnsignedWord = 2
+
+function package_affine_defer_valid(state: &Slice<UnsignedWord>, node: UnsignedWord)
+    -> Bool effects { read(state) } {
+    node != 0 and node <= state[PARSER_PROOF_NODE_COUNT]
+}
+
+// Only total affine scalar expressions are eagerly evaluated at a call
+// boundary. A byte reference is data, and is resolved at a checked read.
+function package_affine_defer_scalar(state: &Slice<UnsignedWord>, node: UnsignedWord, depth: UnsignedWord)
+    -> Bool effects { read(state) } {
+    if depth >= PACKAGE_AFFINE_GHOST_DEPTH or package_affine_defer_valid(state, node) == false { return false }
+    let row = proof_node_row(state, node)
+    let op = state[row]
+    if op == PROOF_LITERAL or op == PROOF_TRUTH or op == PROOF_LOCAL or op == PROOF_RESULT { return true }
+    (op == 20 or op == 21) and package_affine_defer_scalar(state, state[row + 1], depth + 1)
+        and package_affine_defer_scalar(state, state[row + 2], depth + 1)
+}
+
+function package_affine_defer_operand(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, node: UnsignedWord, first: UnsignedWord) -> UnsignedWord
+    effects { read(state), read(plan), write(plan), read(scope) } {
+    if package_affine_defer_valid(state, node) == false { return 0 }
+    if package_affine_defer_scalar(state, node, 0) {
+        return package_affine_ghost(state, plan, node, first, 0, scope)
+    }
+    let row = proof_node_row(state, node)
+    if state[row] != PROOF_INDEX or state[row + 3] != 8 { return 0 }
+    let slot = state[row + 1]
+    if slot >= scope.slots or scope.slots - slot <= 1
+        or package_affine_defer_scalar(state, state[row + 2], 0) == false { return 0 }
+    let ty = package_affine_parameter_at_slot(state, scope.id, slot)
+    if mutable_borrow(ty) or package_affine_slice_element(state, ty) != 8 { return 0 }
+    let address = package_affine_instruction(plan, first, PACKAGE_AFFINE_ARGUMENT, slot + 1)
+    if address == 0 { return 0 }
+    let length = package_affine_instruction(plan, address, PACKAGE_AFFINE_ARGUMENT, slot + 2)
+    if length == 0 { return 0 }
+    package_affine_ghost(state, plan, state[row + 2], length, 0, scope)
+}
+
+function package_affine_defer_atom_plan(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, node: UnsignedWord, first: UnsignedWord, truth: Bool)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    if package_affine_defer_valid(state, node) == false { return 0 }
+    let row = proof_node_row(state, node)
+    let op = state[row]
+    let comparison = op >= 30 and op <= 35
+    let a = if comparison { state[row + 1] } else { node }
+    let b = if comparison { state[row + 2] } else { 0 }
+    if comparison == false and op != PROOF_LOCAL and op != PROOF_RESULT and op != PROOF_TRUTH { return 0 }
+    let left = package_affine_defer_operand(state, plan, scope, a, first)
+    if left == 0 { return 0 }
+    let left_byte = state[proof_node_row(state, a)] == PROOF_INDEX
+    let saved = package_affine_instruction(plan, left, PACKAGE_AFFINE_DEFER_LEFT, if left_byte { 1 } else { 0 })
+    if saved == 0 { return 0 }
+    let right = if comparison { package_affine_defer_operand(state, plan, scope, b, saved) }
+        else { package_affine_instruction(plan, saved, 3, 1) }
+    if right == 0 { return 0 }
+    let relation = if comparison { op } else { 30 }
+    let effective = if truth { relation } else { package_affine_complement(relation) }
+    let end = package_affine_instruction(plan, right, PACKAGE_AFFINE_DEFER_ATOM, effective)
+    if end != 0 and b != 0 and state[proof_node_row(state, b)] == PROOF_INDEX { plan[right + 2] = 1 }
+    end
+}
+
+function package_affine_defer_guard_plan(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, encoded: UnsignedWord, first: UnsignedWord, depth: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    let node = encoded / 2
+    let truth = encoded modulo 2 != 0
+    if depth >= PACKAGE_AFFINE_DEFER_GUARDS or package_affine_defer_valid(state, node) == false { return 0 }
+    let row = proof_node_row(state, node)
+    let op = state[row]
+    if truth and (op == 40 or op == PROOF_BYTES_AND) or truth == false and op == 41 {
+        let sign = encoded modulo 2
+        let left = package_affine_defer_guard_plan(state, plan, scope, 2 * state[row + 1] + sign, first, depth + 1)
+        if left == 0 { return 0 }
+        return package_affine_defer_guard_plan(state, plan, scope, 2 * state[row + 2] + sign, left, depth + 1)
+    }
+    package_affine_defer_atom_plan(state, plan, scope, node, first, truth)
+}
+
+function package_affine_defer_clause(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, node: UnsignedWord, first: UnsignedWord, guards: &mutable Slice<UnsignedWord>,
+    count: UnsignedWord, depth: UnsignedWord) -> UnsignedWord
+    effects { read(state), read(plan), write(plan), read(scope), read(guards), write(guards) } {
+    if depth >= PACKAGE_AFFINE_GHOST_DEPTH or package_affine_defer_valid(state, node) == false { return 0 }
+    let row = proof_node_row(state, node)
+    let op = state[row]
+    if op == PROOF_TRUTH and state[row + 1] == 1 { return first }
+    if op == PROOF_IF or op == PROOF_BYTES_IF {
+        if count >= guards.len { return 0 }
+        guards[count] = 2 * state[row + 1] + 1
+        let left = package_affine_defer_clause(state, plan, scope, state[row + 2], first, guards, count + 1, depth + 1)
+        if left == 0 { return 0 }
+        guards[count] = 2 * state[row + 1]
+        return package_affine_defer_clause(state, plan, scope, state[row + 3], left, guards, count + 1, depth + 1)
+    }
+    if op == 40 or op == PROOF_BYTES_AND {
+        let left = package_affine_defer_clause(state, plan, scope, state[row + 1], first, guards, count, depth + 1)
+        if left == 0 { return 0 }
+        return package_affine_defer_clause(state, plan, scope, state[row + 2], left, guards, count, depth + 1)
+    }
+    if count == 0 { return 0 }
+    let mutable next = package_affine_instruction(plan, first, PACKAGE_AFFINE_DEFER_START, 0)
+    let mutable index: UnsignedWord = 0
+    while next != 0 and index < count {
+        next = package_affine_defer_guard_plan(state, plan, scope, guards[index], next, 0)
+        index = index + 1
+    }
+    if next == 0 { return 0 }
+    let consequence = package_affine_defer_atom_plan(state, plan, scope, node, next, true)
+    if consequence == 0 { return 0 }
+    package_affine_instruction(plan, consequence, PACKAGE_AFFINE_DEFER_END, 0)
+}
+
+function package_affine_defer_post(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, node: UnsignedWord, first: UnsignedWord, depth: UnsignedWord) -> UnsignedWord
+    effects { read(state), read(plan), write(plan), read(scope) } {
+    if depth >= PACKAGE_AFFINE_GHOST_DEPTH or package_affine_defer_valid(state, node) == false { return 0 }
+    let row = proof_node_row(state, node)
+    if state[row] == 40 or state[row] == PROOF_BYTES_AND {
+        let left = package_affine_defer_post(state, plan, scope, state[row + 1], first, depth + 1)
+        if left == 0 { return 0 }
+        return package_affine_defer_post(state, plan, scope, state[row + 2], left, depth + 1)
+    }
+    let mutable guards: [UnsignedWord; PACKAGE_AFFINE_DEFER_GUARDS] = [0; PACKAGE_AFFINE_DEFER_GUARDS]
+    let deferred = package_affine_defer_clause(state, plan, scope, node, first, &mutable guards, 0, depth)
+    if deferred != 0 { return deferred }
+    let eager = package_affine_ghost(state, plan, node, first, depth, scope)
+    if eager == 0 { return 0 }
+    package_affine_instruction(plan, eager, PACKAGE_AFFINE_CALL_POST, 0)
+}
+
+const PACKAGE_AFFINE_DEFER_COUNT: UnsignedWord = PACKAGE_AFFINE_DIGESTS + PACKAGE_AFFINE_DIGEST_LIMIT * PACKAGE_AFFINE_DIGEST_WORDS
+const PACKAGE_AFFINE_DEFER_USED: UnsignedWord = PACKAGE_AFFINE_DEFER_COUNT + 1
+const PACKAGE_AFFINE_DEFER_FIRST: UnsignedWord = PACKAGE_AFFINE_DEFER_USED + 1
+const PACKAGE_AFFINE_DEFER_ORIGIN: UnsignedWord = PACKAGE_AFFINE_DEFER_FIRST + 1
+const PACKAGE_AFFINE_DEFER_VALUE: UnsignedWord = PACKAGE_AFFINE_DEFER_ORIGIN + 1
+const PACKAGE_AFFINE_DEFER_CLAUSES: UnsignedWord = PACKAGE_AFFINE_DEFER_VALUE + 1
+const PACKAGE_AFFINE_DEFER_ATOMS: UnsignedWord = PACKAGE_AFFINE_DEFER_CLAUSES
+    + PACKAGE_AFFINE_DEFER_LIMIT * PACKAGE_AFFINE_DEFER_CLAUSE_WIDTH
+const PACKAGE_AFFINE_DEFER_FRAME_END: UnsignedWord = PACKAGE_AFFINE_DEFER_ATOMS
+    + PACKAGE_AFFINE_DEFER_ATOM_LIMIT * PACKAGE_AFFINE_DEFER_ATOM_WIDTH
+
+record PackageDeferredOperand { origin: UnsignedWord, value: UnsignedWord }
+
+function package_affine_defer_capture(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, byte: Bool)
+    -> PackageDeferredOperand effects { read(rows), write(rows), read(world), write(world) } {
+    let invalid = PackageDeferredOperand { origin: 0, value: 0 }
+    let value = package_affine_pop(world, frame)
+    if value == 0 or value >= PACKAGE_AFFINE_POINTER_BASE { return invalid }
+    if byte == false { return PackageDeferredOperand { origin: 0, value: value } }
+    let length = package_affine_pop(world, frame)
+    let pointer = package_affine_pop(world, frame)
+    let view = package_affine_view(&world, frame, pointer, length)
+    if view.origin == FILE_FAILURE or package_affine_view_type(&world, frame, view.origin) != 8 { return invalid }
+    let index = package_affine_absolute_index(rows, symbols, view.offset, value)
+    PackageDeferredOperand { origin: view.origin + 1, value: index }
+}
+
+function package_affine_defer_observed(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, origin: UnsignedWord, at: UnsignedWord)
+    -> UnsignedWord effects { read(rows), write(rows), read(world) } {
+    if origin == 0 { return at }
+    let reads = world[frame + PACKAGE_AFFINE_READ_COUNT]
+    let mutable index: UnsignedWord = 0
+    while index < reads {
+        let row = frame + PACKAGE_AFFINE_READS + PACKAGE_AFFINE_READ_WORDS * index
+        if world[row] + 1 == origin and world[row + 2] != 0
+            and package_affine_read_equal_index(rows, symbols, world, frame, world[row + 1], at) {
+            return world[row + 2]
+        };
+        index = index + 1
+    }
+    0
+}
+
+function package_affine_defer_implies(rows: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, goal: UnsignedWord) -> Bool effects { read(rows), read(world) } {
+    let first = frame + PACKAGE_AFFINE_FACTS
+    package_affine_covers_goal(rows, symbols, &world[first..first + world[frame + 2]], goal)
+}
+
+function package_affine_defer_holds(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, comparison: &PackageAffineBranch)
+    -> Bool effects { read(rows), write(rows), read(world), read(comparison) } {
+    let relation = comparison.comparison
+    let left = comparison.left
+    let right = comparison.right
+    let direct = package_affine_condition_row(rows, symbols, comparison, relation, 0)
+    if relation == 31 {
+        if package_affine_defer_implies(&rows, symbols, world, frame, direct) { return true }
+        let strict = package_affine_condition_row(rows, symbols, comparison, 31, 1)
+        if package_affine_defer_implies(&rows, symbols, world, frame, strict) { return true }
+        let equal = package_affine_condition_row(rows, symbols, comparison, 30, 0)
+        let key = package_affine_byte_exclusion(&rows, symbols, equal)
+        return package_affine_byte_excluded(world, frame, &key)
+    }
+    if package_affine_defer_implies(&rows, symbols, world, frame, direct) == false { return false }
+    if relation != 30 { return true }
+    let opposite = package_affine_new_row(rows, symbols, right, left, true, proof_integer(0), false)
+    package_affine_defer_implies(&rows, symbols, world, frame, opposite)
+}
+
+function package_affine_defer_remember(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, row: UnsignedWord)
+    -> Bool effects { read(world), write(world) } {
+    if row == 0 { return false }
+    if package_affine_path_fact(&world, frame, row) { return true }
+    let count = world[frame + 2]
+    if count >= PACKAGE_AFFINE_PREMISES { return false }
+    world[frame + PACKAGE_AFFINE_FACTS + count] = row
+    world[frame + 2] = count + 1
+    true
+}
+
+function package_affine_defer_fire(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, first: UnsignedWord, end: UnsignedWord)
+    -> UnsignedWord effects { read(rows), write(rows), read(world), write(world) } {
+    let mutable index = first
+    while index < end {
+        let at = frame + PACKAGE_AFFINE_DEFER_ATOMS + index * PACKAGE_AFFINE_DEFER_ATOM_WIDTH
+        let checkpoint = rows[PACKAGE_AFFINE_COUNT]
+        let left = package_affine_defer_observed(rows, symbols, &world, frame, world[at + 1], world[at + 2])
+        let right = package_affine_defer_observed(rows, symbols, &world, frame, world[at + 3], world[at + 4])
+        let relation = world[at]
+        if left == 0 or right == 0 { rows[PACKAGE_AFFINE_COUNT] = checkpoint; return 0 }
+        let comparison = PackageAffineBranch { operation: 0, comparison: relation, left: left, right: right, target: 0 }
+        let known = package_affine_defer_holds(rows, symbols, &world, frame, &comparison)
+        rows[PACKAGE_AFFINE_COUNT] = checkpoint
+        if index + 1 < end {
+            if known == false { return 0 }
+        } else {
+            if known { return 1 }
+            if relation == 31 {
+                let equal = package_affine_condition_row(rows, symbols, &comparison, 30, 0)
+                if equal == 0 { return FILE_FAILURE }
+                if linear_constant_row(&rows, equal, symbols) {
+                    let false_row = package_affine_new_row(rows, symbols, 0, 0, false,
+                        proof_integer_negate(proof_integer(1)), false)
+                    return if package_affine_defer_remember(world, frame, false_row) { 1 } else { FILE_FAILURE }
+                }
+                let key = package_affine_byte_exclusion(&rows, symbols, equal)
+                rows[PACKAGE_AFFINE_COUNT] = checkpoint
+                if key.symbol == 0 { return 0 }
+                return if package_affine_remember_byte_exclusion(world, frame, &key) { 1 } else { FILE_FAILURE }
+            }
+            let direct = package_affine_condition_row(rows, symbols, &comparison, relation, 0)
+            if package_affine_defer_remember(world, frame, direct) == false { return FILE_FAILURE }
+            if relation == 30 {
+                let reverse = package_affine_new_row(rows, symbols, right, left, true, proof_integer(0), false)
+                if package_affine_defer_remember(world, frame, reverse) == false { return FILE_FAILURE }
+            };
+            return 1
+        };
+        index = index + 1
+    }
+    0
+}
+
+function package_affine_defer_activate(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord) -> Bool
+    effects { read(rows), write(rows), read(world), write(world) } {
+    let count = world[frame + PACKAGE_AFFINE_DEFER_COUNT]
+    let mutable changed = count != 0
+    while changed {
+        changed = false
+        let mutable index: UnsignedWord = 0
+        while index < count {
+            let clause = frame + PACKAGE_AFFINE_DEFER_CLAUSES + index * PACKAGE_AFFINE_DEFER_CLAUSE_WIDTH
+            let end = world[clause + 1]
+            if end != 0 {
+                let available = package_affine_defer_fire(rows, symbols, world, frame, world[clause], end)
+                if available == FILE_FAILURE { return false }
+                if available != 0 { world[clause + 1] = 0; changed = true }
+            };
+            index = index + 1
+        }
+    }
+    true
+}
+
+function package_affine_defer_operation(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, op: UnsignedWord, operand: UnsignedWord, mode: UnsignedWord)
+    -> Bool effects { read(rows), write(rows), read(world), write(world) } {
+    let used = world[frame + PACKAGE_AFFINE_DEFER_USED]
+    if op == PACKAGE_AFFINE_DEFER_START {
+        world[frame + PACKAGE_BYTE_EXCLUSIONS_ACTIVE] = 1
+        world[frame + PACKAGE_AFFINE_DEFER_FIRST] = used
+        return true
+    }
+    if op == PACKAGE_AFFINE_DEFER_LEFT {
+        let value = package_affine_defer_capture(rows, symbols, world, frame, operand != 0)
+        world[frame + PACKAGE_AFFINE_DEFER_ORIGIN] = value.origin
+        world[frame + PACKAGE_AFFINE_DEFER_VALUE] = value.value
+        return value.value != 0
+    }
+    if op == PACKAGE_AFFINE_DEFER_ATOM {
+        if used >= PACKAGE_AFFINE_DEFER_ATOM_LIMIT or operand < 30 or operand > 35 { return false }
+        let value = package_affine_defer_capture(rows, symbols, world, frame, mode != 0)
+        if value.value == 0 { return false }
+        let at = frame + PACKAGE_AFFINE_DEFER_ATOMS + used * PACKAGE_AFFINE_DEFER_ATOM_WIDTH
+        world[at] = operand
+        world[at + 1] = world[frame + PACKAGE_AFFINE_DEFER_ORIGIN]
+        world[at + 2] = world[frame + PACKAGE_AFFINE_DEFER_VALUE]
+        world[at + 3] = value.origin
+        world[at + 4] = value.value
+        world[frame + PACKAGE_AFFINE_DEFER_USED] = used + 1
+        return true
+    }
+    let count = world[frame + PACKAGE_AFFINE_DEFER_COUNT]
+    if count >= PACKAGE_AFFINE_DEFER_LIMIT or used <= world[frame + PACKAGE_AFFINE_DEFER_FIRST] { return false }
+    let clause = frame + PACKAGE_AFFINE_DEFER_CLAUSES + count * PACKAGE_AFFINE_DEFER_CLAUSE_WIDTH
+    world[clause] = world[frame + PACKAGE_AFFINE_DEFER_FIRST]
+    world[clause + 1] = used
+    world[frame + PACKAGE_AFFINE_DEFER_COUNT] = count + 1
+    package_affine_defer_activate(rows, symbols, world, frame)
+}
+
+function package_affine_defer_clone(world: &mutable Slice<UnsignedWord>, parent: UnsignedWord, child: UnsignedWord)
+    -> () effects { read(world), write(world) } {
+    let counts = world[parent + PACKAGE_AFFINE_DEFER_COUNT]
+    let used = world[parent + PACKAGE_AFFINE_DEFER_USED]
+    let mutable offset = PACKAGE_AFFINE_DEFER_COUNT
+    let end = PACKAGE_AFFINE_DEFER_CLAUSES + counts * PACKAGE_AFFINE_DEFER_CLAUSE_WIDTH
+    while offset < end {
+        world[child + offset] = world[parent + offset]
+        offset = offset + 1
+    }
+    offset = PACKAGE_AFFINE_DEFER_ATOMS
+    let atoms = offset + used * PACKAGE_AFFINE_DEFER_ATOM_WIDTH
+    while offset < atoms {
+        world[child + offset] = world[parent + offset]
+        offset = offset + 1
+    }
+}
+
+function package_affine_defer_forget(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, origin: UnsignedWord)
+    -> () effects { read(world), write(world) } {
+    let count = world[frame + PACKAGE_AFFINE_DEFER_COUNT]
+    let mutable clause: UnsignedWord = 0
+    while clause < count {
+        let row = frame + PACKAGE_AFFINE_DEFER_CLAUSES + clause * PACKAGE_AFFINE_DEFER_CLAUSE_WIDTH
+        let end = world[row + 1]
+        let mutable atom = world[row]
+        while atom < end {
+            let at = frame + PACKAGE_AFFINE_DEFER_ATOMS + atom * PACKAGE_AFFINE_DEFER_ATOM_WIDTH
+            if world[at + 1] == origin + 1 or world[at + 3] == origin + 1 {
+                world[row + 1] = 0
+                atom = end
+            };
+            atom = atom + 1
+        }
+        clause = clause + 1
+    }
+}

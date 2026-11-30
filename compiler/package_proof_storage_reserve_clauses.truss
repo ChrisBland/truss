@@ -1,0 +1,200 @@
+// Copyright Bret Taylor
+
+const PACKAGE_RESERVE_NEEDED: UnsignedWord = 14
+const PACKAGE_RESERVE_DOUBLED: UnsignedWord = 15
+
+function package_storage_literal(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, range: PackageAllocationRange,
+    spelling: &Slice<UInt8>) -> Bool effects { read(input), read(tokens), read(spelling) } {
+    let span = package_allocation_unwrap(input, tokens, range)
+    let token = 3 * span.first
+    span.end - span.first == 1
+        and source_path_matches(input, tokens[token + 1], tokens[token + 2] - tokens[token + 1], spelling)
+}
+
+function package_reserve_base_term(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    scope: PackageGrowScope, range: PackageAllocationRange) -> UnsignedWord effects { read(input), read(tokens) } {
+    if scope.signature.failure.element != 0 {
+        if package_storage_literal(input, tokens, range, &"1") { return PACKAGE_GROW_MINIMUM }
+        if package_storage_literal(input, tokens, range, &"0") { return PACKAGE_PUSH_ZERO }
+    }
+    package_storage_grow_term(input, tokens, scope, range)
+}
+
+function package_reserve_term(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    scope: PackageGrowScope, range: PackageAllocationRange) -> UnsignedWord effects { read(input), read(tokens) } {
+    let simple = package_reserve_base_term(input, tokens, scope, range)
+    if simple != 0 { return simple }
+    let sum = package_reserve_binary(input, tokens, range, '+')
+    if sum.valid {
+        let a = package_reserve_base_term(input, tokens, scope, sum.left)
+        let b = package_reserve_base_term(input, tokens, scope, sum.right)
+        if a == PACKAGE_GROW_OLD_LENGTH and b == PACKAGE_GROW_MINIMUM
+            or b == PACKAGE_GROW_OLD_LENGTH and a == PACKAGE_GROW_MINIMUM { return PACKAGE_RESERVE_NEEDED }
+        return 0
+    }
+    let product = package_reserve_binary(input, tokens, range, '*')
+    if product.valid and (package_storage_literal(input, tokens, product.left, &"2")
+            and package_storage_grow_term(input, tokens, scope, product.right) == PACKAGE_GROW_OLD_CAPACITY
+            or package_storage_literal(input, tokens, product.right, &"2")
+            and package_storage_grow_term(input, tokens, scope, product.left) == PACKAGE_GROW_OLD_CAPACITY) {
+        return PACKAGE_RESERVE_DOUBLED
+    }
+    0
+}
+
+function package_reserve_relation(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, scope: PackageGrowScope,
+    range: PackageAllocationRange, operation: UnsignedWord, left: UnsignedWord, right: UnsignedWord) -> Bool
+    effects { read(input), read(tokens) } {
+    let pair = if operation == 258 { package_reserve_binary(input, tokens, range, operation) }
+        else { package_reserve_above(input, tokens, range, operation) }
+    if pair.valid == false { return false }
+    let a = package_reserve_term(input, tokens, scope, pair.left)
+    let b = package_reserve_term(input, tokens, scope, pair.right)
+    a == left and b == right or operation == 258 and a == right and b == left
+}
+
+record PackageReserveConditional {
+    valid: Bool, condition: PackageAllocationRange, yes: PackageAllocationRange, no: PackageAllocationRange,
+}
+
+function package_reserve_conditional(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    range: PackageAllocationRange) -> PackageReserveConditional effects { read(input), read(tokens) } {
+    let absent = PackageAllocationRange { first: 0, end: 0 }
+    let invalid = PackageReserveConditional { valid: false, condition: absent, yes: absent, no: absent }
+    let span = package_allocation_unwrap(input, tokens, range)
+    let branch = package_reserve_branch(input, tokens, span.first, span.end)
+    if branch.next == 0 or branch.next + 1 >= span.end or token_is(input, tokens, branch.next, &"else") == false {
+        return invalid
+    }
+    PackageReserveConditional { valid: true, condition: branch.predicate, yes: branch.body,
+        no: PackageAllocationRange { first: branch.next + 1, end: span.end } }
+}
+
+function package_reserve_chosen(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, scope: PackageGrowScope,
+    range: PackageAllocationRange, wanted: UnsignedWord) -> Bool effects { read(input), read(tokens) } {
+    if scope.ready != 0 {
+        return package_reserve_relation(input, tokens, scope, range, 258, PACKAGE_GROW_RESULT_CAPACITY, wanted)
+    }
+    let args = package_storage_grow_arguments(input, tokens, range, &"allocation_rejected")
+    if args.valid == false or package_reserve_term(input, tokens, scope, args.left) != PACKAGE_GROW_FAILED_REASON {
+        return false
+    }
+    let product = package_allocation_unwrap(input, tokens, args.right)
+    let mutable search = product.first
+    while search < product.end {
+        let split = package_allocation_delimiter(input, tokens,
+            PackageAllocationRange { first: search, end: product.end }, '*', &"")
+        if split >= product.end { return false }
+        let left = PackageAllocationRange { first: product.first, end: split }
+        let right = PackageAllocationRange { first: split + 1, end: product.end }
+        if package_reserve_term(input, tokens, scope, left) == wanted
+            and package_storage_grow_stride(input, tokens, scope, right)
+            or package_reserve_term(input, tokens, scope, right) == wanted
+            and package_storage_grow_stride(input, tokens, scope, left) { return true }
+        search = split + 1
+    }
+    false
+}
+
+function package_reserve_growth_choice(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, scope: PackageGrowScope,
+    range: PackageAllocationRange) -> Bool effects { read(input), read(tokens) } {
+    let capped = package_reserve_conditional(input, tokens, range)
+    if capped.valid == false or package_reserve_relation(input, tokens, scope, capped.condition, 261,
+        PACKAGE_RESERVE_DOUBLED, PACKAGE_GROW_LIMIT) == false
+        or package_reserve_chosen(input, tokens, scope, capped.yes, PACKAGE_GROW_LIMIT) == false { return false }
+    let doubled = package_reserve_conditional(input, tokens, capped.no)
+    doubled.valid and package_reserve_relation(input, tokens, scope, doubled.condition, 261,
+        PACKAGE_RESERVE_DOUBLED, PACKAGE_RESERVE_NEEDED)
+        and package_reserve_chosen(input, tokens, scope, doubled.yes, PACKAGE_RESERVE_DOUBLED)
+        and package_reserve_chosen(input, tokens, scope, doubled.no, PACKAGE_RESERVE_NEEDED)
+}
+
+function package_reserve_same_allocation(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, scope: PackageGrowScope,
+    range: PackageAllocationRange) -> Bool effects { read(input), read(tokens) } {
+    let span = package_allocation_unwrap(input, tokens, range)
+    let split = package_allocation_delimiter(input, tokens, span, FILE_FAILURE, &"and")
+    if split == span.end { return false }
+    let a = PackageAllocationRange { first: span.first, end: split }
+    let b = PackageAllocationRange { first: split + 1, end: span.end }
+    package_reserve_relation(input, tokens, scope, a, 258, PACKAGE_GROW_RESULT_CAPACITY, PACKAGE_GROW_OLD_CAPACITY)
+        and package_storage_grow_equivalent(input, tokens, scope, b, &"same_allocation", PACKAGE_GROW_RESULT_OWNER)
+        or package_reserve_relation(input, tokens, scope, b, 258, PACKAGE_GROW_RESULT_CAPACITY, PACKAGE_GROW_OLD_CAPACITY)
+        and package_storage_grow_equivalent(input, tokens, scope, a, &"same_allocation", PACKAGE_GROW_RESULT_OWNER)
+}
+
+function package_reserve_unchanged(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, scope: PackageGrowScope,
+    range: PackageAllocationRange) -> Bool effects { read(input), read(tokens) } {
+    let branch = package_reserve_conditional(input, tokens, range)
+    branch.valid and package_reserve_relation(input, tokens, scope, branch.condition, 261,
+        PACKAGE_GROW_OLD_CAPACITY, PACKAGE_RESERVE_NEEDED)
+        and package_reserve_same_allocation(input, tokens, scope, branch.yes)
+        and package_reserve_growth_choice(input, tokens, scope, branch.no)
+}
+
+function package_reserve_failed_condition(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    scope: PackageGrowScope, range: PackageAllocationRange, threshold: UnsignedWord) -> Bool
+    effects { read(input), read(tokens) } {
+    let span = package_allocation_unwrap(input, tokens, range)
+    let split = package_allocation_delimiter(input, tokens, span, FILE_FAILURE, &"or")
+    if split == span.end { return false }
+    let a = PackageAllocationRange { first: span.first, end: split }
+    let b = PackageAllocationRange { first: split + 1, end: span.end }
+    package_reserve_relation(input, tokens, scope, a, '>', PACKAGE_GROW_OLD_CAPACITY, PACKAGE_GROW_LIMIT)
+        and package_reserve_relation(input, tokens, scope, b, '>', PACKAGE_RESERVE_NEEDED, threshold)
+        or package_reserve_relation(input, tokens, scope, b, '>', PACKAGE_GROW_OLD_CAPACITY, PACKAGE_GROW_LIMIT)
+        and package_reserve_relation(input, tokens, scope, a, '>', PACKAGE_RESERVE_NEEDED, threshold)
+}
+
+function package_reserve_error_variants(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, scope: PackageGrowScope,
+    range: PackageAllocationRange) -> Bool effects { read(input), read(tokens) } {
+    let span = package_allocation_unwrap(input, tokens, range)
+    if token_is(input, tokens, span.first, &"match") == false
+        or package_storage_token(tokens, span.end - 1) != '}' { return false }
+    let open = package_allocation_delimiter(input, tokens, PackageAllocationRange { first: span.first + 1, end: span.end }, '{', &"")
+    if open >= span.end - 1 or package_reserve_term(input, tokens, scope,
+        PackageAllocationRange { first: span.first + 1, end: open }) != PACKAGE_GROW_FAILED_REASON { return false }
+    let mutable at = open + 1
+    let mutable flags: UnsignedWord = 0
+    while at < span.end - 1 {
+        let overflows = token_is(input, tokens, at, &"SizeOverflow")
+        let flag = if overflows { 1 } else { 2 }
+        if bitwise_and(flags, flag) != 0 or overflows == false and token_is(input, tokens, at, &"OutOfMemory") == false
+            or package_storage_token(tokens, at + 1) != 257 { return false }
+        let tail = PackageAllocationRange { first: at + 2, end: span.end - 1 }
+        let comma = package_allocation_delimiter(input, tokens, tail, ',', &"")
+        let body = package_allocation_unwrap(input, tokens, PackageAllocationRange { first: tail.first, end: comma })
+        if body.end - body.first != 1 { return false }
+        let check = if overflows { token_is(input, tokens, body.first, &"true") }
+            else { token_is(input, tokens, body.first, &"false") }
+        if check == false { return false }
+        flags = flags + flag
+        at = if comma == tail.end { comma } else { comma + 1 }
+    }
+    flags == 3
+}
+
+function package_reserve_failure(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, scope: PackageGrowScope,
+    range: PackageAllocationRange) -> Bool effects { read(input), read(tokens) } {
+    let branch = package_reserve_conditional(input, tokens, range)
+    branch.valid and package_reserve_failed_condition(input, tokens, scope, branch.condition, PACKAGE_GROW_LIMIT)
+        and package_reserve_error_variants(input, tokens, scope, branch.yes)
+        and package_reserve_growth_choice(input, tokens, scope, branch.no)
+}
+
+function package_reserve_atom(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, scope: PackageGrowScope,
+    range: PackageAllocationRange) -> UnsignedWord effects { read(input), read(tokens) } {
+    if scope.ready != 0 {
+        if package_storage_grow_equivalent(input, tokens, scope, range, &"same_elements", PACKAGE_GROW_RESULT_OWNER) { return 1 }
+        if package_reserve_relation(input, tokens, scope, range, 258, PACKAGE_GROW_RESULT_LENGTH, PACKAGE_GROW_OLD_LENGTH) { return 2 }
+        if package_reserve_relation(input, tokens, scope, range, 261, PACKAGE_GROW_RESULT_CAPACITY, PACKAGE_GROW_OLD_CAPACITY) { return 4 }
+        if package_reserve_relation(input, tokens, scope, range, 261, PACKAGE_GROW_LIMIT, PACKAGE_GROW_RESULT_CAPACITY) { return 8 }
+        if package_reserve_relation(input, tokens, scope, range, 261, PACKAGE_GROW_RESULT_CAPACITY, PACKAGE_RESERVE_NEEDED) { return 16 }
+        return if package_reserve_unchanged(input, tokens, scope, range) { 32 } else { 0 }
+    }
+    if package_storage_grow_equivalent(input, tokens, scope, range, &"same_elements", PACKAGE_GROW_FAILED_OWNER) { return 1 }
+    if package_storage_grow_equivalent(input, tokens, scope, range, &"same_allocation", PACKAGE_GROW_FAILED_OWNER) { return 2 }
+    if package_reserve_relation(input, tokens, scope, range, 258, PACKAGE_GROW_FAILED_LENGTH, PACKAGE_GROW_OLD_LENGTH) { return 4 }
+    if package_reserve_relation(input, tokens, scope, range, 258, PACKAGE_GROW_FAILED_CAPACITY, PACKAGE_GROW_OLD_CAPACITY) { return 8 }
+    if package_reserve_failed_condition(input, tokens, scope, range, PACKAGE_GROW_OLD_CAPACITY) { return 16 }
+    if package_reserve_failure(input, tokens, scope, range) { 32 } else { 0 }
+}

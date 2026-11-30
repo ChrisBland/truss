@@ -1,0 +1,253 @@
+implementation InlineDeflateFixed of DeflateFixed {
+    const TABLE_SIZE: UnsignedWord = 1024
+    const MATCH_LIMIT: UnsignedWord = 258
+    const WINDOW_LIMIT: UnsignedWord = 32768
+
+    private record Bits { at: UnsignedWord, used: UnsignedWord, byte: UInt8, ok: Bool }
+
+    // Huffman codes are sent most-significant bit first. The block header and
+    // length/distance extras use the opposite order within each bit field.
+    private function bits(output: &mutable Slice<UInt8>, cursor: Bits, value: UInt16, width: UnsignedWord,
+        huffman: Bool) -> Bits effects { write(output) }
+        requires cursor.at <= output.len and cursor.used < 8 and width <= 16
+        ensures cursor.at <= result.at and result.at <= output.len and result.used < 8
+            and (if result.ok {
+                8 * to_natural(result.at) + to_natural(result.used)
+                    == 8 * to_natural(cursor.at) + to_natural(cursor.used) + to_natural(width)
+            } else { true })
+        terminates
+    {
+        if cursor.ok == false { return cursor }
+        let mutable at = cursor.at
+        let mutable used = cursor.used
+        let mutable byte = cursor.byte
+        let mutable index: UnsignedWord = 0
+        while index < width
+            invariant index <= width and cursor.at <= at and at <= output.len and used < 8
+                and 8 * to_natural(at) + to_natural(used)
+                == 8 * to_natural(cursor.at) + to_natural(cursor.used) + to_natural(index)
+            decreases width - index
+        {
+            let shift = if huffman { width - index - 1 } else { index }
+            let flag = UInt8(shift_right(value, shift) modulo 2)
+            byte = bitwise_or(byte, shift_left(flag, used))
+            if used == 7 {
+                if at == output.len { return Bits { at: at, used: used, byte: byte, ok: false } }
+                output[at] = byte
+                at = at + 1
+                used = 0
+                byte = 0
+            } else {
+                used = used + 1
+            }
+            index = index + 1
+        }
+        Bits { at: at, used: used, byte: byte, ok: true }
+    }
+
+    private function symbol(output: &mutable Slice<UInt8>, cursor: Bits, value: UInt16) -> Bits
+        effects { write(output) }
+        requires cursor.at <= output.len and cursor.used < 8 and value <= 287
+        ensures result.at <= output.len and result.used < 8
+        terminates
+    {
+        if value <= 143 { return bits(output, cursor, value + 48, 8, true) }
+        if value <= 255 { return bits(output, cursor, value + 256, 9, true) }
+        if value <= 279 { return bits(output, cursor, value - 256, 7, true) }
+        bits(output, cursor, value - 88, 8, true)
+    }
+
+    // RFC 1951 fixed block length and distance codes, in increasing base order.
+    private function emit_match(output: &mutable Slice<UInt8>, cursor: Bits, count: UnsignedWord,
+        back: UnsignedWord) -> Bits effects { write(output) }
+        requires cursor.at <= output.len and cursor.used < 8 and 3 <= count and count <= MATCH_LIMIT
+            and 1 <= back and back <= WINDOW_LIMIT
+        ensures result.at <= output.len and result.used < 8
+        terminates
+    {
+        let length_base: [UInt16; 29] = [
+            3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+            131, 163, 195, 227, 258,
+        ]
+        let length_extra: [UInt8; 29] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+        ]
+        let distance_base: [UInt16; 30] = [
+            1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+            2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+        ]
+        let distance_extra: [UInt8; 30] = [
+            0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+        ]
+        let mutable length_index: UnsignedWord = 28
+        while length_index > 0 and UInt64(length_base[length_index]) > count invariant length_index < length_base.len decreases length_index {
+            length_index = length_index - 1
+        }
+        let mutable distance_index: UnsignedWord = 29
+        while distance_index > 0 and UInt64(distance_base[distance_index]) > back invariant distance_index < distance_base.len decreases distance_index {
+            distance_index = distance_index - 1
+        }
+        let length_origin = UInt64(length_base[length_index])
+        let distance_origin = UInt64(distance_base[distance_index])
+        let length_width = UInt64(length_extra[length_index])
+        let distance_width = UInt64(distance_extra[distance_index])
+        if length_origin > count or distance_origin > back or length_width > 5 or distance_width > 13 {
+            return Bits { at: cursor.at, used: cursor.used, byte: cursor.byte, ok: false }
+        }
+        let length_code = symbol(output, cursor, UInt16(length_index + 257))
+        let length_value = bits(output, length_code, UInt16(count - length_origin), length_width, false)
+        let distance_code = bits(output, length_value, UInt16(distance_index), 5, true)
+        bits(output, distance_code, UInt16(back - distance_origin), distance_width, false)
+    }
+
+    private function key(input: &Slice<UInt8>, at: UnsignedWord) -> UnsignedWord
+        effects { read(input) } requires at <= input.len and 3 <= input.len - at
+        ensures result < TABLE_SIZE terminates
+    {
+        ((UInt64(input[at]) * 31 + UInt64(input[at + 1])) * 31 + UInt64(input[at + 2])) modulo TABLE_SIZE
+    }
+
+    private function match_length(input: &Slice<UInt8>, at: UnsignedWord, previous: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires previous < at and at < input.len
+        ensures result <= MATCH_LIMIT and result <= input.len - at
+            and same_bytes(input, previous, input, at, result)
+        terminates
+    {
+        let remaining = input.len - at
+        let limit = if remaining < MATCH_LIMIT { remaining } else { MATCH_LIMIT }
+        let mutable count: UnsignedWord = 0
+        while count < limit
+            invariant count <= limit and same_bytes(input, previous, input, at, count)
+            decreases limit - count
+        {
+            if input[previous + count] != input[at + count] { return count }
+            count = count + 1
+        }
+        count
+    }
+
+    private function remember(input: &Slice<UInt8>, heads: &mutable Slice<UnsignedWord>,
+        start: UnsignedWord, end: UnsignedWord) -> () effects { read(input), write(heads) }
+        requires heads.len == TABLE_SIZE and start <= end and end <= input.len
+        terminates
+    {
+        let mutable at = start
+        while at < end invariant at <= end decreases end - at {
+            if 3 <= input.len - at {
+                heads[key(input, at)] = at + 1
+            }
+            at = at + 1
+        }
+    }
+
+    private function compressed_block(input: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+        tail: DeflateFixedTail, final: Bool) -> Bits
+        effects { read(input), write(output) }
+        requires tail.used < 8
+        ensures result.at <= output.len and result.used < 8
+            and (if result.ok and final { result.used == 0 and result.byte == 0 } else { true })
+        terminates
+    {
+        if output.len < 2 { return Bits { at: 0, used: tail.used, byte: tail.byte, ok: false } }
+        // Each slot holds one previous start plus one, with zero for an empty slot.
+        let mutable heads: [UnsignedWord; 1024] = [0; 1024]
+        let initial = Bits { at: 0, used: tail.used, byte: tail.byte, ok: true }
+        let header: UInt16 = if final { 3 } else { 2 }
+        let mutable cursor = bits(output, initial, header, 3, false)
+        let mutable at: UnsignedWord = 0
+        while at < input.len invariant at <= input.len and cursor.at <= output.len and cursor.used < 8
+            decreases input.len - at
+        {
+            let mutable count: UnsignedWord = 1
+            let mutable back: UnsignedWord = 0
+            if 3 <= input.len - at {
+                let head = heads[key(input, at)]
+                if head != 0 and head <= at and at - (head - 1) <= WINDOW_LIMIT {
+                    let length = match_length(input, at, head - 1)
+                    if 3 <= length {
+                        count = length
+                        back = at - (head - 1)
+                    }
+                }
+            }
+            if count >= 3 {
+                if back == 0 or WINDOW_LIMIT < back or MATCH_LIMIT < count { return Bits { at: cursor.at, used: cursor.used, byte: cursor.byte, ok: false } }
+                cursor = emit_match(output, cursor, count, back)
+            } else {
+                cursor = symbol(output, cursor, UInt16(input[at]))
+            }
+            if cursor.ok == false { return Bits { at: cursor.at, used: cursor.used, byte: cursor.byte, ok: false } }
+            if input.len - at < count { return Bits { at: cursor.at, used: cursor.used, byte: cursor.byte, ok: false } }
+            let end = at + count
+            // Keep starts inside a match eligible as subsequent candidates.
+            remember(input, &mutable heads, at, end)
+            at = end
+        }
+        cursor = symbol(output, cursor, 256)
+        if cursor.ok == false or final == false { return cursor }
+        if cursor.used == 0 {
+            return Bits { at: cursor.at, used: 0, byte: 0, ok: true }
+        }
+        if cursor.at == output.len {
+            return Bits { at: cursor.at, used: cursor.used, byte: cursor.byte, ok: false }
+        }
+        output[cursor.at] = cursor.byte
+        Bits { at: cursor.at + 1, used: 0, byte: 0, ok: true }
+    }
+
+    private function publish(source: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+        start: UnsignedWord, count: UnsignedWord) -> ()
+        effects { read(source), write(output) }
+        requires count <= source.len and start <= output.len and count <= output.len - start
+        ensures same_bytes(output, start, source, 0, count)
+            and same_bytes(output, 0, old(output), 0, start)
+            and same_bytes(output, start + count, old(output), start + count, output.len - start - count)
+        terminates
+    {
+        let mutable index: UnsignedWord = 0
+        while index < count
+            invariant index <= count and same_bytes(output, start, source, 0, index)
+                and same_bytes(output, 0, old(output), 0, start)
+                and same_bytes(output, start + count, old(output), start + count, output.len - start - count)
+            decreases count - index
+        {
+            output[start + index] = source[index]
+            index = index + 1
+        }
+    }
+
+    function encode(input: &Slice<UInt8>, scratch: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>)
+        -> DeflateFixedWrite
+    {
+        let end = output.len
+        encode_window(input, scratch, output, 0, end)
+    }
+
+    function encode_window(input: &Slice<UInt8>, scratch: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>,
+        start: UnsignedWord, end: UnsignedWord) -> DeflateFixedWrite
+    {
+        if end < start or output.len < end { return DeflateFixedBadWindow }
+        let initial = DeflateFixedTail { used: 0, byte: 0 }
+        let written = compressed_block(input, scratch, initial, true)
+        let count = written.at
+        if written.ok == false or count < 2 { return DeflateFixedScratchLimit }
+        if end - start < count { return DeflateFixedNoSpace }
+        publish(&scratch, output, start, count)
+        DeflateFixedEncoded(count)
+    }
+
+    function encode_block(input: &Slice<UInt8>, tail: DeflateFixedTail, final: Bool,
+        scratch: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>) -> DeflateFixedBlockWrite
+    {
+        if tail.used >= 8 or shift_right(tail.byte, tail.used) != 0 { return DeflateFixedBlockBadTail }
+        let written = compressed_block(input, scratch, tail, final)
+        let count = written.at
+        if written.ok == false or count == 0 or (final and count < 2) { return DeflateFixedBlockScratchLimit }
+        if count > output.len { return DeflateFixedBlockNoSpace }
+        publish(&scratch, output, 0, count)
+        DeflateFixedBlockEncoded(DeflateFixedBlock {
+            count: count, tail: DeflateFixedTail { used: written.used, byte: written.byte },
+        })
+    }
+}

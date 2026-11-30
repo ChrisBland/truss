@@ -1,0 +1,127 @@
+record LiveChunkExchange<Stream> {
+    connection: Stream, status: FetchStatus,
+    head_end: UnsignedWord, committed: UnsignedWord, logical: UnsignedWord,
+    published: UnsignedWord, body_published: UnsignedWord,
+}
+
+// Read one exchange with the shipping readers. Its receipt stores the wire
+// prefix and then the stdout acknowledgment, each exactly once.
+function read_live_chunk_exchange(connection: Result<Net.Stream, Secure.Stream>, method: H.ClientMethod,
+    input: &mutable Slice<UInt8>, window: &mutable B.BufferWindow, deadline: UInt64)
+    -> LiveChunkExchange<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, H = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window) }
+    requires window.first <= window.last and window.last <= input.len and input.len <= READ_BYTES
+    ensures erased_byte_result(exchange, to_natural(result.published) + sum_captured_lengths(read_chunked_body) - result.body_published,
+        window.first <= window.last and window.last <= input.len
+            and result.head_end <= result.committed and result.committed <= result.logical and result.logical <= result.published
+            and result.committed <= HEAD_BYTES + DECODED_LIMIT + FRAMING_LIMIT
+            and result.body_published <= sum_captured_lengths(read_chunked_body)
+            and sum_captured_lengths(read_chunked_body) - result.body_published <= DECODED_LIMIT
+            and result.committed + (window.last - window.first) == result.published
+            and old(window.last) - old(window.first) <= result.published
+            and same_sequence(byte_window(captured_bytes(exchange), 0, old(window.last) - old(window.first)),
+                byte_window(old(input), old(window.first), old(window.last) - old(window.first)))
+            and same_sequence(byte_window(captured_bytes(exchange), result.committed, window.last - window.first),
+                byte_window(input, window.first, window.last - window.first)))
+{
+    let mutable head: [UInt8; HEAD_BYTES] = [0; HEAD_BYTES]
+    let mutable read = ReadHead { result: HEAD_INVALID, length: 0, committed: 0, published: 0 }
+    let initial = window.last - window.first
+    let stream = with_erased(read_head(connection, input, window, &mutable head, &"\r\n\r\n", deadline, &mutable read),
+        erased_out(head_wire))
+    if read.result != HEAD_READY {
+        proof { assert capture_bytes(exchange, byte_window(captured_bytes(head_wire), 0, read.published)) }
+        return LiveChunkExchange { connection: stream, status: head_fetch_status(read.result), head_end: read.committed,
+            committed: read.committed, logical: read.committed, published: read.published, body_published: 0 }
+    }
+    let response = if method == ClientGet {
+        H.decoded_get_head(H.parse_get_response(&head[0..read.length]))
+    } else { H.parse_response(&head[0..read.length], method) }
+    if response.kind != ClientChunkedBody {
+        proof { assert capture_bytes(exchange, byte_window(captured_bytes(head_wire), 0, read.published)) }
+        return LiveChunkExchange { connection: stream, status: InvalidResponse, head_end: read.committed,
+            committed: read.committed, logical: read.committed, published: read.published, body_published: 0 }
+    }
+    let mutable body = H.begin_body(response, DECODED_LIMIT, FRAMING_LIMIT)
+    let prefetched = window.last - window.first
+    proof {
+        assert capture_bytes(body_start, byte_window(captured_bytes(head_wire), read.committed, prefetched))
+    }
+    let chunked = with_erased(read_chunked_body(stream, input, window, &mutable body, deadline), erased_out(body_wire))
+    let committed = read.committed + chunked.committed
+    let published = read.committed + chunked.published
+    proof {
+        assert same_sequence(byte_window(captured_bytes(body_wire), 0, prefetched), byte_window(captured_bytes(body_start), 0, prefetched))
+        assert capture_bytes(exchange, byte_concat(byte_window(captured_bytes(head_wire), 0, read.committed),
+            byte_window(captured_bytes(body_wire), 0, captured_length(body_wire))))
+        assert same_sequence(byte_window(captured_bytes(exchange), 0, read.published), byte_window(captured_bytes(head_wire), 0, read.published))
+        assert same_sequence(byte_window(captured_bytes(exchange), 0, initial),
+            byte_window(old(input), old(window.first), initial))
+        assert same_sequence(byte_window(captured_bytes(exchange), committed, window.last - window.first),
+            byte_window(captured_bytes(body_wire), chunked.committed, window.last - window.first))
+    }
+    LiveChunkExchange {
+        connection: chunked.connection, status: chunked.status, head_end: read.committed, committed: committed,
+        logical: read.committed + chunked.logical, published: published, body_published: chunked.published,
+    }
+}
+
+record LiveTwoChunked { first_end: UnsignedWord, second_start: UnsignedWord, committed: UnsignedWord,
+    logical: UnsignedWord, published: UnsignedWord, exchange_published: UnsignedWord }
+
+function fetch_two_chunked_responses(connection: Result<Net.Stream, Secure.Stream>, method: H.ClientMethod,
+    deadline: UInt64, outcome: &mutable FetchOutcome, receipt: &mutable LiveTwoChunked) -> Result<Net.Stream, Secure.Stream>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, H = HttpClient
+    effects { host_io, read(outcome), write(outcome), read(receipt), write(receipt) }
+    ensures erased_byte_result(transcript, to_natural(receipt.published) + sum_captured_lengths(read_live_chunk_exchange) - receipt.exchange_published,
+        receipt.exchange_published <= sum_captured_lengths(read_live_chunk_exchange)
+            and receipt.first_end <= receipt.committed and receipt.committed <= receipt.logical and receipt.logical <= receipt.published
+            and (if calls(read_live_chunk_exchange) == 2 { receipt.second_start == receipt.first_end }
+                else { receipt.second_start == 0 and receipt.first_end == receipt.committed }))
+{
+    let mutable input: [UInt8; READ_BYTES] = [0; READ_BYTES]
+    let mutable window = B.filled(0)
+    let first = with_erased(read_live_chunk_exchange(connection, method, &mutable input, &mutable window, deadline),
+        erased_out(first_wire))
+    let carried = window.last - window.first
+    proof {
+        assert capture_bytes(carry, byte_window(captured_bytes(first_wire), first.committed, carried))
+        assert capture_bytes(ack_one, byte_window(captured_bytes(first_wire), first.published,
+            captured_length(first_wire) - first.published))
+    }
+    outcome.status = first.status
+    if outcome.status != FetchComplete {
+        receipt.first_end = first.committed
+        receipt.second_start = 0
+        receipt.committed = first.committed
+        receipt.logical = first.logical
+        receipt.published = first.published
+        receipt.exchange_published = first.published
+        proof { assert capture_bytes(transcript, captured_bytes(first_wire)) }
+        return first.connection
+    }
+    let second = with_erased(read_live_chunk_exchange(first.connection, method, &mutable input, &mutable window, deadline),
+        erased_out(second_wire))
+    proof {
+        assert same_sequence(byte_window(captured_bytes(second_wire), 0, carried), byte_window(captured_bytes(carry), 0, carried))
+        assert capture_bytes(received, byte_concat(byte_window(captured_bytes(first_wire), 0, first.committed),
+            byte_window(captured_bytes(second_wire), 0, second.published)))
+        assert same_sequence(byte_window(captured_bytes(received), 0, first.published),
+            byte_window(captured_bytes(first_wire), 0, first.published))
+        assert capture_bytes(ack_two, byte_window(captured_bytes(second_wire), second.published,
+            captured_length(second_wire) - second.published))
+        assert capture_bytes(acknowledged, byte_concat(byte_window(captured_bytes(ack_one), 0, captured_length(ack_one)),
+            byte_window(captured_bytes(ack_two), 0, captured_length(ack_two))))
+        assert capture_bytes(transcript, byte_concat(byte_window(captured_bytes(received), 0, captured_length(received)),
+            byte_window(captured_bytes(acknowledged), 0, captured_length(acknowledged))))
+    }
+    receipt.first_end = first.committed
+    receipt.second_start = first.committed
+    receipt.committed = first.committed + second.committed
+    receipt.logical = first.committed + second.logical
+    receipt.published = first.committed + second.published
+    receipt.exchange_published = first.published + second.published
+    outcome.status = second.status
+    second.connection
+}

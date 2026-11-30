@@ -1,0 +1,273 @@
+implementation InlineZip of Zip {
+    private function directory(input: &Slice<UInt8>, end: UnsignedWord) -> ZipDirectory
+        imports B = ByteOrder effects { read(input) }
+        requires end <= input.len and input.len - end >= 22
+        ensures match result {
+            ZipOpened(cursor) => cursor.start == cursor.at and cursor.at <= cursor.end and cursor.end <= input.len
+                and (if cursor.remaining == 0 { cursor.at == cursor.end } else { cursor.at < cursor.end }),
+            ZipDirectoryMissing => true, ZipDirectoryMalformed => true, ZipDirectoryUnsupported => true,
+        }
+        terminates
+    {
+        let count = B.read_little_16(&input[end + 10..end + 12])
+        let size = UnsignedWord(B.read_little_32(&input[end + 12..end + 16]))
+        let start = UnsignedWord(B.read_little_32(&input[end + 16..end + 20]))
+        if B.read_little_32(&input[end + 4..end + 8]) != 0 or B.read_little_16(&input[end + 8..end + 10]) != count
+            or count == 65535 or size == 4294967295 or start == 4294967295
+        {
+            return ZipDirectoryUnsupported
+        }
+        if start > end or size != end - start { return ZipDirectoryMalformed }
+        if size < 46 * UnsignedWord(count) or (count == 0 and size != 0) { return ZipDirectoryMalformed }
+        if count != 0 and start == end { return ZipDirectoryMalformed }
+        ZipOpened(ZipCursor { start: start, at: start, end: end, remaining: count })
+    }
+
+    function open(input: &Slice<UInt8>) -> ZipDirectory imports B = ByteOrder {
+        if input.len < 22 { return ZipDirectoryMissing }
+        let last = input.len - 22
+        let floor = if last > 65535 { last - 65535 } else { 0 }
+        let mutable at = last
+        while true invariant floor <= at and at <= last decreases at - floor {
+            if B.read_little_32(&input[at..at + 4]) == 101010256 {
+                let comment = UnsignedWord(B.read_little_16(&input[at + 20..at + 22]))
+                if comment == last - at { return directory(input, at) }
+            }
+            if at == floor { return ZipDirectoryMissing }
+            at = at - 1
+        }
+        ZipDirectoryMissing
+    }
+
+    private function supported(flags: UInt16, method: UInt16) -> Bool
+        ensures if result { method == 0 or method == 8 } else { true }
+        terminates
+    {
+        // Permit the UTF-8 flag and, for DEFLATE, the two compression level bits.
+        let options = if flags >= 2048 { flags - 2048 } else { flags }
+        if method == 0 { options == 0 }
+        else { method == 8 and options <= 6 and options modulo 2 == 0 }
+    }
+
+    private record ZipSpan { start: UnsignedWord, end: UnsignedWord }
+
+    private function local_data(input: &Slice<UInt8>, fields: &Slice<UInt8>, name: &Slice<UInt8>,
+        header: UnsignedWord, limit: UnsignedWord, compressed: UnsignedWord) -> Option<ZipSpan>
+        imports B = ByteOrder, M = Bytes effects { read(input), read(fields), read(name) }
+        requires limit <= input.len and fields.len == 22
+        ensures match result {
+            Some(span) => span.start <= span.end and span.end <= limit,
+            None => true,
+        }
+        terminates
+    {
+        if header > limit or limit - header < 30 { return None }
+        if B.read_little_32(&input[header..header + 4]) != 67324752 or M.starts_with(&input[header..header + 30], 4, fields) == false { return None }
+        let filename = UnsignedWord(B.read_little_16(&input[header + 26..header + 28]))
+        let extra = UnsignedWord(B.read_little_16(&input[header + 28..header + 30]))
+        if filename != name.len { return None }
+        let body = header + 30
+        if filename + extra > limit - body { return None }
+        if M.starts_with(&input[body..body + filename], 0, name) == false { return None }
+        let start = body + filename + extra
+        if compressed > limit - start { return None }
+        Some(ZipSpan { start: start, end: start + compressed })
+    }
+
+    private record CentralExtent { valid: Bool, name_start: UnsignedWord, name_end: UnsignedWord, next: UnsignedWord }
+
+    private function central_extent(input: &Slice<UInt8>, at: UnsignedWord, limit: UnsignedWord) -> CentralExtent
+        imports B = ByteOrder effects { read(input) }
+        requires at <= limit and limit <= input.len and limit - at >= 46
+        ensures if result.valid {
+            at < result.name_start and result.name_start < result.name_end
+                and result.name_end <= result.next and result.next <= limit
+        } else { true }
+        terminates
+    {
+        if B.read_little_32(&input[at..at + 4]) != 33639248 {
+            return CentralExtent { valid: false, name_start: 0, name_end: 0, next: 0 }
+        }
+        let filename = UnsignedWord(B.read_little_16(&input[at + 28..at + 30]))
+        let extra = UnsignedWord(B.read_little_16(&input[at + 30..at + 32]))
+        let comment = UnsignedWord(B.read_little_16(&input[at + 32..at + 34]))
+        let name_start = at + 46
+        let tail = filename + extra + comment
+        if filename == 0 or tail > limit - name_start {
+            return CentralExtent { valid: false, name_start: 0, name_end: 0, next: 0 }
+        }
+        CentralExtent { valid: true, name_start: name_start, name_end: name_start + filename, next: name_start + tail }
+    }
+
+    private record CentralData {
+        size: UnsignedWord, compressed: UnsignedWord, header: UnsignedWord, crc32: UInt32, method: UInt16, flags: UInt16, disk: UInt16,
+    }
+
+    private function central_data(input: &Slice<UInt8>, at: UnsignedWord) -> CentralData
+        imports B = ByteOrder effects { read(input) }
+        requires at <= input.len and input.len - at >= 46
+        terminates
+    {
+        CentralData {
+            size: UnsignedWord(B.read_little_32(&input[at + 24..at + 28])),
+            compressed: UnsignedWord(B.read_little_32(&input[at + 20..at + 24])),
+            header: UnsignedWord(B.read_little_32(&input[at + 42..at + 46])),
+            crc32: B.read_little_32(&input[at + 16..at + 20]),
+            method: B.read_little_16(&input[at + 10..at + 12]),
+            flags: B.read_little_16(&input[at + 8..at + 10]),
+            disk: B.read_little_16(&input[at + 34..at + 36]),
+        }
+    }
+
+    function next(input: &Slice<UInt8>, cursor: ZipCursor) -> ZipNext {
+        if cursor.start > cursor.at or cursor.at > cursor.end or cursor.end > input.len { return ZipEntryMalformed }
+        if cursor.remaining == 0 {
+            return if cursor.at == cursor.end { ZipEnd } else { ZipEntryMalformed }
+        }
+        if cursor.end - cursor.at < 46 { return ZipEntryMalformed }
+        let at = cursor.at
+        let extent = central_extent(input, at, cursor.end)
+        if extent.valid == false { return ZipEntryMalformed }
+        let remaining = cursor.remaining - 1
+        if remaining == 0 and extent.next != cursor.end { return ZipEntryMalformed }
+        if remaining != 0 and cursor.end - extent.next < 46 * UnsignedWord(remaining) { return ZipEntryMalformed }
+        let central = central_data(input, at)
+        if supported(central.flags, central.method) == false or central.disk != 0 { return ZipEntryUnsupported }
+        if central.size == 4294967295 or central.compressed == 4294967295 or central.header == 4294967295 {
+            return ZipEntryUnsupported
+        }
+        if central.method == 0 and central.size != central.compressed { return ZipEntryMalformed }
+        match local_data(input, &input[at + 6..at + 28], &input[extent.name_start..extent.name_end], central.header,
+            cursor.start, central.compressed) {
+            Some(span) => {
+                let entry = ZipEntry { name_start: extent.name_start, name_end: extent.name_end, data_start: span.start,
+                    data_end: span.end, size: central.size, crc32: central.crc32, method: central.method }
+                let rest = ZipCursor { start: cursor.start, at: extent.next, end: cursor.end, remaining: remaining }
+                ZipEntryReady(ZipItem { entry: entry, rest: rest })
+            },
+            None => ZipEntryMalformed,
+        }
+    }
+
+    function decode(input: &Slice<UInt8>, entry: ZipEntry, output: &mutable Slice<UInt8>) -> ZipDecode
+        imports C = Crc32, D = Deflate, M = Bytes
+    {
+        if entry.data_start > entry.data_end or entry.data_end > input.len { return ZipBadEntry }
+        if entry.method != 0 and entry.method != 8 { return ZipBadEntry }
+        let compressed = entry.data_end - entry.data_start
+        if entry.method == 0 and compressed != entry.size { return ZipBadEntry }
+        if entry.size > output.len { return ZipShortOutput }
+        if entry.method == 0 {
+            if C.update_ieee(0, &input[entry.data_start..entry.data_end]) != entry.crc32 { return ZipCrcMismatch }
+            M.copy(&mutable output[0..entry.size], 0, &input[entry.data_start..entry.data_end], 0, entry.size);
+        } else {
+            match D.inflate(&input[entry.data_start..entry.data_end], &mutable output[0..entry.size]) {
+                DeflateDecoded(extent) => {
+                    if extent.consumed != compressed or extent.written != entry.size { return ZipBadData }
+                },
+                DeflateInputEnd(_) => { return ZipBadData },
+                DeflateMalformed(_) => { return ZipBadData },
+                DeflateOutputLimit(_) => { return ZipBadData },
+            };
+            if C.update_ieee(0, &output[0..entry.size]) != entry.crc32 { return ZipCrcMismatch }
+        }
+        ZipDecoded(entry.size)
+    }
+
+    private function clear(output: &mutable Slice<UInt8>) -> ()
+        effects { write(output) }
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        while at < output.len invariant at <= output.len decreases output.len - at {
+            output[at] = 0
+            at = at + 1
+        }
+    }
+
+    private function member_fields(output: &mutable Slice<UInt8>, size: UInt32, crc: UInt32) -> ()
+        imports B = ByteOrder effects { write(output) }
+        requires output.len == 22
+        terminates
+    {
+        output[0] = 10
+        output[8] = 33 // DOS date 1980-01-01.
+        B.write_little_32(&mutable output[10..14], crc);
+        B.write_little_32(&mutable output[14..18], size);
+        B.write_little_32(&mutable output[18..22], size);
+    }
+
+    private function local_header(output: &mutable Slice<UInt8>, filename: UInt16, size: UInt32, crc: UInt32) -> ()
+        imports B = ByteOrder effects { write(output) }
+        requires output.len == 30
+        terminates
+    {
+        clear(output);
+        B.write_little_32(&mutable output[0..4], 67324752);
+        member_fields(&mutable output[4..26], size, crc);
+        B.write_little_16(&mutable output[26..28], filename);
+    }
+
+    private function central_header(output: &mutable Slice<UInt8>, filename: UInt16, size: UInt32, crc: UInt32) -> ()
+        imports B = ByteOrder effects { write(output) }
+        requires output.len == 46
+        terminates
+    {
+        clear(output);
+        B.write_little_32(&mutable output[0..4], 33639248);
+        output[4] = 20
+        member_fields(&mutable output[6..28], size, crc);
+        B.write_little_16(&mutable output[28..30], filename);
+    }
+
+    private function footer(output: &mutable Slice<UInt8>, offset: UInt32, size: UInt32) -> ()
+        imports B = ByteOrder effects { write(output) }
+        requires output.len == 22
+        terminates
+    {
+        clear(output);
+        B.write_little_32(&mutable output[0..4], 101010256);
+        output[8] = 1
+        output[10] = 1
+        B.write_little_32(&mutable output[12..16], size);
+        B.write_little_32(&mutable output[16..20], offset);
+    }
+
+    private function stored_member(name: &Slice<UInt8>, input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> ()
+        imports C = Crc32, M = Bytes effects { read(name), read(input), write(output) }
+        requires 0 < name.len and name.len <= 65535 and output.len <= 4294967294
+            and to_natural(output.len) == 98 + 2 * to_natural(name.len) + to_natural(input.len)
+        terminates
+    {
+        let body = 30 + name.len
+        let central = body + input.len
+        let central_name = central + 46
+        let end = central_name + name.len
+        let size = UInt32(input.len)
+        let filename = UInt16(name.len)
+        let crc = C.update_ieee(0, input)
+        local_header(&mutable output[0..30], filename, size, crc);
+        M.copy(&mutable output[30..body], 0, name, 0, name.len);
+        M.copy(&mutable output[body..central], 0, input, 0, input.len);
+        central_header(&mutable output[central..central_name], filename, size, crc);
+        M.copy(&mutable output[central_name..end], 0, name, 0, name.len);
+        footer(&mutable output[end..output.len], UInt32(central), UInt32(46 + name.len));
+    }
+
+    function write_stored(name: &Slice<UInt8>, input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> ZipWrite
+        imports M = Bytes
+    {
+        if name.len == 0 or name.len > 65535 { return ZipWriteInvalidName }
+        match M.find_byte(name, 0) {
+            Some(_) => { return ZipWriteInvalidName },
+            None => {},
+        };
+        let overhead = 98 + 2 * name.len
+        if input.len > 4294967294 - overhead { return ZipWriteTooLarge }
+        let count = overhead + input.len
+        if count > output.len { return ZipWriteShortOutput }
+
+        stored_member(name, input, &mutable output[0..count]);
+        ZipWritten(count)
+    }
+}

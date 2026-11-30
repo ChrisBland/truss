@@ -1,0 +1,80 @@
+const COUNTER_HEAD_LIMIT: UnsignedWord = 4096
+const COUNTER_JSON_LIMIT: UnsignedWord = 128
+const COUNTER_FORM_LIMIT: UnsignedWord = 512
+const COUNTER_REQUEST_LIMIT: UnsignedWord = COUNTER_HEAD_LIMIT + COUNTER_FORM_LIMIT
+
+enum CounterMediaKind { CounterJson, CounterForm, CounterUnsupported }
+record CounterContentType { kind: CounterMediaKind, start: UnsignedWord, end: UnsignedWord }
+
+function counter_media_kind(input: &Slice<UInt8>) -> CounterMediaKind
+    imports M = MediaType effects { read(input) } terminates
+{
+    match M.parse(input, 256, 8) {
+        MediaParsed(media) => {
+            if M.equal_ascii_fold(&input[media.type_start..media.type_end], &"application")
+                and M.equal_ascii_fold(&input[media.subtype_start..media.subtype_end], &"json") { return CounterJson }
+            if M.equal_ascii_fold(&input[media.type_start..media.type_end], &"multipart")
+                and M.equal_ascii_fold(&input[media.subtype_start..media.subtype_end], &"form-data") { return CounterForm }
+            CounterUnsupported
+        },
+        MediaMalformed(_) => CounterUnsupported,
+        MediaByteLimit => CounterUnsupported,
+        MediaParameterLimit => CounterUnsupported,
+    }
+}
+
+function counter_content_type(input: &Slice<UInt8>) -> CounterContentType
+    imports F = Http, M = MediaType effects { read(input) }
+    ensures result.start <= result.end and result.end <= input.len
+    terminates
+{
+    let invalid = CounterContentType { kind: CounterUnsupported, start: 0, end: 0 }
+    let mutable selected = CounterContentType { kind: CounterJson, start: 0, end: 0 }
+    let mutable found = false
+    let mutable at: UnsignedWord = 0
+    while at < input.len
+        invariant at <= input.len and selected.start <= selected.end and selected.end <= input.len
+        decreases input.len - at
+    {
+        let field = F.next_header(input, at)
+        if field.kind == HeaderEnd { return selected }
+        if field.kind != HeaderField or field.next <= at { return invalid }
+        if M.equal_ascii_fold(&input[field.name_start..field.name_end], &"content-type") {
+            if found { return invalid }
+            let kind = counter_media_kind(&input[field.value_start..field.value_end])
+            selected = CounterContentType { kind: kind, start: field.value_start, end: field.value_end }
+            found = true
+        }
+        at = field.next
+    }
+    invalid
+}
+
+function counter_request_budget(input: &Slice<UInt8>) -> UnsignedWord
+    imports F = Http effects { read(input) }
+    terminates
+{
+    let head_limit = if input.len < COUNTER_HEAD_LIMIT { input.len } else { COUNTER_HEAD_LIMIT }
+    let end = F.request_head_end(&input[0..head_limit], 0)
+    if end != 0 and counter_content_type(&input[0..end]).kind == CounterForm {
+        COUNTER_FORM_LIMIT
+    } else { COUNTER_JSON_LIMIT }
+}
+
+function counter_request(input: &Slice<UInt8>, eof: Bool) -> H.RequestResult
+    imports H = HttpTest effects { read(input) }
+    ensures match result {
+        RequestReady(request) => request.minor <= 1 and request.path_start <= request.path_end
+            and request.path_end <= request.head_end and request.head_end <= request.body_end
+            and request.body_end <= input.len,
+        RequestEnd => true,
+        RequestHeadPending => true,
+        RequestBodyPending => true,
+        RequestTruncated => true,
+        RequestRejected(_) => true,
+        RequestChunked => true,
+    }
+    terminates
+{
+    H.read_request(input, COUNTER_HEAD_LIMIT, counter_request_budget(input), eof)
+}

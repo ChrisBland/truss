@@ -1,0 +1,85 @@
+implementation InlineHttpTwoServerSend of HttpTwoServerSend {
+    function begin(credit: UInt32) -> ServerSendState {
+        ServerSendState { credit: Int64(credit), sent: 0, phase: SEND_HEADERS_PENDING }
+    }
+
+    function increase(prior: &ServerSendState, increment: UInt32) -> ServerSendWindow imports F = HttpTwoFlowControl {
+        match F.apply_increment(prior.credit, increment) {
+            WindowChanged(credit) => SendWindowChanged(ServerSendState { credit: credit, sent: prior.sent, phase: prior.phase }),
+            WindowOverflow => SendWindowOverflow,
+            WindowInvalid => SendWindowInvalid,
+        }
+    }
+
+    function adjust(prior: &ServerSendState, before: UInt32, after: UInt32) -> ServerSendWindow imports F = HttpTwoFlowControl {
+        match F.adjust_initial(prior.credit, before, after) {
+            WindowChanged(credit) => SendWindowChanged(ServerSendState { credit: credit, sent: prior.sent, phase: prior.phase }),
+            WindowOverflow => SendWindowOverflow,
+            WindowInvalid => SendWindowInvalid,
+        }
+    }
+
+    function offer(prior: &ServerSendState, source: &ServerSendSource, connection: UInt32,
+        max_payload: UInt32, remote_closed: Bool) -> ServerSendOffer imports R = HttpTwoServerResponse
+    {
+        if prior.phase > SEND_CLOSED { return SendInvalid }
+        let progress = R.ServerResponseProgress { opened: true, remote_closed: remote_closed,
+            local_closed: prior.phase == SEND_CLOSED, headers_sent: prior.phase == SEND_BODY_PENDING, sent: prior.sent }
+        let lengths = R.ServerResponseLengths { fields: source.fields, body: source.body, suppress_body: source.suppress_body }
+        let credit = R.ServerResponseCredit { connection: connection, stream: prior.credit, max_payload: max_payload }
+        match R.offer(&progress, &lengths, &credit) {
+            ServerResponseWaitRequest => SendWaitRequest,
+            ServerResponseWaitCredit => SendWaitCredit,
+            ServerResponseFinished => SendFinished,
+            ServerResponseInvalid => SendInvalid,
+            ServerResponseHeaders(ended) => {
+                if source.fields == 0 { return SendInvalid }
+                SendFrame(ServerSendFrame { data: false, end_stream: ended, start: 0, end: source.fields })
+            },
+            ServerResponsePayload(data) => SendFrame(ServerSendFrame {
+                data: true, end_stream: data.end_stream, start: data.start, end: data.end }),
+        }
+    }
+
+    function offer_stream(prior: &ServerSendState, fields: UnsignedWord, suppress_body: Bool,
+        connection: UInt32, max_payload: UInt32, remote_closed: Bool) -> ServerSendOffer
+    {
+        let source = ServerSendSource { fields: fields, body: 18446744073709551615, suppress_body: suppress_body }
+        match offer(prior, &source, connection, max_payload, remote_closed) {
+            SendFrame(frame) => SendFrame(ServerSendFrame {
+                data: frame.data, end_stream: frame.end_stream and frame.data == false,
+                start: frame.start, end: frame.end }),
+            SendWaitRequest => SendWaitRequest,
+            SendWaitCredit => SendWaitCredit,
+            SendFinished => SendFinished,
+            SendInvalid => SendInvalid,
+        }
+    }
+
+    function commit(prior: &ServerSendState, connection: UInt32, frame: &ServerSendFrame,
+        accepted: UnsignedWord) -> ServerSendCommit imports F = HttpTwoFlowControl
+    {
+        if frame.start > frame.end or frame.end - frame.start > 16777215 { return SendCommitRejected }
+        if frame.start == frame.end and (frame.data == false or frame.end_stream == false) {
+            return SendCommitRejected
+        }
+        let count = frame.end - frame.start
+        if accepted != 9 + count or connection > 2147483647 or prior.credit < -2147483647
+            or prior.credit > 2147483647 or prior.phase >= SEND_CLOSED { return SendCommitRejected }
+        let phase = if frame.end_stream { SEND_CLOSED } else { SEND_BODY_PENDING }
+        if frame.data == false {
+            if prior.phase != SEND_HEADERS_PENDING or prior.sent != 0 or frame.start != 0 { return SendCommitRejected }
+            let stream = ServerSendState { credit: prior.credit, sent: 0, phase: phase }
+            return SendCommitted(ServerSendAdvance { stream: stream, connection: connection })
+        }
+        if prior.phase != SEND_BODY_PENDING or frame.start != prior.sent { return SendCommitRejected }
+        match F.reserve_data(connection, prior.credit, UInt32(count), frame.end_stream) {
+            DataGranted(next) => {
+                let stream = ServerSendState { credit: next.stream, sent: frame.end, phase: phase }
+                SendCommitted(ServerSendAdvance { stream: stream, connection: next.connection })
+            },
+            DataBlocked => SendCommitRejected,
+            DataInvalid => SendCommitRejected,
+        }
+    }
+}

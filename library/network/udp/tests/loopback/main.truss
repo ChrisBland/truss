@@ -1,0 +1,151 @@
+function loopback(family: UInt8) -> U.UdpEndpoint imports U = Udp {
+    U.UdpEndpoint { family: family, high: 0, low: if family == 4 { 2130706433 } else { 1 }, scope: 0, port: 0 }
+}
+
+function blocked(socket: &U.Socket) -> Bool imports U = Udp effects { host_io, read(socket) } {
+    let mutable bytes: [UInt8; 3] = [165; 3]
+    match U.receive(socket, &mutable bytes) {
+        UdpReceived(_) => false,
+        UdpReceiveFailed(error) => match error {
+            UdpWouldBlock => bytes[0] == 165 and bytes[1] == 165 and bytes[2] == 165,
+            UdpClosed => false, UdpInterrupted => false, UdpInvalidEndpoint => false,
+            UdpTooLarge => false, UdpSystem(_) => false,
+        },
+    }
+}
+
+function sent(socket: &U.Socket, target: U.UdpEndpoint, message: &Slice<UInt8>) -> Bool
+    imports U = Udp effects { host_io, read(socket), read(message) }
+{
+    match U.send(socket, target, message) { UdpSent => true, UdpSendFailed(_) => false }
+}
+
+function wait_datagram(socket: &U.Socket, bytes: &mutable Slice<UInt8>) -> Option<U.UdpDatagram>
+    imports U = Udp effects { host_io, read(socket), write(bytes) }
+{
+    let mutable attempts: UInt16 = 0
+    while attempts < 256 invariant attempts <= 256 {
+        match U.receive(socket, bytes) {
+            UdpReceived(packet) => { return Some(packet) },
+            UdpReceiveFailed(error) => match error {
+                UdpWouldBlock => {}, UdpInterrupted => {},
+                UdpClosed => { return None }, UdpInvalidEndpoint => { return None },
+                UdpTooLarge => { return None }, UdpSystem(_) => { return None },
+            },
+        };
+        attempts = attempts + 1
+    }
+    None
+}
+
+function expect_packet(peer: &U.Socket, expected: U.UdpEndpoint) -> Bool
+    imports U = Udp effects { host_io, read(peer) }
+{
+    let mutable bytes: [UInt8; 4] = [165; 4]
+    let packet = match wait_datagram(peer, &mutable bytes) { Some(value) => value, None => { return false } }
+    packet.peer.family == expected.family and packet.peer.high == expected.high and packet.peer.low == expected.low
+        and packet.peer.scope == expected.scope and packet.peer.port == expected.port
+        and packet.count == 3 and packet.truncated == false
+        and bytes[0] == 'A' and bytes[1] == 0 and bytes[2] == 'Z' and bytes[3] == 165
+}
+
+function expect_truncated(peer: &U.Socket) -> Bool imports U = Udp effects { host_io, read(peer) } {
+    let mutable bytes: [UInt8; 3] = [165; 3]
+    match wait_datagram(peer, &mutable bytes[0..2]) {
+        Some(packet) => packet.count == 2 and packet.truncated and bytes[0] == 'A' and bytes[1] == 0 and bytes[2] == 165,
+        None => false,
+    }
+}
+
+function expect_zero_offer(peer: &U.Socket, truncated: Bool) -> Bool imports U = Udp effects { host_io, read(peer) } {
+    let mutable bytes: [UInt8; 1] = [165; 1]
+    match wait_datagram(peer, &mutable bytes[0..0]) {
+        Some(packet) => packet.count == 0 and packet.truncated == truncated and bytes[0] == 165,
+        None => false,
+    }
+}
+
+function duplicate_port(endpoint: U.UdpEndpoint) -> Bool imports U = Udp effects { host_io } {
+    let duplicate = U.open(endpoint)
+    let rejected = match U.open_error(&duplicate) {
+        None => false,
+        Some(error) => match error {
+            UdpSystem(_) => true, UdpClosed => false, UdpWouldBlock => false, UdpInterrupted => false,
+            UdpInvalidEndpoint => false, UdpTooLarge => false,
+        },
+    }
+    let cleanup = U.close(duplicate)
+    rejected and cleanup == 0
+}
+
+function invalid_owner() -> Bool imports U = Udp effects { host_io } {
+    let socket = U.open(loopback(5))
+    let rejected = match U.open_error(&socket) {
+        None => false,
+        Some(error) => match error {
+            UdpInvalidEndpoint => true, UdpSystem(_) => false, UdpClosed => false, UdpWouldBlock => false,
+            UdpInterrupted => false, UdpTooLarge => false,
+        },
+    }
+    let cleanup = U.close(socket)
+    rejected and cleanup == 0
+}
+
+function close_socket(socket: U.Socket) -> () imports U = Udp effects { host_io } {
+    U.close(socket);
+}
+
+function rejects_port_zero(socket: &U.Socket, peer: U.UdpEndpoint) -> Bool
+    imports U = Udp effects { host_io, read(socket) }
+{
+    let target = U.UdpEndpoint { family: peer.family, high: peer.high, low: peer.low, scope: peer.scope, port: 0 }
+    match U.send(socket, target, &"x") {
+        UdpSent => false,
+        UdpSendFailed(error) => match error {
+            UdpInvalidEndpoint => true, UdpSystem(_) => false, UdpClosed => false, UdpWouldBlock => false,
+            UdpInterrupted => false, UdpTooLarge => false,
+        },
+    }
+}
+
+function reuse_port(family: UInt8) -> Bool imports U = Udp effects { host_io } {
+    let first = U.open(loopback(family))
+    let endpoint = U.local_endpoint(&first)
+    if U.close(first) != 0 { return false }
+    let local = match endpoint { Some(bound) => bound, None => { return false } }
+    if local.port == 0 { return false }
+    let second = U.open(local)
+    let rebound = U.local_endpoint(&second)
+    if U.close(second) != 0 { return false }
+    match rebound { Some(bound) => bound.port == local.port, None => false }
+}
+
+function exchange(family: UInt8) -> UInt8 imports U = Udp effects { host_io } {
+    let sending = U.open(loopback(family))
+    defer close_socket(sending)
+    let receiving = U.open(loopback(family))
+    defer close_socket(receiving)
+    let sender = match U.local_endpoint(&sending) { Some(value) => value, None => { return 1 } }
+    let receiver = match U.local_endpoint(&receiving) { Some(value) => value, None => { return 2 } }
+    if sender.port == 0 or receiver.port == 0 or receiver.port == sender.port { return 3 }
+    if blocked(&receiving) == false or duplicate_port(receiver) == false or rejects_port_zero(&sending, receiver) == false {
+        return 4
+    }
+    if sent(&sending, receiver, &"A\0Z") == false or expect_packet(&receiving, sender) == false { return 5 }
+    if sent(&sending, receiver, &"A\0Z") == false or expect_truncated(&receiving) == false { return 6 }
+    if sent(&sending, receiver, &"") == false or expect_zero_offer(&receiving, false) == false { return 7 }
+    if sent(&sending, receiver, &"X") == false or expect_zero_offer(&receiving, true) == false { return 8 }
+    if blocked(&receiving) == false { return 9 }
+    0
+}
+
+function main() -> UInt8 effects { host_io } {
+    if invalid_owner() == false { return 20 }
+    let ipv4 = exchange(4)
+    if ipv4 != 0 { return ipv4 }
+    let ipv6 = exchange(6)
+    if ipv6 != 0 and ipv6 <= 9 { return 10 + ipv6 }
+    if ipv6 != 0 { return 19 }
+    if reuse_port(4) == false or reuse_port(6) == false { return 21 }
+    0
+}

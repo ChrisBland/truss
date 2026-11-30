@@ -1,0 +1,328 @@
+// Copyright Bret Taylor
+
+// Generic bodies are checked before specialization, including unused bodies.
+// Grammar continuations live in the parser's growable LIFO scratch arena, so
+// source nesting never consumes the native call stack.
+const TM_FRAME_WORDS: UnsignedWord = 6
+const TM_ACTION: UnsignedWord = 1
+const TM_ARGUMENT: UnsignedWord = 2
+const TM_CAPTURE: UnsignedWord = 3
+
+const TM_EXPRESSION: UnsignedWord = 1
+const TM_OPERAND: UnsignedWord = 10
+const TM_PRIMARY: UnsignedWord = 20
+const TM_NAMED: UnsignedWord = 30
+const TM_LIST: UnsignedWord = 35
+const TM_IF: UnsignedWord = 40
+const TM_MATCH: UnsignedWord = 50
+const TM_BLOCK: UnsignedWord = 60
+const TM_STATEMENT: UnsignedWord = 70
+
+function tm_push(state: &mutable Slice<UnsignedWord>, action: UnsignedWord, argument: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(state) } {
+    let frame = parser_allocate_scratch(state, TM_FRAME_WORDS)
+    if frame == 0 { return 0 }
+    state[frame] = state[TM_TOP]
+    state[frame + TM_ACTION] = action
+    state[frame + TM_ARGUMENT] = argument
+    state[TM_TOP] = frame
+    1
+}
+
+function tm_finish(state: &mutable Slice<UnsignedWord>, value: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(state) } {
+    let frame = state[TM_TOP]
+    let previous = state[frame]
+    parser_release_scratch(state, frame)
+    state[TM_TOP] = previous
+    state[TM_VALUE] = value
+    1
+}
+
+function tm_tail(state: &mutable Slice<UnsignedWord>, action: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(state) } {
+    state[state[TM_TOP] + TM_ACTION] = action
+    1
+}
+
+function tm_child(state: &mutable Slice<UnsignedWord>, action: UnsignedWord, continuation: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(state) } {
+    state[state[TM_TOP] + TM_ACTION] = continuation
+    tm_push(state, action, 0)
+}
+
+function tm_expression_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let frame = state[TM_TOP]
+    let action = state[frame + TM_ACTION]
+    if action == TM_EXPRESSION { return tm_child(state, TM_OPERAND, 2) }
+    if action == 2 {
+        state[frame + TM_CAPTURE] = state[TM_VALUE]
+        return tm_tail(state, 3)
+    }
+    if action == 3 {
+        let rank = precedence(operator_at(input, tokens, &state))
+        if rank == 0 or rank < state[frame + TM_ARGUMENT] {
+            return tm_finish(state, state[frame + TM_CAPTURE])
+        }
+        state[0] = state[0] + 1
+        state[frame + TM_ACTION] = 4
+        return tm_push(state, TM_EXPRESSION, rank + 1)
+    }
+    if action == 4 {
+        state[frame + TM_CAPTURE] = TEMPLATE_VALUE
+        return tm_tail(state, 3)
+    }
+    if action == TM_OPERAND {
+        if accept(tokens, state, '-') or template_word(input, tokens, state, &"try") {
+            return tm_child(state, TM_OPERAND, 11)
+        }
+        if accept(tokens, state, '&') {
+            template_word(input, tokens, state, &"mutable");
+            return tm_child(state, TM_OPERAND, 11)
+        }
+        return tm_child(state, TM_PRIMARY, 12)
+    }
+    if action == 11 { return tm_finish(state, TEMPLATE_VALUE) }
+    if action == 12 {
+        state[frame + TM_ARGUMENT] = state[TM_VALUE]
+        return tm_tail(state, 13)
+    }
+    if action == 13 {
+        if accept(tokens, state, '[') { return tm_child(state, TM_EXPRESSION, 14) }
+        if accept(tokens, state, '.') {
+            if template_name(input, tokens, state) == false { return 0 }
+            if state[frame + TM_ARGUMENT] == TEMPLATE_NAME { return tm_child(state, TM_NAMED, 16) }
+            state[frame + TM_ARGUMENT] = TEMPLATE_PLACE
+            return 1
+        }
+        return tm_finish(state, state[frame + TM_ARGUMENT])
+    }
+    if action == 14 {
+        if accept(tokens, state, 262) { return tm_child(state, TM_EXPRESSION, 15) }
+        if accept(tokens, state, ']') == false { return 0 }
+        state[frame + TM_ARGUMENT] = TEMPLATE_PLACE
+        return tm_tail(state, 13)
+    }
+    if action == 15 {
+        if accept(tokens, state, ']') == false { return 0 }
+        state[frame + TM_ARGUMENT] = TEMPLATE_VALUE
+        return tm_tail(state, 13)
+    }
+    if action == 16 {
+        let shape = state[TM_VALUE]
+        state[frame + TM_ARGUMENT] = if shape == TEMPLATE_NAME { TEMPLATE_PLACE } else { shape }
+        return tm_tail(state, 13)
+    }
+    0
+}
+
+function tm_primary_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let frame = state[TM_TOP]
+    let action = state[frame + TM_ACTION]
+    if action == TM_PRIMARY {
+        if template_word(input, tokens, state, &"if") { return tm_tail(state, TM_IF) }
+        if template_word(input, tokens, state, &"match") { return tm_tail(state, TM_MATCH) }
+        if accept(tokens, state, '(') {
+            if accept(tokens, state, ')') { return tm_finish(state, TEMPLATE_VALUE) }
+            return tm_child(state, TM_EXPRESSION, 21)
+        }
+        if accept(tokens, state, '[') {
+            if accept(tokens, state, ']') { return tm_finish(state, TEMPLATE_VALUE) }
+            return tm_child(state, TM_EXPRESSION, 22)
+        }
+        if accept(tokens, state, 2) or accept(tokens, state, 3) or accept(tokens, state, 4)
+            or template_word(input, tokens, state, &"true") or template_word(input, tokens, state, &"false")
+        { return tm_finish(state, TEMPLATE_VALUE) }
+        if template_name(input, tokens, state) == false { return 0 }
+        return tm_tail(state, TM_NAMED)
+    }
+    if action == 21 {
+        if accept(tokens, state, ')') == false { return 0 }
+        return tm_finish(state, state[TM_VALUE])
+    }
+    if action == 22 {
+        if accept(tokens, state, ';') {
+            if template_array_count(input, tokens, state) == false or accept(tokens, state, ']') == false { return 0 }
+            return tm_finish(state, TEMPLATE_VALUE)
+        }
+        if accept(tokens, state, ',') {
+            state[frame + TM_ARGUMENT] = ']'
+            return tm_tail(state, TM_LIST)
+        }
+        if accept(tokens, state, ']') == false { return 0 }
+        return tm_finish(state, TEMPLATE_VALUE)
+    }
+    if action == TM_NAMED {
+        let start = state[0]
+        if accept(tokens, state, '<') {
+            // Restore only the token cursor when '<' belongs to a binary expression.
+            if template_type_arguments(input, tokens, state, 0) == false or current_token(tokens, &state) != '(' {
+                state[0] = start
+            }
+        }
+        if accept(tokens, state, '(') {
+            state[frame + TM_ARGUMENT] = ')'
+            return tm_tail(state, TM_LIST)
+        }
+        if record_literal_follows(tokens, state[1], state[0]) and identifier_token(input, tokens, state[0] + 1) {
+            if accept(tokens, state, '{') == false { return 0 }
+            return tm_tail(state, 31)
+        }
+        return tm_finish(state, TEMPLATE_NAME)
+    }
+    if action == 31 {
+        if accept(tokens, state, '}') { return tm_finish(state, TEMPLATE_VALUE) }
+        if template_name(input, tokens, state) == false or accept(tokens, state, ':') == false { return 0 }
+        return tm_child(state, TM_EXPRESSION, 32)
+    }
+    if action == 32 {
+        if accept(tokens, state, ',') { return tm_tail(state, 31) }
+        if accept(tokens, state, '}') == false { return 0 }
+        return tm_finish(state, TEMPLATE_VALUE)
+    }
+    if action == TM_LIST {
+        if accept(tokens, state, state[frame + TM_ARGUMENT]) { return tm_finish(state, TEMPLATE_VALUE) }
+        return tm_child(state, TM_EXPRESSION, 36)
+    }
+    if action == 36 {
+        if accept(tokens, state, ',') { return tm_tail(state, TM_LIST) }
+        if accept(tokens, state, state[frame + TM_ARGUMENT]) == false { return 0 }
+        return tm_finish(state, TEMPLATE_VALUE)
+    }
+    0
+}
+
+function tm_control_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let action = state[state[TM_TOP] + TM_ACTION]
+    if action == TM_IF { return tm_child(state, TM_EXPRESSION, 41) }
+    if action == 41 { return tm_child(state, TM_BLOCK, 42) }
+    if action == 42 {
+        if template_word(input, tokens, state, &"else") == false { return tm_finish(state, TEMPLATE_IF_STATEMENT) }
+        if template_word(input, tokens, state, &"if") { return tm_child(state, TM_IF, 43) }
+        return tm_child(state, TM_BLOCK, 43)
+    }
+    if action == 43 { return tm_finish(state, TEMPLATE_VALUE) }
+    if action == TM_MATCH { return tm_child(state, TM_EXPRESSION, 51) }
+    if action == 51 {
+        if accept(tokens, state, '{') == false { return 0 }
+        return tm_tail(state, 52)
+    }
+    if action == 52 {
+        if accept(tokens, state, '}') { return tm_finish(state, TEMPLATE_VALUE) }
+        if template_name(input, tokens, state) == false { return 0 }
+        if accept(tokens, state, '(') and template_match_bindings(input, tokens, state) == false { return 0 }
+        if accept(tokens, state, 257) == false { return 0 }
+        if current_token(tokens, &state) == '{' { return tm_child(state, TM_BLOCK, 53) }
+        return tm_child(state, TM_EXPRESSION, 53)
+    }
+    if action == 53 {
+        if accept(tokens, state, ',') { return tm_tail(state, 52) }
+        if accept(tokens, state, '}') == false { return 0 }
+        return tm_finish(state, TEMPLATE_VALUE)
+    }
+    if action == TM_BLOCK {
+        if accept(tokens, state, '{') == false { return 0 }
+        return tm_tail(state, 61)
+    }
+    if action == 61 {
+        if accept(tokens, state, '}') { return tm_finish(state, TEMPLATE_VALUE) }
+        return tm_child(state, TM_STATEMENT, 62)
+    }
+    if action == 62 { return tm_tail(state, 61) }
+    0
+}
+
+function tm_statement_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let action = state[state[TM_TOP] + TM_ACTION]
+    if action == TM_STATEMENT {
+        if template_word(input, tokens, state, &"let") {
+            template_word(input, tokens, state, &"mutable");
+            if template_name(input, tokens, state) == false
+                or (accept(tokens, state, ':') and template_type(input, tokens, state, 0) == false)
+                or accept(tokens, state, '=') == false { return 0 }
+            return tm_child(state, TM_EXPRESSION, 71)
+        }
+        if template_word(input, tokens, state, &"defer") {
+            if template_name(input, tokens, state) == false
+                or (accept(tokens, state, '.') and template_name(input, tokens, state) == false)
+                or accept(tokens, state, '(') == false or template_name(input, tokens, state) == false { return 0 }
+            accept(tokens, state, ',');
+            if accept(tokens, state, ')') == false { return 0 }
+            return tm_tail(state, 71)
+        }
+        if template_word(input, tokens, state, &"return") {
+            let kind = current_token(tokens, &state)
+            if kind == ';' or kind == '}' { return tm_tail(state, 71) }
+            return tm_child(state, TM_EXPRESSION, 71)
+        }
+        if template_word(input, tokens, state, &"while") { return tm_child(state, TM_EXPRESSION, 72) }
+        if template_word(input, tokens, state, &"proof") {
+            if accept(tokens, state, '{') == false or template_word(input, tokens, state, &"assert") == false { return 0 }
+            return tm_child(state, TM_EXPRESSION, 75)
+        }
+        return tm_child(state, TM_EXPRESSION, 76)
+    }
+    if action == 71 {
+        accept(tokens, state, ';');
+        return tm_finish(state, TEMPLATE_VALUE)
+    }
+    if action == 72 {
+        if template_word(input, tokens, state, &"invariant") { return tm_child(state, TM_EXPRESSION, 72) }
+        if template_word(input, tokens, state, &"decreases") { return tm_child(state, TM_EXPRESSION, 73) }
+        return tm_child(state, TM_BLOCK, 71)
+    }
+    if action == 73 { return tm_child(state, TM_BLOCK, 71) }
+    if action == 75 {
+        accept(tokens, state, ';');
+        if template_word(input, tokens, state, &"assert") { return tm_child(state, TM_EXPRESSION, 75) }
+        if accept(tokens, state, '}') == false { return 0 }
+        return tm_tail(state, 71)
+    }
+    if action == 76 {
+        let shape = state[TM_VALUE]
+        if accept(tokens, state, '=') {
+            if shape != TEMPLATE_PLACE and shape != TEMPLATE_NAME { return 0 }
+            return tm_child(state, TM_EXPRESSION, 71)
+        }
+        if accept(tokens, state, ';') or current_token(tokens, &state) == '}'
+            or shape == TEMPLATE_IF_STATEMENT or newline_before(input, tokens, state[0])
+        { return tm_finish(state, TEMPLATE_VALUE) }
+    }
+    0
+}
+
+function template_run(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    entry: UnsignedWord, argument: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let previous = state[TM_TOP]
+    let checkpoint = state[PARSER_SCRATCH_USED]
+    state[TM_TOP] = 0
+    state[TM_VALUE] = 0
+    state[TM_ENTRY] = entry
+    if tm_push(state, entry, argument) == 0 { state[TM_TOP] = previous; return 0 }
+    while state[TM_TOP] != 0 {
+        let action = state[state[TM_TOP] + TM_ACTION]
+        let status = if action < TM_PRIMARY { tm_expression_step(input, tokens, state) }
+            else if action < TM_IF { tm_primary_step(input, tokens, state) }
+            else if action < TM_STATEMENT { tm_control_step(input, tokens, state) }
+            else { tm_statement_step(input, tokens, state) }
+        if status == 0 {
+            state[PARSER_SCRATCH_USED] = checkpoint
+            state[TM_TOP] = previous
+            return 0
+        }
+    }
+    let value = state[TM_VALUE]
+    state[PARSER_SCRATCH_USED] = checkpoint
+    state[TM_TOP] = previous
+    value
+}

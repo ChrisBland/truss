@@ -1,0 +1,404 @@
+// Copyright Bret Taylor
+
+const PROOF_COMPUTED_BYTES: UnsignedWord = 120
+const PROOF_RANGE_COMPUTED: UnsignedWord = 7
+const PROOF_COMPUTED_CONTEXT_WORDS: UnsignedWord = 4
+const PROOF_COMPUTED_CONTEXT_LIMIT: UnsignedWord = 48
+
+function computed_definition_matches(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, name: UnsignedWord,
+    state: &Slice<UnsignedWord>, binding: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state) } {
+    let start = tokens[3 * name + 1]
+    let end = tokens[3 * name + 2]
+    if end > input.len or end < start or end - start != 66 { return false }
+    let alphabet = "0123456789abcdef"
+    let base = scope_binding_row(state, binding) + SCOPE_DEFINITION_ID
+    let mutable at: UnsignedWord = 0
+    while at < 32 {
+        let word = state[base + at / 8]
+        let value = shift_right(word, 8 * (at modulo 8)) modulo 256
+        if input[start + 1 + 2 * at] != alphabet[value / 16]
+            or input[start + 2 + 2 * at] != alphabet[value modulo 16] { return false }
+        at = at + 1
+    }
+    true
+}
+
+function parse_computed_proof_source(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, owner: UnsignedWord,
+    state: &mutable Slice<UnsignedWord>) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let role = state[0]
+    if identifier_token(input, tokens, role) == false or accept(tokens, state, 1) == false
+        or accept(tokens, state, '.') == false { return 0 }
+    let operation = state[0]
+    let binding = find_scope_binding(input, tokens, &state, owner, role)
+    if binding == 0 or identifier_token(input, tokens, operation) == false
+        or accept(tokens, state, 1) == false or accept(tokens, state, ',') == false { return 0 }
+    let identity = state[0]
+    if accept(tokens, state, 3) == false
+        or computed_definition_matches(input, tokens, identity, &state, binding) == false { return 0 }
+    state[scope_binding_row(&state, binding) + SCOPE_CHECK_DEFINITION] = 1
+    add_proof_node(state, operation, binding, 0, 0)
+}
+
+function parse_proof_computed_bytes(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    let model = state[PARSER_PROOF_MODEL_SCOPE]
+    if model == 0 or accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let context = state[state[model] + 1]
+    let owner = scope_owner(&state, context)
+    let role = state[0]
+    let authored = package_proof_owned_scope(&state)
+    let root_provider = authored != 0 and context == scope_provider(authored)
+    if owner == 0 and root_provider == false and scope_replays_root_interface(&state, context) == false
+        or identifier_token(input, tokens, role) == false
+        or accept(tokens, state, 1) == false or accept(tokens, state, '.') == false { return proof_invalid(state) }
+    let binding = find_scope_binding(input, tokens, &state, owner, role)
+    let reference = state[0]
+    if binding == 0 or identifier_token(input, tokens, reference) == false
+        or accept(tokens, state, 1) == false or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let identity = state[0]
+    if accept(tokens, state, 3) == false or computed_definition_matches(input, tokens, identity, &state, binding) == false
+        or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let dest = parse_proof_byte_parts(input, tokens, state)
+    let out_window = add_proof_history_window(state, &dest.first)
+    if out_window == 0 or dest.last.source != 0 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let source = parse_proof_byte_parts(input, tokens, state)
+    let in_window = add_proof_history_window(state, &source.first)
+    if in_window == 0 or source.last.source != 0 { return proof_invalid(state) }
+    let extended = accept(tokens, state, ',')
+    let summary = if extended { parse_computed_proof_source(input, tokens, owner, state) } else { 0 }
+    if extended and summary == 0 or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    state[PARSER_HAS_COMPUTED_MODEL] = 1
+    let mutable peer: UnsignedWord = 1
+    while peer <= state[SCOPE_BINDING_COUNT] {
+        if computed_same_definition(&state, binding, peer) {
+            state[scope_binding_row(&state, peer) + SCOPE_CHECK_DEFINITION] = 1
+        };
+        peer = peer + 1
+    }
+    if state[PARSER_CHECK_COMPUTED_DECLARATIONS] != 0 {
+        let declaration = find_function_in(input, tokens, &state, reference, scope_interface(binding))
+        let definition = find_function_in(input, tokens, &state, reference, scope_provider(binding))
+        if declaration == 0 or definition == 0 { return proof_invalid(state) }
+        let info = proof_function_row(&state, definition - 1)
+        state[info + PROOF_COMPUTED_REFERENCE] = reference + 1
+        if state[info + PROOF_COMPUTED_FAMILY] == 0 {
+            state[info + PROOF_COMPUTED_FAMILY] = definition
+        }
+    }
+    let windows = add_proof_node(state, 0, out_window, in_window, summary)
+    let node = add_proof_node(state, PROOF_COMPUTED_BYTES, reference, windows, binding)
+    if node == 0 or windows == 0 { return proof_invalid(state) }
+    if state[PARSER_PROOF_MODEL_VALIDATING] == 0 {
+        let signature = state[PROOF_SIGNATURE_MODE] != 0
+        let id = if signature { state[SCOPE_SIGNATURE_OWNER] - 1 } else { state[4] }
+        let field = proof_function_row(&state, id) + PROOF_INDEXED_READS
+        if signature { state[field] = 2 } else if state[field] == 0 { state[field] = 1 };
+        let link = add_proof_node(state, 0, node, state[PARSER_COMPUTED_BYTES], 0)
+        if link == 0 { return proof_invalid(state) }
+        state[PARSER_COMPUTED_BYTES] = link
+    }
+    mark_byte_proof(state)
+    ParsedProof { node: node, sort: PROOF_BYTES_SORT }
+}
+
+function check_declared_computed_models(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    if state[PARSER_HAS_COMPUTED_MODEL] == 0 { return true }
+    state[PARSER_CHECK_COMPUTED_DECLARATIONS] = 1
+    let accepted = validate_proof_models(input, tokens, state)
+    state[PARSER_CHECK_COMPUTED_DECLARATIONS] = 0
+    accepted
+}
+
+function computed_same_definition(state: &Slice<UnsignedWord>, first: UnsignedWord, second: UnsignedWord)
+    -> Bool effects { read(state) } {
+    let left = scope_binding_row(state, first) + SCOPE_DEFINITION_ID
+    let right = scope_binding_row(state, second) + SCOPE_DEFINITION_ID
+    state[left] == state[right] and state[left + 1] == state[right + 1]
+        and state[left + 2] == state[right + 2] and state[left + 3] == state[right + 3]
+}
+
+function computed_definition_member(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    binding: UnsignedWord, peer: UnsignedWord, name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    if computed_same_definition(state, binding, peer) == false
+        or find_function_in(input, tokens, state, name, scope_interface(peer)) == 0 { return 0 }
+    find_function_in(input, tokens, state, name, scope_provider(peer))
+}
+
+function resolve_computed_references(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let mutable pending = state[PARSER_COMPUTED_BYTES]
+    while pending != 0 {
+        let link = proof_node_row(&state, pending)
+        let row = proof_node_row(&state, state[link + 1])
+        let name = state[row + 1]
+        let binding = state[row + 3]
+        let interface = find_function_in(input, tokens, &state, name, scope_interface(binding))
+        let definition = find_function_in(input, tokens, &state, name, scope_provider(binding))
+        if interface == 0 or definition == 0 { parse_error_at(state, 11, name); return false }
+        let mutable family = definition
+        let mutable peer: UnsignedWord = 1
+        while peer <= state[SCOPE_BINDING_COUNT] {
+            let member = computed_definition_member(input, tokens, &state, binding, peer, name)
+            if member != 0 and member < family { family = member }
+            peer = peer + 1
+        }
+        peer = 1
+        while peer <= state[SCOPE_BINDING_COUNT] {
+            let member = computed_definition_member(input, tokens, &state, binding, peer, name)
+            if member != 0 {
+                let checked = proof_function_row(&state, member - 1)
+                state[checked + PROOF_COMPUTED_REFERENCE] = name + 1
+                state[checked + PROOF_COMPUTED_FAMILY] = family
+            }
+            peer = peer + 1
+        }
+        state[row + 1] = family
+        state[row + 3] = 0
+        let windows = proof_node_row(&state, state[row + 2])
+        if state[windows + 3] != 0 {
+            let summary = proof_node_row(&state, state[windows + 3])
+            let operation = state[summary]
+            let selected = state[summary + 1]
+            let declared = find_function_in(input, tokens, &state, operation, scope_interface(selected))
+            let target = find_function_in(input, tokens, &state, operation, scope_provider(selected))
+            if declared == 0 or target == 0 { parse_error_at(state, 11, operation); return false }
+            state[summary] = target
+            state[summary + 2] = operation
+        };
+        pending = state[link + 2]
+    }
+    true
+}
+
+function proof_check_computed_references(words: &Slice<UnsignedWord>, parser: &mutable Slice<UnsignedWord>)
+    -> Bool effects { host_io, read(words), read(parser), write(parser) } {
+    let mutable id: UnsignedWord = 0
+    while id < parser[3] {
+        let name = parser[proof_function_row(&parser, id) + PROOF_COMPUTED_REFERENCE]
+        if name != 0 {
+            let signature = function_record(id)
+            if parser[signature + 1] != 2 or parser[signature + 2] != 1
+                or parser[signature + 8] != slice_code(8, true) or parser[signature + 9] != slice_code(8, false)
+                or parser[signature + 24] != 2 or proof_record_writes(&parser, signature, 1)
+                or readonly_local_closure(id, words, &parser) == false {
+                parse_error_at(parser, 17, name - 1);
+                return false
+            }
+        }
+        id = id + 1
+    }
+    let mutable pending = parser[PARSER_COMPUTED_BYTES]
+    while pending != 0 {
+        let link = proof_node_row(&parser, pending)
+        let row = proof_node_row(&parser, parser[link + 1])
+        let windows = proof_node_row(&parser, parser[row + 2])
+        let chosen = parser[windows + 3]
+        if chosen != 0 {
+            let summary = proof_node_row(&parser, chosen)
+            let wire = parser[summary]
+            let definition = proof_function_row(&parser, wire - 1)
+            let guarantee = proof_node_row(&parser, parser[definition + 1])
+            let other = parser[row + 1]
+            if parser[definition + 1] == 0 or parser[guarantee] != PROOF_BLOCK_DIGEST
+                or runtime_identical_closures(other, wire, words, &parser) == false
+                or computed_summary_layout(&parser, guarantee) == false {
+                parse_error_at(parser, 17, parser[summary + 2]);
+                return false
+            }
+            parser[summary + 3] = guarantee
+        };
+        pending = parser[link + 2]
+    }
+    true
+}
+
+function computed_summary_window(parser: &Slice<UnsignedWord>, row: UnsignedWord, slot: UnsignedWord, width: UnsignedWord)
+    -> Bool effects { read(parser) } {
+    let source = proof_node_row(parser, parser[row + 1])
+    let start = proof_node_row(parser, parser[row + 2])
+    let length = proof_node_row(parser, parser[row + 3])
+    parser[source] == PROOF_BYTES_OPERAND and parser[source + 1] == slot and parser[source + 2] == 0
+        and parser[start] == PROOF_LITERAL and parser[start + 1] == 0 and parser[start + 2] == 0
+        and (parser[length] == 3 and parser[length + 1] == slot + 1
+                or width != 0 and parser[length] == PROOF_LITERAL and parser[length + 1] == width and parser[length + 2] == 0)
+}
+
+function computed_summary_layout(parser: &Slice<UnsignedWord>, guarantee: UnsignedWord) -> Bool effects { read(parser) } {
+    let windows = proof_node_row(parser, parser[guarantee + 2])
+    let config = proof_node_row(parser, parser[windows + 3])
+    let width = proof_block_digest_width(config, parser)
+    computed_summary_window(parser, proof_node_row(parser, parser[windows + 1]), 0, width)
+        and computed_summary_window(parser, proof_node_row(parser, parser[windows + 2]), 2, 0)
+}
+
+function proof_computed_extent_term(node: UnsignedWord, parser: &Slice<UnsignedWord>, output: UnsignedWord,
+    input: UnsignedWord, engine: &mutable Slice<UnsignedWord>) -> UnsignedWord effects { read(parser), read(engine), write(engine) } {
+    let row = proof_node_row(parser, node)
+    let operation = parser[row]
+    if operation == PROOF_LITERAL and parser[row + 2] == 0 { return proof_term_constant(parser[row + 1], engine) }
+    if operation == 3 and parser[row + 1] == 1 { return output }
+    if operation == 3 and parser[row + 1] == 3 { return input }
+    0
+}
+
+function proof_computed_extent_requirement(node: UnsignedWord, parser: &Slice<UnsignedWord>, output: UnsignedWord,
+    input: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>, depth: UnsignedWord)
+    -> Bool effects { read(parser), read(flow), read(engine), write(engine) } {
+    if node == 0 { return true }
+    if depth == 16 { return false }
+    let row = proof_node_row(parser, node)
+    let operation = parser[row]
+    if operation == 40 {
+        return proof_computed_extent_requirement(parser[row + 1], parser, output, input, flow, engine, depth + 1)
+            and proof_computed_extent_requirement(parser[row + 2], parser, output, input, flow, engine, depth + 1)
+    }
+    if operation == PROOF_TRUTH { return parser[row + 1] != 0 }
+    if operation < 30 or operation > 35 or operation == 31 { return false }
+    let left = proof_computed_extent_term(parser[row + 1], parser, output, input, engine)
+    let right = proof_computed_extent_term(parser[row + 2], parser, output, input, engine)
+    proof_bytes_compare(operation, left, right, flow, engine)
+}
+
+function proof_matches_computed_summary(reference: UnsignedWord, summary: UnsignedWord, output: HistorySpan,
+    input: HistorySpan, parser: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(parser), read(flow), read(engine), write(engine) } {
+    let id = parser[summary]
+    let guarantee = parser[summary + 3]
+    if reference == 0 or id == 0 or guarantee == 0 { return false }
+    if proof_computed_extent_requirement(parser[proof_function_row(parser, reference - 1)], parser,
+        output.length, input.length, flow, engine, 0) == false
+        or proof_computed_extent_requirement(parser[proof_function_row(parser, id - 1)], parser,
+            output.length, input.length, flow, engine, 0) == false { return false }
+    let windows = proof_node_row(parser, parser[guarantee + 2])
+    let target = BlockDigestTarget { output: output, input: input,
+        config: proof_node_row(parser, parser[windows + 3]), operation: parser[guarantee + 1] }
+    proof_block_digest_holds(&target, parser, flow, engine)
+}
+
+function proof_computed_add(
+    reference: UnsignedWord, output: &HistorySpan, input: &HistorySpan, guard: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(output), read(input), read(flow), write(flow), read(engine), write(engine) } {
+    let used = engine[PROOF_COMPUTED_CONTEXTS]
+    let mutable i: UnsignedWord = 0
+    let mutable found = false
+    while i < used and found == false {
+        let row = PROOF_COMPUTED_CONTEXTS + 1 + PROOF_COMPUTED_CONTEXT_WORDS * i
+        found = engine[row] == reference and engine[row + 1] == input.start.root and engine[row + 2] == input.start.index
+            and engine[row + 3] == input.length
+        if found == false { i = i + 1 }
+    }
+    if i >= PROOF_COMPUTED_CONTEXT_LIMIT { proof_budget_exhausted(engine); return false }
+    let row = PROOF_COMPUTED_CONTEXTS + 1 + PROOF_COMPUTED_CONTEXT_WORDS * i
+    if i == used {
+        engine[row] = reference
+        engine[row + 1] = input.start.root
+        engine[row + 2] = input.start.index
+        engine[row + 3] = input.length
+        engine[PROOF_COMPUTED_CONTEXTS] = used + 1
+    }
+    let fact = ProofByteRange { destination: output.start.root, start: output.start.index, source: row,
+        offset: 0, length: output.length, kind: PROOF_RANGE_COMPUTED, guard: guard }
+    proof_bytes_add(&fact, flow, engine)
+}
+
+function proof_record_computed_bytes(
+    wire: UnsignedWord, flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    let zero = proof_term_constant(0, engine)
+    let entry = proof_entry_base(&flow)
+    let output = HistorySpan { start: proof_bytes_address(flow[PROOF_LOCAL_BASE], zero, &flow, engine, false),
+        length: flow[PROOF_LOCAL_BASE + 1] }
+    let input = HistorySpan { start: proof_bytes_address(flow[entry + 2], zero, &flow, engine, true),
+        length: flow[entry + 3] }
+    if output.start.root == 0 or output.start.index == 0 or input.start.root == 0 or input.start.index == 0
+        or output.length == 0 or input.length == 0 { return true }
+    let before = proof_bytes_address(flow[entry], zero, &flow, engine, true)
+    if before.root == 0 or before.index == 0 { return true }
+    let attempted = ProofByteRange { destination: before.root, start: before.index, source: 8,
+        offset: zero, length: output.length, kind: 30, guard: 0 }
+    if proof_literal_byte_prefix(&attempted, &flow, engine) == false { return true }
+    proof_computed_add(wire, &output, &input, 0, flow, engine)
+}
+
+function proof_computed_bytes_formula(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let windows = proof_node_row(parser, parser[row + 2])
+    let output = proof_history_window(proof_node_row(parser, parser[windows + 1]), parser, flow, engine, guard)
+    let input = proof_history_window(proof_node_row(parser, parser[windows + 2]), parser, flow, engine, guard)
+    if output.length == 0 or input.length == 0 { return false }
+    let reference = parser[row + 1]
+    if guard != 0 { return proof_computed_add(reference, &output, &input, guard, flow, engine) }
+    let proof_source = parser[windows + 3]
+    if proof_source != 0 and proof_matches_computed_summary(reference, proof_node_row(parser, proof_source),
+        output, input, parser, &flow, engine) { return true }
+    let base = proof_bytes_facts(&flow)
+    let mutable at = flow[base]
+    while at != 0 {
+        let known = proof_bytes_fact(flow[base + at], &engine)
+        at = at - 1
+        let c = known.source
+        if known.kind == PROOF_RANGE_COMPUTED and engine[c] == reference
+            and proof_frame_guard(known.guard, &flow, engine)
+            and proof_bytes_compare(30, known.length, output.length, &flow, engine)
+            and proof_bytes_compare(30, engine[c + 3], input.length, &flow, engine) {
+            let verify_input = ProofByteRange { destination: input.start.root, start: input.start.index,
+                source: engine[c + 1], offset: engine[c + 2], length: input.length, kind: PROOF_RANGE_BYTES, guard: 0 }
+            let verify_output = ProofByteRange { destination: output.start.root, start: output.start.index,
+                source: known.destination, offset: known.start, length: output.length, kind: PROOF_RANGE_BYTES, guard: 0 }
+            if proof_history_bytes(&verify_input, &flow, engine) and proof_history_bytes(&verify_output, &flow, engine) { return true }
+        }
+    }
+    false
+}
+
+function proof_computed_output_matches(
+    observation: &ProofByteRange, root: UnsignedWord, start: UnsignedWord, length: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(observation), read(flow), read(engine), write(engine) } {
+    if observation.kind != PROOF_RANGE_COMPUTED or proof_frame_guard(observation.guard, flow, engine) == false
+        or proof_bytes_compare(30, observation.length, length, flow, engine) == false { return false }
+    let output = ProofByteRange { destination: root, start: start, source: observation.destination,
+        offset: observation.start, length: length, kind: PROOF_RANGE_BYTES, guard: 0 }
+    proof_history_bytes(&output, flow, engine)
+}
+
+function proof_computed_results_equal(query: &ProofByteRange, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>) -> Bool effects { read(query), read(flow), read(engine), write(engine) } {
+    if query.kind != PROOF_RANGE_BYTES or engine[PROOF_COMPUTED_CONTEXTS] == 0 { return false }
+    let base = proof_bytes_facts(flow)
+    let mutable first = flow[base]
+    while first != 0 {
+        let left = proof_bytes_fact(flow[base + first], &engine)
+        first = first - 1
+        if proof_computed_output_matches(&left, query.destination, query.start, query.length, flow, engine) {
+            let left_context = left.source
+            let mutable second = flow[base]
+            while second != 0 {
+                let right = proof_bytes_fact(flow[base + second], &engine)
+                second = second - 1
+                if proof_computed_output_matches(&right, query.source, query.offset, query.length, flow, engine) {
+                    let right_context = right.source
+                    if engine[left_context] == engine[right_context] and proof_bytes_compare(
+                        30, engine[left_context + 3], engine[right_context + 3], flow, engine) {
+                        let input = ProofByteRange { destination: engine[left_context + 1], start: engine[left_context + 2],
+                            source: engine[right_context + 1], offset: engine[right_context + 2], length: engine[left_context + 3],
+                            kind: PROOF_RANGE_BYTES, guard: 0 }
+                        if proof_history_bytes(&input, flow, engine) { return true }
+                    };
+                };
+            }
+        };
+    }
+    false
+}

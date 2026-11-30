@@ -1,0 +1,134 @@
+function first_window(origin: UInt64, slots: UInt64, used: UInt64) -> UInt64
+    requires origin < slots and used < slots
+    ensures result <= used and result <= slots - origin and used - result <= origin
+        and (if used <= slots - origin { result == used } else { result == slots - origin })
+    terminates
+{
+    let available = slots - origin
+    if used <= available { used } else { available }
+}
+
+function publish_batch(ring: &mutable Slice<UInt8>, input: &Slice<UInt8>, origin: UInt64) -> UInt64
+    imports B = Bytes effects { read(input), write(ring) }
+    requires origin < ring.len and input.len < ring.len
+    ensures result <= input.len and result <= ring.len - origin and input.len - result <= origin
+        and same_bytes(ring, origin, input, 0, result)
+        and same_bytes(ring, 0, input, result, input.len - result)
+    terminates
+{
+    let first = first_window(origin, ring.len, input.len)
+    let remaining = input.len - first
+    let copied = B.copy(&mutable ring[origin..origin + first], 0, input, 0, first)
+    proof {
+        assert copied.ok and copied.next == first
+        assert same_bytes(ring, origin, input, 0, first)
+    }
+    let rest = B.copy(&mutable ring[0..remaining], 0, input, first, remaining)
+    proof {
+        assert rest.ok and rest.next == remaining
+        assert same_bytes(ring, 0, input, first, remaining)
+        assert same_bytes(ring, origin, input, 0, first)
+    }
+    first
+}
+
+function drain_batch(ring: &Slice<UInt8>, output: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+    origin: UInt64, first: UInt64) -> ()
+    imports B = Bytes effects { read(ring), write(output), read(input) }
+    requires origin < ring.len and first <= ring.len - origin
+    requires first <= input.len and input.len <= output.len and input.len - first <= origin
+    requires same_bytes(ring, origin, input, 0, first)
+    requires same_bytes(ring, 0, input, first, input.len - first)
+    ensures same_bytes(output, 0, input, 0, input.len)
+    terminates
+{
+    let remaining = input.len - first
+    let left = B.copy(&mutable output[0..first], 0, ring, origin, first)
+    proof {
+        assert left.ok and left.next == first
+        assert same_bytes(output, 0, ring, origin, first)
+        assert same_bytes(output, 0, input, 0, first)
+    }
+    let right = B.copy(&mutable output[first..input.len], 0, ring, 0, remaining)
+    proof {
+        assert right.ok and right.next == remaining
+        assert same_bytes(output, first, ring, 0, remaining)
+        assert same_bytes(output, first, input, first, remaining)
+        assert same_bytes(output, 0, input, 0, input.len)
+    }
+}
+
+function round_trip(ring: &mutable Slice<UInt8>, input: &Slice<UInt8>, output: &mutable Slice<UInt8>, origin: UInt64)
+    -> () effects { read(ring), write(ring), read(input), write(output) }
+    requires origin < ring.len and input.len < ring.len and input.len <= output.len
+    ensures same_bytes(output, 0, input, 0, input.len)
+    terminates
+{
+    let first = publish_batch(ring, input, origin)
+    drain_batch(&ring[0..ring.len], output, input, origin, first)
+}
+
+function drain_closed(receiver: Receiver<UInt8>) -> Bool effects { host_io } {
+    match try_receive(receiver) {
+        Received(_) => { let unused = drain_closed(receiver); false },
+        Empty => drain_closed(receiver),
+        Closed => match try_close_receiver(receiver) {
+            ReceiverClosed => true,
+            ReceiverBusy(retained) => drain_closed(retained),
+        },
+    }
+}
+
+function native_agrees(input: &Slice<UInt8>, expected: &Slice<UInt8>, capacity: UInt64, origin: UInt64)
+    -> Bool effects { host_io, read(input), read(expected) }
+{
+    if input.len != expected.len { return false }
+    let pair = match channel<UInt8>(capacity) {
+        Success(next) => next,
+        Error(_) => { return false },
+    }
+    let sender = pair.sender
+    let receiver = pair.receiver
+    let mutable matches = true
+    let mutable warm: UInt64 = 0
+    while warm < origin {
+        let sent = match try_send(sender, 241) { Sent => true, SendFull(_) => false, SendClosed(_) => false }
+        let read = match try_receive(receiver) { Received(byte) => byte == 241, Empty => false, Closed => false }
+        matches = matches and sent and read
+        warm = warm + 1
+    }
+    let mutable send: UInt64 = 0
+    while send < input.len {
+        let sent = match try_send(sender, input[send]) { Sent => true, SendFull(_) => false, SendClosed(_) => false }
+        matches = matches and sent
+        send = send + 1
+    }
+    close_sender(sender)
+    let mutable take: UInt64 = 0
+    while take < expected.len {
+        let delivered = match try_receive(receiver) {
+            Received(byte) => byte == expected[take],
+            Empty => false,
+            Closed => false,
+        }
+        matches = matches and delivered
+        take = take + 1
+    }
+    let drained = drain_closed(receiver)
+    matches and drained
+}
+
+function main() -> UInt8 effects { host_io } {
+    let input: [UInt8; 5] = [149, 21, 71, 0, 107]
+    let mutable ring: [UInt8; 7] = [233; 7]
+    let mutable output: [UInt8; 6] = [221; 6]
+    round_trip(&mutable ring, &input, &mutable output, 4)
+    if output[0] != 149 or output[1] != 21 or output[2] != 71 or output[3] != 0 or output[4] != 107 or output[5] != 221 { return 1 }
+    if ring[0] != 0 or ring[1] != 107 or ring[2] != 233 or ring[3] != 233 or ring[4] != 149 or ring[5] != 21 or ring[6] != 71 { return 2 }
+    if native_agrees(&input, &output[0..5], 6, 4) == false { return 4 }
+    round_trip(&mutable ring, &input, &mutable output, 0)
+    if output[0] != 149 or output[1] != 21 or output[2] != 71 or output[3] != 0 or output[4] != 107 or output[5] != 221 { return 3 }
+    if native_agrees(&input, &output[0..5], 6, 0) == false { return 5 }
+    if native_agrees(&input[0..0], &output[0..0], 0, 0) == false { return 6 }
+    0
+}

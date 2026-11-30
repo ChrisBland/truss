@@ -1,0 +1,169 @@
+record TcpTurnAddress { family: UInt8, high: UInt64, low: UInt64, scope: UInt32 }
+record TcpTurnInterest { readable: Bool, writable: Bool }
+record TcpTurnEvents { readable: Bool, writable: Bool, terminal: Bool }
+record TcpTurnGroupEvents { listener: TcpTurnEvents, first: TcpTurnEvents, second: TcpTurnEvents }
+
+enum TcpTurnState {
+    TurnIdle, TurnConnecting, TurnConnected, TurnAcceptWouldBlock, TurnAcceptInterrupted, TurnFailed(UInt32),
+}
+enum TcpTurnTransfer {
+    TurnProgress(UnsignedWord), TurnTransferIdle, TurnWouldBlock, TurnInterrupted, TurnEnd, TurnTransferFailed(UInt32),
+}
+enum TcpTurnWait { TurnReady(TcpTurnEvents), TurnWaitTimeout, TurnWaitInterrupted, TurnWaitFailed(UInt32) }
+enum TcpTurnGroupWait {
+    TurnGroupReady(TcpTurnGroupEvents), TurnWakeObserved, TurnGroupTimeout, TurnGroupInterrupted, TurnGroupFailed(UInt32),
+}
+enum TcpTurnWakeRequest { TurnWakeQueued, TurnWakeInterrupted, TurnWakeFailed(UInt32) }
+
+contract TcpTurn {
+    opaque resource type Listener
+    opaque resource type Stream
+    opaque resource type Wake
+    opaque resource type ServerGroup
+
+    // IPv4 uses the low 32 bits and zero high and scope words. IPv6 uses
+    // both address words, high first, and an optional numeric scope.
+    // Port zero on a listener requests an ephemeral port.
+    function listen(address: TcpTurnAddress, port: UInt16) -> Listener effects { host_io }
+    function local_port(listener: &Listener) -> UInt16 effects { read(listener) } terminates
+    function listener_error(listener: &Listener) -> UInt32 effects { read(listener) } terminates
+    function accept(listener: &mutable Listener) -> Stream effects { host_io, read(listener), write(listener) }
+
+    // Each start or accept returns an owner, including on failure. Close
+    // every owner. Idle owners are suitable placeholders for absent slots.
+    function idle() -> Stream terminates
+    function start(address: TcpTurnAddress, port: UInt16) -> Stream effects { host_io }
+    function state(stream: &Stream) -> TcpTurnState effects { read(stream) } terminates
+    function advance(stream: &mutable Stream) -> TcpTurnState effects { host_io, read(stream), write(stream) }
+
+    // One kernel readiness wait. The caller clips the relative timeout to
+    // its deadline. Terminal readiness alone never classifies a TCP EOF.
+    function wait_stream(stream: &Stream, interest: TcpTurnInterest, milliseconds: UInt32) -> TcpTurnWait
+        effects { host_io, read(stream) }
+        ensures match result {
+            TurnReady(events) => milliseconds <= 50 and (events.readable or events.writable or events.terminal)
+                and (events.readable == false or interest.readable) and (events.writable == false or interest.writable),
+            TurnWaitTimeout => milliseconds <= 50,
+            TurnWaitInterrupted => milliseconds <= 50,
+            TurnWaitFailed(_) => true,
+        }
+    function wait_listener(listener: &Listener, milliseconds: UInt32) -> TcpTurnWait
+        effects { host_io, read(listener) }
+        ensures match result {
+            TurnReady(events) => milliseconds <= 50 and events.writable == false and (events.readable or events.terminal),
+            TurnWaitTimeout => milliseconds <= 50,
+            TurnWaitInterrupted => milliseconds <= 50,
+            TurnWaitFailed(_) => true,
+        }
+
+    function idle_wake() -> Wake terminates
+    function open_wake() -> Wake effects { host_io }
+    function wake_error(wake: &Wake) -> UInt32 effects { read(wake) } terminates
+    function request_wake(wake: &Wake) -> TcpTurnWakeRequest effects { host_io, read(wake) }
+    function close_wake(wake: Wake) -> Bool effects { host_io }
+
+    // Wait for at most one listener, two streams and one wake reader in the
+    // same kernel call. A confirmed wake event takes precedence and latches.
+    function wait_group(listener: &Listener, listener_enabled: Bool, first: &Stream, first_interest: TcpTurnInterest,
+        second: &Stream, second_interest: TcpTurnInterest, wake: &mutable Wake, milliseconds: UInt32)
+        -> TcpTurnGroupWait effects { host_io, read(listener), read(first), read(second), read(wake), write(wake) }
+        ensures match result {
+            TurnGroupReady(events) => milliseconds <= 50 and events.listener.writable == false
+                and (listener_enabled or (events.listener.readable == false and events.listener.terminal == false))
+                and (first_interest.readable or events.first.readable == false)
+                and (first_interest.writable or events.first.writable == false)
+                and (first_interest.readable or first_interest.writable or events.first.terminal == false)
+                and (second_interest.readable or events.second.readable == false)
+                and (second_interest.writable or events.second.writable == false)
+                and (second_interest.readable or second_interest.writable or events.second.terminal == false),
+            TurnWakeObserved => milliseconds <= 50,
+            TurnGroupTimeout => milliseconds <= 50,
+            TurnGroupInterrupted => milliseconds <= 50,
+            TurnGroupFailed(_) => true,
+        }
+
+    // One nonblocking transfer. A positive receive is the only outcome
+    // that writes the destination. TurnEnd reports a TCP receive EOF.
+    function receive(stream: &mutable Stream, output: &mutable Slice<UInt8>) -> TcpTurnTransfer
+        effects { host_io, read(stream), write(stream), write(output) }
+        ensures match result {
+            TurnProgress(count) => count > 0 and count <= output.len and count <= 4096
+                and same_bytes(output, count, old(output), count, output.len - count),
+            TurnTransferIdle => output.len == 0 and unchanged(output),
+            TurnWouldBlock => output.len > 0 and unchanged(output),
+            TurnInterrupted => output.len > 0 and unchanged(output),
+            TurnEnd => output.len > 0 and unchanged(output),
+            TurnTransferFailed(_) => unchanged(output),
+        }
+    function send(stream: &mutable Stream, input: &Slice<UInt8>) -> TcpTurnTransfer
+        effects { host_io, read(stream), write(stream), read(input) }
+        ensures match result {
+            TurnProgress(count) => count > 0 and count <= input.len and count <= 4096,
+            TurnTransferIdle => input.len == 0,
+            TurnWouldBlock => input.len > 0,
+            TurnInterrupted => input.len > 0,
+            TurnEnd => false,
+            TurnTransferFailed(_) => true,
+        }
+    function shutdown_write(stream: &mutable Stream) -> Bool effects { host_io, read(stream), write(stream) }
+
+    // Retire the descriptor and leave an inert owner even when close fails.
+    // Retiring the same owner again has no host effect.
+    function abort_stream(stream: &mutable Stream) -> Bool effects { host_io, read(stream), write(stream) }
+    function close_stream(stream: Stream) -> Bool effects { host_io }
+    function close_listener(listener: Listener) -> Bool effects { host_io }
+
+    // The group owns one listener, a wake pair and two slots indexed 0 and 1.
+    // Failed setup leaves an inert group. Accept changes only a vacant slot.
+    function listen_group(address: TcpTurnAddress, port: UInt16) -> ServerGroup effects { host_io }
+    function group_port(group: &ServerGroup) -> UInt16 effects { read(group) } terminates
+    function group_error(group: &ServerGroup) -> UInt32 effects { read(group) } terminates
+    function group_accept(group: &mutable ServerGroup, slot: UInt8) -> TcpTurnState
+        effects { host_io, read(group), write(group) }
+
+    function group_receive(group: &mutable ServerGroup, slot: UInt8, output: &mutable Slice<UInt8>) -> TcpTurnTransfer
+        effects { host_io, read(group), write(group), write(output) }
+        ensures match result {
+            TurnProgress(count) => count > 0 and count <= output.len and count <= 4096
+                and same_bytes(output, count, old(output), count, output.len - count),
+            TurnTransferIdle => output.len == 0 and unchanged(output),
+            TurnWouldBlock => output.len > 0 and unchanged(output),
+            TurnInterrupted => output.len > 0 and unchanged(output),
+            TurnEnd => output.len > 0 and unchanged(output),
+            TurnTransferFailed(_) => unchanged(output),
+        }
+    function group_send(group: &mutable ServerGroup, slot: UInt8, input: &Slice<UInt8>) -> TcpTurnTransfer
+        effects { host_io, read(group), write(group), read(input) }
+        ensures match result {
+            TurnProgress(count) => count > 0 and count <= input.len and count <= 4096,
+            TurnTransferIdle => input.len == 0,
+            TurnWouldBlock => input.len > 0,
+            TurnInterrupted => input.len > 0,
+            TurnEnd => false,
+            TurnTransferFailed(_) => true,
+        }
+
+    // A confirmed wake takes precedence and latches for the group lifetime.
+    function group_wait(group: &mutable ServerGroup, listener_enabled: Bool, first_interest: TcpTurnInterest,
+        second_interest: TcpTurnInterest, milliseconds: UInt32) -> TcpTurnGroupWait
+        effects { host_io, read(group), write(group) }
+        ensures match result {
+            TurnGroupReady(events) => milliseconds <= 50 and events.listener.writable == false
+                and (listener_enabled or (events.listener.readable == false and events.listener.terminal == false))
+                and (first_interest.readable or events.first.readable == false)
+                and (first_interest.writable or events.first.writable == false)
+                and (first_interest.readable or first_interest.writable or events.first.terminal == false)
+                and (second_interest.readable or events.second.readable == false)
+                and (second_interest.writable or events.second.writable == false)
+                and (second_interest.readable or second_interest.writable or events.second.terminal == false),
+            TurnWakeObserved => milliseconds <= 50,
+            TurnGroupTimeout => milliseconds <= 50,
+            TurnGroupInterrupted => milliseconds <= 50,
+            TurnGroupFailed(_) => true,
+        }
+    function group_request_wake(group: &ServerGroup) -> TcpTurnWakeRequest effects { host_io, read(group) }
+    // Retirement leaves the slot vacant even if close fails. Close consumes
+    // the group and attempts to close every descriptor still held by it.
+    function group_retire(group: &mutable ServerGroup, slot: UInt8) -> Bool effects { host_io, read(group), write(group) }
+    function close_group(group: ServerGroup) -> Bool effects { host_io }
+}

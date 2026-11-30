@@ -1,0 +1,289 @@
+// Copyright Bret Taylor
+
+record ParsedByteWindow {
+    source: UnsignedWord,
+    start: UnsignedWord,
+    length: UnsignedWord,
+}
+
+record ParsedByteParts {
+    first: ParsedByteWindow,
+    last: ParsedByteWindow,
+}
+
+function parse_capture_slot(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let name = state[0]
+    if state[PARSER_PROOF_MODEL_SCOPE] != 0 or identifier_token(input, tokens, name) == false
+        or accept(tokens, state, 1) == false { return PROOF_CAPTURE_SLOTS }
+    let owner = if state[PROOF_SIGNATURE_MODE] != 0 {
+        if state[SCOPE_SIGNATURE_OWNER] == 0 { return PROOF_CAPTURE_SLOTS }
+        state[SCOPE_SIGNATURE_OWNER] - 1
+    } else { state[4] }
+    if owner >= state[PARSER_FUNCTION_CAPACITY] { return PROOF_CAPTURE_SLOTS }
+    let function_row = proof_function_row(&state, owner)
+    let head = state[function_row + PROOF_CAPTURE_NAMES]
+    let mutable entry = head
+    let mutable count: UnsignedWord = 0
+    while entry != 0 {
+        let allocated = proof_node_row(&state, entry)
+        if same_name(input, tokens, name, state[allocated + 1]) { return state[allocated + 2] }
+        count = count + 1
+        entry = state[allocated]
+    }
+    if count == PROOF_CAPTURE_SLOTS { return PROOF_CAPTURE_SLOTS }
+    let next = add_proof_node(state, head, name, count, 0)
+    if next == 0 { return PROOF_CAPTURE_SLOTS }
+    state[function_row + PROOF_CAPTURE_NAMES] = next
+    count
+}
+
+function parse_captured_operand(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    if state[PARSER_PROOF_ASSERT_MODE] == 0 and state[PARSER_CAPTURE_INVARIANT] == 0
+        and state[PROOF_SIGNATURE_MODE] == 0 { return 0 }
+    state[0] = state[0] + 1
+    if accept(tokens, state, '(') == false { return 0 }
+    let slot = parse_capture_slot(input, tokens, state)
+    if slot >= PROOF_CAPTURE_SLOTS or accept(tokens, state, ')') == false
+        or accept(tokens, state, ',') == false { return 0 }
+    add_proof_node(state, PROOF_BYTES_OPERAND, slot, PROOF_CAPTURE_BYTES_MODE, 0)
+}
+
+function parse_proof_byte_window(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> ParsedByteWindow effects { read(input), read(tokens), read(state), write(state) } {
+    let invalid = ParsedByteWindow { source: 0, start: 0, length: 0 }
+    if token_is(input, tokens, state[0], &"byte_window") == false { return invalid }
+    state[0] = state[0] + 1
+    if accept(tokens, state, '(') == false { return invalid }
+    let source = if token_is(input, tokens, state[0], &"captured_bytes") {
+        parse_captured_operand(input, tokens, state)
+    } else { parse_proof_bytes_operand(input, tokens, state) }
+    let start = parse_proof_expression(input, tokens, state, 0)
+    if source == 0 or start.node == 0 or start.sort != 1 or accept(tokens, state, ',') == false { return invalid }
+    let length = parse_proof_expression(input, tokens, state, 0)
+    if length.node == 0 or length.sort != 1 or accept(tokens, state, ')') == false { return invalid }
+    ParsedByteWindow { source: source, start: start.node, length: length.node }
+}
+
+function parse_proof_byte_parts(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> ParsedByteParts effects { read(input), read(tokens), read(state), write(state) } {
+    let missing = ParsedByteWindow { source: 0, start: 0, length: 0 }
+    let invalid = ParsedByteParts { first: missing, last: missing }
+    let concatenated = token_is(input, tokens, state[0], &"byte_concat")
+    if concatenated {
+        state[0] = state[0] + 1
+        if accept(tokens, state, '(') == false { return invalid }
+    }
+    let first = parse_proof_byte_window(input, tokens, state)
+    if first.source == 0 { return invalid }
+    if concatenated {
+        if accept(tokens, state, ',') == false { return invalid }
+        let last = parse_proof_byte_window(input, tokens, state)
+        if last.source == 0 or accept(tokens, state, ')') == false { return invalid }
+        return ParsedByteParts { first: first, last: last }
+    }
+    ParsedByteParts { first: first, last: missing }
+}
+
+function parse_proof_capture_bytes(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let slot = parse_capture_slot(input, tokens, state)
+    if slot >= PROOF_CAPTURE_SLOTS or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    if token_is(input, tokens, state[0], &"captured_bytes") {
+        state[0] = state[0] + 1
+        if accept(tokens, state, '(') == false { return proof_invalid(state) }
+        let from_slot = parse_capture_slot(input, tokens, state)
+        if from_slot >= PROOF_CAPTURE_SLOTS or accept(tokens, state, ')') == false
+            or accept(tokens, state, ')') == false { return proof_invalid(state) }
+        mark_byte_proof(state)
+        return ParsedProof { node: add_proof_node(state, PROOF_CAPTURE_ALIAS, slot, from_slot, 0), sort: PROOF_BYTES_SORT }
+    }
+    if token_is(input, tokens, state[0], &"arbitrary_bytes") {
+        state[0] = state[0] + 1
+        if accept(tokens, state, '(') == false { return proof_invalid(state) }
+        let length = parse_proof_expression(input, tokens, state, 0)
+        if length.node == 0 or length.sort != 1 or accept(tokens, state, ')') == false
+            or accept(tokens, state, ')') == false { return proof_invalid(state) }
+        mark_byte_proof(state)
+        return ParsedProof { node: add_proof_node(state, PROOF_ARBITRARY_BYTES, slot, length.node, 0),
+            sort: PROOF_BYTES_SORT }
+    }
+    let parts = parse_proof_byte_parts(input, tokens, state)
+    if parts.first.source == 0 or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    let first = add_proof_node(state, PROOF_CAPTURE_WINDOW, parts.first.source, parts.first.start, parts.first.length)
+    let last = if parts.last.source == 0 { 0 } else {
+        add_proof_node(state, PROOF_CAPTURE_WINDOW, parts.last.source, parts.last.start, parts.last.length)
+    }
+    if first == 0 or parts.last.source != 0 and last == 0 { return proof_invalid(state) }
+    mark_byte_proof(state)
+    ParsedProof { node: add_proof_node(state, PROOF_CAPTURE_BYTES, slot, first, last), sort: PROOF_BYTES_SORT }
+}
+
+function parse_projection_divisor(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let position = state[0]
+    if accept(tokens, state, 2) == false { return 0 }
+    decimal_value(input, tokens, position)
+}
+
+function parse_proof_project_bytes(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let slot = parse_capture_slot(input, tokens, state)
+    if slot >= PROOF_CAPTURE_SLOTS or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let width = parse_projection_divisor(input, tokens, state)
+    if width == 0 or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    mark_byte_proof(state)
+    ParsedProof { node: add_proof_node(state, PROOF_PROJECT_BYTES, slot, width, 0), sort: PROOF_BYTES_SORT }
+}
+
+function parse_block_quotient(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    let slot = if token_is(input, tokens, state[0], &"captured_bytes") {
+        state[0] = state[0] + 1
+        if accept(tokens, state, '(') == false { return proof_invalid(state) }
+        let capture = parse_capture_slot(input, tokens, state)
+        if accept(tokens, state, ')') == false { return proof_invalid(state) }
+        capture
+    } else {
+        let name = state[0]
+        if accept(tokens, state, 1) == false { return proof_invalid(state) }
+        let place = proof_place(input, tokens, &state, name)
+        if place.ty != PROOF_MODEL_ERASED_BYTES_TYPE { return proof_invalid(state) }
+        place.slot
+    }
+    if slot >= PROOF_CAPTURE_SLOTS or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let width = parse_projection_divisor(input, tokens, state)
+    if width == 0 or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    ParsedProof { node: add_proof_node(state, PROOF_CAPTURE_QUOTIENT, slot, width, 0), sort: 1 }
+}
+
+function parse_erased_byte_clause(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    function_row: UnsignedWord, direction: UnsignedWord,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if state[function_row + direction] != 0 or accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let slot = parse_capture_slot(input, tokens, state)
+    if slot >= PROOF_CAPTURE_SLOTS { return proof_invalid(state) }
+    let unconstrained = direction == PROOF_ERASED_ARGUMENT and current_token(tokens, &state) == ')'
+    let mutable divisor: UnsignedWord = 0
+    let optional = if unconstrained { ParsedProof { node: 0, sort: 1 } }
+        else {
+            if accept(tokens, state, ',') == false { return proof_invalid(state) }
+            if token_is(input, tokens, state[0], &"block_width") {
+                state[0] = state[0] + 1
+                if accept(tokens, state, '(') == false { return proof_invalid(state) }
+                divisor = parse_projection_divisor(input, tokens, state)
+                if divisor == 0 or accept(tokens, state, ')') == false { return proof_invalid(state) }
+                ParsedProof { node: 0, sort: 1 }
+            } else { parse_proof_expression(input, tokens, state, 0) }
+        }
+    if optional.node == 0 and unconstrained == false and divisor == 0 { return proof_invalid(state) }
+    let other = if direction == PROOF_ERASED_RESULT { PROOF_ERASED_ARGUMENT } else { PROOF_ERASED_RESULT }
+    let prior = state[function_row + other]
+    if prior != 0 and state[proof_node_row(&state, prior) + 1] == slot { return proof_invalid(state) }
+    let length = if optional.sort == 1 { optional.node } else { 0 }
+    let relation = if direction == PROOF_ERASED_RESULT {
+        if optional.sort == 1 {
+            if accept(tokens, state, ',') == false { return proof_invalid(state) }
+            parse_proof_expression(input, tokens, state, 0)
+        } else { optional }
+    } else {
+        if optional.sort != 1 { return proof_invalid(state) }
+        proof_literal(state, 1, 2)
+    }
+    if relation.node == 0 or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    let binding = add_proof_node(state, PROOF_ERASED_CAPTURE, slot, length, divisor)
+    if binding == 0 { return proof_invalid(state) }
+    state[function_row + direction] = binding
+    mark_byte_proof(state)
+    relation
+}
+
+function parse_proof_capture_extent(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let slot = parse_capture_slot(input, tokens, state)
+    if slot >= PROOF_CAPTURE_SLOTS or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let length = parse_proof_expression(input, tokens, state, 0)
+    if length.node == 0 or length.sort != 1 or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    mark_byte_proof(state)
+    ParsedProof { node: add_proof_node(state, PROOF_CAPTURE_EXTENT, slot, length.node, 0), sort: PROOF_BYTES_SORT }
+}
+
+function proof_compare_contiguous_bytes(
+    state: &mutable Slice<UnsignedWord>, parts: &ParsedByteParts, whole: &ParsedByteWindow,
+) -> UnsignedWord effects { read(state), write(state), read(parts), read(whole) } {
+    let first = proof_sequence_window_equal(state, parts.first.source, parts.first.start, whole.source, whole.start, parts.first.length)
+    let split = add_proof_node(state, 20, whole.start, parts.first.length, 0)
+    let last = proof_sequence_window_equal(state, parts.last.source, parts.last.start, whole.source, split, parts.last.length)
+    if first == 0 or last == 0 { return 0 }
+    proof_conjoin(state, first, last)
+}
+
+function proof_sequence_window_equal(
+    state: &mutable Slice<UnsignedWord>, left: UnsignedWord, start: UnsignedWord,
+    right: UnsignedWord, offset: UnsignedWord, length: UnsignedWord,
+) -> UnsignedWord effects { read(state), write(state) } {
+    let window = add_proof_node(state, PROOF_BYTES_WINDOW, left, start, right)
+    add_proof_node(state, PROOF_BYTES_EQUAL, window, offset, length)
+}
+
+// Align two equally long sequences at both cuts. Each comparison draws
+// on one exact byte window from each sequence in its existing content version.
+function proof_compare_sequence_parts(
+    state: &mutable Slice<UnsignedWord>, early: &ParsedByteParts, late: &ParsedByteParts,
+) -> UnsignedWord effects { read(state), write(state), read(early), read(late) } {
+    let between = add_proof_node(state, 21, late.first.length, early.first.length, 0)
+    let late_middle = add_proof_node(state, 20, late.first.start, early.first.length, 0)
+    let early_end = add_proof_node(state, 20, early.last.start, between, 0)
+    let prefix = proof_sequence_window_equal(state,
+        early.first.source, early.first.start, late.first.source, late.first.start, early.first.length)
+    let middle = proof_sequence_window_equal(state, early.last.source, early.last.start, late.first.source, late_middle, between)
+    let suffix = proof_sequence_window_equal(state, early.last.source, early_end, late.last.source, late.last.start, late.last.length)
+    if prefix == 0 or middle == 0 or suffix == 0 { return 0 }
+    let tail = proof_conjoin(state, middle, suffix)
+    if tail == 0 { return 0 }
+    proof_conjoin(state, prefix, tail)
+}
+
+function proof_align_byte_parts(
+    state: &mutable Slice<UnsignedWord>, left: &ParsedByteParts, right: &ParsedByteParts,
+) -> UnsignedWord effects { read(state), write(state), read(left), read(right) } {
+    if left.last.source == 0 {
+        if right.last.source == 0 {
+            return proof_sequence_window_equal(state, left.first.source, left.first.start, right.first.source, right.first.start, left.first.length)
+        }
+        return proof_compare_contiguous_bytes(state, right, &left.first)
+    }
+    if right.last.source == 0 { return proof_compare_contiguous_bytes(state, left, &right.first) }
+    let earlier = add_proof_node(state, 33, left.first.length, right.first.length, 0)
+    let yes = proof_compare_sequence_parts(state, left, right)
+    let no = proof_compare_sequence_parts(state, right, left)
+    if yes == 0 or no == 0 { return 0 }
+    add_proof_node(state, PROOF_BYTES_IF, earlier, yes, no)
+}
+
+function parse_proof_sequence_equal(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let left = parse_proof_byte_parts(input, tokens, state)
+    if left.first.source == 0 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let right = parse_proof_byte_parts(input, tokens, state)
+    if right.first.source == 0 or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    let left_length = if left.last.source == 0 { left.first.length } else { add_proof_node(state, 20, left.first.length, left.last.length, 0) }
+    let right_length = if right.last.source == 0 { right.first.length } else { add_proof_node(state, 20, right.first.length, right.last.length, 0) }
+    let equal_length = add_proof_node(state, 30, left_length, right_length, 0)
+    let relation = proof_align_byte_parts(state, &left, &right)
+    if relation == 0 { return proof_invalid(state) }
+    mark_byte_proof(state)
+    ParsedProof { node: proof_conjoin(state, equal_length, relation), sort: PROOF_BYTES_SORT }
+}

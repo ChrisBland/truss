@@ -1,0 +1,119 @@
+// Copyright Bret Taylor
+
+// Canonical static ARM64 ELF64 with an RX image and a non-executable stack.
+const ELF_HEADER_BYTES: UnsignedWord = 64
+const ELF_PROGRAM_HEADER_BYTES: UnsignedWord = 56
+const ELF_ENTRY_OFFSET: UnsignedWord = ELF_HEADER_BYTES + 2 * ELF_PROGRAM_HEADER_BYTES
+const ELF_ENTRY_BYTES: UnsignedWord = 16
+const ELF_ARGUMENT_PREFIX_BYTES: UnsignedWord = 20
+const ELF_TEXT_OFFSET: UnsignedWord = ELF_ENTRY_OFFSET + ELF_ENTRY_BYTES
+const ELF_IMAGE_BASE: UnsignedWord = 4194304
+
+function elf_image_size(code_words: UnsignedWord) -> UnsignedWord
+    ensures result == 0 or to_natural(result) == ELF_TEXT_OFFSET + 4 * to_natural(code_words)
+    terminates
+{
+    if code_words == 0 or code_words > (18446744073709551615 - ELF_TEXT_OFFSET) / 4 {
+        return 0
+    }
+    ELF_TEXT_OFFSET + 4 * code_words
+}
+
+function elf_image_size_for_entry(code_words: UnsignedWord, arguments: Bool) -> UnsignedWord {
+    let base = elf_image_size(code_words)
+    if arguments == false or base == 0 { return base }
+    if base > 18446744073709551615 - ELF_ARGUMENT_PREFIX_BYTES { return 0 }
+    base + ELF_ARGUMENT_PREFIX_BYTES
+}
+
+function elf_put(image: &mutable Slice<UInt8>, start: UnsignedWord, bytes: UnsignedWord, value: UnsignedWord)
+    -> () effects { write(image) } {
+    let mutable remaining = value
+    let mutable byte: UnsignedWord = 0
+    while byte < bytes {
+        image[start + byte] = UInt8(remaining modulo 256)
+        remaining = remaining / 256
+        byte = byte + 1
+    }
+}
+
+function elf_link(code: &Slice<UnsignedWord>, main: UnsignedWord, image: &mutable Slice<UInt8>)
+    -> UnsignedWord effects { read(code), write(image) } {
+    elf_link_extent(code, main, elf_image_size(code.len), false, image)
+}
+
+function elf_link_extent(code: &Slice<UnsignedWord>, main: UnsignedWord, size: UnsignedWord, arguments: Bool,
+    image: &mutable Slice<UInt8>)
+    -> UnsignedWord effects { read(code), write(image) } {
+    let prefix = if arguments { ELF_ARGUMENT_PREFIX_BYTES } else { 0 }
+    let text = ELF_TEXT_OFFSET + prefix
+    let minimum = elf_image_size_for_entry(code.len, arguments)
+    if minimum == 0 or minimum > size or size > image.len
+        or main >= minimum - text or main modulo 4 != 0 {
+        return 0
+    }
+    let branch = ELF_ENTRY_BYTES / 4 + main / 4
+    if branch >= 33554432 { return 0 }
+    let mutable at: UnsignedWord = 0
+    while at < code.len {
+        if code[at] >= 4294967296 { return 0 }
+        at = at + 1
+    }
+    at = 0
+    while at < text {
+        image[at] = 0
+        at = at + 1
+    }
+
+    image[0] = 127
+    image[1] = 'E'
+    image[2] = 'L'
+    image[3] = 'F'
+    image[4] = 2 // ELF64.
+    image[5] = 1 // Little endian.
+    image[6] = 1 // ELF version.
+    elf_put(image, 16, 2, 2) // ET_EXEC.
+    elf_put(image, 18, 2, 183) // EM_AARCH64.
+    elf_put(image, 20, 4, 1)
+    elf_put(image, 24, 8, ELF_IMAGE_BASE + ELF_ENTRY_OFFSET)
+    elf_put(image, 32, 8, ELF_HEADER_BYTES)
+    elf_put(image, 52, 2, ELF_HEADER_BYTES)
+    elf_put(image, 54, 2, ELF_PROGRAM_HEADER_BYTES)
+    elf_put(image, 56, 2, 2)
+
+    let load = ELF_HEADER_BYTES
+    elf_put(image, load, 4, 1) // PT_LOAD.
+    elf_put(image, load + 4, 4, 5) // Read and execute.
+    elf_put(image, load + 16, 8, ELF_IMAGE_BASE)
+    elf_put(image, load + 24, 8, ELF_IMAGE_BASE)
+    elf_put(image, load + 32, 8, size)
+    elf_put(image, load + 40, 8, size)
+    elf_put(image, load + 48, 8, 65536)
+
+    let stack = load + ELF_PROGRAM_HEADER_BYTES
+    elf_put(image, stack, 4, 1685382481) // PT_GNU_STACK.
+    elf_put(image, stack + 4, 4, 6) // Read and write.
+    elf_put(image, stack + 48, 8, 16)
+
+    if arguments {
+        // Snapshot argc and argv in the aligned private record above main's frame.
+        // This static, single-threaded runtime keeps its address in TPIDR_EL0.
+        elf_put(image, ELF_ENTRY_OFFSET, 4, 4181722089) // LDR X9, [SP].
+        elf_put(image, ELF_ENTRY_OFFSET + 4, 4, 2432705514) // ADD X10, SP, #8.
+        elf_put(image, ELF_ENTRY_OFFSET + 8, 4, 2847878121) // STP X9, X10, [SP, #-16]!.
+        elf_put(image, ELF_ENTRY_OFFSET + 12, 4, 2432697321) // MOV X9, SP.
+        elf_put(image, ELF_ENTRY_OFFSET + 16, 4, 3575369801) // MSR TPIDR_EL0, X9.
+    }
+    let call = ELF_ENTRY_OFFSET + prefix
+    elf_put(image, call, 4, 2483027968 + branch) // BL main.
+    elf_put(image, call + 4, 4, 3531606952) // MOVZ X8, #93 (exit).
+    elf_put(image, call + 8, 4, 3556769793) // SVC #0.
+    elf_put(image, call + 12, 4, 3558866944) // BRK #0.
+
+    at = 0
+    while at < code.len {
+        elf_put(image, text + 4 * at, 4, code[at])
+        at = at + 1
+    }
+    size
+}

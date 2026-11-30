@@ -1,0 +1,149 @@
+function equal_bytes(left: &Slice<UInt8>, right: &Slice<UInt8>) -> Bool
+    effects { read(left), read(right) }
+{
+    if left.len != right.len { return false }
+    let mutable at: UnsignedWord = 0
+    while at < left.len {
+        if left[at] != right[at] { return false }
+        at = at + 1
+    }
+    true
+}
+
+function snapshot_bytes(output: &mutable Slice<UInt8>, input: &Slice<UInt8>) -> ()
+    effects { write(output), read(input) }
+{
+    let mutable at: UnsignedWord = 0
+    while at < input.len {
+        output[at] = input[at]
+        at = at + 1
+    }
+}
+
+function matches_live_update(workspace: &mutable Slice<UInt8>, input: &Slice<UInt8>, accepted: Bool,
+    expected: &Slice<UInt8>) -> Bool
+    imports Hash = Sha256 effects { read(workspace), write(workspace), read(input), read(expected) }
+{
+    if workspace.len != 104 or expected.len < 72 or expected.len > 135 { return false }
+    let active = expected.len - 32
+    let mutable saved: [UInt8; 104] = [0; 104]
+    snapshot_bytes(&mutable saved, &workspace)
+    if Hash.update(workspace, input) != accepted { return false }
+    if accepted == false and equal_bytes(&workspace, &saved) == false { return false }
+    if equal_bytes(&workspace[0..active], &expected[0..active]) == false { return false }
+
+    snapshot_bytes(&mutable saved, &workspace)
+    let mutable output: [UInt8; 36] = [170; 36]
+    Hash.finish(&workspace, &mutable output)
+        and equal_bytes(&saved, &workspace)
+        and equal_bytes(&output[0..32], &expected[active..expected.len])
+        and equal_bytes(&output[32..36], &[170, 170, 170, 170])
+}
+
+function matches_workspace_witness(seed: &Slice<UInt8>, input: &Slice<UInt8>, split: UnsignedWord,
+    accept_mask: UInt8, first: &Slice<UInt8>, last: &Slice<UInt8>) -> Bool
+    imports Hash = Sha256 effects { read(seed), read(input), read(first), read(last) }
+{
+    if split > input.len or seed.len != 0 and seed.len != 104 { return false }
+    let mutable workspace: [UInt8; 104] = [0; 104]
+    if Hash.begin(&mutable workspace) == false { return false }
+    // Synthetic test states pin the release's workspace representation.
+    if seed.len != 0 { snapshot_bytes(&mutable workspace, seed) }
+    matches_live_update(&mutable workspace, &input[0..split], accept_mask modulo 2 != 0, first)
+        and matches_live_update(&mutable workspace, &input[split..input.len], accept_mask >= 2, last)
+}
+
+function matches_split(input: &Slice<UInt8>, expected: &Slice<UInt8>, split: UnsignedWord) -> Bool
+    imports Hash = Sha256 effects { read(input), read(expected) }
+{
+    let mutable workspace: [UInt8; 104] = [0; 104]
+    let mutable output: [UInt8; 36] = [170; 36]
+    if Hash.begin(&mutable workspace) == false { return false }
+    if Hash.update(&mutable workspace, &input[0..split]) == false { return false }
+    // Taking a prefix snapshot must leave subsequent updates valid.
+    if Hash.finish(&workspace, &mutable output) == false { return false }
+    if Hash.update(&mutable workspace, &input[split..input.len]) == false { return false }
+    if Hash.finish(&workspace, &mutable output) == false { return false }
+    if equal_bytes(&output[0..32], expected) == false { return false }
+    if equal_bytes(&output[32..36], &[170, 170, 170, 170]) == false { return false }
+    // A second snapshot must produce the same digest afresh.
+    output[0] = 0
+    Hash.finish(&workspace, &mutable output) and equal_bytes(&output[0..32], expected)
+}
+
+function matches_every_split(input: &Slice<UInt8>, expected: &Slice<UInt8>) -> Bool
+    effects { read(input), read(expected) }
+{
+    let mutable split: UnsignedWord = 0
+    while split <= input.len {
+        if matches_split(input, expected, split) == false { return false }
+        split = split + 1
+    }
+    true
+}
+
+function matches_byte_updates(input: &Slice<UInt8>, expected: &Slice<UInt8>) -> Bool
+    imports Hash = Sha256 effects { read(input), read(expected) }
+{
+    let mutable workspace: [UInt8; 104] = [0; 104]
+    let mutable output: [UInt8; 32] = [0; 32]
+    if Hash.begin(&mutable workspace) == false { return false }
+    let mutable at: UnsignedWord = 0
+    while at < input.len {
+        if Hash.update(&mutable workspace, &input[at..at + 1]) == false { return false }
+        at = at + 1
+    }
+    Hash.finish(&workspace, &mutable output) and equal_bytes(&output, expected)
+}
+
+function preserves_on_failure() -> Bool imports Hash = Sha256 {
+    let sentinel: [UInt8; 105] = [170; 105]
+    let mutable workspace: [UInt8; 105] = [170; 105]
+    let short_output: [UInt8; 31] = [170; 31]
+    let mutable output: [UInt8; 31] = [170; 31]
+    if Hash.begin(&mutable workspace[0..103]) or Hash.begin(&mutable workspace) { return false }
+    if Hash.update(&mutable workspace[0..103], &"a") { return false }
+    if Hash.finish(&workspace[0..103], &mutable output) { return false }
+    if equal_bytes(&workspace, &sentinel) == false { return false }
+    if Hash.begin(&mutable workspace[0..104]) == false { return false }
+    if Hash.finish(&workspace[0..104], &mutable output) { return false }
+
+    // Seed the provider's big-endian count at the byte-aligned SHA-256 limit.
+    // A further nonempty message must be rejected without mutating the workspace.
+    workspace[0] = 31
+    let mutable at: UnsignedWord = 1
+    while at < 8 {
+        workspace[at] = 255
+        at = at + 1
+    }
+    let mutable snapshot: [UInt8; 105] = [0; 105]
+    snapshot_bytes(&mutable snapshot, &workspace)
+    if Hash.update(&mutable workspace[0..104], &"a") { return false }
+    if Hash.update(&mutable workspace[0..104], &"") == false { return false }
+    if equal_bytes(&workspace, &snapshot) == false { return false }
+    if equal_bytes(&output, &short_output) == false { return false }
+
+    // Count outside the FIPS message domain is rejected even on an empty update.
+    workspace[0] = 32
+    snapshot_bytes(&mutable snapshot, &workspace)
+    let mutable full_output: [UInt8; 32] = [170; 32]
+    let full_sentinel: [UInt8; 32] = [170; 32]
+    if Hash.update(&mutable workspace[0..104], &"") { return false }
+    if Hash.finish(&workspace[0..104], &mutable full_output) { return false }
+    equal_bytes(&workspace, &snapshot) and equal_bytes(&full_output, &full_sentinel)
+}
+
+function matches_million_bytes(expected: &Slice<UInt8>) -> Bool
+    imports Hash = Sha256 effects { read(expected) }
+{
+    let mutable workspace: [UInt8; 104] = [0; 104]
+    let mutable output: [UInt8; 32] = [0; 32]
+    let block: [UInt8; 1000] = ['a'; 1000]
+    if Hash.begin(&mutable workspace) == false { return false }
+    let mutable blocks: UnsignedWord = 0
+    while blocks < 1000 {
+        if Hash.update(&mutable workspace, &block) == false { return false }
+        blocks = blocks + 1
+    }
+    Hash.finish(&workspace, &mutable output) and equal_bytes(&output, expected)
+}

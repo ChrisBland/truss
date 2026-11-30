@@ -1,0 +1,248 @@
+// Copyright Bret Taylor
+
+const PACKAGE_AFFINE_CALL_NOMINAL_RECORD_WRITE: UnsignedWord = 4
+
+function package_bounded_owner_call(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    scope: &mutable Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>, part: &PackageBoundedPart,
+    site: &PackageBoundedCallSyntax) -> PackageBoundedValue
+    effects { read(input), read(tokens), read(state), read(scope), write(scope), read(plan), write(plan), read(part), read(site) } {
+    if part.mode != PACKAGE_BOUNDED_BODY { return package_bounded_bad() }
+    let callee = package_bounded_selected_call(input, tokens, state, part.first, part.template_row)
+    if callee == 0 or state[callee + GENERIC_FUNCTION_PRIVATE] == 0
+        or state[callee + 4] > state[part.template_row + 4] { return package_bounded_bad() }
+    let mutable types: [UnsignedWord; GENERIC_TYPE_ARITY] = [0; GENERIC_TYPE_ARITY]
+    let type_span = PackageAllocationRange { first: part.first + 2, end: site.types_end }
+    if package_bounded_call_types(input, tokens, state, &type_span, part.template_row, callee, &mutable types) == false {
+        return package_bounded_bad()
+    }
+    let mut_count = state[callee + 4]
+    let mutable ordinal: UnsignedWord = 0
+    while ordinal < mut_count {
+        if types[ordinal] != DECLARATION_TYPE_PARAMETER_BASE + ordinal
+            or generic_parameter_domain(state[callee + GENERIC_FUNCTION_DOMAINS], ordinal)
+            != generic_parameter_domain(state[part.template_row + GENERIC_FUNCTION_DOMAINS], ordinal) {
+            return package_bounded_bad()
+        }
+        ordinal = ordinal + 1
+    }
+    let mutable views: [UnsignedWord; PACKAGE_BOUNDED_VIEW_TABLE] = [0; PACKAGE_BOUNDED_VIEW_TABLE]
+    let signature = package_bounded_signature(input, tokens, state, &state[callee..callee + GENERIC_FUNCTION_WORDS],
+        &mutable views, scope_interface(scope_binding(state[callee + 1])))
+    let writing = signature.result == 1
+    if writing == false and signature.result != 64 { return package_bounded_bad() }
+    let end = site.end - 1
+    let mutable at = site.types_end + 2
+    let mutable used = part.used
+    let mutable cell: UnsignedWord = 0
+    let mutable element: UnsignedWord = 0
+    let mutable second_element: UnsignedWord = 0
+    let mutable loans: UnsignedWord = 0
+    let mutable exclusive: UnsignedWord = 0
+    ordinal = 0
+    while ordinal < signature.count {
+        let ty = package_bounded_type(signature.types[ordinal])
+        let next = package_bounded_next(input, tokens, at, end, ',')
+        if next <= at { return package_bounded_bad() }
+        if package_bounded_record_view(ty) {
+            let writable = package_bounded_mutable_record_view(ty)
+            let loan_width = if writable { 2 } else { 1 }
+            if next - at != loan_width + 1 or package_storage_token(tokens, at) != '&'
+                or writable and (writing == false or token_is(input, tokens, at + 1, &"mutable") == false) {
+                return package_bounded_bad()
+            }
+            let slot = package_bounded_lookup(input, tokens, &scope, at + loan_width, part.slots)
+            if slot >= part.slots or writable and scope[PACKAGE_BOUNDED_MUTABLE + slot] == 0 { return package_bounded_bad() }
+            let owner = scope[2 * slot + 1]
+            if package_bounded_owner(owner) == false { return package_bounded_bad() }
+            let row = package_bounded_owner_row(owner)
+            let shape = ordinal * PACKAGE_BOUNDED_VIEW_WORDS
+            if package_bounded_views_match(&scope[row..row + PACKAGE_BOUNDED_VIEW_WORDS],
+                &views[shape..shape + PACKAGE_BOUNDED_VIEW_WORDS]) == false { return package_bounded_bad() }
+            let role = owner - PACKAGE_BOUNDED_OWNER_BASE
+            let identity = shift_left(1, role)
+            if bitwise_and(loans, identity) != 0 { return package_bounded_bad() }
+            loans = bitwise_or(loans, identity)
+            if writable { exclusive = exclusive + 1 };
+            let shape_element = package_bounded_owner_element(role, scope[row + 1])
+            if element == 0 { element = shape_element }
+            else if writing == false {
+                if second_element != 0 { return package_bounded_bad() }
+                second_element = shape_element
+            };
+            let place = PackageBoundedOwnerPlace { ty: owner, slot: slot, returned: false, after: next }
+            used = package_bounded_owner_pair(plan, used, &place, PACKAGE_BOUNDED_BODY)
+            cell = cell + 2
+        } else {
+            if package_bounded_owner_scalar(ty) == false { return package_bounded_bad() }
+            let argument = package_bounded_part(part, at, next, used)
+            let value = package_bounded_expression(input, tokens, state, scope, plan, &argument, ty)
+            used = if value.ty == ty { value.used } else { 0 }
+            cell = cell + 1
+        };
+        if used == 0 { return package_bounded_bad() }
+        at = if next < end { next + 1 } else { next }
+        ordinal = ordinal + 1
+    }
+    if element == 0 or cell >= PACKAGE_AFFINE_LOCAL_LIMIT or at != end
+        or exclusive != (if writing { 1 } else { 0 }) { return package_bounded_bad() }
+    let result = package_bounded_value(plan, used, PACKAGE_BOUNDED_PENDING_CALL, callee, signature.result)
+    if result.used != 0 {
+        plan[used + 2] = cell + PACKAGE_AFFINE_LOCAL_LIMIT * second_element
+        plan[used + 3] = element
+    };
+    result
+}
+
+record PackageBoundedPointSummary {
+    view: UnsignedWord, index: UnsignedWord, width: UnsignedWord, frame: UnsignedWord,
+    fields: [UnsignedWord; MAX_RECORD_SEQUENCE_WORDS],
+}
+
+function package_bounded_owner_point_field(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    scope: &Slice<UnsignedWord>, field: &PackageBoundedPart, value: UnsignedWord, summary: &mutable PackageBoundedPointSummary) -> Bool
+    effects { read(input), read(tokens), read(scope), read(field), read(summary), write(summary) } {
+    let picked = package_bounded_field(input, tokens, scope, field)
+    if picked.ty == 0 or picked.slot + 1 != summary.view or picked.ordinal >= summary.width
+        or picked.end - picked.first != 1 or summary.fields[picked.ordinal] != 0 { return false }
+    let index = package_bounded_lookup(input, tokens, scope, picked.first, field.slots)
+    let actual = package_bounded_lookup(input, tokens, scope, value, field.slots)
+    if index >= field.slots or actual >= field.slots or scope[2 * index + 1] != 64
+        or scope[2 * actual + 1] != picked.ty or summary.index != 0 and summary.index != index + 1 { return false }
+    summary.index = index + 1
+    summary.fields[picked.ordinal] = actual + 1
+    true
+}
+
+function package_bounded_owner_point_guarantee(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, scope: &Slice<UnsignedWord>,
+    part: &PackageBoundedPart, summary: &mutable PackageBoundedPointSummary) -> Bool
+    effects { read(input), read(tokens), read(scope), read(part), read(summary), write(summary) } {
+    if part.depth >= PACKAGE_AFFINE_GHOST_DEPTH or part.end <= part.first { return false }
+    let span = package_bounded_syntax(input, tokens, part.first, part.end)
+    if span.end != part.end { return false }
+    if span.operator == 40 {
+        let a = package_bounded_part(part, part.first, span.split, 0)
+        let b = package_bounded_part(part, span.split + 1, part.end, 0)
+        return package_bounded_owner_point_guarantee(input, tokens, scope, &a, summary)
+            and package_bounded_owner_point_guarantee(input, tokens, scope, &b, summary)
+    }
+    if span.operator == 30 {
+        if span.split + 2 == part.end {
+            let field = package_bounded_part(part, part.first, span.split, 0)
+            return package_bounded_owner_point_field(input, tokens, scope, &field, span.split + 1, summary)
+        }
+        if span.split == part.first + 1 {
+            let field = package_bounded_part(part, span.split + 1, part.end, 0)
+            return package_bounded_owner_point_field(input, tokens, scope, &field, part.first, summary)
+        }
+        return false
+    }
+    let first = part.first
+    if summary.frame != 0 or part.end - first != 6 or token_is(input, tokens, first, &"same_elements_except") == false
+        or package_storage_token(tokens, first + 1) != '(' or package_storage_token(tokens, first + 3) != ','
+        or package_storage_token(tokens, first + 5) != ')' { return false }
+    let view = package_bounded_lookup(input, tokens, scope, first + 2, part.slots)
+    let index = package_bounded_lookup(input, tokens, scope, first + 4, part.slots)
+    if view >= part.slots or index >= part.slots or view + 1 != summary.view
+        or scope[2 * index + 1] != 64 or summary.index != 0 and summary.index != index + 1 { return false }
+    summary.index = index + 1
+    summary.frame = 1
+    true
+}
+
+function package_bounded_owner_call_contract(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    plan: &mutable Slice<UnsignedWord>, row: UnsignedWord, element: UnsignedWord,
+    second_element: UnsignedWord, first: UnsignedWord) -> UnsignedWord
+    effects { read(input), read(tokens), read(state), read(plan), write(plan) } {
+    let mutable views: [UnsignedWord; PACKAGE_BOUNDED_VIEW_TABLE] = [0; PACKAGE_BOUNDED_VIEW_TABLE]
+    let signature = package_bounded_signature(input, tokens, state, &state[row..row + GENERIC_FUNCTION_WORDS],
+        &mutable views, scope_interface(scope_binding(state[row + 1])))
+    let writing = signature.result == 1
+    if writing == false and signature.result != 64 or state[row + GENERIC_FUNCTION_PRIVATE] == 0 { return 0 }
+    let mutable scope: [UnsignedWord; PACKAGE_BOUNDED_NOMINAL_CALL_LOCALS] = [0; PACKAGE_BOUNDED_NOMINAL_CALL_LOCALS]
+    scope[PACKAGE_BOUNDED_NOMINAL_CALL_ELEMENT] = element
+    package_bounded_install_views(&mutable scope, &views)
+    let slots = package_bounded_scope(&mutable scope, &signature)
+    let mutable slot: UnsignedWord = 0
+    let mutable read_view = first
+    let mutable first_view: UnsignedWord = 0
+    let mutable loans: UnsignedWord = 0
+    let mutable mutable_slot: UnsignedWord = 0
+    let mutable summary = PackageBoundedPointSummary { view: 0, index: 0, width: record_storage_width(element),
+        frame: 0, fields: [0; MAX_RECORD_SEQUENCE_WORDS] }
+    while slot < slots {
+        let ty = scope[2 * slot + 1]
+        if package_bounded_record_view(ty) {
+            if loans == 0 { first_view = slot + 1 };
+            loans = loans + 1
+            let writable = package_bounded_mutable_record_view(ty)
+            if writable {
+                if mutable_slot != 0 or writing == false { return 0 }
+                mutable_slot = slot + 1
+            };
+            let next = package_affine_instruction(plan, read_view, PACKAGE_AFFINE_CALL_VIEW, slot + 1)
+            if next == 0 { return 0 }
+            plan[read_view + 2] = PACKAGE_AFFINE_RECORD_SEQUENCE + (if writable { PACKAGE_AFFINE_MUTABLE_SLICE } else { 0 })
+            plan[read_view + 3] = if writable { 3 } else { 1 }
+            read_view = next
+        };
+        slot = slot + 1
+    }
+    if loans == 0 or loans > 2 or writing != (mutable_slot != 0) { return 0 }
+    if (loans == 2 and writing == false) != (second_element != 0) { return 0 }
+    if second_element != 0 {
+        scope[PACKAGE_BOUNDED_NOMINAL_CALL_FIRST_VIEW] = first_view
+        scope[PACKAGE_BOUNDED_NOMINAL_CALL_SECOND_ELEMENT] = second_element
+    };
+    summary.view = mutable_slot
+    let context = PackageBoundedClauseContext { row: row, first: read_view, op: PACKAGE_AFFINE_CALL_PRE }
+    let clauses = package_bounded_clauses(input, tokens, state, &context, &signature, &mutable scope, plan)
+    if clauses.valid == false or clauses.total == false or writing == false and clauses.guarantee.end == 0
+        or scope[PACKAGE_BOUNDED_WRITE_COUNT] != (if writing { 1 } else { 0 })
+        or writing and (clauses.used == read_view or scope[PACKAGE_BOUNDED_WRITES + summary.view - 1] == 0) { return 0 }
+    let weak_frame = writing and (loans == 2 or clauses.guarantee.end == 0)
+    let result = package_affine_instruction(plan, clauses.used, PACKAGE_AFFINE_CALL_RESULT, if weak_frame { mutable_slot } else { 0 })
+    if result == 0 { return 0 }
+    if weak_frame {
+        plan[clauses.used + 3] = PACKAGE_AFFINE_CALL_NOMINAL_RECORD_WRITE
+        let mutable site = read_view
+        while site < clauses.used and plan[site] != PACKAGE_AFFINE_PREFIX { site = site + 4 }
+        if site < clauses.used and clauses.guarantee.end != 0 {
+            let guarantee = PackageBoundedPart { first: clauses.guarantee.first, end: clauses.guarantee.end, used: result,
+                slots: slots, depth: 0, mode: PACKAGE_BOUNDED_ENSURES, result: signature.result, template_row: row }
+            let checked = package_bounded_expression(input, tokens, state, &mutable scope, plan, &guarantee, 2)
+            if checked.ty != 2 { return 0 }
+            let accepted = package_affine_instruction(plan, checked.used, PACKAGE_AFFINE_CALL_POST, 0)
+            if accepted == 0 { return 0 }
+            return package_affine_instruction(plan, accepted, PACKAGE_AFFINE_CALL_DONE, 0)
+        }
+        return package_affine_instruction(plan, result, PACKAGE_AFFINE_CALL_DONE, 0)
+    }
+    let output = if writing { result } else { package_affine_instruction(plan, result, PACKAGE_AFFINE_CALL_FIELD, 64) }
+    if output == 0 { return 0 }
+    let guarantee = PackageBoundedPart { first: clauses.guarantee.first, end: clauses.guarantee.end, used: output,
+        slots: slots, depth: 0, mode: PACKAGE_BOUNDED_ENSURES, result: signature.result, template_row: row }
+    if writing == false {
+        let checked = package_bounded_expression(input, tokens, state, &mutable scope, plan, &guarantee, 2)
+        if checked.ty != 2 { return 0 }
+        let used = package_affine_instruction(plan, checked.used, PACKAGE_AFFINE_CALL_POST, 0)
+        if used == 0 { return 0 }
+        return package_affine_instruction(plan, used, PACKAGE_AFFINE_CALL_DONE, 0)
+    }
+    if package_bounded_owner_point_guarantee(input, tokens, &scope, &guarantee, &mutable summary) == false
+        or summary.frame == 0 or summary.index == 0 { return 0 }
+    let address = package_affine_instruction(plan, result, PACKAGE_AFFINE_ARGUMENT, summary.view)
+    let extent = if address == 0 { 0 } else { package_affine_instruction(plan, address, PACKAGE_AFFINE_ARGUMENT, summary.view + 1) }
+    if extent == 0 { return 0 }
+    let mutable used = package_affine_instruction(plan, extent, PACKAGE_AFFINE_ARGUMENT, summary.index)
+    let mutable field: UnsignedWord = 0
+    while field < summary.width {
+        if used == 0 or summary.fields[field] == 0 { return 0 }
+        used = package_affine_instruction(plan, used, PACKAGE_AFFINE_ARGUMENT, summary.fields[field])
+        field = field + 1
+    }
+    if used == 0 { return 0 }
+    let stored = package_affine_instruction(plan, used, PACKAGE_AFFINE_ABSTRACT_STORE, summary.width)
+    if stored == 0 { return 0 }
+    plan[used + 3] = element
+    package_affine_instruction(plan, stored, PACKAGE_AFFINE_CALL_DONE, 0)
+}

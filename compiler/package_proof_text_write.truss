@@ -1,0 +1,259 @@
+// Copyright Bret Taylor
+
+// Serialize verified certificate records without compiling the certificate as source.
+record PackageTextWriter { at: UnsignedWord, measuring: Bool }
+
+function package_text_write(output: &mutable Slice<UInt8>, writer: &mutable PackageTextWriter, value: &Slice<UInt8>)
+    -> () effects { write(output), read(writer), write(writer), read(value) } {
+    let at = writer.at
+    if writer.measuring { writer.at = package_size_add(at, value.len) }
+    else if at != FILE_FAILURE { writer.at = filesystem_append(output, at, value, 0, value.len) };
+}
+
+function package_text_write_digest(output: &mutable Slice<UInt8>, writer: &mutable PackageTextWriter, digest: &Slice<UInt8>)
+    -> () effects { write(output), read(writer), write(writer), read(digest) } {
+    let at = writer.at
+    if writer.measuring { writer.at = package_size_add(at, 64) }
+    else if at != FILE_FAILURE { writer.at = package_lock_digest(output, at, digest) };
+}
+
+function package_text_write_number(output: &mutable Slice<UInt8>, writer: &mutable PackageTextWriter,
+    value: UnsignedWord) -> () effects { write(output), read(writer), write(writer) } {
+    let mutable digits: [UInt8; 20] = [0; 20]
+    let mutable rest = value
+    let mutable at = digits.len - 1
+    digits[at] = '0' + UInt8(rest modulo 10)
+    rest = rest / 10
+    while rest != 0 and at != 0 {
+        at = at - 1
+        digits[at] = '0' + UInt8(rest modulo 10)
+        rest = rest / 10
+    }
+    package_text_write(output, writer, &digits[at..digits.len]);
+}
+
+function package_text_write_weight(output: &mutable Slice<UInt8>, writer: &mutable PackageTextWriter,
+    low: UnsignedWord, high: UnsignedWord) -> () effects { write(output), read(writer), write(writer) } {
+    if high == 0 {
+        package_text_write_number(output, writer, low);
+        return
+    }
+    let mutable digits: [UInt8; 39] = [0; 39]
+    let mutable rest = ProofInteger { low: low, high: high, valid: true }
+    let mutable at = digits.len
+    while at != 0 and proof_integer_zero(rest) == false {
+        let divided = proof_magnitude_divide(rest, proof_integer(10))
+        at = at - 1
+        digits[at] = '0' + UInt8(divided.remainder_low)
+        rest = ProofInteger { low: divided.quotient_low, high: divided.quotient_high, valid: true }
+    }
+    package_text_write(output, writer, &digits[at..digits.len]);
+}
+
+function package_text_write_operand(output: &mutable Slice<UInt8>, writer: &mutable PackageTextWriter,
+    prefix: &Slice<UInt8>, value: UnsignedWord) -> () effects { write(output), read(writer), write(writer), read(prefix) } {
+    package_text_write(output, writer, prefix);
+    package_text_write_number(output, writer, value);
+}
+
+function package_text_write_claim(wire: &Slice<UInt8>, entry: &PackageProofEntry, blocks: &Slice<UnsignedWord>,
+    output: &mutable Slice<UInt8>, writer: &mutable PackageTextWriter) -> ()
+    effects { read(wire), read(entry), read(blocks), write(output), read(writer), write(writer) } {
+    if entry.kind == PACKAGE_PROOF_PUBLIC_LEMMA { package_text_write(output, writer, &"\nclaim lemma "); }
+    else if entry.kind == PACKAGE_PROOF_PROVIDER_OPERATION { package_text_write(output, writer, &"\nclaim operation "); }
+    else if entry.kind == PACKAGE_PROOF_SUPPORT { package_text_write(output, writer, &"\nclaim support "); }
+    else if entry.kind == PACKAGE_PROOF_LOWERING { package_text_write(output, writer, &"\nclaim lowering "); }
+    else { package_text_write(output, writer, &"\nclaim function "); };
+    if entry.owner_length != 0 {
+        package_text_write(output, writer, &wire[entry.owner..entry.owner + entry.owner_length]);
+        package_text_write(output, writer, &".");
+    };
+    package_text_write(output, writer, &wire[entry.member..entry.member + entry.member_length]);
+    if entry.kind == PACKAGE_PROOF_LOWERING {
+        package_text_write_operand(output, writer, &" at ", entry.site);
+        package_text_write_operand(output, writer, &" unsigned-remainder-mask retain ", entry.argument);
+    };
+    package_text_write(output, writer, &" {\n  subject ");
+    package_text_write_digest(output, writer, &wire[entry.subject..entry.subject + 32]);
+    package_text_write(output, writer, &"\n");
+    let mutable index: UnsignedWord = 0
+    while index < entry.root_count {
+        let root = blocks[proof_cache_read_word(wire, entry.roots + 4 * index, 4)]
+        package_text_write(output, writer, &"  root ");
+        package_text_write_digest(output, writer, &wire[root..root + 32]);
+        package_text_write(output, writer, &"\n");
+        index = index + 1
+    }
+    package_text_write(output, writer, &"}\n");
+}
+
+function package_text_write_affine(wire: &Slice<UInt8>, payload: UnsignedWord, end: UnsignedWord,
+    output: &mutable Slice<UInt8>, writer: &mutable PackageTextWriter) -> Bool
+    effects { read(wire), write(output), read(writer), write(writer) } {
+    let rows = proof_cache_read_word(wire, payload + 36, 4)
+    if rows == 0 or rows > LINEAR_MAX_STEPS { return false }
+    let mutable at = payload + 40
+    let mutable row: UnsignedWord = 0
+    while row < rows {
+        let step = proof_cache_decode_step(wire, at, end, row)
+        if step.width == 0 { return false }
+        if step.tag == 0 {
+            package_text_write_operand(output, writer, &"  premise ", step.left);
+        } else if step.tag == 1 {
+            package_text_write(output, writer, &"  negated-goal");
+        } else {
+            if proof_cache_positive_weight(wire, at + 5) == false
+                or proof_cache_positive_weight(wire, at + 21) == false { return false }
+            package_text_write(output, writer, &"  combine ");
+            package_text_write_weight(output, writer, proof_cache_read_word(wire, at + 5, 8),
+                proof_cache_read_word(wire, at + 13, 8));
+            package_text_write_operand(output, writer, &" * @", step.left);
+            package_text_write(output, writer, &" + ");
+            package_text_write_weight(output, writer, proof_cache_read_word(wire, at + 21, 8),
+                proof_cache_read_word(wire, at + 29, 8));
+            package_text_write_operand(output, writer, &" * @", step.right);
+        };
+        package_text_write(output, writer, &"\n");
+        row = row + 1
+        at = at + step.width
+    }
+    at == end
+}
+
+function package_text_write_logic_row(step: PortableRow, output: &mutable Slice<UInt8>, writer: &mutable PackageTextWriter)
+    -> Bool effects { write(output), read(writer), write(writer) } {
+    if step.rule == PORTABLE_ASSUME { package_text_write_operand(output, writer, &"  assume p", step.a); }
+    else if step.rule == PORTABLE_LEFT { package_text_write_operand(output, writer, &"  left @", step.a); }
+    else if step.rule == PORTABLE_RIGHT { package_text_write_operand(output, writer, &"  right @", step.a); }
+    else if step.rule == PORTABLE_INSTANTIATE {
+        package_text_write_operand(output, writer, &"  instantiate @", step.a);
+        package_text_write_operand(output, writer, &" t", step.b);
+        package_text_write_operand(output, writer, &" @", step.c);
+    } else if step.rule == PORTABLE_CONJOIN {
+        package_text_write_operand(output, writer, &"  conjoin @", step.a);
+        package_text_write_operand(output, writer, &" @", step.b);
+    } else if step.rule == PORTABLE_INTRODUCE_WITNESS {
+        package_text_write_operand(output, writer, &"  introduce-witness t", step.a);
+        package_text_write_operand(output, writer, &" t", step.b);
+        package_text_write_operand(output, writer, &" @", step.c);
+    } else if step.rule == PORTABLE_CHAIN_ORDER {
+        package_text_write_operand(output, writer, &"  chain-order @", step.a);
+        package_text_write_operand(output, writer, &" @", step.b);
+    } else if step.rule == PORTABLE_REVERSE_EQUALITY {
+        package_text_write_operand(output, writer, &"  reverse-equality @", step.a);
+    } else { return false };
+    package_text_write(output, writer, &"\n");
+    true
+}
+
+function package_text_write_witness(wire: &Slice<UInt8>, block: UnsignedWord, output: &mutable Slice<UInt8>,
+    writer: &mutable PackageTextWriter) -> Bool effects { read(wire), write(output), read(writer), write(writer) } {
+    let payload = block + PACKAGE_PROOF_BLOCK_HEADER
+    let extent = proof_cache_read_word(wire, block + 34, 8)
+    let affine = proof_cache_read_word(wire, block + 32, 2) == PACKAGE_PROOF_AFFINE
+    if affine { package_text_write(output, writer, &"\nwitness affine "); }
+    else {
+        if extent < PORTABLE_PROOF_HEADER { return false }
+        if wire[payload + 5] == 1 { package_text_write(output, writer, &"\nwitness logic-v1 "); }
+        else if wire[payload + 5] == 2 { package_text_write(output, writer, &"\nwitness logic-v2 "); }
+        else { return false };
+    };
+    package_text_write_digest(output, writer, &wire[block..block + 32]);
+    package_text_write(output, writer, &" for ");
+    let key = package_text_witness_key(wire, block)
+    package_text_write_digest(output, writer, &wire[key..key + 32]);
+    package_text_write(output, writer, &" {\n");
+    if affine {
+        if package_text_write_affine(wire, payload, payload + extent, output, writer) == false { return false }
+    } else {
+        let count = proof_cache_read_word(wire, payload + 40, 2)
+        if count == 0 or count > PORTABLE_STEPS or extent != PORTABLE_PROOF_HEADER + PORTABLE_ROW_BYTES * count { return false }
+        let mutable row: UnsignedWord = 0
+        while row < count {
+            let step = portable_row(wire, payload + PORTABLE_PROOF_HEADER + PORTABLE_ROW_BYTES * row)
+            if package_text_write_logic_row(step, output, writer) == false { return false }
+            row = row + 1
+        }
+    };
+    package_text_write(output, writer, &"}\n");
+    true
+}
+
+function package_text_render(wire: &Slice<UInt8>, entries: &Slice<UnsignedWord>, blocks: &Slice<UnsignedWord>,
+    order: &Slice<UnsignedWord>, output: &mutable Slice<UInt8>, measuring: Bool)
+    -> UnsignedWord effects { read(wire), read(entries), read(blocks), read(order), write(output) } {
+    let mutable writer = PackageTextWriter { at: 0, measuring: measuring }
+    package_text_write(output, &mutable writer, &"truss-proof-v1\n");
+    let mutable index: UnsignedWord = 0
+    while index < entries.len {
+        let entry = match package_proof_entry(wire, entries[index]) { Some(found) => found, None => { return FILE_FAILURE } }
+        package_text_write_claim(wire, &entry, blocks, output, &mutable writer);
+        index = index + 1
+    }
+    let mutable at: UnsignedWord = 0
+    while at < order.len {
+        if package_text_write_witness(wire, order[at + 2], output, &mutable writer) == false { return FILE_FAILURE }
+        at = at + PACKAGE_PROOF_ORDER_WORDS
+    }
+    writer.at
+}
+
+function package_text_sort_keys(wire: &Slice<UInt8>, blocks: &Slice<UnsignedWord>, keys: &mutable Slice<UInt8>,
+    rows: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(wire), read(blocks), read(keys), write(keys), read(rows), write(rows) } {
+    let mutable index: UnsignedWord = 0
+    while index < blocks.len {
+        let start = index * 65
+        let block = blocks[index]
+        let key = package_text_witness_key(wire, block)
+        if key > wire.len or wire.len - key < 32 { return false }
+        keys[start] = wire[block + 32]
+        proof_cache_copy_bytes(keys, start + 1, &wire[key..key + 32], 32)
+        proof_cache_copy_bytes(keys, start + 33, &wire[block..block + 32], 32)
+        let row = index * PACKAGE_PROOF_ORDER_WORDS
+        rows[row] = start
+        rows[row + 1] = 65
+        rows[row + 2] = block
+        index = index + 1
+    }
+    package_proof_order(&keys, rows)
+    true
+}
+
+function package_proof_text_encode(wire: &Slice<UInt8>) -> Result<ByteRegion, UInt8> imports Storage = Memory
+    effects { host_io, read(wire) } {
+    let counts = package_proof_counts(wire)
+    if counts.valid == false or counts.blocks > WORKSPACE_MAX_WORDS / PACKAGE_PROOF_ORDER_WORDS
+        or counts.blocks > STORAGE_MAP_LIMIT / 65 { return Error(UInt8(1)) }
+    let mutable entries = match workspace_words(counts.entries) {
+        Success(values) => values, Error(_) => { return Error(UInt8(1)) },
+    }
+    defer release_storage(entries)
+    let mutable blocks = match workspace_words(counts.blocks) {
+        Success(values) => values, Error(_) => { return Error(UInt8(1)) },
+    }
+    defer release_storage(blocks)
+    let mutable used = Storage.reserve(counts.blocks)
+    defer Storage.release(used)
+    if used.len != counts.blocks or package_proof_wire(wire, &mutable entries, &mutable blocks, &mutable used) == false {
+        return Error(UInt8(1))
+    }
+    let mutable rows = match workspace_words(counts.blocks * PACKAGE_PROOF_ORDER_WORDS) {
+        Success(values) => values, Error(_) => { return Error(UInt8(1)) },
+    }
+    defer release_storage(rows)
+    let mutable keys = Storage.reserve(counts.blocks * 65)
+    defer Storage.release(keys)
+    if keys.len != counts.blocks * 65 or package_text_sort_keys(wire, &blocks, &mutable keys, &mutable rows) == false {
+        return Error(UInt8(1))
+    }
+    let mutable unused: [UInt8; 1] = [0]
+    let length = package_text_render(wire, &entries, &blocks, &rows, &mutable unused[0..0], true)
+    if length == FILE_FAILURE { return Error(UInt8(1)) }
+    let mutable output = Storage.reserve(length)
+    if output.len != length or package_text_render(wire, &entries, &blocks, &rows, &mutable output, false) != length {
+        Storage.release(output)
+        return Error(UInt8(1))
+    }
+    Success(output)
+}

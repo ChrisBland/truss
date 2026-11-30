@@ -1,0 +1,157 @@
+// Copyright Bret Taylor
+
+// Record templates keep parameter tokens in the unused part of their
+// layout row. Resolved instances have ordinary record layouts and an
+// exact (template, argument types) identity.
+const GENERIC_RECORD_ARITY: UnsignedWord = 9
+const GENERIC_RECORD_PARAMETERS: UnsignedWord = 10
+const GENERIC_RECORD_ARGUMENTS: UnsignedWord = 18
+const GENERIC_RECORD_TEMPLATE: UnsignedWord = 26
+const GENERIC_TYPE_ARITY: UnsignedWord = 8
+const GENERIC_DOMAIN_INTEGER: UnsignedWord = 1
+const GENERIC_DOMAIN_UNSIGNED_INTEGER: UnsignedWord = 2
+const GENERIC_DOMAIN_EQUATABLE: UnsignedWord = 3
+
+record GenericParameters { count: UnsignedWord, domains: UnsignedWord }
+
+function generic_domain_name(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, name: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(tokens) } {
+    if token_is(input, tokens, name, &"Integer") { GENERIC_DOMAIN_INTEGER }
+    else if token_is(input, tokens, name, &"UnsignedInteger") { GENERIC_DOMAIN_UNSIGNED_INTEGER }
+    else if token_is(input, tokens, name, &"Equatable") { GENERIC_DOMAIN_EQUATABLE }
+    else { 0 }
+}
+
+function generic_parameter_domain(domains: UnsignedWord, ordinal: UnsignedWord) -> UnsignedWord {
+    bitwise_and(shift_right(domains, 2 * ordinal), 3)
+}
+
+function generic_record_arity(state: &Slice<UnsignedWord>, row: UnsignedWord)
+    -> UnsignedWord effects { read(state) }
+{
+    if state[row + 6] != 0 { return 0 }
+    state[row + GENERIC_RECORD_ARITY]
+}
+
+function collect_generic_record_parameters(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    row: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let parameters = collect_type_parameters(input, tokens, state, row + GENERIC_RECORD_PARAMETERS, false)
+    if parameters.count == 0 { return false }
+    state[row + GENERIC_RECORD_ARITY] = parameters.count
+    true
+}
+
+function collect_type_parameters(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    names: UnsignedWord, allow_domains: Bool,
+) -> GenericParameters effects { read(input), read(tokens), read(state), write(state) } {
+    let invalid = GenericParameters { count: 0, domains: 0 }
+    let mutable count: UnsignedWord = 0
+    let mutable domains: UnsignedWord = 0
+    while current_token(tokens, &state) != '>' {
+        let name = state[0]
+        if count == GENERIC_TYPE_ARITY or identifier_token(input, tokens, name) == false
+            or scalar_type(input, tokens, name) != 0
+            or token_is(input, tokens, name, &"ByteRegion") or token_is(input, tokens, name, &"Natural")
+            or token_is(input, tokens, name, &"Slice") or token_is(input, tokens, name, &"Option")
+            or token_is(input, tokens, name, &"Result") or token_is(input, tokens, name, &"Storage")
+            or token_is(input, tokens, name, &"Cancellation") or token_is(input, tokens, name, &"Mutex")
+            or intrinsic_enum_kind(input, tokens, name) != 0
+        { return invalid }
+        let mutable prior: UnsignedWord = 0
+        while prior < count {
+            if same_name(input, tokens, state[names + prior], name) {
+                return invalid
+            }
+            prior = prior + 1
+        }
+        state[names + count] = name
+        state[0] = name + 1
+        if allow_domains and accept(tokens, state, ':') {
+            let domain = generic_domain_name(input, tokens, state[0])
+            if domain == 0 { return invalid }
+            domains = bitwise_or(domains, shift_left(domain, 2 * count))
+            state[0] = state[0] + 1
+        }
+        count = count + 1
+        if accept(tokens, state, ',') == false and current_token(tokens, &state) != '>' { return invalid }
+    }
+    if count == 0 or accept(tokens, state, '>') == false { return invalid }
+    GenericParameters { count: count, domains: domains }
+}
+
+function active_generic_type(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let active = state[PARSER_GENERIC_LAYOUT]
+    if active == 0 { return active_generic_function_type(input, tokens, state, name) }
+    let instance = aggregate_layout(state, active - 1)
+    let template = aggregate_layout(state, state[instance + GENERIC_RECORD_TEMPLATE] - 1)
+    let mutable index: UnsignedWord = 0
+    while index < state[template + GENERIC_RECORD_ARITY] {
+        if same_name(input, tokens, state[template + GENERIC_RECORD_PARAMETERS + index], name) {
+            return state[instance + GENERIC_RECORD_ARGUMENTS + index]
+        }
+        index = index + 1
+    }
+    0
+}
+
+function reserve_record_instance(
+    state: &mutable Slice<UnsignedWord>, template: UnsignedWord, args: &Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(state), write(state), read(args) } {
+    let buckets = state[PARSER_LAYOUT_INSTANCE_INDEX_CAPACITY]
+    if buckets == 0 { return parser_capacity_error(state, 3) }
+    let mutable bucket = generic_instance_hash(template + 1, args) modulo buckets
+    let mutable examined: UnsignedWord = 0
+    let mutable candidate = state[state[PARSER_LAYOUT_INSTANCE_INDEX_OFFSET] + bucket]
+    while examined < buckets and candidate != 0 {
+        let row = aggregate_layout(&state, candidate - 1)
+        if state[row + GENERIC_RECORD_TEMPLATE] == template + 1 {
+            let mutable index: UnsignedWord = 0
+            while index < args.len and state[row + GENERIC_RECORD_ARGUMENTS + index] == args[index] {
+                index = index + 1
+            }
+            if index == args.len { return candidate }
+        }
+        bucket = if bucket + 1 == buckets { 0 } else { bucket + 1 }
+        examined = examined + 1
+        candidate = state[state[PARSER_LAYOUT_INSTANCE_INDEX_OFFSET] + bucket]
+    }
+    if examined == buckets { return parser_capacity_error(state, 3) }
+    let id = state[21]
+    if id >= state[PARSER_LAYOUT_CAPACITY] { return parser_capacity_error(state, 3) }
+    let declaration = aggregate_layout(&state, template)
+    let row = parser_allocate_layout(state, id, state[declaration + LAYOUT_ROW_WORDS])
+    if row == 0 { return 0 }
+    state[row] = state[declaration]
+    state[row + 1] = state[declaration + 1]
+    state[row + 2] = state[declaration + 2]
+    state[row + GENERIC_RECORD_TEMPLATE] = template + 1
+    state[state[PARSER_LAYOUT_SCOPE_OFFSET] + id] = state[state[PARSER_LAYOUT_SCOPE_OFFSET] + template]
+    state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id] = state[state[PARSER_LAYOUT_FLAGS_OFFSET] + template]
+    let mutable index: UnsignedWord = 0
+    while index < args.len {
+        state[row + GENERIC_RECORD_ARGUMENTS + index] = args[index]
+        index = index + 1
+    }
+    state[21] = id + 1
+    state[state[PARSER_LAYOUT_INSTANCE_INDEX_OFFSET] + bucket] = id + 1
+    id + 1
+}
+
+// Arguments have already been parsed bottom-up by the iterative type parser.
+// Layout resolution temporarily visits a declaration's source, then restores
+// the caller's cursor so its enclosing continuation can consume delimiters.
+function resolve_type_layout(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    id: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let after = state[0]
+    let resolved = resolve_layout(input, tokens, state, id)
+    state[0] = after
+    resolved
+}

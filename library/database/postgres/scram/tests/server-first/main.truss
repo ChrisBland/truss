@@ -1,0 +1,82 @@
+enum FirstResult { Challenge, MessageLimit, Malformed, Mandatory, Nonce, SaltLimit, Base64, Iterations, IterationLimit }
+
+function observe_first(input: &Slice<UInt8>, nonce: &Slice<UInt8>, max_message: UnsignedWord, max_salt: UnsignedWord,
+    max_iterations: UInt32) -> FirstResult imports S = PostgresScram effects { read(input), read(nonce) }
+{
+    match S.server_first(input, nonce, max_message, max_salt, max_iterations) {
+        ScramFirstReady(_) => FirstResult.Challenge,
+        ScramFirstRejected(reason) => match reason {
+            ScramMessageLimit => FirstResult.MessageLimit,
+            MalformedScramAttributes => FirstResult.Malformed,
+            MandatoryScramExtension => FirstResult.Mandatory,
+            ScramNonceMismatch => FirstResult.Nonce,
+            ScramSaltLimit => FirstResult.SaltLimit,
+            InvalidScramBase64 => FirstResult.Base64,
+            InvalidScramIterations => FirstResult.Iterations,
+            ScramIterationLimit => FirstResult.IterationLimit,
+        },
+    }
+}
+
+function equal(input: &Slice<UInt8>, expected: &Slice<UInt8>) -> Bool effects { read(input), read(expected) } {
+    if input.len != expected.len { return false }
+    let mutable index: UnsignedWord = 0
+    while index < input.len invariant index <= input.len {
+        if input[index] != expected[index] { return false }
+        index = index + 1
+    }
+    true
+}
+
+function challenge_matches(input: &Slice<UInt8>, client: &Slice<UInt8>, nonce: &Slice<UInt8>, salt: &Slice<UInt8>,
+    iterations: UInt32) -> Bool imports S = PostgresScram effects { read(input), read(client), read(nonce), read(salt) }
+{
+    match S.server_first(input, client, input.len, salt.len, iterations) {
+        ScramFirstRejected(_) => false,
+        ScramFirstReady(challenge) => challenge.iterations == iterations
+            and equal(&input[challenge.nonce.start..challenge.nonce.end], nonce)
+            and equal(&input[challenge.salt.start..challenge.salt.end], salt),
+    }
+}
+
+function reject_bad_nonce() -> Bool {
+    observe_first(&"r=client,s=YQ==,i=1", &"client", 64, 4, 2) == FirstResult.Nonce
+        and observe_first(&"r=otherSERVER,s=YQ==,i=1", &"client", 64, 4, 2) == FirstResult.Nonce
+        and observe_first(&"r=client S,s=YQ==,i=1", &"client", 64, 4, 2) == FirstResult.Nonce
+        and observe_first(&"r=clientSERVER,s=YQ==,i=1", &"", 64, 4, 2) == FirstResult.Nonce
+}
+
+function reject_bad_attributes() -> Bool {
+    observe_first(&"r=cS,s=YQ==", &"c", 64, 4, 2) == FirstResult.Malformed
+        and observe_first(&"s=YQ==,r=cS,i=1", &"c", 64, 4, 2) == FirstResult.Malformed
+        and observe_first(&"r=cS,s=YQ==,i=1,", &"c", 64, 4, 2) == FirstResult.Malformed
+        and observe_first(&"r=cS,s=YQ==,i=1,r=cT", &"c", 64, 4, 2) == FirstResult.Malformed
+        and observe_first(&"r=cS,s=YQ==,i=1,x=\0", &"c", 64, 4, 2) == FirstResult.Malformed
+        and observe_first(&"m=need,r=cS,s=YQ==,i=1", &"c", 64, 4, 2) == FirstResult.Mandatory
+        and observe_first(&"r=cS,s=YQ==,i=1,m=need", &"c", 64, 4, 2) == FirstResult.Mandatory
+}
+
+function reject_bad_iterations() -> Bool {
+    observe_first(&"r=cS,s=YQ==,i=0", &"c", 64, 4, 65536) == FirstResult.Iterations
+        and observe_first(&"r=cS,s=YQ==,i=04096", &"c", 64, 4, 65536) == FirstResult.Iterations
+        and observe_first(&"r=cS,s=YQ==,i=1x", &"c", 64, 4, 65536) == FirstResult.Iterations
+        and observe_first(&"r=cS,s=YQ==,i=4097", &"c", 64, 4, 4096) == FirstResult.IterationLimit
+        and observe_first(&"r=cS,s=YQ==,i=4294967296", &"c", 64, 4, 4294967295) == FirstResult.IterationLimit
+        and observe_first(&"r=cS,s=YQ==,i=18446744073709551616", &"c", 64, 4, 4294967295) == FirstResult.IterationLimit
+}
+
+function main() -> UInt8 {
+    if challenge_matches(&"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+        &"rOprNGfwEbeRWgbNEkqO", &"rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0",
+        &"W22ZaJ0SNY7soEsUEjb6gQ==", 4096) == false { return 1 }
+    if challenge_matches(&"r=cS,s=YQ==,i=1,x=café,Z=tr=1", &"c", &"cS", &"YQ==", 1) == false { return 2 }
+    if challenge_matches(&"r=cS,s=YQ==,i=4294967295", &"c", &"cS", &"YQ==", 4294967295) == false { return 3 }
+    if reject_bad_nonce() == false { return 4 }
+    if reject_bad_attributes() == false { return 5 }
+    if reject_bad_iterations() == false { return 6 }
+    if observe_first(&"r=cS,s=YQ==,i=1", &"c", 4, 4, 2) != FirstResult.MessageLimit { return 7 }
+    if observe_first(&"r=cS,s=YQ==,i=1", &"c", 64, 3, 2) != FirstResult.SaltLimit { return 8 }
+    if observe_first(&"r=cS,s=Y===,i=1", &"c", 64, 4, 2) != FirstResult.Base64 { return 9 }
+    if observe_first(&"r=cS,s=Y-Q=,i=1", &"c", 64, 4, 2) != FirstResult.Base64 { return 10 }
+    0
+}

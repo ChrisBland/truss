@@ -1,0 +1,181 @@
+record JsonReadWindow {
+    first: UnsignedWord,
+    last: UnsignedWord,
+    depth: UnsignedWord,
+    started: Bool,
+    final_input: Bool,
+}
+
+enum JsonTokenKind {
+    JsonObjectToken, JsonArrayToken, JsonKeyToken, JsonStringToken,
+    JsonNumberToken, JsonBooleanToken, JsonNullToken,
+}
+
+record JsonReadToken { kind: JsonTokenKind, start: UnsignedWord, end: UnsignedWord, closing: Bool }
+
+enum JsonReadResult {
+    JsonTokenReady(JsonReadToken), JsonInputRequired, JsonWindowFull, JsonInputEnd,
+    JsonInputSyntax(UnsignedWord), JsonDepthExceeded(UnsignedWord), JsonWindowInvalid,
+}
+
+record JsonWriteWindow {
+    first: UnsignedWord,
+    last: UnsignedWord,
+    depth: UnsignedWord,
+    phase: UInt8,
+    quoted: Bool,
+}
+
+enum JsonOutputMark {
+    JsonOpenArray, JsonCloseArray, JsonOpenObject, JsonCloseObject,
+    JsonOpenKey, JsonOpenString, JsonCloseString, JsonWriteNull, JsonWriteTrue, JsonWriteFalse,
+}
+
+enum JsonWriteResult {
+    JsonOutputStaged, JsonOutputPending, JsonOutputNoSpace, JsonOutputDepthLimit, JsonOutputInvalid,
+}
+
+contract JsonStream {
+    function empty() -> JsonReadWindow
+        ensures result.first == 0 and result.last == 0 and result.depth == 0
+            and result.started == false and result.final_input == false
+        terminates
+
+    // Keep the committed bytes and active grammar stack stable between reads.
+    // On JsonTokenReady, the trial slice becomes the committed grammar stack.
+    // The two slices must have the same capacity. Pending and terminal outcomes retain the original stack.
+    function next(buffer: &Slice<UInt8>, window: &mutable JsonReadWindow, stack: &Slice<UInt8>,
+        trial: &mutable Slice<UInt8>) -> JsonReadResult
+        effects { read(buffer), read(window), write(window), read(stack), read(trial), write(trial) }
+        ensures match result {
+            JsonTokenReady(token) => old(window.first) <= token.start and token.start < token.end
+                and token.end == window.first and window.first <= window.last and window.last <= buffer.len
+                and window.last == old(window.last) and window.depth <= trial.len and stack.len == trial.len
+                and window.final_input == old(window.final_input)
+                and (if buffer[token.start] == '-' or (48 <= buffer[token.start] and buffer[token.start] <= 57) {
+                    window.final_input or token.end < window.last
+                } else { true }),
+            JsonInputRequired => unchanged(window) and window.final_input == false
+                and (window.first > 0 or window.last < buffer.len),
+            JsonWindowFull => unchanged(window) and window.final_input == false
+                and window.first == 0 and window.last == buffer.len,
+            JsonInputEnd => unchanged(window) and window.final_input and window.started
+                and window.depth == 0 and window.first <= window.last and window.last <= buffer.len,
+            JsonInputSyntax(at) => unchanged(window) and window.final_input and at <= window.last,
+            JsonDepthExceeded(at) => unchanged(window) and at <= window.last,
+            JsonWindowInvalid => unchanged(window),
+        }
+        terminates
+
+    function relocate(source: &Slice<UInt8>, destination: &mutable Slice<UInt8>, window: &mutable JsonReadWindow)
+        -> Bool effects { read(source), write(destination), read(window), write(window) }
+        ensures if result {
+            old(window.first) <= old(window.last) and old(window.last) <= source.len
+                and window.first == 0 and window.last == old(window.last) - old(window.first)
+                and window.last <= destination.len and window.depth == old(window.depth)
+                and window.started == old(window.started) and window.final_input == old(window.final_input)
+                and same_bytes(destination, 0, source, old(window.first), window.last)
+                and same_bytes(destination, window.last, old(destination), window.last, destination.len - window.last)
+        } else { unchanged(window) and unchanged(destination) }
+        terminates
+
+    // Commit a counted Stream read of the offered tail [window.last, offered_end).
+    function commit_input(window: &mutable JsonReadWindow, capacity: UnsignedWord, offered_end: UnsignedWord,
+        status: UInt8, count: UnsignedWord, error: UInt32) -> Bool effects { read(window), write(window) }
+        ensures if result {
+            old(window.final_input) == false and old(window.first) <= old(window.last)
+                and old(window.last) <= offered_end and offered_end <= capacity
+                and window.first == old(window.first) and window.depth == old(window.depth)
+                and window.started == old(window.started) and window.final_input == (status == 1)
+                and (if status == 0 {
+                    count > 0 and window.last == old(window.last) + count and window.last <= offered_end
+                } else { count == 0 and window.last == old(window.last) })
+                and (if status == 1 { offered_end > old(window.last) } else { true })
+        } else { unchanged(window) }
+        terminates
+
+    function output_empty() -> JsonWriteWindow
+        ensures result.first == 0 and result.last == 0 and result.depth == 0
+            and result.phase == 0 and result.quoted == false
+        terminates
+
+    // Open or close a container or quoted token, or stage a fixed JSON literal.
+    // A comma or colon is staged with its atom when the current phase requires one.
+    function stage_mark(mark: JsonOutputMark, window: &mutable JsonWriteWindow,
+        parents: &mutable Slice<UInt8>, scratch: &mutable Slice<UInt8>) -> JsonWriteResult
+        effects { read(window), write(window), read(parents), write(parents), write(scratch) }
+        ensures match result {
+            JsonOutputStaged => old(window.first) == old(window.last)
+                and window.first == 0 and 0 < window.last and window.last <= 6 and window.last <= scratch.len
+                and window.depth <= parents.len and window.phase <= 6
+                and to_natural(window.depth) <= to_natural(old(window.depth)) + 1
+                and to_natural(old(window.depth)) <= to_natural(window.depth) + 1,
+            JsonOutputPending => unchanged(window) and unchanged(parents) and unchanged(scratch)
+                and window.first < window.last and window.last <= scratch.len,
+            JsonOutputNoSpace => unchanged(window) and unchanged(parents) and unchanged(scratch),
+            JsonOutputDepthLimit => unchanged(window) and unchanged(parents) and unchanged(scratch)
+                and window.depth == parents.len,
+            JsonOutputInvalid => unchanged(window) and unchanged(parents) and unchanged(scratch),
+        }
+        terminates
+
+    // Stage one complete JSON number lexeme, preserving its spelling.
+    function stage_number(input: &Slice<UInt8>, window: &mutable JsonWriteWindow,
+        scratch: &mutable Slice<UInt8>) -> JsonWriteResult
+        effects { read(input), read(window), write(window), write(scratch) }
+        ensures match result {
+            JsonOutputStaged => old(window.first) == old(window.last) and window.first == 0
+                and input.len > 0 and input.len <= window.last and window.last <= scratch.len
+                and window.last - input.len <= 1 and window.depth == old(window.depth)
+                and window.phase <= 6 and window.quoted == false
+                and (if window.last == input.len {
+                    same_bytes(scratch, 0, input, 0, input.len)
+                } else {
+                    same_bytes(scratch, 1, input, 0, input.len)
+                        and (scratch[0] == ',' or scratch[0] == ':')
+                }),
+            JsonOutputPending => unchanged(window) and unchanged(scratch)
+                and window.first < window.last and window.last <= scratch.len,
+            JsonOutputNoSpace => unchanged(window) and unchanged(scratch),
+            JsonOutputDepthLimit => false,
+            JsonOutputInvalid => unchanged(window) and unchanged(scratch),
+        }
+        terminates
+
+    // Stage the complete escape or UTF-8 spelling of one scalar inside an open quote.
+    function stage_scalar(scalar: UInt32, window: &mutable JsonWriteWindow,
+        scratch: &mutable Slice<UInt8>) -> JsonWriteResult
+        effects { read(window), write(window), write(scratch) }
+        ensures match result {
+            JsonOutputStaged => old(window.first) == old(window.last) and window.first == 0
+                and 0 < window.last and window.last <= 6 and window.last <= scratch.len
+                and window.quoted and old(window.quoted)
+                and window.depth == old(window.depth) and window.phase == old(window.phase),
+            JsonOutputPending => unchanged(window) and unchanged(scratch)
+                and window.first < window.last and window.last <= scratch.len,
+            JsonOutputNoSpace => unchanged(window) and unchanged(scratch),
+            JsonOutputDepthLimit => false,
+            JsonOutputInvalid => unchanged(window) and unchanged(scratch),
+        }
+        terminates
+
+    // Record one sink report for the offered portion [window.first, offered_end).
+    function commit_output(window: &mutable JsonWriteWindow, capacity: UnsignedWord, offered_end: UnsignedWord,
+        status: UInt8, count: UnsignedWord, error: UInt32) -> Bool effects { read(window), write(window) }
+        ensures if result {
+            old(window.first) <= offered_end and offered_end <= old(window.last) and old(window.last) <= capacity
+                and status != 1
+                and (if status == 0 {
+                    count > 0 and old(window.first) + count <= offered_end
+                        and window.first == old(window.first) + count and window.first <= window.last
+                        and window.last == old(window.last) and window.depth == old(window.depth)
+                        and window.phase == old(window.phase) and window.quoted == old(window.quoted)
+                } else { count == 0 and unchanged(window) })
+        } else { unchanged(window) }
+        terminates
+
+    function output_complete(window: &JsonWriteWindow) -> Bool effects { read(window) }
+        ensures result == (window.first == window.last and window.depth == 0
+                and window.phase == 1 and window.quoted == false)
+        terminates
+}

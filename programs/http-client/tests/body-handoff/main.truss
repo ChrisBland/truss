@@ -1,0 +1,90 @@
+enum BodyAdvance { AdvanceComplete, AdvanceProgress, AdvanceStopped }
+
+function complete_body_step(
+    input: &Slice<UInt8>, window: &mutable B.BufferWindow,
+    body: &mutable H.ClientBodyCursor, line: &mutable Slice<UInt8>,
+    transfer: &mutable BodyTransfer,
+) -> BodyAdvance imports B = BufferedBytes, H = HttpClient
+    effects { host_io, read(input), read(window), write(window), read(body), write(body),
+        read(line), write(line), write(transfer) }
+    requires window.first <= window.last and window.last <= input.len
+    ensures window.first <= window.last and window.last == old(window.last)
+        and to_natural(window.first) == to_natural(old(window.first)) + to_natural(transfer.consumed)
+{
+    match consume_body(input, window, body, line, false, transfer) {
+        BodyDone(status) => if status == FetchComplete { AdvanceComplete } else { AdvanceStopped },
+        BodyProgress => AdvanceProgress,
+        BodyNeedsInput => AdvanceStopped,
+        BodyOutputFailure => AdvanceStopped,
+    }
+}
+
+record StartedHead {
+    start: UInt64,
+    consumed: UInt64,
+    ready: Bool,
+}
+
+function start_next_on_body_end(
+    input: &Slice<UInt8>, window: &mutable B.BufferWindow,
+    body: &mutable H.ClientBodyCursor, line: &mutable Slice<UInt8>,
+    head: &mutable Slice<UInt8>, cursor: &mutable H.ClientHeadCursor,
+    transfer: &mutable BodyTransfer, next: &mutable StartedHead,
+) -> Bool imports B = BufferedBytes, H = HttpClient
+    effects { host_io, read(input), read(window), write(window), read(body), write(body),
+        read(line), write(line), read(head), write(head), read(cursor), write(cursor),
+        read(transfer), write(transfer), write(next) }
+    requires window.first <= window.last and window.last <= input.len
+    ensures window.last == old(window.last) and window.first <= window.last
+        and (if result {
+            next.start == old(window.first) + transfer.consumed
+                and window.first == next.start + next.consumed
+                and same_bytes(input, window.first, old(input),
+                    old(window.first) + transfer.consumed + next.consumed, window.last - window.first)
+                and (if next.consumed == 0 { true } else {
+                    same_bytes(head, old(cursor.used), input,
+                        old(window.first) + transfer.consumed, next.consumed)
+                })
+        } else { unchanged(next) and unchanged(head) and unchanged(cursor) })
+{
+    if complete_body_step(input, window, body, line, transfer) != AdvanceComplete { return false }
+    let start = window.first
+    let step = append_response_head(head, cursor, input, window)
+    next.start = start
+    next.consumed = step.consumed
+    next.ready = step.status == ClientHeadReady
+    true
+}
+
+function exercise(input: &Slice<UInt8>, expected: &Slice<UInt8>, suffix: &Slice<UInt8>) -> UInt8
+    imports B = BufferedBytes, H = HttpClient, S = Bytes
+    effects { host_io, read(input), read(expected), read(suffix) }
+{
+    if input.len < 4 { return 9 }
+    let mutable window = B.filled(input.len)
+    B.discard(&mutable window, 4)
+    let response = H.parse_response(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", ClientGet)
+    let mutable body = H.begin_body(response, 1024, 1024)
+    let mutable line: [UInt8; 128] = [165; 128]
+    let mutable transfer = BodyTransfer { decoded: 0, consumed: 0, payload: 0, acknowledged: 0 }
+    if complete_body_step(input, &mutable window, &mutable body, &mutable line[0..128],
+        &mutable transfer) != AdvanceProgress { return 1 }
+    if transfer.consumed != 3 or window.first != 7 { return 4 }
+    let mutable head: [UInt8; 128] = [165; 128]
+    let mutable cursor = H.begin_head()
+    let mutable next = StartedHead { start: 0, consumed: 0, ready: false }
+    if start_next_on_body_end(input, &mutable window, &mutable body, &mutable line[0..128],
+        &mutable head[0..128], &mutable cursor, &mutable transfer, &mutable next) == false { return 5 }
+    if transfer.consumed != 2 or next.start != 9 or next.consumed != expected.len or next.ready == false {
+        return 6
+    }
+    if window.first != 9 + expected.len or window.last != input.len
+        or S.starts_with(&head[0..128], 0, expected) == false
+        or S.starts_with(input, window.first, suffix) == false { return 7 }
+    0
+}
+
+function main() -> UInt8 effects { host_io } {
+    exercise(&"skip0\r\n\r\nHTTP/1.1 204 No Content\r\n\r\nnext",
+        &"HTTP/1.1 204 No Content\r\n\r\n", &"next")
+}

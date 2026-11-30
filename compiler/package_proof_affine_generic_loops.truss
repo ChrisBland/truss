@@ -1,0 +1,120 @@
+// Copyright Bret Taylor
+
+record PackageBoundedLoopProof { span: PackageBoundedPart, operation: UnsignedWord }
+
+function package_bounded_loop_invariants(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    scope: &mutable Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>, clauses: &PackageBoundedLoopProof)
+    -> UnsignedWord effects { read(input), read(tokens), read(state), read(scope), write(scope), read(plan), write(plan), read(clauses) } {
+    let mutable used = clauses.span.used
+    let mutable at = clauses.span.first
+    let paired = scope[PACKAGE_BOUNDED_PAIRED] != 0
+    let mutable permutation = false
+    while at < clauses.span.end {
+        if token_is(input, tokens, at, &"invariant") == false { return 0 }
+        let syntax = package_bounded_syntax(input, tokens, at + 1, clauses.span.end)
+        if syntax.end == 0 { return 0 }
+        let term = package_bounded_part(&clauses.span, at + 1, syntax.end, used)
+        let paired_term = paired and syntax.operator == 0 and token_is(input, tokens, at + 1, &"permuted_pairs")
+        let whole = syntax.operator == 0 and (paired_term or token_is(input, tokens, at + 1, &"forall"))
+        if paired and whole {
+            scope[PACKAGE_BOUNDED_PAIR_INVARIANT] = if clauses.operation == PACKAGE_AFFINE_REQUIRES { 2 } else { 1 }
+        };
+        let checked = package_bounded_expression(input, tokens, state, scope, plan, &term, 2)
+        scope[PACKAGE_BOUNDED_PAIR_INVARIANT] = 0
+        if checked.ty != 2 { return 0 }
+        permutation = permutation or paired_term
+        used = package_affine_instruction(plan, checked.used, clauses.operation, 0)
+        if used == 0 { return 0 }
+        at = syntax.end
+    }
+    if paired and permutation == false { 0 } else { used }
+}
+
+function package_bounded_rank_part(source: &PackageBoundedPart, first: UnsignedWord, end: UnsignedWord, used: UnsignedWord)
+    -> PackageBoundedPart effects { read(source) } {
+    PackageBoundedPart { first: first, end: end, used: used, slots: source.slots, depth: source.depth + 1,
+        mode: PACKAGE_BOUNDED_ASSERT, result: source.result, template_row: source.template_row }
+}
+
+function package_bounded_loop(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    scope: &mutable Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>, source: &PackageBoundedPart)
+    -> PackageBoundedValue effects { read(input), read(tokens), read(state), read(scope), write(scope), read(plan), write(plan), read(source) } {
+    let guard = package_bounded_syntax(input, tokens, source.first + 1, source.end)
+    if guard.end == 0 { return package_bounded_bad() }
+    let mutable measure = guard.end
+    while measure < source.end and token_is(input, tokens, measure, &"invariant") {
+        let clause = package_bounded_syntax(input, tokens, measure + 1, source.end)
+        if clause.end <= measure { return package_bounded_bad() }
+        measure = clause.end
+    }
+    if measure <= guard.end or measure >= source.end or token_is(input, tokens, measure, &"decreases") == false {
+        return package_bounded_bad()
+    }
+    let rank_syntax = package_bounded_syntax(input, tokens, measure + 1, source.end)
+    let open = rank_syntax.end
+    if open <= measure or open >= source.end or package_storage_token(tokens, open) != '{' { return package_bounded_bad() }
+    let close = package_bounded_next(input, tokens, open + 1, source.end, '}')
+    if close == source.end { return package_bounded_bad() }
+    let head = package_bounded_rank_part(source, guard.end, measure, source.used)
+    let initial = PackageBoundedLoopProof { span: head, operation: PACKAGE_AFFINE_CALL_PRE }
+    let havoc = package_bounded_loop_invariants(input, tokens, state, scope, plan, &initial)
+    if havoc == 0 { return package_bounded_bad() }
+
+    // Reserve head instructions before the iteration; only assigned, live
+    // scalar slots are generalized once the body has been parsed.
+    let mutable used = havoc
+    let mutable slot: UnsignedWord = 0
+    while slot < source.slots {
+        used = package_affine_instruction(plan, used, 7, 0)
+        if used == 0 { return package_bounded_bad() }
+        slot = slot + 1
+    }
+    let writing = scope[PACKAGE_BOUNDED_WRITE_COUNT] != 0
+    let memory = if scope[PACKAGE_BOUNDED_PAIRED] != 0 {
+        package_affine_instruction(plan, used, PACKAGE_AFFINE_PAIR_LOOP_HAVOC, 0)
+    } else {
+        package_affine_instruction(plan, used, PACKAGE_AFFINE_LOOP_MEMORY, if writing { 1 } else { 0 })
+    }
+    if memory == 0 { return package_bounded_bad() }
+    let arbitrary = package_bounded_rank_part(source, guard.end, measure, memory)
+    let assumed = PackageBoundedLoopProof { span: arbitrary, operation: PACKAGE_AFFINE_REQUIRES }
+    let pre = package_bounded_loop_invariants(input, tokens, state, scope, plan, &assumed)
+    if pre == 0 { return package_bounded_bad() }
+    let rank = package_bounded_rank_part(source, measure + 1, open, pre)
+    let before = package_bounded_expression(input, tokens, state, scope, plan, &rank, 64)
+    if before.ty != 64 { return package_bounded_bad() }
+    let rated = package_affine_instruction(plan, before.used, PACKAGE_AFFINE_LOOP_RANK, 0)
+    if rated == 0 { return package_bounded_bad() }
+    let condition = package_bounded_part(source, source.first + 1, guard.end, rated)
+    let test = package_bounded_expression(input, tokens, state, scope, plan, &condition, 2)
+    if test.ty != 2 { return package_bounded_bad() }
+    let loop_body = package_affine_instruction(plan, test.used, PACKAGE_AFFINE_LOOP_GUARD, 0)
+    if loop_body == 0 { return package_bounded_bad() }
+    let iteration = package_bounded_part(source, open + 1, close, loop_body)
+    let body = package_bounded_block(input, tokens, state, scope, plan, &iteration, 1)
+    if body.ty == 0 { return package_bounded_bad() }
+    let mutinvariant = package_bounded_rank_part(source, guard.end, measure, body.used)
+    let preserved = PackageBoundedLoopProof { span: mutinvariant, operation: PACKAGE_AFFINE_CALL_PRE }
+    let post = package_bounded_loop_invariants(input, tokens, state, scope, plan, &preserved)
+    if post == 0 { return package_bounded_bad() }
+    let new_rank = package_bounded_rank_part(source, measure + 1, open, post)
+    let after = package_bounded_expression(input, tokens, state, scope, plan, &new_rank, 64)
+    if after.ty != 64 { return package_bounded_bad() }
+    let finished = package_affine_instruction(plan, after.used, PACKAGE_AFFINE_LOOP_BACK, 0)
+    if finished == 0 { return package_bounded_bad() }
+    let mutable at = loop_body
+    while at < body.used {
+        if plan[at] == 5 {
+            let local = plan[at + 1]
+            if local < source.slots {
+                let row = havoc + 4 * local
+                plan[row] = PACKAGE_AFFINE_LOOP_HAVOC
+                plan[row + 1] = local
+                plan[row + 2] = 64
+            };
+        };
+        at = at + 4
+    }
+    plan[test.used + 1] = finished
+    PackageBoundedValue { used: finished, ty: close + 1 }
+}

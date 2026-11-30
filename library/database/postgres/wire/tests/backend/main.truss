@@ -1,0 +1,67 @@
+enum State { ShortHeader, BadLength, TooLarge, ShortPayload, Ready }
+
+record Observed {
+    state: State,
+    kind: UInt8,
+    length: UInt32,
+    end: UnsignedWord,
+    first_payload: UInt8,
+    first_trailing: UInt8,
+}
+
+function header_only(state: State, kind: UInt8, length: UInt32) -> Observed {
+    Observed { state: state, kind: kind, length: length, end: 0, first_payload: 0, first_trailing: 0 }
+}
+
+function first_or_zero(input: &Slice<UInt8>) -> UInt8 effects { read(input) } {
+    if input.len == 0 { return 0 }
+    input[0]
+}
+
+function observe(input: &Slice<UInt8>, budget: UInt32) -> Observed imports W = PostgresWire effects { read(input) } {
+    match W.inspect_frame(input, budget) {
+        NeedBackendHeader => header_only(State.ShortHeader, 0, 0),
+        InvalidBackendLength(header) => header_only(State.BadLength, header.kind, header.length),
+        BackendPayloadLimit(header) => header_only(State.TooLarge, header.kind, header.length),
+        NeedBackendPayload(header) => header_only(State.ShortPayload, header.kind, header.length),
+        BackendFrameReady(span) => {
+            let first_payload = first_or_zero(&input[5..span.payload_end])
+            let first_trailing = first_or_zero(&input[span.payload_end..input.len])
+            Observed { state: State.Ready, kind: span.header.kind, length: span.header.length,
+                end: span.payload_end, first_payload: first_payload, first_trailing: first_trailing }
+        },
+    }
+}
+
+function main() -> UInt8 imports W = PostgresWire {
+    let short: [UInt8; 4] = [90, 0, 0, 0]
+    if observe(&short, 1).state != State.ShortHeader { return 1 }
+
+    let too_small: [UInt8; 5] = [90, 0, 0, 0, 3]
+    let invalid_small = observe(&too_small, 0)
+    if invalid_small.state != State.BadLength or invalid_small.kind != 90 or invalid_small.length != 3 { return 2 }
+    let negative: [UInt8; 5] = [82, 128, 0, 0, 4]
+    let invalid_negative = observe(&negative, 4294967295)
+    if invalid_negative.state != State.BadLength or invalid_negative.length != 2147483652 { return 3 }
+
+    let authentication: [UInt8; 9] = [82, 0, 0, 0, 8, 0, 0, 0, 0]
+    let too_large = observe(&authentication, 3)
+    if too_large.state != State.TooLarge or too_large.kind != 82 or too_large.length != 8 { return 4 }
+    let pending = observe(&authentication[0..8], 4)
+    if pending.state != State.ShortPayload or pending.kind != 82 or pending.length != 8 { return 5 }
+
+    let frames: [UInt8; 11] = [90, 0, 0, 0, 5, 73, 49, 0, 0, 0, 4]
+    let first = observe(&frames, 1)
+    if first.state != State.Ready or first.kind != 90 or first.length != 5 or first.end != 6 { return 6 }
+    if first.first_payload != 73 or first.first_trailing != 49 { return 7 }
+    let second = observe(&frames[6..11], 0)
+    if second.state != State.Ready or second.kind != 49 or second.end != 5 { return 8 }
+
+    let wider: [UInt8; 5] = [255, 1, 2, 3, 4]
+    let header = W.read_header(&wider)
+    if header.kind != 255 or header.length != 16909060 { return 9 }
+    let largest: [UInt8; 5] = [68, 127, 255, 255, 255]
+    let pending_largest = observe(&largest, 2147483643)
+    if pending_largest.state != State.ShortPayload or pending_largest.length != 2147483647 { return 10 }
+    0
+}

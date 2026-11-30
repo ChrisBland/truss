@@ -1,0 +1,81 @@
+implementation InlineHttpTwoServerFieldBlock of HttpTwoServerFieldBlock {
+    private record Fragment { status: UInt8, start: UnsignedWord, end: UnsignedWord, priority_error: Bool }
+
+    function begin() -> ServerFieldBlock {
+        ServerFieldBlock { stream: 0, count: 0, end_stream: false, priority_error: false }
+    }
+
+    private function sequence(pending: UInt32, kind: UInt8, stream: UInt32, complete: Bool) -> Bool
+        imports S = HttpTwoStreamState
+        requires pending <= 2147483647 and stream <= 2147483647
+        ensures if result {
+            if pending == 0 { kind != 9 and (if kind == 1 { stream > 0 } else { true }) }
+            else { kind == 9 and stream == pending }
+        } else { true }
+        terminates
+    {
+        match S.header_sequence(pending, kind, stream, complete) {
+            HeaderSequenceProtocolError => false,
+            HeaderUnrelated => true,
+            HeaderBlockSingle => true,
+            HeaderBlockStarted(_) => true,
+            HeaderBlockContinued(_) => true,
+            HeaderBlockFinished => true,
+        }
+    }
+
+    private function fragment(kind: UInt8, flags: UInt8, stream: UInt32, declared: UInt32, payload: &Slice<UInt8>)
+        -> Fragment imports P = HttpTwoHeaderFragment effects { read(payload) }
+        ensures result.start <= result.end and result.end <= payload.len
+            and (if result.priority_error { kind == 1 } else { true })
+        terminates
+    {
+        match P.inspect(kind, flags, stream, declared, payload) {
+            HeaderFragmentReady(span) => Fragment { status: 0, start: span.start, end: span.end, priority_error: false },
+            HeaderFragmentStreamProtocolError(span) => Fragment { status: 0, start: span.start, end: span.end, priority_error: true },
+            HeaderFragmentFrameSizeError => Fragment { status: 1, start: 0, end: 0, priority_error: false },
+            HeaderFragmentConnectionProtocolError => Fragment { status: 2, start: 0, end: 0, priority_error: false },
+            WrongHeaderFragmentKind => Fragment { status: 2, start: 0, end: 0, priority_error: false },
+        }
+    }
+
+    private function append(storage: &mutable Slice<UInt8>, used: UnsignedWord,
+        payload: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord) -> UnsignedWord
+        imports B = Bytes effects { read(storage), write(storage), read(payload) }
+        requires start <= end and end <= payload.len and used <= storage.len and end - start <= storage.len - used
+        ensures used <= result and result <= storage.len and result - used == end - start
+            and same_bytes(storage, 0, old(storage), 0, used)
+            and same_bytes(storage, used, payload, start, end - start)
+            and same_bytes(storage, result, old(storage), result, storage.len - result)
+        terminates
+    {
+        let length = end - start
+        let next = used + length
+        proof {
+            assert same_bytes(storage, 0, old(storage), 0, used)
+            assert same_bytes(storage, next, old(storage), next, storage.len - next)
+        }
+        B.copy(&mutable storage[used..next], 0, payload, start, length);
+        next
+    }
+
+    function offer(prior: &ServerFieldBlock, storage: &mutable Slice<UInt8>, kind: UInt8, flags: UInt8,
+        stream: UInt32, declared: UInt32, payload: &Slice<UInt8>) -> ServerFieldStep
+    {
+        if stream > 2147483647 or prior.stream > 2147483647 or kind == 5 { return ServerFieldProtocolError }
+        if prior.stream == 0 and (prior.count != 0 or prior.end_stream or prior.priority_error) { return ServerFieldProtocolError }
+        let complete = flags / 4 modulo 2 == 1
+        if sequence(prior.stream, kind, stream, complete) == false { return ServerFieldProtocolError }
+        if kind != 1 and kind != 9 { return ServerFieldOther }
+        let part = fragment(kind, flags, stream, declared, payload)
+        if part.status == 1 { return ServerFieldSizeError }
+        if part.status != 0 { return ServerFieldProtocolError }
+        let length = part.end - part.start
+        if prior.count > storage.len or length > storage.len - prior.count { return ServerFieldLimit }
+        let next = append(storage, prior.count, payload, part.start, part.end)
+        let block = ServerFieldBlock { stream: stream, count: next,
+            end_stream: if kind == 1 { flags modulo 2 == 1 } else { prior.end_stream },
+            priority_error: prior.priority_error or part.priority_error }
+        ServerFieldFragment(ServerFieldProgress { block: block, start: part.start, end: part.end, complete: complete })
+    }
+}

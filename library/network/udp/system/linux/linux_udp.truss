@@ -1,0 +1,168 @@
+implementation LinuxUdp of Udp {
+    const CLOSED: UInt32 = 4294967295
+    const INVALID_ENDPOINT: UInt32 = 4294967295
+    const MAX_WORD: UnsignedWord = 18446744073709551615
+    const MAX_PAYLOAD: UnsignedWord = 65527
+
+    representation Socket {
+        descriptor: UInt32, family: UInt8, high: UInt64, low: UInt64, scope: UInt32, port: UInt16, error: UInt32,
+    }
+
+    external function udp_socket(domain: UInt32) -> UInt32 effects { host_io } = "linux_udp_socket";
+    external function host_bind4(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "bind_ipv4";
+    external function host_bind6(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "bind_ipv6";
+    external function host_name4(fd: UInt32, address: &mutable Slice<UInt8>) -> UInt32
+        effects { host_io, write(address) } = "getsockname_ipv4";
+    external function host_name6(fd: UInt32, address: &mutable Slice<UInt8>) -> UInt32
+        effects { host_io, write(address) } = "getsockname_ipv6";
+    external function host_send(fd: UInt32, input: &Slice<UInt8>, address: &Slice<UInt8>) -> UnsignedWord
+        effects { host_io, read(input), read(address) } = "linux_udp_sendto";
+    external function host_receive(fd: UInt32, output: &mutable Slice<UInt8>, address: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { host_io, write(output), write(address) } = "linux_udp_recvmsg";
+    external function host_close(fd: UInt32) -> UInt32 effects { host_io } = "close";
+
+    private function valid(endpoint: UdpEndpoint) -> Bool terminates {
+        endpoint.family == 6 or (endpoint.family == 4 and endpoint.high == 0
+                and endpoint.low <= 4294967295 and endpoint.scope == 0)
+    }
+
+    private function errno_int(raw: UInt32) -> UInt32 terminates {
+        let distance = 4294967295 - raw
+        if distance < 4095 { distance + 1 } else { 22 }
+    }
+
+    private function errno_word(raw: UnsignedWord) -> UInt32 terminates {
+        let distance = MAX_WORD - raw
+        if distance < 4095 { UInt32(distance + 1) } else { 22 }
+    }
+
+    private function transfer_error(raw: UnsignedWord) -> UdpError terminates {
+        let error = errno_word(raw)
+        if error == 11 { UdpWouldBlock }
+        else if error == 4 { UdpInterrupted }
+        else if error == 90 { UdpTooLarge }
+        else { UdpSystem(error) }
+    }
+
+    private function encode4(endpoint: UdpEndpoint, output: &mutable Slice<UInt8>) -> ()
+        imports E = ByteOrder effects { write(output) } requires output.len == 16 terminates
+    {
+        output[0] = 2
+        output[1] = 0
+        E.write_big_16(&mutable output[2..4], endpoint.port)
+        E.write_big_32(&mutable output[4..8], UInt32(endpoint.low modulo 4294967296))
+    }
+
+    private function encode6(endpoint: UdpEndpoint, output: &mutable Slice<UInt8>) -> ()
+        imports E = ByteOrder effects { write(output) } requires output.len == 28 terminates
+    {
+        output[0] = 10
+        output[1] = 0
+        E.write_big_16(&mutable output[2..4], endpoint.port)
+        E.write_big_32(&mutable output[4..8], 0)
+        E.write_big_64(&mutable output[8..16], endpoint.high)
+        E.write_big_64(&mutable output[16..24], endpoint.low)
+        E.write_little_32(&mutable output[24..28], endpoint.scope)
+    }
+
+    private function decode4(address: &Slice<UInt8>) -> UdpEndpoint imports E = ByteOrder
+        effects { read(address) } requires address.len == 16 ensures result.family == 4 terminates
+    {
+        UdpEndpoint { family: 4, high: 0, low: UInt64(E.read_big_32(&address[4..8])), scope: 0,
+            port: E.read_big_16(&address[2..4]) }
+    }
+
+    private function decode6(address: &Slice<UInt8>) -> UdpEndpoint imports E = ByteOrder
+        effects { read(address) } requires address.len == 28 ensures result.family == 6 terminates
+    {
+        UdpEndpoint { family: 6, high: E.read_big_64(&address[8..16]), low: E.read_big_64(&address[16..24]),
+            scope: E.read_little_32(&address[24..28]), port: E.read_big_16(&address[2..4]) }
+    }
+
+    private function failed(error: UInt32) -> Socket {
+        Socket { descriptor: CLOSED, family: 0, high: 0, low: 0, scope: 0, port: 0, error: error }
+    }
+
+    function open(local: UdpEndpoint) -> Socket {
+        if valid(local) == false { return failed(INVALID_ENDPOINT) }
+        let domain: UInt32 = if local.family == 4 { 2 } else { 10 }
+        let fd = udp_socket(domain)
+        if fd >= 2147483648 { return failed(errno_int(fd)) }
+
+        let mutable address: [UInt8; 28] = [0; 28]
+        let result = if local.family == 4 {
+            encode4(local, &mutable address[0..16]);
+            let bound = host_bind4(fd, &address[0..16])
+            if bound == 0 { host_name4(fd, &mutable address[0..16]) } else { bound }
+        } else {
+            encode6(local, &mutable address);
+            let bound = host_bind6(fd, &address)
+            if bound == 0 { host_name6(fd, &mutable address) } else { bound }
+        }
+        if result != 0 or UInt32(address[0]) != domain or address[1] != 0 {
+            host_close(fd);
+            return failed(errno_int(result))
+        }
+        let endpoint = if local.family == 4 { decode4(&address[0..16]) } else { decode6(&address) }
+        Socket { descriptor: fd, family: endpoint.family, high: endpoint.high, low: endpoint.low,
+            scope: endpoint.scope, port: endpoint.port, error: 0 }
+    }
+
+    function local_endpoint(socket: &Socket) -> Option<UdpEndpoint> {
+        if socket.descriptor == CLOSED { return None }
+        Some(UdpEndpoint { family: socket.family, high: socket.high, low: socket.low, scope: socket.scope, port: socket.port })
+    }
+
+    function open_error(socket: &Socket) -> Option<UdpError> {
+        if socket.error == 0 { return None }
+        if socket.error == INVALID_ENDPOINT { return Some(UdpInvalidEndpoint) }
+        Some(UdpSystem(socket.error))
+    }
+
+    function send(socket: &Socket, peer: UdpEndpoint, input: &Slice<UInt8>) -> UdpSend {
+        if socket.descriptor == CLOSED { return UdpSendFailed(UdpClosed) }
+        if peer.family != socket.family or peer.port == 0 or valid(peer) == false {
+            return UdpSendFailed(UdpInvalidEndpoint)
+        }
+        if input.len > MAX_PAYLOAD or (peer.family == 4 and input.len > 65507) { return UdpSendFailed(UdpTooLarge) }
+        let raw = if peer.family == 4 {
+            let mutable address: [UInt8; 16] = [0; 16]
+            encode4(peer, &mutable address)
+            host_send(socket.descriptor, input, &address)
+        } else {
+            let mutable address: [UInt8; 28] = [0; 28]
+            encode6(peer, &mutable address)
+            host_send(socket.descriptor, input, &address)
+        }
+        if raw == input.len { UdpSent } else { UdpSendFailed(transfer_error(raw)) }
+    }
+
+    function receive(socket: &Socket, output: &mutable Slice<UInt8>) -> UdpReceive {
+        if socket.descriptor == CLOSED { return UdpReceiveFailed(UdpClosed) }
+        let capacity = if output.len <= MAX_PAYLOAD { output.len } else { MAX_PAYLOAD }
+        let extent: UnsignedWord = if socket.family == 4 { 16 } else { 28 }
+        let mutable address: [UInt8; 28] = [0; 28]
+        let raw = host_receive(socket.descriptor, &mutable output[0..capacity], &mutable address[0..extent])
+        if raw >= 131072 { return UdpReceiveFailed(transfer_error(raw)) }
+        let count = raw modulo 65536
+        if count > capacity { return UdpReceiveFailed(UdpSystem(22)) }
+        let peer = if extent == 16 {
+            if address[0] != 2 or address[1] != 0 { return UdpReceiveFailed(UdpSystem(22)) }
+            decode4(&address[0..16])
+        } else {
+            if address[0] != 10 or address[1] != 0 { return UdpReceiveFailed(UdpSystem(22)) }
+            decode6(&address)
+        }
+        UdpReceived(UdpDatagram { peer: peer, count: count, truncated: raw >= 65536 })
+    }
+
+    function close(socket: Socket) -> UInt32 {
+        let fd = socket.descriptor
+        consume(socket)
+        if fd == CLOSED { return 0 }
+        let status = host_close(fd)
+        if status == 0 { 0 } else { errno_int(status) }
+    }
+}

@@ -1,0 +1,204 @@
+implementation InlineIpAddress of IpAddress {
+    const IP_INVALID_DECIMAL: UInt64 = 18446744073709551615
+    const IP_MAX_UINT32: UInt64 = 4294967295
+    const IP_INVALID_IPV4: UInt64 = 4294967296
+
+    private function invalid() -> IpLiteral {
+        IpLiteral { kind: InvalidIp, high: 0, low: 0, scope: 0 }
+    }
+
+    private function decimal(input: &Slice<UInt8>, limit: UInt64) -> UInt64 effects { read(input) }
+        requires limit <= IP_MAX_UINT32
+    {
+        if input.len == 0 { return IP_INVALID_DECIMAL }
+        let mutable value: UInt64 = 0
+        let mutable at: UInt64 = 0
+        while at < input.len
+            invariant at <= input.len and value <= limit
+        {
+            let byte = input[at]
+            if byte < '0' or byte > '9' { return IP_INVALID_DECIMAL }
+            let digit = UInt64(byte - '0')
+            let next = value * 10 + digit
+            if next > limit { return IP_INVALID_DECIMAL }
+            value = next
+            at = at + 1
+        }
+        value
+    }
+
+    private function dotted(input: &Slice<UInt8>, strict: Bool) -> UInt64 effects { read(input) } {
+        let mutable packed: UInt64 = 0
+        let mutable at: UInt64 = 0
+        let mutable part: UInt64 = 0
+        let mutable width: UInt64 = 0
+        let mutable value: UInt64 = 0
+        while at < input.len
+            invariant at <= input.len and part <= 3 and width <= 3 and value <= 255
+        {
+            let byte = input[at]
+            if byte == '.' {
+                if width == 0 or part >= 3 { return IP_INVALID_IPV4 }
+                packed = bitwise_or(shift_left(packed, 8), value)
+                part = part + 1
+                width = 0
+                value = 0
+            } else {
+                if byte < '0' or byte > '9' or width >= 3 { return IP_INVALID_IPV4 }
+                if strict and width != 0 and value == 0 { return IP_INVALID_IPV4 }
+                value = value * 10 + UInt64(byte - '0')
+                if value > 255 { return IP_INVALID_IPV4 }
+                width = width + 1
+            };
+            at = at + 1
+        }
+        if part != 3 or width == 0 { return IP_INVALID_IPV4 }
+        bitwise_or(shift_left(packed, 8), value)
+    }
+
+    private function hex_digit(byte: UInt8) -> UInt8 {
+        if byte >= '0' and byte <= '9' { return byte - '0' }
+        if byte >= 'a' and byte <= 'f' { return byte - 'a' + 10 }
+        if byte >= 'A' and byte <= 'F' { return byte - 'A' + 10 }
+        16
+    }
+
+    private record HexGroup { next: UInt64, value: UInt16 }
+
+    private function hex_group(input: &Slice<UInt8>, start: UInt64) -> HexGroup effects { read(input) }
+        requires start < input.len
+        ensures start <= result.next and result.next <= input.len
+    {
+        let mutable at = start
+        let mutable value: UInt16 = 0
+        while at < input.len and at - start < 4 and hex_digit(input[at]) <= 15
+            invariant start <= at and at <= input.len
+        {
+            value = bitwise_or(shift_left(value, 4), UInt16(hex_digit(input[at])))
+            at = at + 1
+        }
+        HexGroup { next: at, value: value }
+    }
+
+    private record Ipv6Part { next: UInt64, units: UInt8, first: UInt16, second: UInt16, compressed: Bool }
+
+    private function ipv6_part(input: &Slice<UInt8>, start: UInt64) -> Ipv6Part effects { read(input) }
+        requires start < input.len
+        ensures result.next <= input.len and result.units <= 2
+    {
+        let invalid = Ipv6Part { next: 0, units: 0, first: 0, second: 0, compressed: false }
+        let group = hex_group(input, start)
+        let at = group.next
+        if at == start { return invalid }
+        if at >= input.len {
+            return Ipv6Part { next: at, units: 1, first: group.value, second: 0, compressed: false }
+        }
+        if input[at] == '.' {
+            let tail = dotted(&input[start..input.len], true)
+            if tail > IP_MAX_UINT32 { return invalid }
+            return Ipv6Part { next: input.len, units: 2,
+                first: UInt16(shift_right(tail, 16) modulo 65536), second: UInt16(tail modulo 65536), compressed: false }
+        }
+        if input[at] != ':' or input.len - at < 2 { return invalid }
+        if input[at + 1] == ':' {
+            return Ipv6Part { next: at + 2, units: 1, first: group.value, second: 0, compressed: true }
+        }
+        Ipv6Part { next: at + 1, units: 1, first: group.value, second: 0, compressed: false }
+    }
+
+    private function append_part(groups: &mutable Slice<UInt16>, count: UInt64, part: &Ipv6Part)
+        -> UInt64 effects { write(groups), read(part) }
+        requires groups.len == 8
+    {
+        if part.units == 0 or count >= 8 { return 9 }
+        if part.units == 2 {
+            if count >= 7 { return 9 }
+            groups[count] = part.first
+            groups[count + 1] = part.second
+            return count + 2
+        }
+        groups[count] = part.first
+        count + 1
+    }
+
+    private function scan_ipv6(input: &Slice<UInt8>, start: UInt64, initial_compression: UInt64, scope: UInt32)
+        -> IpLiteral effects { read(input) }
+    {
+        let mutable groups: [UInt16; 8] = [0; 8]
+        let mutable count: UInt64 = 0
+        let mutable compression = initial_compression
+        let mutable at = start
+        while at < input.len {
+            let part = ipv6_part(input, at)
+            if part.next <= at { return invalid() }
+            count = append_part(&mutable groups, count, &part)
+            if count > 8 { return invalid() }
+            if part.compressed {
+                if compression != 8 or count == 8 { return invalid() }
+                compression = count
+            };
+            at = part.next
+        }
+        complete_ipv6(&mutable groups, count, compression, scope)
+    }
+
+    private function hexadecimal(input: &Slice<UInt8>, scope: UInt32) -> IpLiteral effects { read(input) } {
+        if input.len == 0 { return invalid() }
+        if input[0] != ':' { return scan_ipv6(input, 0, 8, scope) }
+        if input.len < 2 or input[1] != ':' { return invalid() }
+        scan_ipv6(input, 2, 0, scope)
+    }
+
+    private function complete_ipv6(groups: &mutable Slice<UInt16>, count: UInt64, compression: UInt64, scope: UInt32)
+        -> IpLiteral effects { read(groups), write(groups) }
+        requires groups.len == 8
+    {
+        if compression == 8 {
+            if count != 8 { return invalid() }
+        } else {
+            if count >= 8 { return invalid() }
+            let omitted = 8 - count
+            let mutable remaining = count
+            while remaining > compression
+                invariant remaining <= 8 - omitted
+            {
+                remaining = remaining - 1
+                groups[remaining + omitted] = groups[remaining]
+                groups[remaining] = 0
+            }
+        };
+        let mutable high: UInt64 = 0
+        let mutable low: UInt64 = 0
+        let mutable index: UInt64 = 0
+        while index < 4 {
+            high = bitwise_or(shift_left(high, 16), UInt64(groups[index]))
+            low = bitwise_or(shift_left(low, 16), UInt64(groups[index + 4]))
+            index = index + 1
+        }
+        IpLiteral { kind: Ipv6Literal, high: high, low: low, scope: scope }
+    }
+
+    function parse(input: &Slice<UInt8>) -> IpLiteral {
+        // 45 address bytes, one percent sign, and at most ten scope digits.
+        if input.len == 0 or input.len > 56 { return invalid() }
+        let mutable at: UInt64 = 0
+        let mutable ipv6 = false
+        while at < input.len and input[at] != '%'
+            invariant at <= input.len
+        {
+            if input[at] == ':' { ipv6 = true };
+            at = at + 1
+        }
+        if ipv6 == false {
+            if at != input.len { return invalid() }
+            let packed = dotted(input, false)
+            if packed > IP_MAX_UINT32 { return invalid() }
+            return IpLiteral { kind: Ipv4Literal, high: 0, low: packed, scope: 0 }
+        }
+        if at == input.len { return hexadecimal(input, 0) }
+        if input.len - at > 11 { return invalid() }
+        let scope = decimal(&input[at + 1..input.len], IP_MAX_UINT32)
+        if scope > IP_MAX_UINT32 { return invalid() }
+        hexadecimal(&input[0..at], UInt32(scope))
+    }
+}

@@ -1,0 +1,123 @@
+record ChunkPayloadAcknowledgement {
+    committed: UnsignedWord, acknowledged: UnsignedWord, remaining: UnsignedWord, failed: Bool,
+}
+
+function acknowledge_live_payload_offer(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    cursor: &mutable C.ClientBodyCursor, used: UnsignedWord, offered: UnsignedWord, writable: UnsignedWord)
+    -> ChunkPayloadAcknowledgement imports C = HttpClient
+    effects { read(output), write(output), read(wire), read(cursor), write(cursor) }
+    requires wire.len <= output.len and used <= wire.len and offered <= wire.len - used and used <= writable
+    requires cursor.remaining <= cursor.body_left and (if cursor.remaining == 0 { cursor.phase == 5 } else { cursor.phase == 4 })
+    requires same_bytes(output, 0, wire, 0, used)
+    ensures used <= result.committed and result.committed <= result.acknowledged
+        and result.acknowledged <= used + offered and result.acknowledged <= writable
+        and result.remaining == cursor.remaining and cursor.remaining <= cursor.body_left
+        and (if cursor.remaining == 0 { cursor.phase == 5 } else { cursor.phase == 4 })
+        and (if result.failed {
+            result.committed == used and result.acknowledged == writable
+                and result.acknowledged < used + offered
+                and to_natural(result.acknowledged) < to_natural(used) + old(cursor.remaining)
+        } else {
+            result.committed == result.acknowledged
+                and to_natural(cursor.remaining) + result.acknowledged == to_natural(old(cursor.remaining)) + used
+                and (if cursor.remaining > 0 { result.acknowledged == used + offered } else { true })
+        })
+    and same_bytes(output, 0, wire, 0, result.acknowledged)
+    terminates
+{
+    if offered == 0 or cursor.remaining == 0 {
+        return ChunkPayloadAcknowledgement { committed: used, acknowledged: used, remaining: cursor.remaining, failed: false }
+    }
+    let step = take_chunk_data(cursor, offered)
+    let accepted = fixed_offer(step.payload, writable - used)
+    let end = append_fragment(output, wire, 0, 0, used, accepted)
+    if accepted < step.payload {
+        return ChunkPayloadAcknowledgement { committed: used, acknowledged: end, remaining: cursor.remaining, failed: true }
+    }
+    ChunkPayloadAcknowledgement { committed: end, acknowledged: end, remaining: cursor.remaining, failed: false }
+}
+
+function receive_limited_chunk_payload(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    widths: &Slice<UnsignedWord>, initial: C.ClientBodyCursor, writable: UnsignedWord)
+    -> ChunkPayloadAcknowledgement imports C = HttpClient
+    effects { read(output), write(output), read(wire), read(widths) }
+    requires wire.len <= output.len and initial.remaining <= initial.body_left
+    requires if initial.remaining == 0 { initial.phase == 5 } else { initial.phase == 4 }
+    ensures result.committed <= result.acknowledged and result.acknowledged <= wire.len
+        and result.acknowledged <= initial.remaining and result.acknowledged <= writable
+        and (if result.failed {
+            result.acknowledged == writable and result.acknowledged < wire.len and result.acknowledged < initial.remaining
+        } else {
+            result.committed == result.acknowledged
+                and to_natural(result.remaining) + result.acknowledged == initial.remaining
+                and (if result.remaining > 0 { result.acknowledged == wire.len } else { true })
+        })
+    and same_bytes(output, 0, wire, 0, result.acknowledged)
+    terminates
+{
+    let mutable cursor = initial
+    let mutable used: UnsignedWord = 0
+    let mutable next: UnsignedWord = 0
+    while next < widths.len
+        invariant next <= widths.len and used <= wire.len and used <= writable
+        invariant to_natural(cursor.remaining) + used == initial.remaining
+        invariant cursor.remaining <= cursor.body_left
+        invariant if cursor.remaining == 0 { cursor.phase == 5 } else { cursor.phase == 4 }
+        invariant same_bytes(output, 0, wire, 0, used)
+        decreases widths.len - next
+    {
+        let offered = fixed_offer(wire.len - used, widths[next])
+        let result = acknowledge_live_payload_offer(output, wire, &mutable cursor, used, offered, writable)
+        if result.failed { return result }
+        used = result.committed
+        next = next + 1
+    }
+    acknowledge_live_payload_offer(output, wire, &mutable cursor, used, wire.len - used, writable)
+}
+
+record PairedPayloadAcknowledgement {
+    left_committed: UnsignedWord, right_committed: UnsignedWord, acknowledged: UnsignedWord, failed: Bool,
+}
+
+function pair_limited_chunk_payload(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, left_widths: &Slice<UnsignedWord>, right_widths: &Slice<UnsignedWord>,
+    initial: C.ClientBodyCursor, writable: UnsignedWord) -> PairedPayloadAcknowledgement imports C = HttpClient
+    effects { read(left), write(left), read(right), write(right), read(wire), read(left_widths), read(right_widths) }
+    requires wire.len <= left.len and wire.len <= right.len and initial.remaining <= initial.body_left
+    requires if initial.remaining == 0 { initial.phase == 5 } else { initial.phase == 4 }
+    ensures result.left_committed <= result.acknowledged and result.right_committed <= result.acknowledged
+        and result.acknowledged <= wire.len and result.acknowledged <= initial.remaining and result.acknowledged <= writable
+        and (if result.failed {
+            result.acknowledged == writable and result.acknowledged < wire.len and result.acknowledged < initial.remaining
+        } else {
+            result.left_committed == result.acknowledged and result.right_committed == result.acknowledged
+                and (result.acknowledged == wire.len or result.acknowledged == initial.remaining)
+        })
+    and same_bytes(left, 0, wire, 0, result.acknowledged)
+    and same_bytes(right, 0, wire, 0, result.acknowledged)
+    and same_bytes(left, 0, right, 0, result.acknowledged)
+    terminates
+{
+    let a = receive_limited_chunk_payload(left, wire, left_widths, initial, writable)
+    let b = receive_limited_chunk_payload(right, wire, right_widths, initial, writable)
+    proof {
+        assert a.acknowledged == b.acknowledged
+        assert a.failed == b.failed
+        assert same_bytes(left, 0, right, 0, a.acknowledged)
+    }
+    PairedPayloadAcknowledgement {
+        left_committed: a.committed, right_committed: b.committed, acknowledged: a.acknowledged, failed: a.failed,
+    }
+}
+
+function check_paired_chunk_write_limit() -> Bool imports C = HttpClient {
+    let wire = "abcd\r\nnext"
+    let left_widths: [UnsignedWord; 1] = [8]
+    let right_widths: [UnsignedWord; 3] = [1, 1, 8]
+    let initial = C.ClientBodyCursor { phase: 4, remaining: 4, body_left: 4, framing_left: 16, line_used: 0, line_match: 0 }
+    let mutable left: [UInt8; 16] = [99; 16]
+    let mutable right: [UInt8; 16] = [99; 16]
+    let result = pair_limited_chunk_payload(&mutable left, &mutable right, &wire, &left_widths, &right_widths, initial, 2)
+    result.failed and result.acknowledged == 2 and result.left_committed == 0 and result.right_committed == 2
+        and left[1] == 'b' and right[1] == 'b'
+}

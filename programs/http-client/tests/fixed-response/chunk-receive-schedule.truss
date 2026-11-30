@@ -1,0 +1,140 @@
+record ChunkTranscriptCursor {
+    consumed: UnsignedWord,
+    left_published: UnsignedWord,
+    right_published: UnsignedWord,
+    left_offers: UnsignedWord,
+    right_offers: UnsignedWord,
+}
+
+record ChunkMetadataRequest {
+    cursor: ChunkTranscriptCursor, capacity: UnsignedWord,
+}
+
+record ChunkMetadataReceipt { cursor: ChunkTranscriptCursor, decision: MetadataDecision }
+
+function next_received_chunk_metadata(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, delimiter: &Slice<UInt8>, left_widths: &Slice<UnsignedWord>, right_widths: &Slice<UnsignedWord>,
+    request: ChunkMetadataRequest, decoder: C.ClientBodyCursor) -> ChunkMetadataReceipt imports C = HttpClient
+    effects { read(left), write(left), read(right), write(right), read(wire), read(delimiter), read(left_widths), read(right_widths) }
+    requires left.len == right.len and request.capacity > 0
+    requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+    requires request.cursor.consumed <= request.cursor.left_published and request.cursor.left_published <= wire.len
+    requires request.cursor.consumed <= request.cursor.right_published and request.cursor.right_published <= wire.len
+    requires request.cursor.left_offers <= left_widths.len and request.cursor.right_offers <= right_widths.len
+    requires request.cursor.left_published - request.cursor.consumed <= request.capacity
+        and request.cursor.right_published - request.cursor.consumed <= request.capacity
+    ensures result.cursor.consumed == request.cursor.consumed + result.decision.consumed
+        and result.cursor.consumed <= result.cursor.left_published and result.cursor.left_published <= wire.len
+        and result.cursor.consumed <= result.cursor.right_published and result.cursor.right_published <= wire.len
+        and result.cursor.left_offers <= left_widths.len and result.cursor.right_offers <= right_widths.len
+        and result.cursor.left_published - result.cursor.consumed <= request.capacity
+        and result.cursor.right_published - result.cursor.consumed <= request.capacity
+        and result.decision.consumed <= decoder.framing_left
+        and result.decision.length <= decoder.body_left and result.decision.status != ChunkWriteStopped
+        and (if result.decision.status == ChunkDataLine or result.decision.status == ChunkLastLine
+                or result.decision.status == ChunkTrailerField { result.decision.consumed >= 2 } else { true })
+    terminates
+{
+    let offset = request.cursor.consumed
+    let l = request.cursor.left_offers
+    let r = request.cursor.right_offers
+    let setup = ClientReceiveSetup {
+        left_prefetched: request.cursor.left_published - offset, right_prefetched: request.cursor.right_published - offset,
+        capacity: request.capacity,
+    }
+    let metadata = receive_paired_chunk_metadata(left, right, &wire[offset..wire.len], delimiter,
+        &left_widths[l..left_widths.len], &right_widths[r..right_widths.len], decoder, setup)
+    let cursor = ChunkTranscriptCursor {
+        consumed: offset + metadata.line.consumed,
+        left_published: offset + metadata.line.left_delivered, right_published: offset + metadata.line.right_delivered,
+        left_offers: l + metadata.line.left_offers, right_offers: r + metadata.line.right_offers,
+    }
+    ChunkMetadataReceipt { cursor: cursor, decision: metadata.decision }
+}
+
+record ChunkPayloadRequest {
+    cursor: ChunkTranscriptCursor, writable: UnsignedWord, capacity: UnsignedWord,
+}
+
+record ChunkPayloadReceipt { cursor: ChunkTranscriptCursor, result: PairedPayloadAcknowledgement }
+
+function next_received_chunk_payload(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, left_widths: &Slice<UnsignedWord>, right_widths: &Slice<UnsignedWord>,
+    request: ChunkPayloadRequest, decoder: C.ClientBodyCursor) -> ChunkPayloadReceipt imports C = HttpClient
+    effects { read(left), write(left), read(right), write(right), read(wire), read(left_widths), read(right_widths) }
+    requires request.cursor.consumed <= wire.len and wire.len - request.cursor.consumed <= left.len
+        and wire.len - request.cursor.consumed <= right.len and request.capacity > 0
+    requires decoder.remaining <= decoder.body_left
+    requires if decoder.remaining == 0 { decoder.phase == 5 } else { decoder.phase == 4 }
+    requires request.cursor.consumed <= request.cursor.left_published and request.cursor.left_published <= wire.len
+    requires request.cursor.consumed <= request.cursor.right_published and request.cursor.right_published <= wire.len
+    requires request.cursor.left_offers <= left_widths.len and request.cursor.right_offers <= right_widths.len
+    requires request.cursor.left_published - request.cursor.consumed <= request.capacity
+        and request.cursor.right_published - request.cursor.consumed <= request.capacity
+    ensures result.cursor.consumed == request.cursor.consumed + result.result.acknowledged
+        and result.cursor.consumed <= result.cursor.left_published and result.cursor.left_published <= wire.len
+        and result.cursor.consumed <= result.cursor.right_published and result.cursor.right_published <= wire.len
+        and result.cursor.left_offers <= left_widths.len and result.cursor.right_offers <= right_widths.len
+        and result.cursor.left_published - result.cursor.consumed <= request.capacity
+        and result.cursor.right_published - result.cursor.consumed <= request.capacity
+        and result.cursor.left_published - (request.cursor.consumed + result.result.left_committed) <= request.capacity
+        and result.cursor.right_published - (request.cursor.consumed + result.result.right_committed) <= request.capacity
+        and result.result.left_committed <= result.result.acknowledged and result.result.right_committed <= result.result.acknowledged
+        and result.result.acknowledged <= decoder.remaining and result.result.acknowledged <= request.writable
+        and (if result.result.failed {
+            result.result.acknowledged == request.writable and result.result.acknowledged < decoder.remaining
+                and result.cursor.consumed < wire.len
+        } else { result.result.left_committed == result.result.acknowledged and result.result.right_committed == result.result.acknowledged })
+    and same_bytes(left, 0, right, 0, result.result.acknowledged)
+    terminates
+{
+    let offset = request.cursor.consumed
+    let l = request.cursor.left_offers
+    let r = request.cursor.right_offers
+    let setup = ClientReceiveSetup {
+        left_prefetched: request.cursor.left_published - offset, right_prefetched: request.cursor.right_published - offset,
+        capacity: request.capacity,
+    }
+    let payload = pair_scheduled_chunk_payload(left, right, &wire[offset..wire.len],
+        &left_widths[l..left_widths.len], &right_widths[r..right_widths.len], decoder, request.writable, setup)
+    let cursor = ChunkTranscriptCursor {
+        consumed: offset + payload.acknowledgement.acknowledged,
+        left_published: offset + payload.left_published, right_published: offset + payload.right_published,
+        left_offers: l + payload.left_offers, right_offers: r + payload.right_offers,
+    }
+    ChunkPayloadReceipt { cursor: cursor, result: payload.acknowledgement }
+}
+
+record ChunkSeparatorReceipt { cursor: ChunkTranscriptCursor, decision: SeparatorDecision }
+
+function next_received_chunk_separator(wire: &Slice<UInt8>, left_widths: &Slice<UnsignedWord>,
+    right_widths: &Slice<UnsignedWord>, input: ChunkTranscriptCursor, capacity: UnsignedWord,
+    framing: UnsignedWord) -> ChunkSeparatorReceipt effects { read(wire), read(left_widths), read(right_widths) }
+    requires capacity > 0 and input.consumed <= input.left_published and input.left_published <= wire.len
+    requires input.consumed <= input.right_published and input.right_published <= wire.len
+    requires input.left_offers <= left_widths.len and input.right_offers <= right_widths.len
+    requires input.left_published - input.consumed <= capacity and input.right_published - input.consumed <= capacity
+    ensures result.cursor.consumed == input.consumed + result.decision.consumed
+        and result.cursor.consumed <= result.cursor.left_published and result.cursor.left_published <= wire.len
+        and result.cursor.consumed <= result.cursor.right_published and result.cursor.right_published <= wire.len
+        and result.cursor.left_offers <= left_widths.len and result.cursor.right_offers <= right_widths.len
+        and result.decision.consumed <= framing and result.decision.status != ChunkWriteStopped
+        and result.cursor.left_published - result.cursor.consumed <= capacity
+        and result.cursor.right_published - result.cursor.consumed <= capacity
+    terminates
+{
+    let offset = input.consumed
+    let l = input.left_offers
+    let r = input.right_offers
+    let setup = ClientReceiveSetup {
+        left_prefetched: input.left_published - offset, right_prefetched: input.right_published - offset, capacity: capacity,
+    }
+    let separator = receive_paired_chunk_separator(&wire[offset..wire.len], &left_widths[l..left_widths.len],
+        &right_widths[r..right_widths.len], framing, setup)
+    let cursor = ChunkTranscriptCursor {
+        consumed: offset + separator.decision.consumed,
+        left_published: offset + separator.left.published, right_published: offset + separator.right.published,
+        left_offers: l + separator.left.offers, right_offers: r + separator.right.offers,
+    }
+    ChunkSeparatorReceipt { cursor: cursor, decision: separator.decision }
+}

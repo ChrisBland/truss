@@ -1,0 +1,120 @@
+// Copyright Bret Taylor
+
+// Each emitted sparse leaf has sorted, normalized premises. Replay of the
+// same goal under a strict subset discharges the leaf with more assumptions.
+const PACKAGE_AFFINE_PLANNED_ROOTS: UnsignedWord = 2 * PACKAGE_PROOF_ROOT_LIMIT
+const PACKAGE_AFFINE_PLANNED_ROOT_WORDS: UnsignedWord = 2 + PACKAGE_AFFINE_PLANNED_ROOTS * PACKAGE_PROOF_ORDER_WORDS
+const PACKAGE_AFFINE_PLANNED_ROOT_OPTIONS: UnsignedWord = PACKAGE_AFFINE_PLANNED_ROOT_WORDS + 1
+
+function package_affine_sparse_row_end(bytes: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> UnsignedWord effects { read(bytes) } {
+    if end > bytes.len or start > end or end - start < PACKAGE_AFFINE_LEAF_ROW_HEADER { return FILE_FAILURE }
+    let length = PACKAGE_AFFINE_LEAF_ROW_HEADER + PACKAGE_AFFINE_LEAF_TERM_BYTES * UnsignedWord(bytes[start + 16])
+    if length > end - start { FILE_FAILURE } else { start + length }
+}
+
+function package_affine_sparse_integer(bytes: &Slice<UInt8>, start: UnsignedWord)
+    -> ProofInteger effects { read(bytes) } {
+    ProofInteger { low: proof_cache_read_word(bytes, start, 8),
+        high: proof_cache_read_word(bytes, start + 8, 8), valid: true }
+}
+
+// The constants and term coefficients use signed comparison, matching
+// Linear::cmp in the bootstrap and proof_cache_row_order here.
+function package_affine_sparse_row_order(bytes: &Slice<UInt8>, first: UnsignedWord, second: UnsignedWord)
+    -> UnsignedWord effects { read(bytes) } {
+    let constant = proof_integer_order(package_affine_sparse_integer(bytes, first), package_affine_sparse_integer(bytes, second))
+    if constant != 0 { return constant }
+    let left = UnsignedWord(bytes[first + 16])
+    let right = UnsignedWord(bytes[second + 16])
+    let mutable term: UnsignedWord = 0
+    while term < left and term < right {
+        let a = first + PACKAGE_AFFINE_LEAF_ROW_HEADER + PACKAGE_AFFINE_LEAF_TERM_BYTES * term
+        let b = second + PACKAGE_AFFINE_LEAF_ROW_HEADER + PACKAGE_AFFINE_LEAF_TERM_BYTES * term
+        if bytes[a] < bytes[b] { return 1 }
+        if bytes[b] < bytes[a] { return 2 }
+        let order = proof_integer_order(package_affine_sparse_integer(bytes, a + 1), package_affine_sparse_integer(bytes, b + 1))
+        if order != 0 { return order }
+        term = term + 1
+    }
+    if left < right { 1 } else if right < left { 2 } else { 0 }
+}
+
+function package_affine_sparse_goal(bytes: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> UnsignedWord effects { read(bytes) } {
+    if end > bytes.len or start > end or end - start < PACKAGE_AFFINE_LEAF_HEADER { return FILE_FAILURE }
+    let count = proof_cache_read_word(bytes, start + 33, 2)
+    if count > PACKAGE_AFFINE_PREMISES { return FILE_FAILURE }
+    let mutable cursor = start + PACKAGE_AFFINE_LEAF_HEADER
+    let mutable row: UnsignedWord = 0
+    while row < count {
+        cursor = package_affine_sparse_row_end(bytes, cursor, end)
+        if cursor == FILE_FAILURE { return FILE_FAILURE }
+        row = row + 1
+    }
+    if package_affine_sparse_row_end(bytes, cursor, end) != end { return FILE_FAILURE }
+    cursor
+}
+
+function package_affine_premise_subset(bytes: &Slice<UInt8>, first: UnsignedWord, first_goal: UnsignedWord,
+    second: UnsignedWord, second_goal: UnsignedWord) -> Bool effects { read(bytes) } {
+    let mutable a = first + PACKAGE_AFFINE_LEAF_HEADER
+    let mutable b = second + PACKAGE_AFFINE_LEAF_HEADER
+    while a < first_goal and b < second_goal {
+        let ordering = package_affine_sparse_row_order(bytes, a, b)
+        if ordering == 1 { return false }
+        if ordering == 0 { a = package_affine_sparse_row_end(bytes, a, first_goal) };
+        b = package_affine_sparse_row_end(bytes, b, second_goal)
+    }
+    a == first_goal
+}
+
+function package_affine_subsume_roots(leaves: &Slice<UInt8>, roots: &mutable Slice<UnsignedWord>, force: Bool)
+    -> Bool effects { read(leaves), read(roots), write(roots) } {
+    let count = roots[1]
+    if count <= PACKAGE_PROOF_ROOT_LIMIT and force == false { return true }
+    if count > PACKAGE_AFFINE_PLANNED_ROOTS or roots.len < 2 + PACKAGE_PROOF_ORDER_WORDS * count { return false }
+    let mutable goals: [UnsignedWord; PACKAGE_AFFINE_PLANNED_ROOTS] = [0; PACKAGE_AFFINE_PLANNED_ROOTS]
+    let mutable index: UnsignedWord = 0
+    while index < count {
+        let row = 2 + PACKAGE_PROOF_ORDER_WORDS * index
+        let goal = package_affine_sparse_goal(leaves, roots[row], roots[row + 2])
+        if goal == FILE_FAILURE { return false }
+        goals[index] = goal
+        index = index + 1
+    }
+    let mutable retained: [UInt8; PACKAGE_AFFINE_PLANNED_ROOTS] = [0; PACKAGE_AFFINE_PLANNED_ROOTS]
+    index = 0
+    while index < count {
+        let source = roots[2 + PACKAGE_PROOF_ORDER_WORDS * index]
+        let premises = proof_cache_read_word(leaves, source + 33, 2)
+        let mutable compare: UnsignedWord = 0
+        let mutable necessary = true
+        while compare < count and necessary {
+            let other = roots[2 + PACKAGE_PROOF_ORDER_WORDS * compare]
+            let fewer = proof_cache_read_word(leaves, other + 33, 2) < premises
+            if fewer and package_affine_sparse_row_order(leaves, goals[compare], goals[index]) == 0
+                and package_affine_premise_subset(leaves, other, goals[compare], source, goals[index]) {
+                necessary = false
+            };
+            compare = compare + 1
+        }
+        if necessary { retained[index] = 1 };
+        index = index + 1
+    }
+    let mutable used: UnsignedWord = 0
+    index = 0
+    while index < count {
+        if retained[index] != 0 {
+            let target = 2 + PACKAGE_PROOF_ORDER_WORDS * used
+            let source = 2 + PACKAGE_PROOF_ORDER_WORDS * index
+            roots[target] = roots[source]
+            roots[target + 1] = roots[source + 1]
+            roots[target + 2] = roots[source + 2]
+            used = used + 1
+        };
+        index = index + 1
+    }
+    roots[1] = used
+    used <= PACKAGE_PROOF_ROOT_LIMIT
+}

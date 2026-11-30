@@ -1,0 +1,633 @@
+const REQUEST_BYTES: UnsignedWord = 8192
+const HEAD_BYTES: UnsignedWord = 16384
+const READ_BYTES: UnsignedWord = 4096
+const LINE_BYTES: UnsignedWord = 1024
+const DECODED_LIMIT: UnsignedWord = 67108864
+const FRAMING_LIMIT: UnsignedWord = 1048576
+const MAX_INFORMATIONAL: UnsignedWord = 8
+const HEAD_READY: UInt8 = 0
+const HEAD_AT_LIMIT: UInt8 = 1
+const HEAD_EOF: UInt8 = 2
+const HEAD_TIMED_OUT: UInt8 = 3
+const HEAD_RECEIVE_FAILED: UInt8 = 4
+const HEAD_INVALID: UInt8 = 5
+
+enum FetchStatus {
+    FetchComplete, InvalidArguments, NetworkFailure, ExchangeTimedOut, InvalidResponse,
+    ResponseLimit, TruncatedResponse, OutputFailure, HttpFailure, NameResolutionFailure, PeerAuthenticationFailure,
+}
+
+record ReadHead {
+    result: UInt8, length: UnsignedWord, committed: UnsignedWord, published: UnsignedWord,
+}
+record FetchOutcome { status: FetchStatus }
+enum BodyAction { BodyProgress, BodyNeedsInput, BodyDone(FetchStatus), BodyOutputFailure }
+record BodyTransfer {
+    // Decoded counts bytes taken by the parser. Consumed counts bytes dropped from the window.
+    decoded: UnsignedWord,
+    consumed: UnsignedWord,
+    payload: UnsignedWord,
+    acknowledged: UnsignedWord,
+}
+
+function send_request(
+    connection: Result<Net.Stream, Secure.Stream>, request: &Slice<UInt8>, deadline: UInt64,
+    outcome: &mutable FetchOutcome,
+) -> Result<Net.Stream, Secure.Stream> imports Net = Tcp, Secure = Tls, B = BufferedBytes
+    effects { host_io, read(request), write(outcome) }
+{
+    let mutable stream = connection
+    let mutable sent = B.filled(request.len)
+    let mutable step = WireStep { state: WireFailed, count: 0 }
+    while sent.first < sent.last {
+        stream = transport_send(stream, &request[sent.first..sent.last], deadline, &mutable step)
+        if step.state != WireProgress or step.count == 0 {
+            outcome.status = if step.state == WireTimeout { ExchangeTimedOut } else { NetworkFailure }
+            return stream
+        }
+        if step.count > sent.last - sent.first { outcome.status = NetworkFailure; return stream }
+        B.discard(&mutable sent, step.count)
+    }
+    outcome.status = FetchComplete
+    stream
+}
+
+function publish_receive(window: &mutable B.BufferWindow, capacity: UnsignedWord, count: UnsignedWord)
+    -> Bool imports B = BufferedBytes effects { read(window), write(window) }
+    requires window.first == window.last and window.last <= capacity
+    ensures window.first <= window.last and window.last <= capacity
+        and (if result {
+            count > 0 and count <= capacity and window.first == 0 and window.last == count
+        } else { unchanged(window) and (count == 0 or count > capacity) })
+    terminates
+{
+    if count == 0 or count > capacity { return false }
+    window.first = 0
+    window.last = count
+    true
+}
+
+// Only refill after the previous window is exhausted. A partially consumed
+// read remains available across informational heads and into the body.
+record Refilled<Stream> { connection: Stream, state: WireState, count: UInt64 }
+
+function refill(
+    connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>, window: &mutable B.BufferWindow,
+    deadline: UInt64,
+) -> Refilled<Result<Net.Stream, Secure.Stream>> imports Net = Tcp, Secure = Tls, B = BufferedBytes
+    effects { host_io, write(input), read(window), write(window) }
+    requires window.first == window.last and window.last <= input.len
+    ensures window.first <= window.last and window.last <= input.len
+        and (match result.state {
+            WireProgress => result.count > 0 and result.count <= input.len
+                and window.first == 0 and window.last == result.count,
+            WireEnded => window.first == old(window.first) and window.last == old(window.last),
+            WireTimeout => window.first == old(window.first) and window.last == old(window.last),
+            WireFailed => window.first == old(window.first) and window.last == old(window.last),
+        })
+{
+    let mutable step = WireStep { state: WireFailed, count: 0 }
+    let stream = transport_receive(connection, input, deadline, &mutable step)
+    proof { assert window.first == old(window.first) and window.last == old(window.last) }
+    match step.state {
+        WireEnded => { return Refilled { connection: stream, state: WireEnded, count: 0 } },
+        WireTimeout => { return Refilled { connection: stream, state: WireTimeout, count: 0 } },
+        WireFailed => { return Refilled { connection: stream, state: WireFailed, count: 0 } },
+        WireProgress => {},
+    }
+    if step.count == 0 or step.count > input.len {
+        return Refilled { connection: stream, state: WireFailed, count: 0 }
+    }
+    let published = publish_receive(window, input.len, step.count)
+    proof {
+        assert published
+        assert window.first == 0 and window.last == step.count
+    }
+    Refilled { connection: stream, state: WireProgress, count: step.count }
+}
+
+function append_response_head(
+    head: &mutable Slice<UInt8>, cursor: &mutable H.ClientHeadCursor,
+    input: &Slice<UInt8>, window: &mutable B.BufferWindow,
+) -> H.ClientHeadStep imports H = HttpClient, B = BufferedBytes
+    effects { read(head), write(head), read(cursor), write(cursor), read(input), read(window), write(window) }
+    requires window.first <= window.last and window.last <= input.len
+    ensures result.consumed <= old(window.last) - old(window.first)
+        and window.last == old(window.last)
+        and window.first == old(window.first) + result.consumed
+        and window.first <= window.last
+        and same_bytes(input, window.first, old(input), old(window.first) + result.consumed,
+            window.last - window.first)
+    and to_natural(cursor.used) == to_natural(old(cursor.used)) + to_natural(result.consumed)
+    and (if old(cursor.used) <= head.len and old(cursor.matched) < 4 {
+        cursor.used <= head.len and cursor.matched < 4
+    } else { true })
+    and (match result.status {
+        ClientHeadWaiting => cursor.complete == false and cursor.used < head.len,
+        ClientHeadReady => cursor.complete,
+        ClientHeadLimit => cursor.complete == false and cursor.used >= head.len,
+    })
+    and (if cursor.complete == false and cursor.used < head.len { window.first == window.last } else { true })
+    and (if result.consumed > 0 and cursor.complete { cursor.matched == 0 } else { true })
+    and (if result.consumed == 0 and cursor.complete { old(cursor.complete) } else { true })
+    and (if result.consumed == 0 { unchanged(head) } else {
+        cursor.matched < 4
+            and same_bytes(head, 0, old(head), 0, old(cursor.used))
+            and same_bytes(head, old(cursor.used), input, old(window.first), result.consumed)
+            and same_bytes(head, cursor.used, old(head), cursor.used, head.len - cursor.used)
+    })
+    and (if cursor.complete and result.consumed > 0 and cursor.used > 0 and cursor.used <= head.len {
+        head[cursor.used - 1] == '\n'
+    } else { true })
+    and (if old(cursor.complete) == false and cursor.complete { result.consumed > 0 } else { true })
+    terminates
+{
+    let first = window.first
+    let step = H.append_head(head, cursor, &input[first..window.last])
+    B.discard(window, step.consumed)
+    step
+}
+
+// The stored head prefix records every byte committed by append_first_head.
+function seal_head_read(outcome: &mutable ReadHead, input: &Slice<UInt8>, window: &B.BufferWindow,
+    head: &Slice<UInt8>, delimiter: &Slice<UInt8>, used: UnsignedWord, extent: UnsignedWord, status: UInt8)
+    -> () imports B = BufferedBytes
+    effects { write(outcome), read(input), read(window), read(head), read(delimiter) }
+    requires window.first <= window.last and window.last <= input.len and input.len <= READ_BYTES
+    requires used <= head.len and head.len <= HEAD_BYTES and extent <= used and status <= HEAD_INVALID
+    requires if status == HEAD_READY { extent > 0 } else { extent == 0 }
+    requires if status == HEAD_AT_LIMIT { used == head.len } else { true }
+    requires if HEAD_EOF <= status and status <= HEAD_RECEIVE_FAILED {
+        used < head.len and window.first == window.last
+    } else { true }
+    requires if extent > 0 {
+        extent == used and extent >= 4 and same_bytes(head, extent - 4, delimiter, 0, 4)
+            and byte_pattern_absent(byte_window(head, 0, extent - 1), 13, 10, 13, 10)
+    } else { byte_pattern_absent(byte_window(head, 0, used), 13, 10, 13, 10) }
+    requires delimiter.len == 4
+        and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+    ensures erased_byte_result(history, outcome.published,
+        window.first <= window.last and window.last <= input.len
+            and outcome.result == status
+            and outcome.committed == used and outcome.length == extent
+            and outcome.committed <= head.len
+            and to_natural(outcome.committed) + (window.last - window.first) == outcome.published
+            and same_sequence(byte_window(head, 0, outcome.committed),
+                byte_window(captured_bytes(history), 0, outcome.committed))
+            and same_sequence(byte_window(input, window.first, window.last - window.first),
+                byte_window(captured_bytes(history), outcome.committed, window.last - window.first))
+            and same_sequence(byte_window(captured_bytes(history), 0, outcome.published),
+                byte_concat(byte_window(head, 0, outcome.committed),
+                    byte_window(input, window.first, window.last - window.first)))
+            and outcome.length <= head.len
+            and (if outcome.length > 0 {
+                outcome.length == outcome.committed and outcome.length >= 4
+                    and same_bytes(head, outcome.length - 4, delimiter, 0, 4)
+                    and byte_pattern_absent(byte_window(head, 0, outcome.length - 1), 13, 10, 13, 10)
+                    and same_sequence(byte_window(captured_bytes(history), outcome.length - 4, 4),
+                        byte_window(delimiter, 0, 4))
+                    and byte_pattern_absent(byte_window(captured_bytes(history), 0, outcome.length - 1), 13, 10, 13, 10)
+            } else {
+                byte_pattern_absent(byte_window(head, 0, outcome.committed), 13, 10, 13, 10)
+                    and byte_pattern_absent(byte_window(captured_bytes(history), 0, outcome.committed), 13, 10, 13, 10)
+            }))
+{
+    outcome.result = status
+    outcome.length = extent
+    outcome.committed = used
+    outcome.published = used + (window.last - window.first)
+    proof {
+        assert capture_bytes(history, byte_concat(byte_window(head, 0, used),
+            byte_window(input, window.first, window.last - window.first)))
+    }
+    if extent > 0 {
+        proof {
+            assert same_sequence(byte_window(captured_bytes(history), extent - 4, 4), byte_window(delimiter, 0, 4))
+            assert byte_pattern_absent(byte_window(captured_bytes(history), 0, extent - 1), 13, 10, 13, 10)
+        }
+    } else {
+        proof { assert byte_pattern_absent(byte_window(captured_bytes(history), 0, used), 13, 10, 13, 10) }
+    }
+}
+
+function continue_head_read(
+    connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>, window: &mutable B.BufferWindow,
+    head: &mutable Slice<UInt8>, delimiter: &Slice<UInt8>, deadline: UInt64, retained: UnsignedWord, outcome: &mutable ReadHead,
+) -> Result<Net.Stream, Secure.Stream> imports Net = Tcp, Secure = Tls, B = BufferedBytes, H = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(head), write(head), read(delimiter), write(outcome) }
+    requires window.first == window.last and window.last <= input.len and input.len <= READ_BYTES
+    requires head.len <= HEAD_BYTES and retained < head.len
+    requires byte_pattern_absent(byte_window(head, 0, retained), 13, 10, 13, 10)
+    requires delimiter.len == 4
+        and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+    ensures erased_byte_result(history, outcome.published,
+        window.first <= window.last and window.last <= input.len
+            and outcome.committed <= head.len
+            and to_natural(outcome.committed) + (window.last - window.first) == outcome.published
+            and same_sequence(byte_window(head, 0, outcome.committed),
+                byte_window(captured_bytes(history), 0, outcome.committed))
+            and same_sequence(byte_window(input, window.first, window.last - window.first),
+                byte_window(captured_bytes(history), outcome.committed, window.last - window.first))
+            and same_bytes(head, 0, old(head), 0, retained)
+            and retained <= outcome.committed
+            and outcome.length <= head.len
+            and outcome.result <= HEAD_INVALID
+            and (if outcome.result == HEAD_READY { outcome.length > 0 } else { outcome.length == 0 })
+            and (if outcome.result == HEAD_AT_LIMIT { outcome.committed == head.len } else { true })
+            and (if HEAD_EOF <= outcome.result and outcome.result <= HEAD_RECEIVE_FAILED {
+                outcome.committed < head.len and window.first == window.last
+            } else { true })
+            and (if outcome.length > 0 {
+                outcome.length == outcome.committed and outcome.length >= 4
+                    and same_bytes(head, outcome.length - 4, delimiter, 0, 4)
+                    and byte_pattern_absent(byte_window(head, 0, outcome.length - 1), 13, 10, 13, 10)
+                    and same_sequence(byte_window(captured_bytes(history), outcome.length - 4, 4),
+                        byte_window(delimiter, 0, 4))
+                    and byte_pattern_absent(byte_window(captured_bytes(history), 0, outcome.length - 1), 13, 10, 13, 10)
+            } else {
+                byte_pattern_absent(byte_window(head, 0, outcome.committed), 13, 10, 13, 10)
+                    and byte_pattern_absent(byte_window(captured_bytes(history), 0, outcome.committed), 13, 10, 13, 10)
+    }))
+{
+    let mutable stream = connection
+    let mutable used = retained
+    proof { assert capture_bytes(history, byte_window(head, 0, retained)) }
+    while true
+        invariant window.first <= window.last and window.last <= input.len
+        invariant retained <= used and used < head.len
+        invariant same_bytes(head, 0, old(head), 0, retained)
+        invariant byte_pattern_absent(byte_window(head, 0, used), 13, 10, 13, 10)
+        invariant window.first == window.last
+        invariant capture_extent(history, used)
+        invariant same_sequence(byte_window(head, 0, used), byte_window(captured_bytes(history), 0, used))
+    {
+        if window.first == window.last {
+            let received = refill(stream, input, window, deadline)
+            stream = received.connection
+            match received.state {
+                WireProgress => {},
+                WireEnded => {
+                    with_erased(seal_head_read(outcome, &input, &window, &head, delimiter, used, 0, HEAD_EOF), erased_out(sealed));
+                    proof { assert same_sequence(byte_window(captured_bytes(history), 0, captured_length(history)),
+                        byte_window(captured_bytes(sealed), 0, captured_length(sealed))) }
+                    return stream
+                },
+                WireTimeout => {
+                    with_erased(seal_head_read(outcome, &input, &window, &head, delimiter, used, 0, HEAD_TIMED_OUT), erased_out(sealed));
+                    proof { assert same_sequence(byte_window(captured_bytes(history), 0, captured_length(history)),
+                        byte_window(captured_bytes(sealed), 0, captured_length(sealed))) }
+                    return stream
+                },
+                WireFailed => {
+                    with_erased(seal_head_read(outcome, &input, &window, &head, delimiter, used, 0, HEAD_RECEIVE_FAILED), erased_out(sealed));
+                    proof { assert same_sequence(byte_window(captured_bytes(history), 0, captured_length(history)),
+                        byte_window(captured_bytes(sealed), 0, captured_length(sealed))) }
+                    return stream
+                },
+            };
+        }
+        let first = window.first
+        let offered = window.last - first
+        let arrived = used + offered
+        proof {
+            assert capture_bytes(history, byte_concat(byte_window(captured_bytes(history), 0, used),
+                byte_window(input, first, offered)))
+            assert same_sequence(byte_window(head, 0, used), byte_window(captured_bytes(history), 0, used))
+            assert same_sequence(byte_window(input, first, offered), byte_window(captured_bytes(history), used, offered))
+        }
+        let step = H.append_first_head(head, &input[first..window.last], delimiter, used)
+        let following = used + step.consumed
+        proof {
+            assert same_bytes(head, 0, old(head), 0, retained)
+            assert same_sequence(byte_window(head, 0, used), byte_window(captured_bytes(history), 0, used))
+            assert same_sequence(byte_window(head, used, step.consumed),
+                byte_window(captured_bytes(history), used, step.consumed))
+            assert same_sequence(byte_window(head, 0, following), byte_window(captured_bytes(history), 0, following))
+        }
+        B.discard(window, step.consumed)
+        used = following
+        proof {
+            assert arrived == used + window.last - window.first
+            assert same_sequence(byte_window(input, window.first, window.last - window.first),
+                byte_window(captured_bytes(history), used, window.last - window.first))
+        }
+        if step.complete {
+            proof {
+                assert used >= 4
+                assert used <= head.len
+                assert same_bytes(head, used - 4, delimiter, 0, 4)
+            }
+            with_erased(seal_head_read(outcome, &input, &window, &head, delimiter, used, used, HEAD_READY),
+                erased_out(sealed))
+            proof { assert same_sequence(byte_window(captured_bytes(history), 0, captured_length(history)),
+                byte_window(captured_bytes(sealed), 0, captured_length(sealed))) }
+            return stream
+        }
+        if used == head.len {
+            with_erased(seal_head_read(outcome, &input, &window, &head, delimiter, used, 0, HEAD_AT_LIMIT), erased_out(sealed));
+            proof { assert same_sequence(byte_window(captured_bytes(history), 0, captured_length(history)),
+                byte_window(captured_bytes(sealed), 0, captured_length(sealed))) }
+            return stream
+        }
+        proof { assert window.first == window.last }
+        if step.consumed == 0 {
+            with_erased(seal_head_read(outcome, &input, &window, &head, delimiter, used, 0, HEAD_INVALID), erased_out(sealed));
+            proof { assert same_sequence(byte_window(captured_bytes(history), 0, captured_length(history)),
+                byte_window(captured_bytes(sealed), 0, captured_length(sealed))) }
+            return stream
+        }
+    }
+    with_erased(seal_head_read(outcome, &input, &window, &head, delimiter, used, 0, HEAD_INVALID),
+        erased_out(sealed))
+    proof { assert same_sequence(byte_window(captured_bytes(history), 0, captured_length(history)),
+        byte_window(captured_bytes(sealed), 0, captured_length(sealed))) }
+    stream
+}
+
+function read_head(
+    connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>, window: &mutable B.BufferWindow,
+    head: &mutable Slice<UInt8>, delimiter: &Slice<UInt8>, deadline: UInt64, outcome: &mutable ReadHead,
+) -> Result<Net.Stream, Secure.Stream> imports Net = Tcp, Secure = Tls, B = BufferedBytes, H = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(head), write(head), read(delimiter), write(outcome) }
+    requires window.first <= window.last and window.last <= input.len and input.len <= READ_BYTES
+    requires 0 < head.len and head.len <= HEAD_BYTES
+    requires delimiter.len == 4
+        and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+    ensures erased_byte_result(history, outcome.published,
+        window.first <= window.last and window.last <= input.len
+            and outcome.committed <= head.len
+            and to_natural(outcome.committed) + (window.last - window.first) == outcome.published
+            and same_sequence(byte_window(head, 0, outcome.committed),
+                byte_window(captured_bytes(history), 0, outcome.committed))
+            and same_sequence(byte_window(input, window.first, window.last - window.first),
+                byte_window(captured_bytes(history), outcome.committed, window.last - window.first))
+            and old(window.last) - old(window.first) <= outcome.published
+            and same_sequence(byte_window(captured_bytes(history), 0, old(window.last) - old(window.first)),
+                byte_window(old(input), old(window.first), old(window.last) - old(window.first)))
+            and outcome.length <= head.len
+            and outcome.result <= HEAD_INVALID
+            and (if outcome.result == HEAD_READY { outcome.length > 0 } else { outcome.length == 0 })
+            and (if outcome.result == HEAD_AT_LIMIT { outcome.committed == head.len } else { true })
+            and (if HEAD_EOF <= outcome.result and outcome.result <= HEAD_RECEIVE_FAILED {
+                outcome.committed < head.len and window.first == window.last
+            } else { true })
+            and (if outcome.length > 0 {
+                outcome.length == outcome.committed and outcome.length >= 4
+                    and same_bytes(head, outcome.length - 4, delimiter, 0, 4)
+                    and byte_pattern_absent(byte_window(head, 0, outcome.length - 1), 13, 10, 13, 10)
+                    and same_sequence(byte_window(captured_bytes(history), outcome.length - 4, 4),
+                        byte_window(delimiter, 0, 4))
+                    and byte_pattern_absent(byte_window(captured_bytes(history), 0, outcome.length - 1), 13, 10, 13, 10)
+            } else {
+                byte_pattern_absent(byte_window(head, 0, outcome.committed), 13, 10, 13, 10)
+                    and byte_pattern_absent(byte_window(captured_bytes(history), 0, outcome.committed), 13, 10, 13, 10)
+            }))
+{
+    let first = window.first
+    let initial = window.last - first
+    if initial == 0 {
+        proof { assert byte_pattern_absent(byte_window(head, 0, 0), 13, 10, 13, 10) }
+        return with_erased(continue_head_read(connection, input, window, head, delimiter, deadline, 0, outcome),
+            erased_out(history))
+    }
+    proof { assert byte_pattern_absent(byte_window(head, 0, 0), 13, 10, 13, 10) }
+    let step = H.append_first_head(head, &input[first..window.last], delimiter, 0)
+    let used = step.consumed
+    proof { assert same_bytes(head, 0, old(input), old(window.first), used) }
+    B.discard(window, used)
+    if step.complete {
+        with_erased(seal_head_read(outcome, &input, &window, &head, delimiter, used, used, HEAD_READY),
+            erased_out(history))
+        proof {
+            assert same_bytes(input, window.first, old(input), old(window.first) + used, window.last - window.first)
+            assert same_sequence(byte_window(old(input), old(window.first), initial),
+                byte_concat(byte_window(head, 0, used), byte_window(input, window.first, window.last - window.first)))
+            assert same_sequence(byte_window(captured_bytes(history), 0, initial),
+                byte_window(old(input), old(window.first), initial))
+        }
+        return connection
+    }
+    if used == head.len {
+        with_erased(seal_head_read(outcome, &input, &window, &head, delimiter, used, 0, HEAD_AT_LIMIT),
+            erased_out(history))
+        proof {
+            assert same_bytes(input, window.first, old(input), old(window.first) + used, window.last - window.first)
+            assert same_sequence(byte_window(old(input), old(window.first), initial),
+                byte_concat(byte_window(head, 0, used), byte_window(input, window.first, window.last - window.first)))
+            assert same_sequence(byte_window(captured_bytes(history), 0, initial),
+                byte_window(old(input), old(window.first), initial))
+        }
+        return connection
+    }
+    proof {
+        assert window.first == window.last
+        assert used == initial
+    }
+    let stream = with_erased(continue_head_read(connection, input, window, head, delimiter, deadline, used, outcome),
+        erased_out(history))
+    proof {
+        assert same_bytes(head, 0, old(input), old(window.first), initial)
+        assert same_sequence(byte_window(captured_bytes(history), 0, initial),
+            byte_window(old(input), old(window.first), initial))
+    }
+    stream
+}
+
+function body_payload(input: &Slice<UInt8>, first: UnsignedWord, count: UnsignedWord)
+    -> &Slice<UInt8> borrows input effects { read(input) }
+    requires first <= input.len and count <= input.len - first
+    ensures result.len == count and same_bytes(result, 0, input, first, count)
+    terminates
+{
+    &input[first..first + count]
+}
+
+function emit_body(input: &Slice<UInt8>, first: UnsignedWord, count: UnsignedWord) -> UnsignedWord
+    imports F = Files effects { host_io, read(input) }
+    requires first <= input.len and count <= input.len - first
+    ensures result <= count
+{
+    F.write_all_output_count(body_payload(input, first, count)).count
+}
+
+function consume_body(
+    input: &Slice<UInt8>, window: &mutable B.BufferWindow, body: &mutable H.ClientBodyCursor,
+    line: &mutable Slice<UInt8>, eof: Bool, transfer: &mutable BodyTransfer,
+) -> BodyAction imports B = BufferedBytes, H = HttpClient
+    effects { host_io, read(input), read(window), write(window), read(body), write(body), read(line), write(line), write(transfer) }
+    requires window.first <= window.last and window.last <= input.len
+    ensures window.last == old(window.last) and window.first <= window.last
+        and to_natural(window.first) == to_natural(old(window.first)) + to_natural(transfer.consumed)
+        and transfer.acknowledged <= transfer.payload and transfer.payload <= transfer.decoded
+        and transfer.decoded <= old(window.last) - old(window.first)
+        and to_natural(body.body_left) + to_natural(transfer.payload) == to_natural(old(body.body_left))
+        and to_natural(body.framing_left) + to_natural(transfer.decoded)
+        == to_natural(old(body.framing_left)) + to_natural(transfer.payload)
+        and transfer.consumed <= transfer.decoded
+        and (match result {
+            BodyNeedsInput => window.first == window.last and eof == false and transfer.acknowledged == transfer.payload,
+            BodyProgress => transfer.consumed > 0 and transfer.acknowledged == transfer.payload,
+            BodyDone(_) => transfer.acknowledged == transfer.payload,
+            BodyOutputFailure => transfer.consumed == 0 and transfer.acknowledged < transfer.payload,
+        })
+{
+    let first = window.first
+    let step = H.step_body(body, line, &input[first..window.last], eof)
+    let written = emit_body(input, first, step.payload)
+    transfer.decoded = step.consumed
+    transfer.payload = step.payload
+    transfer.acknowledged = written
+    if written < step.payload {
+        transfer.consumed = 0
+        return BodyOutputFailure
+    }
+    B.discard(window, step.consumed)
+    transfer.consumed = step.consumed
+    proof { assert transfer.consumed == transfer.decoded }
+    match step.status {
+        ClientBodyWaiting => {
+            if window.first != window.last { return BodyDone(InvalidResponse) }
+            if eof { return BodyDone(InvalidResponse) }
+            return BodyNeedsInput
+        },
+        ClientBodyProgress => {
+            if step.consumed == 0 { return BodyDone(InvalidResponse) }
+            return BodyProgress
+        },
+        ClientBodyData => {
+            if step.payload == 0 { return BodyDone(InvalidResponse) }
+            return BodyProgress
+        },
+        ClientBodyFinished => { return BodyDone(FetchComplete) },
+        ClientBodyMalformed => { return BodyDone(InvalidResponse) },
+        ClientBodyTruncated => { return BodyDone(TruncatedResponse) },
+        ClientBodyLimit => { return BodyDone(ResponseLimit) },
+    }
+}
+
+function read_body(
+    connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>, window: &mutable B.BufferWindow,
+    body: &mutable H.ClientBodyCursor, deadline: UInt64, outcome: &mutable FetchOutcome,
+) -> Result<Net.Stream, Secure.Stream> imports Net = Tcp, Secure = Tls, B = BufferedBytes, H = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(body), write(body), write(outcome) }
+    requires window.first <= window.last and window.last <= input.len
+    ensures window.first <= window.last and window.last <= input.len
+        and body.body_left <= old(body.body_left) and body.framing_left <= old(body.framing_left)
+{
+    let mutable stream = connection
+    let mutable line: [UInt8; LINE_BYTES] = [0; LINE_BYTES]
+    let mutable eof = false
+    let mutable transfer = BodyTransfer { consumed: 0, decoded: 0, payload: 0, acknowledged: 0 }
+    while true
+        invariant window.first <= window.last and window.last <= input.len
+        invariant body.body_left <= old(body.body_left) and body.framing_left <= old(body.framing_left)
+        invariant if eof { window.first == window.last } else { true }
+    {
+        match consume_body(&input, window, body, &mutable line, eof, &mutable transfer) {
+            BodyNeedsInput => {
+                proof { assert window.first == window.last and eof == false }
+                let received = refill(stream, input, window, deadline)
+                stream = received.connection
+                match received.state {
+                    WireProgress => {},
+                    WireEnded => {
+                        proof { assert window.first == window.last }
+                        eof = true
+                    },
+                    WireTimeout => { outcome.status = ExchangeTimedOut; return stream },
+                    WireFailed => { outcome.status = NetworkFailure; return stream },
+                };
+            },
+            BodyProgress => { proof { assert eof == false } },
+            BodyDone(status) => { outcome.status = status; return stream },
+            BodyOutputFailure => { outcome.status = OutputFailure; return stream },
+        };
+    }
+    outcome.status = InvalidResponse
+    stream
+}
+
+function finish_response(
+    connection: Result<Net.Stream, Secure.Stream>, method: H.ClientMethod, response: H.ClientResponse,
+    head: &Slice<UInt8>, input: &mutable Slice<UInt8>, window: &mutable B.BufferWindow, deadline: UInt64,
+    outcome: &mutable FetchOutcome,
+) -> Result<Net.Stream, Secure.Stream> imports Net = Tcp, Secure = Tls, B = BufferedBytes, H = HttpClient, F = Files
+    effects { host_io, read(head), read(input), write(input), read(window), write(window), read(outcome), write(outcome) }
+    requires window.first <= window.last and window.last <= input.len and input.len <= READ_BYTES
+{
+    if response.kind == ClientNoBody {
+        outcome.status = finish_no_body(&input, &window, head, response.status, method == ClientHead)
+        return connection
+    }
+    if method == ClientHead and F.write_all_output(head) == false {
+        outcome.status = OutputFailure
+        return connection
+    }
+    let stream = if response.kind == ClientFixedBody or response.kind == ClientCloseBody {
+        let until_eof = response.kind == ClientCloseBody
+        let limit = if until_eof { DECODED_LIMIT } else { response.length }
+        let received = with_erased(read_contiguous_body(connection, input, window, limit, until_eof, deadline),
+            erased_out(transcript))
+        outcome.status = received.status
+        received.connection
+    } else if response.kind == ClientChunkedBody {
+        let mutable body = H.begin_body(response, DECODED_LIMIT, FRAMING_LIMIT)
+        let chunked = with_erased(read_chunked_body(connection, input, window, &mutable body, deadline),
+            erased_out(transcript))
+        outcome.status = chunked.status
+        chunked.connection
+    } else {
+        let mutable body = H.begin_body(response, DECODED_LIMIT, FRAMING_LIMIT)
+        read_body(connection, input, window, &mutable body, deadline, outcome)
+    }
+    if outcome.status == FetchComplete and response.status >= 400 { outcome.status = HttpFailure };
+    stream
+}
+
+
+// Convert a private head-reader outcome to the application's fetch status.
+function head_fetch_status(code: UInt8) -> FetchStatus
+    requires code <= HEAD_INVALID
+    terminates
+{
+    if code == HEAD_READY { return FetchComplete }
+    if code == HEAD_AT_LIMIT { return ResponseLimit }
+    if code == HEAD_EOF { return TruncatedResponse }
+    if code == HEAD_TIMED_OUT { return ExchangeTimedOut }
+    if code == HEAD_RECEIVE_FAILED { return NetworkFailure }
+    InvalidResponse
+}
+function fetch_response(
+    connection: Result<Net.Stream, Secure.Stream>, method: H.ClientMethod, deadline: UInt64,
+    outcome: &mutable FetchOutcome,
+) -> Result<Net.Stream, Secure.Stream> imports Net = Tcp, Secure = Tls, B = BufferedBytes, H = HttpClient
+    effects { host_io, read(outcome), write(outcome) }
+{
+    let mutable stream = connection
+    let mutable head: [UInt8; HEAD_BYTES] = [0; HEAD_BYTES]
+    let mutable input: [UInt8; READ_BYTES] = [0; READ_BYTES]
+    let mutable window = B.filled(0)
+    let mutable informational: UnsignedWord = 0
+    let mutable read = ReadHead { result: HEAD_INVALID, length: 0, committed: 0, published: 0 }
+    while informational <= MAX_INFORMATIONAL invariant window.first <= window.last and window.last <= READ_BYTES {
+        stream = with_erased(read_head(stream, &mutable input, &mutable window, &mutable head, &"\r\n\r\n", deadline, &mutable read), erased_out(head_wire))
+        if read.result != HEAD_READY {
+            outcome.status = head_fetch_status(read.result)
+            return stream
+        }
+        let parsed = if method == ClientHead {
+            H.parse_head_response(&head[0..read.length])
+        } else { H.parse_get_response(&head[0..read.length]) }
+        let response = H.decoded_get_head(parsed)
+        if response.kind == ClientMalformedHead or response.kind == ClientUnsupportedHead { outcome.status = InvalidResponse; return stream }
+        if response.kind == ClientInformational {
+            if informational == MAX_INFORMATIONAL { outcome.status = ResponseLimit; return stream }
+            informational = informational + 1
+        } else {
+            return finish_response(stream, method, response, &head[0..read.length], &mutable input, &mutable window,
+                deadline, outcome)
+        };
+    }
+    outcome.status = ResponseLimit
+    stream
+}

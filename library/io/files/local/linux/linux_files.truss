@@ -1,0 +1,483 @@
+implementation LinuxFiles of Files {
+    external function host_read(fd: UInt32, output: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { host_io, write(output) } = "read";
+    external function host_write(fd: UInt32, input: &Slice<UInt8>) -> UnsignedWord
+        effects { host_io, read(input) } = "write";
+    external function host_read_at(fd: UInt32, output: &mutable Slice<UInt8>, offset: UnsignedWord) -> UnsignedWord
+        effects { host_io, write(output) } = "file_read_at";
+    external function host_write_at(fd: UInt32, input: &Slice<UInt8>, offset: UnsignedWord) -> UnsignedWord
+        effects { host_io, read(input) } = "file_write_at";
+    external function host_sync(fd: UInt32) -> UInt32 effects { host_io } = "file_sync";
+    external function host_resize(fd: UInt32, length: UnsignedWord) -> UInt32 effects { host_io } = "file_resize";
+    external function host_open(path: &Slice<UInt8>, flags: UInt32, mode: UInt16) -> UInt32
+        effects { host_io, read(path) } = "open_checked";
+    external function host_close(fd: UInt32) -> UInt32 effects { host_io } = "close";
+    external function host_mode(fd: UInt32, mode: UInt16) -> UInt32 effects { host_io } = "fchmod";
+    external function host_mkdir(path: &Slice<UInt8>, mode: UInt16) -> UInt32
+        effects { host_io, read(path) } = "mkdir_checked";
+    external function host_rename(old_path: &Slice<UInt8>, new_path: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(old_path), read(new_path) } = "rename_checked";
+    external function host_remove(path: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(path) } = "unlink_checked";
+    external function host_regular_length(fd: UInt32) -> UnsignedWord
+        effects { host_io } = "regular_file_length";
+    external function host_directory_batch(fd: UInt32, output: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { host_io, write(output) } = "linux_getdents64";
+    external function host_stable_read_at(fd: UInt32, output: &mutable Slice<UInt8>, offset: UnsignedWord) -> UnsignedWord
+        effects { host_io, write(output) } = "linux_stable_read_at";
+
+    // The checked open adapter translates these portable bindings to Linux flags.
+    const OPEN_READ_FLAGS: UInt32 = 16777476 // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+    const OPEN_UPDATE_FLAGS: UInt32 = OPEN_READ_FLAGS + 2 // O_RDWR
+    const OPEN_CREATE_FLAGS: UInt32 = OPEN_UPDATE_FLAGS + 2560 // O_CREAT | O_EXCL
+    const NEGATIVE_INT: UInt32 = 2147483648
+    const NEGATIVE_WORD: UnsignedWord = 9223372036854775808
+    const INTERRUPTED: UInt32 = 4
+    const EXISTS: UInt32 = 17
+    const MAX_WORD: UnsignedWord = 18446744073709551615
+    const WOULD_BLOCK: UInt32 = 11
+    const INVALID_STATUS: UInt32 = 4294967295
+    const DIRECTORY_READ_FLAGS: UInt32 = 17825792 // O_CLOEXEC | O_DIRECTORY
+    const OPEN_NOFOLLOW: UInt32 = 256
+    const ENTRY_REGULAR: UInt8 = 8
+    const ENTRY_DIRECTORY: UInt8 = 4
+
+    representation File {
+        descriptor: UInt32,
+        error: UInt32,
+    }
+
+    representation Directory {
+        descriptor: UInt32,
+        opened: Bool,
+    }
+
+    function open_read(path: &Slice<UInt8>) -> File {
+        open_file(path, OPEN_READ_FLAGS, 0)
+    }
+
+    function open_update(path: &Slice<UInt8>) -> File {
+        open_file(path, OPEN_UPDATE_FLAGS, 0)
+    }
+
+    function create_new(path: &Slice<UInt8>, mode: UInt16) -> File {
+        open_file(path, OPEN_CREATE_FLAGS, mode)
+    }
+
+    private function open_file(path: &Slice<UInt8>, flags: UInt32, mode: UInt16) -> File effects { host_io, read(path) } {
+        if path.len == 0 or path[path.len - 1] != 0 {
+            return File { descriptor: 0, error: INVALID_STATUS }
+        }
+        opened_file(host_open(path, flags, mode))
+    }
+
+    function create_temporary(template: &mutable Slice<UInt8>) -> File {
+        let mutable end: UnsignedWord = 0
+        while end < template.len and template[end] != 0 invariant end <= template.len { end = end + 1 }
+        if end >= template.len or end < 6 { return failed_file(INVALID_STATUS) }
+        let start = end - 6
+        let mutable at = start
+        while at < end invariant start <= at and at <= end {
+            if template[at] != 'X' { return failed_file(INVALID_STATUS) }
+            at = at + 1
+        };
+        // Exclusive creation arbitrates collisions. The compiler chooses the
+        // directory and prefix. This provider tries a bounded set of suffixes.
+        let mutable attempt: UInt8 = 0
+        let mutable error: UInt32 = EXISTS
+        while attempt < 100 and error == EXISTS invariant attempt <= 100 {
+            template[start] = '0'
+            template[start + 1] = '0'
+            template[start + 2] = '0'
+            template[start + 3] = '0'
+            template[start + 4] = 48 + attempt / 10
+            template[start + 5] = 48 + attempt modulo 10
+            let fd = host_open(&template[0..end + 1], OPEN_CREATE_FLAGS, 384)
+            if fd < NEGATIVE_INT { return File { descriptor: fd, error: 0 } }
+            error = errno_int(fd)
+            attempt = attempt + 1
+        };
+        at = start
+        while at < end invariant start <= at and at <= end {
+            template[at] = 'X'
+            at = at + 1
+        };
+        failed_file(error)
+    }
+
+    private function opened_file(descriptor: UInt32) -> File {
+        if descriptor < NEGATIVE_INT { return File { descriptor: descriptor, error: 0 } }
+        failed_file(errno_int(descriptor))
+    }
+
+    private function failed_file(error: UInt32) -> File { File { descriptor: 0, error: error } }
+
+    private function errno_int(raw: UInt32) -> UInt32 {
+        let distance = INVALID_STATUS - raw
+        if distance < 4095 { distance + 1 } else { INVALID_STATUS }
+    }
+
+    private function errno_word(raw: UnsignedWord) -> UInt32 {
+        let distance = MAX_WORD - raw
+        if distance < 4095 { UInt32(distance + 1) } else { INVALID_STATUS }
+    }
+
+    function open_error(file: &File) -> UInt32 { file.error }
+
+    function regular_length(file: &File) -> FileLength {
+        if file.error != 0 { return LengthUnavailable }
+        let count = host_regular_length(file.descriptor)
+        if count >= NEGATIVE_WORD { return LengthUnavailable }
+        Regular(count)
+    }
+
+    function stable_regular_length(file: &File) -> FileLength {
+        if file.error != 0 { return LengthUnavailable }
+        let count = host_regular_length(file.descriptor)
+        if count >= NEGATIVE_WORD { return LengthUnavailable }
+        Regular(count)
+    }
+
+    function read(file: &File, output: &mutable Slice<UInt8>) -> FileTransfer {
+        if file.error != 0 { return Failed(file.error) }
+        read_once(file.descriptor, output)
+    }
+
+    function write(file: &File, input: &Slice<UInt8>) -> FileTransfer {
+        if file.error != 0 { return Failed(file.error) }
+        write_once(file.descriptor, input, 0)
+    }
+
+    private function buffered_status(transfer: FileTransfer, capacity: UnsignedWord) -> BufferedFileStep
+        ensures result.count <= capacity
+        terminates
+    {
+        match transfer {
+            Progress(count) => {
+                if count > capacity {
+                    return BufferedFileStep { status: FileBufferFailed, count: 0, error: INVALID_STATUS }
+                }
+                if count == 0 { return BufferedFileStep { status: FileBufferIdle, count: 0, error: 0 } }
+                BufferedFileStep { status: FileBufferProgress, count: count, error: 0 }
+            },
+            EndOfInput => BufferedFileStep { status: FileBufferEnded, count: 0, error: 0 },
+            Interrupted => BufferedFileStep { status: FileBufferInterrupted, count: 0, error: 0 },
+            Failed(code) => {
+                let status = if code == WOULD_BLOCK { FileBufferWouldBlock } else { FileBufferFailed }
+                BufferedFileStep { status: status, count: 0, error: code }
+            },
+        }
+    }
+
+    function buffered_read(file: &File, tail: &mutable Slice<UInt8>, cancelled: Bool) -> BufferedFileStep {
+        if cancelled { return BufferedFileStep { status: FileBufferCancelled, count: 0, error: 0 } }
+        if tail.len == 0 { return BufferedFileStep { status: FileBufferIdle, count: 0, error: 0 } }
+        buffered_status(read(file, tail), tail.len)
+    }
+
+    function buffered_write(file: &File, pending: &Slice<UInt8>, cancelled: Bool) -> BufferedFileStep {
+        if cancelled { return BufferedFileStep { status: FileBufferCancelled, count: 0, error: 0 } }
+        if pending.len == 0 { return BufferedFileStep { status: FileBufferIdle, count: 0, error: 0 } }
+        buffered_status(write(file, pending), pending.len)
+    }
+
+    private function file_extent_fits(offset: UnsignedWord, count: UnsignedWord) -> Bool
+        ensures result == (to_natural(offset) + to_natural(count) < NEGATIVE_WORD)
+        terminates
+    {
+        offset < NEGATIVE_WORD and count <= (NEGATIVE_WORD - 1) - offset
+    }
+
+    function read_at(file: &File, offset: UnsignedWord, output: &mutable Slice<UInt8>) -> FileTransfer {
+        if file.error != 0 { return Failed(file.error) }
+        if file_extent_fits(offset, output.len) == false { return Failed(INVALID_STATUS) }
+        if output.len == 0 { return Progress(0) }
+        let count = host_read_at(file.descriptor, output, offset)
+        if count == 0 { return EndOfInput }
+        transfer_status(count, output.len)
+    }
+
+    function read_at_stable(file: &File, offset: UnsignedWord, output: &mutable Slice<UInt8>) -> FileTransfer {
+        if file.error != 0 { return Failed(file.error) }
+        if offset >= NEGATIVE_WORD or output.len > (NEGATIVE_WORD - 1) - offset { return Failed(INVALID_STATUS) }
+        if output.len == 0 { return Progress(0) }
+        let count = host_stable_read_at(file.descriptor, output, offset)
+        if count == 0 { return EndOfInput }
+        if count >= NEGATIVE_WORD or count > output.len { return Failed(INVALID_STATUS) }
+        Progress(count)
+    }
+
+    function read_at_approved(file: &File, approved: &Slice<UInt8>, offset: UnsignedWord,
+        output: &mutable Slice<UInt8>) -> ApprovedFileTransfer imports B = Bytes {
+        match read_at(file, offset, output) {
+            Progress(count) => {
+                if count > output.len or count > approved.len - offset { return ApprovedMismatch }
+                if count == 0 and output.len != 0 { return ApprovedMismatch }
+                if B.starts_with(&output, 0, &approved[offset..offset + count]) == false {
+                    return ApprovedMismatch
+                }
+                ApprovedProgress(count)
+            },
+            EndOfInput => if offset == approved.len and output.len > 0 { ApprovedEnd } else { ApprovedMismatch },
+            Interrupted => ApprovedInterrupted,
+            Failed(code) => ApprovedFailed(code),
+        }
+    }
+
+    function write_at(file: &File, offset: UnsignedWord, input: &Slice<UInt8>) -> FileTransfer {
+        if file.error != 0 { return Failed(file.error) }
+        if file_extent_fits(offset, input.len) == false { return Failed(INVALID_STATUS) }
+        if input.len == 0 { return Progress(0) }
+        transfer_status(host_write_at(file.descriptor, input, offset), input.len)
+    }
+
+    function sync(file: &File) -> FileSync {
+        if file.error != 0 { return SyncFailed(file.error) }
+        let status = host_sync(file.descriptor)
+        if status == 0 { return Synchronized }
+        let error = errno_int(status)
+        if error == INTERRUPTED { return SyncInterrupted }
+        SyncFailed(error)
+    }
+
+    function resize(file: &File, length: UnsignedWord) -> FileResize {
+        if file.error != 0 { return ResizeFailed(file.error) }
+        if length >= NEGATIVE_WORD { return ResizeFailed(INVALID_STATUS) }
+        let status = host_resize(file.descriptor, length)
+        if status == 0 { return Resized }
+        let error = errno_int(status)
+        if error == INTERRUPTED { return ResizeInterrupted }
+        ResizeFailed(error)
+    }
+
+    function read_input(output: &mutable Slice<UInt8>) -> FileTransfer { read_once(0, output) }
+
+    private function read_once(descriptor: UInt32, output: &mutable Slice<UInt8>) -> FileTransfer
+        effects { host_io, write(output) }
+        ensures match result {
+            Progress(count) => count <= output.len and (count > 0 or output.len == 0)
+                and (if count == 0 { unchanged(output) } else { true }),
+            EndOfInput => output.len > 0,
+            Interrupted => output.len > 0,
+            Failed(_) => output.len > 0,
+        }
+    {
+        if output.len == 0 { return Progress(0) }
+        let count = host_read(descriptor, output)
+        if count == 0 { return EndOfInput }
+        transfer_status(count, output.len)
+    }
+
+    private function write_once(descriptor: UInt32, input: &Slice<UInt8>, at: UnsignedWord) -> FileTransfer
+        effects { host_io, read(input) }
+        requires at <= input.len
+        ensures match result {
+            Progress(count) => count <= input.len - at,
+            EndOfInput => false,
+            Interrupted => at < input.len,
+            Failed(_) => true,
+        }
+    {
+        if at == input.len { return Progress(0) }
+        transfer_status(host_write(descriptor, &input[at..input.len]), input.len - at)
+    }
+
+    private function transfer_status(count: UnsignedWord, capacity: UnsignedWord) -> FileTransfer
+        effects { host_io }
+        ensures match result {
+            Progress(accepted) => accepted == count and accepted <= capacity and count < NEGATIVE_WORD,
+            EndOfInput => false,
+            Interrupted => count >= NEGATIVE_WORD,
+            Failed(_) => count >= NEGATIVE_WORD or count > capacity,
+        }
+    {
+        if count >= NEGATIVE_WORD {
+            let error = errno_word(count)
+            if error == INTERRUPTED { return Interrupted }
+            return Failed(error)
+        }
+        if count > capacity { return Failed(INVALID_STATUS) }
+        Progress(count)
+    }
+
+    function read_all(file: &File, output: &mutable Slice<UInt8>) -> FileReadAll {
+        if file.error != 0 { return ReadFailed(file.error) }
+        read_descriptor(file.descriptor, output)
+    }
+
+    function read_all_input(output: &mutable Slice<UInt8>) -> FileReadAll { read_descriptor(0, output) }
+
+    private function read_descriptor(descriptor: UInt32, output: &mutable Slice<UInt8>) -> FileReadAll
+        effects { host_io, write(output) }
+        ensures match result {
+            Complete(count) => count <= output.len,
+            Limit => true,
+            ReadFailed(_) => true,
+        }
+    {
+        let capacity = output.len
+        let mutable at: UnsignedWord = 0
+        while at < capacity invariant at <= capacity {
+            match read_once(descriptor, &mutable output[at..capacity]) {
+                Progress(count) => {
+                    if count == 0 or count > capacity - at { return ReadFailed(INVALID_STATUS) }
+                    at = at + count
+                },
+                EndOfInput => { return Complete(at) },
+                Interrupted => {},
+                Failed(error) => { return ReadFailed(error) },
+            };
+        }
+        read_extra(descriptor, at)
+    }
+
+    private function read_extra(descriptor: UInt32, at: UnsignedWord) -> FileReadAll
+        effects { host_io }
+        ensures match result {
+            Complete(count) => count == at,
+            Limit => true,
+            ReadFailed(_) => true,
+        }
+    {
+        let mutable extra: [UInt8; 1] = [0]
+        while true {
+            match read_once(descriptor, &mutable extra) {
+                Progress(_) => { return Limit },
+                EndOfInput => { return Complete(at) },
+                Interrupted => {},
+                Failed(error) => { return ReadFailed(error) },
+            };
+        }
+        ReadFailed(INVALID_STATUS)
+    }
+
+    function write_all(file: &File, input: &Slice<UInt8>) -> Bool {
+        write_all_count(file, input).complete
+    }
+
+    function write_all_output(input: &Slice<UInt8>) -> Bool { write_all_output_count(input).complete }
+    function write_all_error(input: &Slice<UInt8>) -> Bool { write_all_error_count(input).complete }
+
+    function write_all_count(file: &File, input: &Slice<UInt8>) -> FileWriteReport {
+        if file.error != 0 { return FileWriteReport { complete: false, count: 0 } }
+        write_descriptor(file.descriptor, input)
+    }
+
+    function write_all_output_count(input: &Slice<UInt8>) -> FileWriteReport { write_descriptor(1, input) }
+    function write_all_error_count(input: &Slice<UInt8>) -> FileWriteReport { write_descriptor(2, input) }
+
+    private function write_descriptor(descriptor: UInt32, input: &Slice<UInt8>) -> FileWriteReport
+        effects { host_io, read(input) }
+        ensures if result.complete { result.count == input.len } else { result.count < input.len }
+    {
+        let length = input.len
+        let mutable at: UnsignedWord = 0
+        while at < length invariant at <= length {
+            match write_once(descriptor, input, at) {
+                Progress(count) => {
+                    if count == 0 or count > length - at {
+                        return FileWriteReport { complete: false, count: at }
+                    }
+                    let next = at + count
+                    proof { assert next == at + count and at < next }
+                    at = next
+                },
+                EndOfInput => { return FileWriteReport { complete: false, count: at } },
+                Interrupted => {},
+                Failed(_) => { return FileWriteReport { complete: false, count: at } },
+            };
+        }
+        FileWriteReport { complete: true, count: at }
+    }
+
+    function set_executable(file: &File, executable: Bool) -> Bool {
+        if file.error != 0 { return false }
+        let mode: UInt16 = if executable { 493 } else { 420 }
+        host_mode(file.descriptor, mode) == 0
+    }
+
+    function close(file: File) -> Bool {
+        let closed = file.error != 0 or host_close(file.descriptor) == 0
+        consume(file);
+        closed
+    }
+
+    function make_directory(path: &Slice<UInt8>) -> Bool {
+        if path.len == 0 or path[path.len - 1] != 0 { return false }
+        host_mkdir(path, 493) == 0
+    }
+
+    function rename(old_path: &Slice<UInt8>, new_path: &Slice<UInt8>) -> Bool {
+        if old_path.len == 0 or old_path[old_path.len - 1] != 0
+            or new_path.len == 0 or new_path[new_path.len - 1] != 0
+        { return false }
+        host_rename(old_path, new_path) == 0
+    }
+
+    function remove(path: &Slice<UInt8>) -> Bool {
+        if path.len == 0 or path[path.len - 1] != 0 { return false }
+        host_remove(path) == 0
+    }
+
+    function open_directory(path: &Slice<UInt8>, follow: Bool) -> Directory {
+        let flags = if follow { DIRECTORY_READ_FLAGS } else { DIRECTORY_READ_FLAGS + OPEN_NOFOLLOW }
+        let descriptor = host_open(path, flags, 0)
+        Directory { descriptor: descriptor, opened: descriptor < NEGATIVE_INT }
+    }
+
+    function directory_open(directory: &Directory) -> Bool { directory.opened }
+
+    function close_directory(directory: Directory) -> Bool {
+        let closed = directory.opened == false or host_close(directory.descriptor) == 0
+        consume(directory);
+        closed
+    }
+
+    function read_directory(directory: &Directory, output: &mutable Slice<UInt8>) -> DirectoryBatch imports B = Bytes {
+        let invalid = DirectoryBatch { count: 0, ok: false }
+        if directory.opened == false { return invalid }
+        // The kernel reports bytes. Validate complete records in private
+        // scratch, then publish their byte prefix and the entry count.
+        let mutable batch: [UInt8; 8192] = [0; 8192]
+        let capacity = if output.len < batch.len { output.len } else { batch.len }
+        let bytes = host_directory_batch(directory.descriptor, &mutable batch[0..capacity])
+        if bytes > capacity { return invalid }
+        let mutable at: UnsignedWord = 0
+        let mutable count: UInt32 = 0
+        while at < bytes invariant at <= bytes {
+            let entry = directory_entry(&batch[0..bytes], at)
+            if entry.bytes == 0 or entry.bytes > bytes - at or count == INVALID_STATUS { return invalid }
+            at = at + entry.bytes
+            count = count + 1
+        };
+        let copied = B.copy(output, 0, &batch, 0, bytes)
+        if copied.ok { DirectoryBatch { count: count, ok: true } } else { invalid }
+    }
+
+    function directory_entry(input: &Slice<UInt8>, offset: UnsignedWord) -> DirectoryEntry {
+        let invalid = DirectoryEntry {
+            bytes: 0, name_offset: 0, name_length: 0, directory: false, regular_file: false,
+        }
+        if offset > input.len or input.len - offset < 24 { return invalid }
+        let size = UnsignedWord(input[offset + 16]) + 256 * UnsignedWord(input[offset + 17])
+        if size < 24 or size > input.len - offset or size modulo 8 != 0 { return invalid }
+        let kind = input[offset + 18]
+        let start = offset + 19
+        let capacity = size - 19
+        let mutable length: UnsignedWord = 0
+        while length < capacity invariant length <= capacity
+            decreases to_natural(capacity) - to_natural(length) {
+            let byte = input[start + length]
+            if byte == 0 {
+                if length == 0 { return invalid }
+                return DirectoryEntry {
+                    bytes: size, name_offset: start, name_length: length,
+                    directory: kind == ENTRY_DIRECTORY, regular_file: kind == ENTRY_REGULAR,
+                }
+            }
+            if byte == '/' { return invalid }
+            length = length + 1
+        };
+        invalid
+    }
+}

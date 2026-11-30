@@ -1,0 +1,108 @@
+// A caller-side proof of cumulative budgets and the unread input window.
+// The published decoder supplies the byte counts at each step.
+record Extent { consumed: UnsignedWord, payload: UnsignedWord, more: Bool }
+
+function drain_offer(input: &Slice<UInt8>, cursor: &mutable C.ClientBodyCursor,
+    line: &mutable Slice<UInt8>) -> Extent imports C = HttpClient
+    effects { read(input), read(cursor), write(cursor), read(line), write(line) }
+    ensures result.consumed <= input.len and result.payload <= result.consumed
+        and to_natural(cursor.body_left) + to_natural(result.payload)
+        == to_natural(old(cursor.body_left))
+        and to_natural(cursor.framing_left) + to_natural(result.consumed)
+        == to_natural(old(cursor.framing_left)) + to_natural(result.payload)
+        and (if result.more { result.consumed == input.len } else { true })
+        and same_bytes(input, result.consumed, old(input), result.consumed,
+            input.len - result.consumed)
+    terminates
+{
+    let mutable consumed: UnsignedWord = 0
+    let mutable payload: UnsignedWord = 0
+    while consumed < input.len
+        invariant payload <= consumed and consumed <= input.len
+        invariant to_natural(cursor.body_left) + to_natural(payload) == to_natural(old(cursor.body_left))
+        invariant to_natural(cursor.framing_left) + to_natural(consumed)
+            == to_natural(old(cursor.framing_left)) + to_natural(payload)
+        decreases to_natural(input.len) - to_natural(consumed)
+    {
+        let step = C.step_body(cursor, line, &input[consumed..input.len], false)
+        consumed = consumed + step.consumed
+        payload = payload + step.payload
+        let progress = step.status == ClientBodyData or step.status == ClientBodyProgress
+        if step.consumed == 0 or progress == false {
+            return Extent { consumed: consumed, payload: payload, more: false }
+        }
+    }
+    Extent { consumed: consumed, payload: payload, more: true }
+}
+
+function cap_cut(consumed: UnsignedWord, length: UnsignedWord, cut: UnsignedWord) -> UnsignedWord
+    requires consumed <= length
+    ensures consumed <= result and result <= length
+    terminates
+{
+    if cut < consumed { consumed } else { if cut < length { cut } else { length } }
+}
+
+function drain_schedule(input: &Slice<UInt8>, cuts: &Slice<UnsignedWord>,
+    cursor: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>) -> Extent
+    imports C = HttpClient effects { read(input), read(cuts), read(cursor), write(cursor), read(line), write(line) }
+    ensures result.consumed <= input.len and result.payload <= result.consumed
+        and to_natural(cursor.body_left) + to_natural(result.payload)
+        == to_natural(old(cursor.body_left))
+        and to_natural(cursor.framing_left) + to_natural(result.consumed)
+        == to_natural(old(cursor.framing_left)) + to_natural(result.payload)
+        and (if result.more { result.consumed == input.len } else { true })
+        and same_bytes(input, result.consumed, old(input), result.consumed,
+            input.len - result.consumed)
+    terminates
+{
+    let mutable consumed: UnsignedWord = 0
+    let mutable payload: UnsignedWord = 0
+    let mutable part: UnsignedWord = 0
+    while part < cuts.len
+        invariant part <= cuts.len and payload <= consumed and consumed <= input.len
+        invariant to_natural(cursor.body_left) + to_natural(payload) == to_natural(old(cursor.body_left))
+        invariant to_natural(cursor.framing_left) + to_natural(consumed)
+            == to_natural(old(cursor.framing_left)) + to_natural(payload)
+        decreases to_natural(cuts.len) - to_natural(part)
+    {
+        let stop = cap_cut(consumed, input.len, cuts[part])
+        let stage = drain_offer(&input[consumed..stop], cursor, line)
+        consumed = consumed + stage.consumed
+        payload = payload + stage.payload
+        if stage.more == false { return Extent { consumed: consumed, payload: payload, more: false } }
+        part = part + 1
+    }
+    let stage = drain_offer(&input[consumed..input.len], cursor, line)
+    Extent { consumed: consumed + stage.consumed, payload: payload + stage.payload, more: stage.more }
+}
+
+function read_head(input: &Slice<UInt8>) -> C.ClientResponse imports C = HttpClient effects { read(input) } {
+    let mutable head: [UInt8; 64] = [0; 64]
+    let mutable cursor = C.begin_head()
+    let received = C.append_head(&mutable head[0..64], &mutable cursor, input)
+    C.parse_response(&head[0..received.consumed], ClientGet)
+}
+
+function check_body(input: &Slice<UInt8>, cuts: &Slice<UnsignedWord>) -> Bool
+    imports C = HttpClient effects { read(input), read(cuts) }
+{
+    let response = read_head(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let mutable cursor = C.begin_body(response, 5, 15)
+    let mutable line: [UInt8; 3] = [0; 3]
+    let total = drain_schedule(input, cuts, &mutable cursor, &mutable line[0..3])
+    if total.consumed != 20 or total.consumed > input.len or total.payload != 5
+        or total.more or cursor.body_left != 0 or cursor.framing_left != 0 { return false }
+    let next = read_head(&input[total.consumed..input.len])
+    next.kind == ClientNoBody and next.status == 204
+}
+
+function main() -> UInt8 {
+    let wire = "2\r\n\r\n\r\n3\r\nxyz\r\n0\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"
+    let cuts: [UnsignedWord; 7] = [0, 2, 4, 7, 12, 13, 18]
+    if check_body(&wire, &cuts[0..7]) == false { return 1 }
+    if check_body(&wire, &cuts[0..0]) == false { return 2 }
+    let repeated: [UnsignedWord; 7] = [2, 2, 1, 7, 15, 13, 100]
+    if check_body(&wire, &repeated[0..7]) == false { return 3 }
+    0
+}

@@ -1,0 +1,612 @@
+// Copyright Bret Taylor
+
+// Expression continuations retain the exact source and emission cursor at each child.
+function pm_primary_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let frame = pm_frame(&state)
+    if state[frame + PM_ACTION] == PM_ERASED_CALL {
+        return pm_finish(state, pm_bind_erased_call(input, tokens, words, state, frame))
+    }
+    if state[frame + PM_ACTION] == PM_PRIMARY_PARENTHESIZED {
+        let ty = pm_result(&state)
+        if accept(tokens, state, ')') { return pm_finish(state, ty) }
+        return pm_finish(state, 0)
+    }
+    let at = state[PARSER_CURSOR]
+    let expected = state[PARSER_EXPECTED_TYPE]
+    let kind = current_token(tokens, &state)
+    let ranked = state[PARSER_ACTIVE_LEMMA] != 0
+    if ranked and (kind == 3 or kind == '[' or kind == '&') {
+        return pm_finish(state, parse_error_at(state, 11, at))
+    }
+    if kind == 2 or kind == 4 {
+        let mutable bits: UnsignedWord = 64
+        if integer_type(expected) { bits = expected }
+        let value = if kind == 2 { decimal_value(input, tokens, at) } else { character_value(input, tokens, at) }
+        if literal_fits(value, bits) == false { return pm_finish(state, parse_error_at(state, 7, at)) }
+        state[PARSER_CURSOR] = at + 1
+        native_literal(words, state, value, bits)
+        return pm_finish(state, bits)
+    }
+    if kind == 3 {
+        state[PARSER_CURSOR] = at + 1
+        return pm_finish(state, parse_string(input, tokens, words, state))
+    }
+    if accept(tokens, state, '[') {
+        return pm_tail(state, PM_ARRAY)
+    }
+    if accept(tokens, state, '&') {
+        return pm_tail(state, PM_BORROW)
+    }
+    if accept(tokens, state, '(') {
+        if accept(tokens, state, ')') { return pm_finish(state, 1) }
+        state[PARSER_PRECEDENCE] = 0
+        return pm_child(state, PM_EXPR, PM_PRIMARY_PARENTHESIZED)
+    }
+    if kind != 1 { return pm_finish(state, 0) }
+    state[PARSER_CURSOR] = at + 1
+    if token_is(input, tokens, at, &"with_erased") {
+        if ranked or accept(tokens, state, '(') == false {
+            return pm_finish(state, parse_error_at(state, 11, at))
+        }
+        state[frame + PM_ERASED_FIRST_TOKEN] = state[0]
+        state[frame + PM_ERASED_FIRST_INSTRUCTION] = state[PARSER_OUTPUT_USED]
+        state[PARSER_PRECEDENCE] = 0
+        return pm_child(state, PM_EXPR, PM_ERASED_CALL)
+    }
+    if token_is(input, tokens, at, &"true") {
+        instruction(words, state, 3, 1, 0, 0)
+        return pm_finish(state, 2)
+    }
+    if token_is(input, tokens, at, &"false") {
+        instruction(words, state, 3, 0, 0, 0)
+        return pm_finish(state, 2)
+    }
+    if token_is(input, tokens, at, &"if") {
+        return pm_tail(state, PM_IF)
+    }
+    if token_is(input, tokens, at, &"match") {
+        if ranked { return pm_finish(state, parse_error_at(state, 11, at)) }
+        return pm_tail(state, PM_MATCH)
+    }
+    if generic_call_follows(input, tokens, state[PARSER_TOKEN_COUNT], state[PARSER_CURSOR]) {
+        if token_is(input, tokens, at, &"channel") {
+            return pm_tail(state, PM_CHANNEL_CREATE)
+        }
+        if token_is(input, tokens, at, &"allocate") {
+            return pm_tail(state, PM_STORAGE_ALLOCATE)
+        }
+        let reinterpreting = token_is(input, tokens, at, &"reinterpret_bits")
+        if reinterpreting or token_is(input, tokens, at, &"checked_convert") {
+            state[PARSER_CALL_NAME] = if reinterpreting { NATIVE_REINTERPRET } else { NATIVE_CHECKED_INTEGER }
+            return pm_tail(state, PM_ICONVERT)
+        }
+        let template = find_generic_function(input, tokens, &state, at, state[SCOPE_CONTEXT])
+        if template != 0 {
+            let target = specialize_generic_function(input, tokens, state, template)
+            if target == 0 or accept(tokens, state, '(') == false { return pm_finish(state, parse_error_at(state, 24, at)) }
+            state[PARSER_CALL_NAME] = at
+            state[SCOPE_CALL_TARGET] = target
+            return pm_tail(state, PM_CALL)
+        }
+    }
+    if accept(tokens, state, '(') {
+        state[PARSER_CALL_NAME] = at
+        return pm_tail(state, PM_CALL)
+    }
+    if current_token(tokens, &state) == '.' and token_kind(tokens, state[PARSER_TOKEN_COUNT], state[PARSER_CURSOR] + 1) == 1
+        and intrinsic_enum_kind(input, tokens, at) == 0
+    {
+        let method = state[PARSER_CURSOR] + 1
+        if token_kind(tokens, state[PARSER_TOKEN_COUNT], method + 1) == '('
+            or generic_call_follows(input, tokens, state[PARSER_TOKEN_COUNT], method + 1)
+        {
+            return pm_tail(state, PM_QUALIFIED_CALL)
+        }
+    }
+    if identifier_token(input, tokens, at) == false { return pm_finish(state, parse_error_at(state, 5, at)) }
+    if current_token(tokens, &state) == '.' and identifier_token(input, tokens, state[PARSER_CURSOR] + 1)
+        and record_literal_follows(tokens, state[PARSER_TOKEN_COUNT], state[PARSER_CURSOR] + 2)
+    {
+        if ranked { return pm_finish(state, parse_error_at(state, 11, at)) }
+        state[PARSER_CURSOR] = state[PARSER_CURSOR] + 2
+        return pm_tail(state, PM_RECORD)
+    }
+    if record_literal_follows(tokens, state[PARSER_TOKEN_COUNT], state[PARSER_CURSOR]) {
+        if ranked { return pm_finish(state, parse_error_at(state, 11, at)) }
+        return pm_tail(state, PM_RECORD)
+    }
+    let local = find_local(input, tokens, &state, at)
+    if local != 0 {
+        let row = local_record(&state, local - 1)
+        let ty = state[row + 1]
+        if current_token(tokens, &state) == '.' and (ty == BYTE_REGION_TYPE or storage_type(ty)) {
+            let member = state[PARSER_CURSOR] + 1
+            let offset = if token_is(input, tokens, member, &"len") { 1 }
+                else if storage_type(ty) and token_is(input, tokens, member, &"capacity") { 2 } else { 0 }
+            if offset != 0 {
+                state[PARSER_CURSOR] = member + 1
+                owned_instruction(words, state, OWNED_USE_INSTRUCTION, ty, state[row + 2], at)
+                instruction(words, state, 4, state[row + 2] + offset, 0, 0)
+                return pm_finish(state, 64)
+            }
+        }
+        if current_token(tokens, &state) == '[' and (ty == BYTE_REGION_TYPE or storage_type(ty)) {
+            let element = if storage_type(ty) { storage_element(ty) } else { 8 }
+            if storage_type(ty) and heap_owned_element(&state, element) { return pm_finish(state, parse_error_at(state, 35, at)) }
+            owned_instruction(words, state, OWNED_USE_INSTRUCTION, ty, state[row + 2], at)
+            load_value(words, state, state[row + 2], BYTE_REGION_TYPE)
+            return pm_finish(state, slice_code(element, false))
+        }
+        if pending_cleanup(&state, local) { return pm_finish(state, parse_error_at(state, 33, at)) }
+        if state[state[PARSER_CAPTURE_OFFSET] + local - 1] != 0 and owned_type(&state, ty) { return pm_finish(state, parse_error_at(state, SOURCE_LOAN_CONFLICT, at)) }
+        owned_instruction(words, state, OWNED_MOVE_INSTRUCTION, ty, state[row + 2], at)
+        load_value(words, state, state[row + 2], ty)
+        if state[PARSER_HAS_RETURNED_VIEWS] != 0 and slice_type(ty) {
+            set_view_origin(state, local, 0, 1, VIEW_FROM_PLACE)
+        }
+        return pm_finish(state, ty)
+    }
+    if current_token(tokens, &state) == '.' {
+        let intrinsic_enum = intrinsic_enum_kind(input, tokens, at)
+        let ty = if intrinsic_enum != 0 {
+            intrinsic_enum_layout(state, intrinsic_enum, intrinsic_enum_count(intrinsic_enum))
+        } else {
+            let named = find_layout(input, tokens, &state, at)
+            if named == 0 { 0 } else { aggregate_code(named - 1, state[aggregate_layout(&state, named - 1) + 3]) }
+        }
+        if ty != 0 {
+            state[PARSER_CURSOR] = state[PARSER_CURSOR] + 1
+            let member = state[PARSER_CURSOR]
+            let variant = find_variant(input, tokens, &state, ty, member)
+            if variant == 0 or accept(tokens, state, 1) == false { return pm_finish(state, parse_error_at(state, 6, member)) }
+            state[PARSER_VARIANT_ROW] = variant
+            state[PARSER_VARIANT_OPENED] = 0
+            if accept(tokens, state, '(') { state[PARSER_VARIANT_OPENED] = 1 }
+            return pm_tail(state, PM_VARIANT)
+        }
+    }
+    let constant = find_executable_constant(input, tokens, &state, at)
+    if constant != 0 {
+        let row = constant_row(&state, constant - 1)
+        native_literal(words, state, state[row + 5], state[row + 1])
+        return pm_finish(state, state[row + 1])
+    }
+    let variant = unqualified_variant(input, tokens, &state, expected, at)
+    if variant == 1 { return pm_finish(state, parse_error_at(state, 13, at)) }
+    if variant != 0 {
+        state[PARSER_VARIANT_ROW] = variant
+        state[PARSER_VARIANT_OPENED] = 0
+        return pm_tail(state, PM_VARIANT)
+    }
+    parse_error_at(state, 6, at)
+}
+
+function pm_bind_erased_call(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, words: &mutable Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, frame: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let result = pm_result(&state)
+    let start = state[frame + PM_ERASED_FIRST_TOKEN]
+    let last = state[PARSER_OUTPUT_USED]
+    let marker = state[PARSER_LAST_PROOF_CALL]
+    if result == 0 or marker == 0 or marker <= state[frame + PM_ERASED_FIRST_INSTRUCTION]
+        or last != marker - 1 + 8 { return parse_error_at(state, 11, start) }
+    let call = state[PARSER_LAST_PROOF_CALL_TOKEN]
+    if call != start and (call != start + 2 or token_kind(tokens, state[PARSER_TOKEN_COUNT], start + 1) != '.') {
+        return parse_error_at(state, 11, start)
+    }
+    let mutable argument: UnsignedWord = 0
+    let mutable output: UnsignedWord = 0
+    while accept(tokens, state, ',') {
+        let next = state[0]
+        let is_argument = token_is(input, tokens, next, &"erased_in")
+        let is_result = token_is(input, tokens, next, &"erased_out")
+        if is_argument == false and is_result == false { return parse_error_at(state, 11, next) }
+        if is_argument and argument != 0 or is_result and output != 0 { return parse_error_at(state, 11, next) }
+        state[0] = next + 1
+        if accept(tokens, state, '(') == false { return parse_error_at(state, 11, next) }
+        let slot = parse_capture_slot(input, tokens, state)
+        if slot >= PROOF_CAPTURE_SLOTS or accept(tokens, state, ')') == false {
+            return parse_error_at(state, 11, next)
+        }
+        if is_argument { argument = slot + 1 }
+        else { output = slot + 1 };
+    }
+    if argument == 0 and output == 0 or accept(tokens, state, ')') == false {
+        return parse_error_at(state, 11, start)
+    }
+    words[marker + 2] = argument + PROOF_ERASED_CALL_RADIX * output
+    state[PARSER_LAST_PROOF_CALL] = 0
+    let proof_row = proof_function_row(&state, state[4])
+    state[proof_row + 3] = 1
+    mark_byte_proof(state)
+    result
+}
+
+function pm_expression_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let action = state[pm_frame(&state) + PM_ACTION]
+    if action >= PM_EXPR and action <= PM_BINARY_RIGHT { return pm_binary_step(input, tokens, words, state) }
+    if action >= PM_OPERAND and action <= PM_OPERAND_INDEX { return pm_operand_step(input, tokens, words, state) }
+    if action >= PM_PRIMARY and action <= PM_ERASED_CALL { return pm_primary_step(input, tokens, words, state) }
+    if action >= PM_BORROW and action <= PM_BORROW_END { return pm_borrow_step(input, tokens, words, state) }
+    if action >= PM_ARRAY and action <= PM_ARRAY_VALUE { return pm_array_step(input, tokens, words, state) }
+    if action >= PM_RECORD and action <= PM_RECORD_VALUE { return pm_record_step(input, tokens, words, state) }
+    if action >= PM_VARIANT and action <= PM_VARIANT_VALUE { return pm_variant_step(input, tokens, words, state) }
+    if action >= PM_ICONVERT and action <= PM_ICONVERT_VALUE
+        or action >= PM_IINTRINSIC and action <= PM_IINTRINSIC_FINISH
+        or action >= PM_BITINTRINSIC and action <= PM_BITINTRINSIC_FINISH
+    { return pm_integer_step(input, tokens, words, state) }
+    0
+}
+
+// Binary parsing is a precedence-climbing worklist. The frame retains the
+// literal instruction so contextual integer adaptation preserves its timing.
+function pm_binary_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let frame = pm_frame(&state)
+    let action = state[frame + PM_ACTION]
+    if action == PM_EXPR {
+        state[frame + PM_BINARY_MIN_PRECEDENCE] = state[PARSER_PRECEDENCE]
+        state[frame + PM_BINARY_EXPECTED_TYPE] = state[PARSER_EXPECTED_TYPE]
+        state[frame + PM_BINARY_START_TOKEN] = state[PARSER_CURSOR]
+        state[frame + PM_BINARY_FIRST_INSTRUCTION] = state[PARSER_OUTPUT_USED]
+        state[frame + PM_BINARY_FIRST_TOKEN_KIND] = current_token(tokens, &state)
+        return pm_child(state, PM_OPERAND, PM_BINARY_LEFT)
+    }
+    if action == PM_BINARY_LEFT {
+        let left = pm_result(&state)
+        if left == 0 { return 0 }
+        let first = state[frame + PM_BINARY_START_TOKEN]
+        let kind = state[frame + PM_BINARY_FIRST_TOKEN_KIND]
+        let negative = kind == '-' and state[PARSER_CURSOR] == first + 2
+            and token_kind(tokens, state[PARSER_TOKEN_COUNT], first + 1) == 2
+        state[frame + PM_BINARY_LEFT_TYPE] = left
+        state[frame + PM_BINARY_NEGATIVE_LITERAL] = if negative { 1 } else { 0 }
+        state[frame + PM_BINARY_ADAPTABLE_LITERAL] = if negative or state[PARSER_CURSOR] == first + 1 and (kind == 2 or kind == 4) { 1 } else { 0 }
+        return pm_tail(state, PM_BINARY_NEXT)
+    }
+    if action == PM_BINARY_LAZY_DONE {
+        if pm_result(&state) != 2 { return parse_error(state, 7) }
+        instruction(words, state, 7, state[frame + PM_BINARY_END_LABEL], 0, 0)
+        state[frame + PM_BINARY_ADAPTABLE_LITERAL] = 0
+        return pm_tail(state, PM_BINARY_NEXT)
+    }
+    if action == PM_BINARY_RIGHT {
+        let right = pm_result(&state)
+        let mutable left = state[frame + PM_BINARY_LEFT_TYPE]
+        if right != left {
+            if state[frame + PM_BINARY_ADAPTABLE_LITERAL] == 0 or integer_type(right) == false or state[PARSER_OUTPUT_EXHAUSTED] != 0 {
+                return parse_error(state, 7)
+            }
+            let first = state[frame + PM_BINARY_START_TOKEN]
+            let kind = state[frame + PM_BINARY_FIRST_TOKEN_KIND]
+            let negative = state[frame + PM_BINARY_NEGATIVE_LITERAL] != 0
+            let value = if negative { decimal_value(input, tokens, first + 1) }
+                else if kind == 2 { decimal_value(input, tokens, first) } else { character_value(input, tokens, first) }
+            let first_instruction = state[frame + PM_BINARY_FIRST_INSTRUCTION]
+            if negative {
+                if signed_integer_type(right) == false or value > integer_sign_bit(integer_bits(right)) {
+                    return parse_error_at(state, 7, first)
+                }
+                words[first_instruction + 1] = negative_literal_bits(value, right)
+            } else if literal_fits(value, right) == false { return parse_error_at(state, 7, first) };
+            words[first_instruction + 2] = if signed_integer_type(right) { right } else { 0 }
+            left = right
+        }
+        let operation = state[frame + PM_BINARY_OPERATION]
+        if operation == 22 {
+            proof_record_instruction_site(state, state[frame + PM_BINARY_START_TOKEN], state[PARSER_CURSOR])
+        }
+        let span = if state[PARSER_DEBUG_TRAPS] != 0 and operation >= 20 and operation <= 24 {
+            let name = state[function_record(state[4])]
+            let origin = tokens[3 * name + 1]
+            let start = tokens[3 * state[frame + PM_BINARY_START_TOKEN] + 1] - origin
+            let end = tokens[3 * (state[PARSER_CURSOR] - 1) + 2] - origin
+            if start >= end or end >= TRAP_SOURCE_WIDTH { return parse_error(state, 10) }
+            end * TRAP_SOURCE_WIDTH + start
+        } else { 0 }
+        instruction(words, state, operation, if state[frame + PM_BINARY_ENUM_EQUALITY] != 0 { 64 } else { left }, 0, span)
+        state[frame + PM_BINARY_LEFT_TYPE] = if operation >= 30 { 2 } else { left }
+        state[frame + PM_BINARY_ADAPTABLE_LITERAL] = 0
+        return pm_tail(state, PM_BINARY_NEXT)
+    }
+    if action != PM_BINARY_NEXT { return 0 }
+    let operation = operator_at(input, tokens, &state)
+    let left = state[frame + PM_BINARY_LEFT_TYPE]
+    if operation == 0 or precedence(operation) < state[frame + PM_BINARY_MIN_PRECEDENCE] { return pm_finish(state, left) }
+    state[frame + PM_BINARY_OPERATION] = operation
+    state[PARSER_CURSOR] = state[PARSER_CURSOR] + 1
+    state[PARSER_PRECEDENCE] = precedence(operation) + 1
+    state[PARSER_EXPECTED_TYPE] = left
+    if operation == 40 or operation == 41 {
+        if left != 2 { return parse_error(state, 7) }
+        let end = label_id(state)
+        state[frame + PM_BINARY_END_LABEL] = end
+        instruction(words, state, 15, 0, 0, 0)
+        instruction(words, state, if operation == 40 { 9 } else { 14 }, end, 0, 0)
+        instruction(words, state, 6, 0, 0, 0)
+        return pm_child(state, PM_EXPR, PM_BINARY_LAZY_DONE)
+    }
+    let equality = operation == 30 or operation == 31
+    let unit_enum = equality and payload_free_enum(&state, left)
+    if integer_type(left) == false and (equality == false or (left != 2 and unit_enum == false)) {
+        return parse_error(state, 7)
+    }
+    state[frame + PM_BINARY_ENUM_EQUALITY] = if unit_enum { 1 } else { 0 }
+    if state[frame + PM_BINARY_ADAPTABLE_LITERAL] != 0 {
+        let expected = state[frame + PM_BINARY_EXPECTED_TYPE]
+        state[PARSER_EXPECTED_TYPE] = if integer_type(expected) { expected } else { left }
+    }
+    pm_child(state, PM_EXPR, PM_BINARY_RIGHT)
+}
+
+function pm_operand_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let frame = pm_frame(&state)
+    let action = state[frame + PM_ACTION]
+    if action == PM_OPERAND {
+        let start = state[PARSER_CURSOR]
+        state[frame + PM_OPERAND_START_TOKEN] = start
+        if token_is(input, tokens, start, &"try") {
+            state[PARSER_CURSOR] = start + 1
+            return pm_tail(state, PM_TRY)
+        }
+        if accept(tokens, state, '-') {
+            if current_token(tokens, &state) == 2 {
+                let hint = state[PARSER_EXPECTED_TYPE]
+                let ty = if signed_integer_type(hint) { hint } else { SIGNED_INTEGER_BASE + 64 }
+                let magnitude = decimal_value(input, tokens, state[PARSER_CURSOR])
+                if magnitude > integer_sign_bit(integer_bits(ty)) { return parse_error_at(state, 7, start) }
+                state[PARSER_CURSOR] = state[PARSER_CURSOR] + 1
+                native_literal(words, state, negative_literal_bits(magnitude, ty), ty)
+                return pm_finish(state, ty)
+            }
+            state[PARSER_PRECEDENCE] = 7
+            return pm_child(state, PM_EXPR, PM_OPERAND_NEGATE)
+        }
+        let mutable projection = false
+        if token_kind(tokens, state[PARSER_TOKEN_COUNT], start + 1) == '.' and token_kind(tokens, state[PARSER_TOKEN_COUNT], start + 3) != '(' {
+            let local = find_local(input, tokens, &state, start)
+            if local != 0 {
+                let local_type = state[local_record(&state, local - 1) + 1]
+                projection = aggregate_type(local_type) or record_reference(local_type)
+            }
+        }
+        if projection {
+            let ty = parse_local_projection(input, tokens, words, state)
+            state[PM_VALUE] = ty
+            return pm_tail(state, PM_OPERAND_PRIMARY)
+        }
+        return pm_child(state, PM_PRIMARY, PM_OPERAND_PRIMARY)
+    }
+    if action == PM_OPERAND_NEGATE {
+        let ty = pm_result(&state)
+        if signed_integer_type(ty) == false { return parse_error_at(state, 7, state[frame + PM_OPERAND_START_TOKEN]) }
+        instruction(words, state, NATIVE_NEGATE, ty, 0, 0)
+        return pm_finish(state, ty)
+    }
+    if action == PM_OPERAND_PRIMARY {
+        let ty = pm_result(&state)
+        if ty == 0 { return 0 }
+        let start = state[frame + PM_OPERAND_START_TOKEN]
+        if record_reference(ty) and current_token(tokens, &state) == '.' {
+            let base = record_place(input, tokens, &state, start, state[PARSER_CURSOR])
+            let place = record_place(input, tokens, &state, start, state[PARSER_TOKEN_COUNT])
+            if base.local == 0 or base.after != state[PARSER_CURSOR] or place.local == 0 or place.after <= state[PARSER_CURSOR] {
+                return parse_error_at(state, 6, start)
+            }
+            if read_allowed(&state, place.local - 1) == false { return parse_error_at(state, SOURCE_UNDECLARED_EFFECT, start) }
+            let scratch = temporary_slots(state, 1)
+            if scratch == 0 { return parse_error(state, 10) }
+            instruction(words, state, 5, scratch - 1, 0, 0)
+            let mutable i: UnsignedWord = 0
+            while i < value_words(place.ty) {
+                instruction(words, state, 4, scratch - 1, 0, 0)
+                instruction(words, state, 28, place.offset - base.offset + i, 0, 0)
+                i = i + 1
+            }
+            state[PARSER_CURSOR] = place.after
+            return pm_finish(state, place.ty)
+        }
+        state[frame + PM_OPERAND_VALUE_TYPE] = ty
+        return pm_tail(state, PM_OPERAND_POSTFIX)
+    }
+    if action == PM_OPERAND_INDEX {
+        if pm_result(&state) != 64 or accept(tokens, state, ']') == false { return parse_error(state, 7) }
+        let capture = state[frame + PM_OPERAND_CAPTURE_SLOT]
+        if capture != 0 { state[capture] = state[frame + PM_OPERAND_PREVIOUS_CAPTURE] }
+        let element = sequence_element(&state, state[frame + PM_OPERAND_VALUE_TYPE])
+        let operation = if aggregate_type(element) { RECORD_INDEX_LOAD } else { 17 }
+        instruction(words, state, operation, element, 0, 0)
+        state[frame + PM_OPERAND_VALUE_TYPE] = element
+        return pm_tail(state, PM_OPERAND_POSTFIX)
+    }
+    if action != PM_OPERAND_POSTFIX { return 0 }
+    let mutable ty = state[frame + PM_OPERAND_VALUE_TYPE]
+    let next = current_token(tokens, &state)
+    if next != '.' and next != '[' { return pm_finish(state, ty) }
+    state[PARSER_CURSOR] = state[PARSER_CURSOR] + 1
+    if next == '.' {
+        let member = state[PARSER_CURSOR]
+        if accept(tokens, state, 1) == false { return parse_error(state, 5) }
+        if sequence_type(ty) and token_is(input, tokens, member, &"len") {
+            instruction(words, state, 19, 0, 0, 0)
+            ty = 64
+        } else if aggregate_type(ty) {
+            if release_required_type(&state, ty) { return parse_error_at(state, 22, member) }
+            if opaque_visible(&state, ty) == false { return parse_error_at(state, 19, member) }
+            let field = find_record_field(input, tokens, &state, ty, member)
+            if field == 0 { return parse_error_at(state, 6, member) }
+            if owned_type(&state, state[field + 1]) { return parse_error_at(state, 30, member) }
+            let scratch = temporary_slots(state, value_words(ty))
+            if scratch == 0 { return parse_error(state, 10) }
+            store_value(words, state, scratch - 1, ty)
+            ty = state[field + 1]
+            if array_type(ty) { return parse_error_at(state, 7, member) }
+            load_value(words, state, scratch - 1 + state[field + 2], ty)
+        } else { return parse_error_at(state, 7, member) };
+        state[frame + PM_OPERAND_VALUE_TYPE] = ty
+        return pm_tail(state, PM_OPERAND_POSTFIX)
+    }
+    let start = state[frame + PM_OPERAND_START_TOKEN]
+    if sequence_type(ty) == false { return parse_error_at(state, 7, start) }
+    let derived = state[PM_VIEW_ORIGIN] == VIEW_FROM_CALL
+    let local = if derived { state[PM_VIEW_LOCAL] } else { find_local(input, tokens, &state, start) }
+    if local == 0 and derived == false {
+        return parse_error_at(state, 8, start)
+    }
+    if local != 0 and read_allowed(&state, local - 1) == false {
+        return parse_error_at(state, SOURCE_UNDECLARED_EFFECT, start)
+    }
+    if derived and view_conflicts_with_outer_loan(&state, local, state[PM_VIEW_OFFSET], state[PM_VIEW_WIDTH], false, true) {
+        return parse_error_at(state, SOURCE_LOAN_CONFLICT, start)
+    }
+    state[frame + PM_OPERAND_CAPTURE_SLOT] = 0
+    state[frame + PM_OPERAND_VIEW_LOCAL] = if derived { local } else { 0 }
+    if derived {
+        state[frame + PM_OPERAND_VIEW_OFFSET] = state[PM_VIEW_OFFSET]
+        state[frame + PM_OPERAND_VIEW_WIDTH] = state[PM_VIEW_WIDTH]
+    }
+    if local != 0 {
+        let captured = state[PARSER_CAPTURE_OFFSET] + local - 1
+        state[frame + PM_OPERAND_CAPTURE_SLOT] = captured
+        state[frame + PM_OPERAND_PREVIOUS_CAPTURE] = state[captured]
+        if owned_type(&state, state[local_record(&state, local - 1) + 1]) { state[captured] = 1 }
+    }
+    state[PARSER_EXPECTED_TYPE] = 64
+    state[PARSER_PRECEDENCE] = 0
+    pm_child(state, PM_EXPR, PM_OPERAND_INDEX)
+}
+
+function pm_integer_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let frame = pm_frame(&state)
+    let action = state[frame + PM_ACTION]
+    if action == PM_ICONVERT {
+        let start = state[PARSER_CURSOR]
+        let mode = state[PARSER_CALL_NAME]
+        if accept(tokens, state, '<') == false { return 0 }
+        let target = parse_type(input, tokens, state)
+        if integer_type(target) == false or accept(tokens, state, '>') == false or accept(tokens, state, '(') == false {
+            return parse_error_at(state, 7, start)
+        }
+        state[frame + PM_CONVERT_START_TOKEN] = start
+        state[frame + PM_CONVERT_MODE] = mode
+        state[frame + PM_CONVERT_TARGET_TYPE] = target
+        state[PARSER_EXPECTED_TYPE] = 0
+        state[PARSER_PRECEDENCE] = 0
+        return pm_child(state, PM_EXPR, PM_ICONVERT_VALUE)
+    }
+    if action == PM_ICONVERT_VALUE {
+        let source = pm_result(&state)
+        let start = state[frame + PM_CONVERT_START_TOKEN]
+        let mode = state[frame + PM_CONVERT_MODE]
+        let target = state[frame + PM_CONVERT_TARGET_TYPE]
+        if integer_type(source) == false or (mode == NATIVE_REINTERPRET and integer_bits(source) != integer_bits(target)) {
+            return parse_error_at(state, 7, start)
+        }
+        accept(tokens, state, ',');
+        if accept(tokens, state, ')') == false { return parse_error(state, 5) }
+        if mode == NATIVE_REINTERPRET {
+            instruction(words, state, NATIVE_REINTERPRET, target, source, 0)
+            return pm_finish(state, target)
+        }
+        instruction(words, state, NATIVE_CHECKED_INTEGER, 36, target, source)
+        let error = arithmetic_error_layout(state)
+        if error == 0 { return 0 }
+        let ty = anonymous_layout(state, 2, target, error)
+        return pm_finish(state, ty)
+    }
+    if action == PM_IINTRINSIC {
+        let code = state[PARSER_CALL_NAME]
+        let checked = code >= CHECKED_ARITHMETIC_BASE
+        let operation = if checked { code - CHECKED_ARITHMETIC_BASE } else { code }
+        state[frame + PM_INTEGER_CHECKED] = if checked { 1 } else { 0 }
+        state[frame + PM_INTEGER_OPERATION] = operation
+        let expected = state[PARSER_EXPECTED_TYPE]
+        if checked and aggregate_type(expected) {
+            let row = aggregate_layout(&state, aggregate_id(expected))
+            if state[row + 7] == 2 {
+                let result = variant_layout(row, 0)
+                state[PARSER_EXPECTED_TYPE] = state[result + 2]
+            }
+        }
+        state[PARSER_PRECEDENCE] = 0
+        return pm_child(state, PM_EXPR, PM_IINTRINSIC_LEFT)
+    }
+    if action == PM_IINTRINSIC_LEFT {
+        let ty = pm_result(&state)
+        if integer_type(ty) == false { return parse_error(state, 7) }
+        state[frame + PM_INTEGER_VALUE_TYPE] = ty
+        if integer_operation_arity(state[frame + PM_INTEGER_OPERATION]) == 2 {
+            if accept(tokens, state, ',') == false { return parse_error(state, 5) }
+            state[PARSER_EXPECTED_TYPE] = ty
+            state[PARSER_PRECEDENCE] = 0
+            return pm_child(state, PM_EXPR, PM_IINTRINSIC_RIGHT)
+        }
+        return pm_tail(state, PM_IINTRINSIC_FINISH)
+    }
+    if action == PM_IINTRINSIC_RIGHT {
+        if pm_result(&state) != state[frame + PM_INTEGER_VALUE_TYPE] { return parse_error(state, 7) }
+        return pm_tail(state, PM_IINTRINSIC_FINISH)
+    }
+    if action == PM_IINTRINSIC_FINISH {
+        accept(tokens, state, ',');
+        if accept(tokens, state, ')') == false { return parse_error(state, 5) }
+        let checked = state[frame + PM_INTEGER_CHECKED] != 0
+        let ty = state[frame + PM_INTEGER_VALUE_TYPE]
+        instruction(words, state, if checked { NATIVE_CHECKED_INTEGER } else { NATIVE_WRAPPING_INTEGER }, state[frame + PM_INTEGER_OPERATION], ty, 0)
+        if checked {
+            let error = arithmetic_error_layout(state)
+            if error == 0 { return 0 }
+            let result = anonymous_layout(state, 2, ty, error)
+            return pm_finish(state, result)
+        }
+        return pm_finish(state, ty)
+    }
+    if action == PM_BITINTRINSIC {
+        state[frame + PM_BITWISE_NAME_TOKEN] = state[PARSER_CALL_NAME]
+        state[frame + PM_BITWISE_OPERATION] = bit_intrinsic(input, tokens, state[PARSER_CALL_NAME])
+        state[PARSER_PRECEDENCE] = 0
+        return pm_child(state, PM_EXPR, PM_BITINTRINSIC_LEFT)
+    }
+    if action == PM_BITINTRINSIC_LEFT {
+        let bits = pm_result(&state)
+        let name = state[frame + PM_BITWISE_NAME_TOKEN]
+        if integer_type(bits) == false { return parse_error_at(state, 7, name) }
+        state[frame + PM_BITWISE_VALUE_TYPE] = bits
+        if token_is(input, tokens, name, &"bitwise_not") {
+            native_literal(words, state, integer_mask(integer_bits(bits)), bits)
+            return pm_tail(state, PM_BITINTRINSIC_FINISH)
+        }
+        if accept(tokens, state, ',') == false { return parse_error(state, 5) }
+        state[PARSER_EXPECTED_TYPE] = if native_shift(state[frame + PM_BITWISE_OPERATION]) { 64 } else { bits }
+        state[PARSER_PRECEDENCE] = 0
+        return pm_child(state, PM_EXPR, PM_BITINTRINSIC_RIGHT)
+    }
+    if action == PM_BITINTRINSIC_RIGHT {
+        let right = if native_shift(state[frame + PM_BITWISE_OPERATION]) { 64 } else { state[frame + PM_BITWISE_VALUE_TYPE] }
+        if pm_result(&state) != right { return parse_error_at(state, 7, state[frame + PM_BITWISE_NAME_TOKEN]) }
+        return pm_tail(state, PM_BITINTRINSIC_FINISH)
+    }
+    if action == PM_BITINTRINSIC_FINISH {
+        accept(tokens, state, ',');
+        if accept(tokens, state, ')') == false { return parse_error(state, 5) }
+        let bits = state[frame + PM_BITWISE_VALUE_TYPE]
+        instruction(words, state, state[frame + PM_BITWISE_OPERATION], bits, 0, 0)
+        return pm_finish(state, bits)
+    }
+    0
+}

@@ -1,0 +1,110 @@
+enum SubprocessResult {
+    SubprocessInvalidPath, SubprocessInvalidArguments, SubprocessInvalidEnvironment,
+    SubprocessFailed, SubprocessStatus(UInt8),
+}
+
+enum StdioStart {
+    StdioStarted, StdioInvalidPath, StdioInvalidArguments, StdioInvalidEnvironment, StdioLaunchFailed,
+}
+enum StdioTransfer {
+    StdioProgress(UnsignedWord), StdioEnd, StdioIdle, StdioInterrupted, StdioWouldBlock, StdioFailed(UInt32),
+}
+enum StdioEvent { StdioRunning, StdioExited(UInt8), StdioWaitFailed(UInt32) }
+
+record StdioInterest { stdin_writable: Bool, stdout_readable: Bool }
+record StdioReadiness {
+    stdin_writable: Bool, stdout_readable: Bool, stdin_terminal: Bool, stdout_terminal: Bool,
+}
+enum StdioWaitOutcome {
+    StdioReady(StdioReadiness), StdioWaitIdle, StdioNotReady, StdioWaitInterrupted,
+    StdioWaitCancelled, StdioWaitExpired, StdioWaitClockUnavailable, StdioWaitFailed(UInt32),
+}
+
+contract Subprocess {
+    opaque resource type Child
+
+    // Start one direct executable with separate parent-owned stdin and stdout.
+    // The child receives blocking descriptors, exact supplied envp, and inherited stderr.
+    function start_stdio(path: &Slice<UInt8>, arguments: &Slice<UInt8>, environment: &Slice<UInt8>)
+        -> Child effects { host_io, read(path), read(arguments), read(environment) }
+    // A failed start returns an inert owner. Inspect the setup outcome before use.
+    function stdio_setup(child: &Child) -> StdioStart effects { read(child) } terminates
+
+    function read_stdout(child: &Child, output: &mutable Slice<UInt8>) -> StdioTransfer
+        effects { host_io, read(child), write(output) }
+        ensures match result {
+            StdioProgress(count) => count > 0 and count <= output.len and count <= 4096,
+            StdioEnd => output.len > 0,
+            StdioIdle => output.len == 0,
+            StdioInterrupted => true,
+            StdioWouldBlock => true,
+            StdioFailed(_) => true,
+        }
+
+    function write_stdin(child: &Child, input: &Slice<UInt8>) -> StdioTransfer
+        effects { host_io, read(child), read(input) }
+        ensures match result {
+            StdioProgress(count) => count > 0 and count <= input.len and count <= 4096,
+            StdioEnd => false,
+            StdioIdle => input.len == 0,
+            StdioInterrupted => true,
+            StdioWouldBlock => true,
+            StdioFailed(_) => true,
+        }
+
+    // The deadline uses the platform's monotonic nanosecond clock. A call makes
+    // at most one bounded wait. Retain the deadline and recheck live cancellation.
+    // A terminal flag can accompany readable bytes. Use the counted transfer
+    // operations to establish progress, EOF, or a broken pipe.
+    function wait_stdio_ready(child: &Child, interest: StdioInterest, deadline: UnsignedWord,
+        cancelled: Bool, max_pause: UInt32) -> StdioWaitOutcome effects { host_io, read(child) }
+        requires max_pause <= 20
+        ensures match result {
+            StdioReady(flags) => cancelled == false
+                and (flags.stdin_writable or flags.stdout_readable or flags.stdin_terminal or flags.stdout_terminal)
+                and (interest.stdin_writable or (flags.stdin_writable == false and flags.stdin_terminal == false))
+                and (interest.stdout_readable or (flags.stdout_readable == false and flags.stdout_terminal == false)),
+            StdioWaitCancelled => cancelled,
+            StdioWaitIdle => cancelled == false, StdioNotReady => cancelled == false,
+            StdioWaitInterrupted => cancelled == false, StdioWaitExpired => cancelled == false,
+            StdioWaitClockUnavailable => cancelled == false, StdioWaitFailed(_) => cancelled == false,
+        }
+
+    // Close the input direction once. An empty remaining pipe can deliver EOF to the child.
+    function close_stdin(child: &mutable Child) -> UInt32 effects { host_io, read(child), write(child) }
+    // Observe only this child. Its terminal result is cached while stdout is still readable.
+    function poll_stdio(child: &mutable Child) -> StdioEvent effects { host_io, read(child), write(child) }
+    // Close remaining descriptors, cancel if still running, and reap this child.
+    function close_stdio(child: Child) -> UInt32 effects { host_io }
+
+    // Run the given path with only the supplied environment entries and inherited standard streams.
+    // The path and each additional argument and NAME=value entry end in NUL.
+    // The path supplies argv[0]. An empty environment span gives the child no entries.
+    function run_replace(path: &Slice<UInt8>, arguments: &Slice<UInt8>, environment: &Slice<UInt8>)
+        -> SubprocessResult effects { host_io, read(path), read(arguments), read(environment) }
+        ensures match result {
+            SubprocessStatus(_) => path.len >= 2 and path.len <= 4096 and path[path.len - 1] == 0
+                and arguments.len <= 65536 and environment.len <= 65536
+                and (arguments.len == 0 or arguments[arguments.len - 1] == 0)
+                and (environment.len == 0 or environment[environment.len - 1] == 0),
+            SubprocessFailed => path.len >= 2 and path.len <= 4096 and path[path.len - 1] == 0
+                and arguments.len <= 65536 and environment.len <= 65536
+                and (arguments.len == 0 or arguments[arguments.len - 1] == 0)
+                and (environment.len == 0 or environment[environment.len - 1] == 0),
+            SubprocessInvalidPath => true,
+            SubprocessInvalidArguments => true,
+            SubprocessInvalidEnvironment => true,
+        }
+
+    function run_inherit(path: &Slice<UInt8>, arguments: &Slice<UInt8>) -> SubprocessResult
+        effects { host_io, read(path), read(arguments) }
+        ensures match result {
+            SubprocessStatus(_) => path.len >= 2 and path.len <= 4096 and path[path.len - 1] == 0 and arguments.len <= 65536
+                and (arguments.len == 0 or arguments[arguments.len - 1] == 0),
+            SubprocessFailed => path.len >= 2 and path.len <= 4096 and path[path.len - 1] == 0 and arguments.len <= 65536
+                and (arguments.len == 0 or arguments[arguments.len - 1] == 0),
+            SubprocessInvalidPath => true,
+            SubprocessInvalidArguments => true,
+            SubprocessInvalidEnvironment => false,
+        }
+}

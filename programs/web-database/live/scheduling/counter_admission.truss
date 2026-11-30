@@ -1,0 +1,121 @@
+record WebPeer {
+    slot: UInt8, generation: UInt64, deadline: UInt64, authenticated: Bool,
+    used: UnsignedWord, sent: UnsignedWord, pending: UnsignedWord,
+    write_blocked: Bool, status: UInt16,
+    requested: Bool, ticket: UInt64, replacement: Option<Int64>,
+}
+
+enum CounterJobPhase {
+    CounterVacant, CounterSubmitting, CounterAwaitingKey, CounterAwaitingReply, CounterCancellable,
+    CounterKeeping, CounterDiscarding, CounterUnavailable,
+}
+
+record CounterJob {
+    phase: CounterJobPhase, replacement: Option<Int64>, peer_slot: UInt8, peer_generation: UInt64,
+    offset: UnsignedWord, key: UnsignedWord, cancel_sent: UnsignedWord,
+}
+
+function web_peer(slot: UInt8) -> WebPeer {
+    WebPeer { slot: slot, generation: 0, deadline: 0, authenticated: false, used: 0, sent: 0, pending: 0,
+        write_blocked: false, status: 0, requested: false, ticket: 0, replacement: None }
+}
+
+function new_counter_job() -> CounterJob {
+    CounterJob { phase: CounterVacant, replacement: None, peer_slot: 0, peer_generation: 0,
+        offset: 0, key: 0, cancel_sent: 0 }
+}
+
+function current_counter_peer(job: &CounterJob, slot: UInt8, generation: UInt64) -> Bool
+    effects { read(job) }
+    ensures if result { generation != 0 and slot == job.peer_slot and generation == job.peer_generation } else { true }
+    terminates
+{
+    generation != 0 and slot == job.peer_slot and generation == job.peer_generation
+}
+
+function store_admission(queue: &mutable A.AdmissionQueue, next: A.AdmissionQueue) -> ()
+    imports A = SqlAdmission effects { write(queue) }
+{
+    queue.id = next.id
+    queue.issued = next.issued
+    queue.count = next.count
+    queue.first_sequence = next.first_sequence
+    queue.first_deadline = next.first_deadline
+    queue.second_sequence = next.second_sequence
+    queue.second_deadline = next.second_deadline
+    queue.third_sequence = next.third_sequence
+    queue.third_deadline = next.third_deadline
+    queue.fourth_sequence = next.fourth_sequence
+    queue.fourth_deadline = next.fourth_deadline
+}
+
+function queue_counter_request(queue: &mutable A.AdmissionQueue, peer: &mutable WebPeer, now: UInt64,
+    replacement: Option<Int64>) -> Bool imports A = SqlAdmission
+    effects { read(queue), write(queue), read(peer), write(peer) }
+{
+    if queue.count > 4 or peer.generation == 0 or peer.requested { return false }
+    match A.enroll(&queue, now, peer.deadline) {
+        AdmissionEnrolled(next, token) => {
+            store_admission(queue, next)
+            peer.requested = true
+            peer.ticket = token.sequence
+            peer.replacement = replacement
+            true
+        },
+        AdmissionFull => false,
+        AdmissionDeadlinePassed => false,
+        AdmissionSequenceExhausted => false,
+        AdmissionInvalid => false,
+    }
+}
+
+function remove_detached_counter(queue: &mutable A.AdmissionQueue, peer: &mutable WebPeer) -> ()
+    imports A = SqlAdmission effects { read(queue), write(queue), read(peer), write(peer) }
+{
+    if queue.count > 4 or peer.generation != 0 or peer.ticket == 0 { return () }
+    let token = A.AdmissionTicket { queue: queue.id, sequence: peer.ticket }
+    match A.cancel(&queue, &token) {
+        AdmissionRemoved(next) => { store_admission(queue, next) },
+        AdmissionUnchanged => {},
+    };
+    peer.ticket = 0
+}
+
+function assign_counter_request(queue: &mutable A.AdmissionQueue, token: A.AdmissionTicket,
+    peer: &mutable WebPeer, worker: &mutable CounterJob, now: UInt64) -> Bool
+    imports A = SqlAdmission effects { read(queue), write(queue), read(peer), write(peer), read(worker), write(worker) }
+{
+    if queue.count > 4 or peer.generation == 0 or peer.ticket != token.sequence
+        or peer.requested == false or worker.phase != CounterVacant { return false }
+    match A.grant(&queue, &token, now, true) {
+        AdmissionRemoved(next) => {
+            store_admission(queue, next)
+            worker.phase = CounterSubmitting
+            worker.replacement = peer.replacement
+            worker.peer_slot = peer.slot
+            worker.peer_generation = peer.generation
+            worker.offset = 0
+            worker.key = 0
+            worker.cancel_sent = 0
+            peer.ticket = 0
+            true
+        },
+        AdmissionUnchanged => false,
+    }
+}
+
+function grant_counter_request(queue: &mutable A.AdmissionQueue, first: &mutable WebPeer, second: &mutable WebPeer,
+    worker: &mutable CounterJob, now: UInt64) -> Bool imports A = SqlAdmission
+    effects { read(queue), write(queue), read(first), write(first), read(second), write(second), read(worker), write(worker) }
+{
+    if worker.phase != CounterVacant or queue.count == 0 or queue.count > 4 { return false }
+    match A.head(&queue, now) {
+        AdmissionWaiting(token) => {
+            if first.ticket == token.sequence { assign_counter_request(queue, token, first, worker, now) }
+            else { assign_counter_request(queue, token, second, worker, now) }
+        },
+        AdmissionExpired(_) => false,
+        AdmissionEmpty => false,
+        AdmissionInvalidHead => false,
+    }
+}

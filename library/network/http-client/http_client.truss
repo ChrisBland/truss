@@ -1,0 +1,493 @@
+enum ClientMethod { ClientGet, ClientHead, ClientPost, ClientPut, ClientPatch, ClientDelete, ClientOptions }
+
+enum ClientHeadStatus { ClientHeadWaiting, ClientHeadReady, ClientHeadLimit }
+record ClientHeadCursor { used: UnsignedWord, matched: UInt8, complete: Bool }
+record ClientHeadStep { status: ClientHeadStatus, consumed: UnsignedWord }
+record ClientHeadMatch { consumed: UnsignedWord, matched: UnsignedWord }
+record FirstHeadStep { consumed: UnsignedWord, complete: Bool }
+record FirstChunkLine { consumed: UnsignedWord, complete: Bool }
+
+enum ClientResponseKind {
+    ClientMalformedHead, ClientUnsupportedHead, ClientInformational,
+    ClientNoBody, ClientFixedBody, ClientChunkedBody, ClientCloseBody,
+}
+record ClientResponse { kind: ClientResponseKind, status: UInt16, minor: UInt8, length: UnsignedWord }
+
+// The framing code is the scalar proof projection of the response kind.
+record ClientParsedGetHead { framing: UInt8, status: UInt16, minor: UInt8, length: UnsignedWord }
+
+enum ClientBodyStatus {
+    ClientBodyWaiting, ClientBodyProgress, ClientBodyData, ClientBodyFinished,
+    ClientBodyMalformed, ClientBodyTruncated, ClientBodyLimit,
+}
+record ClientBodyCursor {
+    phase: UInt8,
+    remaining: UnsignedWord,
+    body_left: UnsignedWord,
+    framing_left: UnsignedWord,
+    line_used: UnsignedWord,
+    line_match: UInt8,
+}
+record ChunkMetadataDecision { phase: UInt8, length: UnsignedWord, action: UInt8 }
+record ClientBodyStep {
+    status: ClientBodyStatus, consumed: UnsignedWord, payload: UnsignedWord, line_copied: Bool,
+}
+
+contract HttpClient {
+    function begin_head() -> ClientHeadCursor
+        ensures result.used == 0 and result.matched == 0 and result.complete == false
+        terminates
+
+    // Retain storage and cursor from previous calls. Only bytes through the
+    // header delimiter or through the last available head byte are consumed.
+    // A delimiter at the last available byte completes the head. A limit
+    // leaves subsequent bytes unread and persists when that buffer is reused.
+    function append_head(
+        storage: &mutable Slice<UInt8>, cursor: &mutable ClientHeadCursor, input: &Slice<UInt8>,
+    ) -> ClientHeadStep
+        effects { read(storage), write(storage), read(cursor), write(cursor), read(input) }
+        ensures result.consumed <= input.len
+            and to_natural(cursor.used) == to_natural(old(cursor.used)) + to_natural(result.consumed)
+            and (if old(cursor.used) <= storage.len and old(cursor.matched) < 4 {
+                cursor.used <= storage.len and cursor.matched < 4
+            } else { true })
+            and (if cursor.complete == false and cursor.used < storage.len { result.consumed == input.len } else { true })
+            and (match result.status {
+                ClientHeadWaiting => cursor.complete == false and cursor.used < storage.len,
+                ClientHeadReady => cursor.complete,
+                ClientHeadLimit => cursor.complete == false and cursor.used >= storage.len,
+            })
+            and (if result.consumed == 0 {
+            unchanged(storage) and unchanged(cursor)
+        } else {
+            to_natural(cursor.used) == to_natural(old(cursor.used)) + to_natural(result.consumed)
+                and cursor.used <= storage.len and cursor.matched < 4
+                and same_bytes(storage, 0, old(storage), 0, old(cursor.used))
+                and same_bytes(storage, old(cursor.used), old(input), 0, result.consumed)
+                and same_bytes(storage, cursor.used, old(storage), cursor.used, storage.len - cursor.used)
+        })
+            and (if result.consumed > 0 and cursor.complete { cursor.matched == 0 } else { true })
+            and (if result.consumed == 0 and cursor.complete { old(cursor.complete) } else { true })
+            and (if cursor.complete and result.consumed > 0 {
+                input[result.consumed - 1] == '\n'
+                    and (if result.consumed >= 2 { input[result.consumed - 2] == '\r' }
+                        else { old(cursor.matched) == 3 })
+                    and (if result.consumed >= 3 { input[result.consumed - 3] == '\n' }
+                        else { if result.consumed == 2 { old(cursor.matched) == 2 } else { true } })
+                    and (if result.consumed >= 4 { input[result.consumed - 4] == '\r' }
+                        else { if result.consumed == 3 { old(cursor.matched) == 1 } else { true } })
+            } else { true })
+            and (if cursor.complete and result.consumed > 0 and cursor.used > 0 and cursor.used <= storage.len {
+                storage[cursor.used - 1] == '\n'
+            } else { true })
+            and (if old(cursor.complete) == false and cursor.complete { result.consumed > 0 } else { true })
+        terminates
+
+    // Append one offer to an unfinished head whose carry is rooted in the retained suffix.
+    // Pass the four CRLFCRLF bytes. A match of four completes the head, even at capacity.
+    // A shorter match describes the exact retained suffix for the next call.
+    function append_retained_head(
+        storage: &mutable Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+        used: UnsignedWord, prefix: UnsignedWord,
+    ) -> ClientHeadMatch
+        effects { read(storage), write(storage), read(input), read(delimiter) }
+        requires prefix < 4 and prefix <= used and used <= storage.len
+        requires delimiter.len == 4
+            and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+        requires same_bytes(storage, used - prefix, delimiter, 0, prefix)
+        ensures result.consumed <= input.len and result.matched <= 4
+            and to_natural(used) + to_natural(result.consumed) <= to_natural(storage.len)
+            and to_natural(result.matched) <= to_natural(used) + to_natural(result.consumed)
+            and (if result.matched == 4 { result.consumed > 0 } else {
+                if to_natural(used) + to_natural(result.consumed) < to_natural(storage.len) {
+                    result.consumed == input.len
+                } else { true }
+            })
+            and same_bytes(storage, 0, old(storage), 0, used)
+            and same_bytes(storage, used, input, 0, result.consumed)
+            and same_bytes(storage, used + result.consumed, old(storage), used + result.consumed,
+                storage.len - (used + result.consumed))
+            and same_bytes(storage, used + result.consumed - result.matched, delimiter, 0, result.matched)
+        terminates
+
+    // Append to a retained prefix that has no complete delimiter. A
+    // complete result ends at the first CRLFCRLF in the combined bytes.
+    function append_first_head(
+        storage: &mutable Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>, used: UnsignedWord,
+    ) -> FirstHeadStep effects { read(storage), write(storage), read(input), read(delimiter) }
+        requires used <= storage.len
+        requires delimiter.len == 4
+            and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+        requires byte_pattern_absent(byte_window(storage, 0, used), 13, 10, 13, 10)
+        ensures result.consumed <= input.len and to_natural(used) + to_natural(result.consumed) <= to_natural(storage.len)
+            and same_bytes(storage, 0, old(storage), 0, used)
+            and same_bytes(storage, used, input, 0, result.consumed)
+            and same_bytes(storage, used + result.consumed, old(storage), used + result.consumed,
+                storage.len - (used + result.consumed))
+            and (if result.complete == false and to_natural(used) + to_natural(result.consumed) < to_natural(storage.len) {
+                result.consumed == input.len
+            } else { true })
+            and (if result.complete {
+                result.consumed > 0 and to_natural(used) + to_natural(result.consumed) >= 4
+                    and byte_pattern_absent(byte_window(storage, 0, used + result.consumed - 1), 13, 10, 13, 10)
+                    and same_bytes(storage, used + result.consumed - 4, delimiter, 0, 4)
+            } else {
+                byte_pattern_absent(byte_window(storage, 0, used + result.consumed), 13, 10, 13, 10)
+            })
+        terminates
+
+    model lemma join_completed_head(storage: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+        end: UnsignedWord, count: UnsignedWord, complete: Bool) {
+        requires delimiter.len == 4
+        requires if complete { end >= 4 and end <= storage.len } else { true }
+        requires if complete and count < 4 {
+            same_bytes(storage, end - 4, delimiter, 0, 4 - count)
+                and same_bytes(storage, end - count, delimiter, 4 - count, count)
+        } else { true }
+        requires if complete and count >= 4 {
+            same_bytes(storage, end - 4, delimiter, 0, 4)
+        } else { true }
+        ensures if complete { same_bytes(storage, end - 4, delimiter, 0, 4) } else { true }
+        decreases 0
+        proof {
+            if complete {
+                if count < 4 {
+                    proof { assert same_bytes(storage, end - 4, delimiter, 0, 4) }
+                } else {
+                    proof { assert same_bytes(storage, end - 4, delimiter, 0, 4) }
+                }
+            }
+        }
+    }
+
+    model lemma joined_head_suffix(
+        storage: &Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+        used: UnsignedWord, count: UnsignedWord, matched: UnsignedWord, prefix: UnsignedWord,
+    ) {
+        requires count <= input.len and used + count <= storage.len and matched <= delimiter.len
+        requires prefix <= used and prefix <= delimiter.len
+        requires to_natural(matched) <= to_natural(prefix) + to_natural(count)
+        requires same_bytes(storage, used - prefix, delimiter, 0, prefix)
+        requires same_bytes(storage, used, input, 0, count)
+        requires if matched <= count {
+            same_bytes(input, count - matched, delimiter, 0, matched)
+        } else {
+            to_natural(matched) == to_natural(prefix) + to_natural(count)
+                and same_bytes(input, 0, delimiter, matched - count, count)
+        }
+        ensures same_bytes(storage, used + count - matched, delimiter, 0, matched)
+        decreases 0
+        proof {
+            if matched <= count {
+                proof { assert same_bytes(storage, used + count - matched, delimiter, 0, matched) }
+            } else {
+                let prior = matched - count
+                proof {
+                    assert prior == prefix
+                    assert same_bytes(storage, used - prior, delimiter, 0, prior)
+                    assert same_bytes(storage, used, delimiter, prior, count)
+                    assert used + count - matched == used - prior
+                    assert same_bytes(storage, used - prior, delimiter, 0, matched)
+                }
+            }
+        }
+    }
+
+    model lemma completed_head_offer(input: &Slice<UInt8>, consumed: UnsignedWord, prefix: UInt8, complete: Bool) {
+        requires consumed > 0
+        requires consumed <= input.len
+        requires if complete { input[consumed - 1] == '\n' } else { true }
+        requires if complete and consumed >= 2 { input[consumed - 2] == '\r' } else { true }
+        requires if complete and consumed >= 3 { input[consumed - 3] == '\n' } else { true }
+        requires if complete and consumed >= 4 { input[consumed - 4] == '\r' } else { true }
+        requires if complete and consumed == 1 { prefix == 3 } else { true }
+        requires if complete and consumed == 2 { prefix == 2 } else { true }
+        requires if complete and consumed == 3 { prefix == 1 } else { true }
+        ensures if complete and consumed > 0 {
+                input[consumed - 1] == '\n'
+                    and (if consumed >= 2 { input[consumed - 2] == '\r' }
+                        else { prefix == 3 })
+                    and (if consumed >= 3 { input[consumed - 3] == '\n' }
+                        else { if consumed == 2 { prefix == 2 } else { true } })
+                    and (if consumed >= 4 { input[consumed - 4] == '\r' }
+                        else { if consumed == 3 { prefix == 1 } else { true } })
+            } else { true }
+        decreases 0
+        proof {
+            if complete {
+                proof { assert input[consumed - 1] == '\n' }
+                if consumed >= 2 {
+                    proof { assert input[consumed - 2] == '\r' }
+                } else if consumed == 1 {
+                    proof { assert prefix == 3 }
+                }
+                if consumed >= 3 {
+                    proof { assert input[consumed - 3] == '\n' }
+                } else if consumed == 2 {
+                    proof { assert prefix == 2 }
+                }
+                if consumed >= 4 {
+                    proof { assert input[consumed - 4] == '\r' }
+                } else if consumed == 3 {
+                    proof { assert prefix == 1 }
+                }
+            }
+        }
+    }
+
+    // A complete head including its final empty line, with no body following it.
+    function parse_response(input: &Slice<UInt8>, method: ClientMethod) -> ClientResponse
+        effects { read(input) }
+        ensures result.minor <= 1
+            and (if result.status == 0 { true } else { 100 <= result.status and result.status <= 599 })
+        terminates
+
+    function parse_get_response(input: &Slice<UInt8>) -> ClientParsedGetHead
+        effects { read(input) }
+        ensures result.framing <= 6 and result.minor <= 1
+            and (if result.status == 0 { true } else { 100 <= result.status and result.status <= 599 })
+        terminates
+        deterministic_bytes
+
+    // The same numeric framing record for a HEAD response.
+    function parse_head_response(input: &Slice<UInt8>) -> ClientParsedGetHead
+        effects { read(input) }
+        ensures result.framing <= 6 and result.minor <= 1
+            and (if result.status == 0 { true } else { 100 <= result.status and result.status <= 599 })
+        terminates
+        deterministic_bytes
+
+    function decoded_get_head(parsed: ClientParsedGetHead) -> ClientResponse
+        requires parsed.framing <= 6
+        ensures result.status == parsed.status and result.minor == parsed.minor and result.length == parsed.length
+            and match result.kind {
+                ClientMalformedHead => parsed.framing == 0,
+                ClientUnsupportedHead => parsed.framing == 1,
+                ClientInformational => parsed.framing == 2,
+                ClientNoBody => parsed.framing == 3,
+                ClientFixedBody => parsed.framing == 4,
+                ClientChunkedBody => parsed.framing == 5,
+                ClientCloseBody => parsed.framing == 6,
+            }
+        terminates
+
+    function begin_body(response: ClientResponse, max_body_bytes: UnsignedWord, max_framing_bytes: UnsignedWord)
+        -> ClientBodyCursor
+        ensures result.body_left == max_body_bytes and result.framing_left == max_framing_bytes
+            and result.line_used == 0 and result.line_match == 0
+        terminates
+
+    // Line metadata is retained across calls until CRLF or a limit.
+    function reading_line(phase: UInt8) -> Bool
+        ensures result == (phase == 3 or phase == 7)
+        terminates
+
+    // For a nonempty offer during line reading. A copied prefix begins at
+    // the entry line offset even when the completed line resets the cursor.
+    function step_line(cursor: &mutable ClientBodyCursor, line: &mutable Slice<UInt8>, input: &Slice<UInt8>)
+        -> ClientBodyStep effects { read(cursor), write(cursor), read(line), write(line), read(input) }
+        requires input.len > 0
+        ensures result.consumed <= input.len and result.payload == 0
+            and cursor.body_left == old(cursor.body_left)
+            and to_natural(cursor.framing_left) + to_natural(result.consumed) == to_natural(old(cursor.framing_left))
+            and (if result.line_copied {
+                result.consumed > 0
+                    and to_natural(old(cursor.line_used)) + to_natural(result.consumed) <= to_natural(line.len)
+                    and same_bytes(line, 0, old(line), 0, old(cursor.line_used))
+                    and same_bytes(line, old(cursor.line_used), old(input), 0, result.consumed)
+                    and same_bytes(line, old(cursor.line_used) + result.consumed, old(line),
+                        old(cursor.line_used) + result.consumed, line.len - (old(cursor.line_used) + result.consumed))
+            } else { unchanged(line) })
+        terminates
+
+    // Payload, when present, is the initial payload bytes of this input.
+    // Unconsumed bytes remain available for the following step or message.
+    // Line and framing limits count the exact admitted metadata prefix.
+    // A terminal outcome remains terminal on later calls with this cursor.
+    function step_body(
+        cursor: &mutable ClientBodyCursor, line: &mutable Slice<UInt8>, input: &Slice<UInt8>, eof: Bool,
+    ) -> ClientBodyStep effects { read(cursor), write(cursor), read(line), write(line), read(input) }
+        ensures result.payload <= result.consumed and result.consumed <= input.len
+            and to_natural(cursor.body_left) + to_natural(result.payload) == to_natural(old(cursor.body_left))
+            and to_natural(cursor.framing_left) + to_natural(result.consumed)
+                == to_natural(old(cursor.framing_left)) + to_natural(result.payload)
+        terminates
+
+    // Copy through the first CRLF in the retained line and this offer.
+    function append_first_chunk_line(storage: &mutable Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+        used: UnsignedWord) -> FirstChunkLine
+        effects { read(storage), write(storage), read(input), read(delimiter) }
+        requires to_natural(used) + to_natural(input.len) <= to_natural(storage.len)
+        requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+        requires byte_pattern_absent(byte_window(storage, 0, used), 13, 10)
+        ensures result.consumed <= input.len
+            and to_natural(used) + to_natural(result.consumed) <= to_natural(storage.len)
+            and same_bytes(storage, 0, old(storage), 0, used)
+            and same_bytes(storage, used, input, 0, result.consumed)
+            and same_bytes(storage, used + result.consumed, old(storage), used + result.consumed,
+                storage.len - (used + result.consumed))
+            and (if result.complete {
+                result.consumed > 0 and to_natural(used) + to_natural(result.consumed) >= 2
+                    and same_bytes(storage, used + result.consumed - 2, delimiter, 0, 2)
+                    and byte_pattern_absent(byte_window(storage, 0, used + result.consumed - 1), 13, 10)
+            } else {
+                result.consumed == input.len and byte_pattern_absent(byte_window(storage, 0, used + result.consumed), 13, 10)
+            })
+        terminates
+
+    // Bound one live metadata offer by the remaining line space and framing budget.
+    function append_chunk_metadata_offer(storage: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+        delimiter: &Slice<UInt8>, used: UnsignedWord, framing: UnsignedWord) -> FirstChunkLine
+        effects { read(storage), write(storage), read(input), read(delimiter) }
+        requires used < storage.len and input.len > 0 and framing > 0
+        requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+        requires byte_pattern_absent(byte_window(storage, 0, used), 13, 10)
+        ensures 0 < result.consumed and result.consumed <= input.len and result.consumed <= framing
+            and to_natural(used) + result.consumed <= storage.len
+            and same_bytes(storage, 0, old(storage), 0, used)
+            and same_bytes(storage, used, input, 0, result.consumed)
+            and same_bytes(storage, used + result.consumed, old(storage),
+                used + result.consumed, storage.len - used - result.consumed)
+            and (if result.complete {
+                to_natural(used) + result.consumed >= 2
+                    and same_bytes(storage, used + result.consumed - 2, delimiter, 0, 2)
+                    and byte_pattern_absent(byte_window(storage, 0, used + result.consumed - 1), 13, 10)
+            } else {
+                (result.consumed == input.len or result.consumed == framing or used + result.consumed == storage.len)
+                    and byte_pattern_absent(byte_window(storage, 0, used + result.consumed), 13, 10)
+            })
+        terminates
+
+    function decide_chunk_metadata(line: &Slice<UInt8>, body_left: UnsignedWord, phase: UInt8)
+        -> ChunkMetadataDecision effects { read(line) }
+        ensures result.action <= 3 and result.length <= body_left
+            and (if result.length > 0 { result.phase == 4 and result.action == 0 } else { true })
+        terminates
+        deterministic_bytes
+
+    function apply_chunk_metadata(cursor: &mutable ClientBodyCursor, decision: ChunkMetadataDecision)
+        -> UInt8 effects { read(cursor), write(cursor) }
+        requires decision.action <= 3 and decision.length <= cursor.body_left
+        ensures result == decision.action and cursor.phase == decision.phase and cursor.body_left == old(cursor.body_left)
+            and cursor.framing_left == old(cursor.framing_left)
+            and cursor.line_used == old(cursor.line_used) and cursor.line_match == old(cursor.line_match)
+            and (if decision.length == 0 { cursor.remaining == old(cursor.remaining) } else { cursor.remaining == decision.length })
+        terminates
+
+    function take_chunk_payload(cursor: &mutable ClientBodyCursor, available: UnsignedWord)
+        -> ClientBodyStep effects { read(cursor), write(cursor) }
+        requires cursor.phase == 4 and 0 < cursor.remaining and cursor.remaining <= cursor.body_left and available > 0
+        ensures result.consumed == result.payload and 0 < result.payload and result.payload <= available
+            and result.payload <= old(cursor.remaining) and cursor.remaining <= cursor.body_left
+            and (if cursor.remaining > 0 { result.payload == available } else { true })
+            and to_natural(cursor.remaining) + to_natural(result.payload) == to_natural(old(cursor.remaining))
+            and to_natural(cursor.body_left) + to_natural(result.payload) == to_natural(old(cursor.body_left))
+            and cursor.framing_left == old(cursor.framing_left) and result.line_copied == false
+            and (if cursor.remaining == 0 { cursor.phase == 5 } else { cursor.phase == 4 })
+        terminates
+
+    function chunk_separator_action(phase: UInt8, framing_left: UnsignedWord, byte: UInt8) -> UInt8
+        requires phase == 5 or phase == 6
+        ensures if framing_left == 0 { result == 3 }
+            else { if (phase == 5 and byte == '\r') or (phase == 6 and byte == '\n') {
+                result == 0
+            } else { result == 2 } }
+        terminates
+
+    function mark_chunk_truncated(cursor: &mutable ClientBodyCursor)
+        -> () effects { read(cursor), write(cursor) }
+        ensures cursor.phase == 10 and cursor.body_left == old(cursor.body_left)
+            and cursor.framing_left == old(cursor.framing_left) and cursor.line_used == old(cursor.line_used)
+            and cursor.remaining == old(cursor.remaining) and cursor.line_match == old(cursor.line_match)
+        terminates
+
+    // Decode a chunked offer while retaining the exact unfinished line.
+    function step_chunk_body(
+        cursor: &mutable ClientBodyCursor, line: &mutable Slice<UInt8>, input: &Slice<UInt8>, eof: Bool,
+    ) -> ClientBodyStep effects { read(cursor), write(cursor), read(line), write(line), read(input) }
+        requires cursor.line_used <= line.len
+        requires byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+        ensures result.payload <= result.consumed and result.consumed <= input.len
+            and to_natural(cursor.body_left) + to_natural(result.payload) == to_natural(old(cursor.body_left))
+            and to_natural(cursor.framing_left) + to_natural(result.consumed)
+                == to_natural(old(cursor.framing_left)) + to_natural(result.payload)
+            and cursor.line_used <= line.len
+            and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+            and (if input.len == 0 {
+                unchanged(line) and cursor.line_used == old(cursor.line_used) and result.line_copied == false
+                    and cursor.remaining == old(cursor.remaining) and cursor.line_match == old(cursor.line_match)
+                    and (match result.status {
+                        ClientBodyFinished => cursor.phase == 0 and (old(cursor.phase) == 0 or (eof and old(cursor.phase) == 2)),
+                        ClientBodyLimit => old(cursor.phase) == 8 and cursor.phase == 8,
+                        ClientBodyMalformed => old(cursor.phase) == 9 and cursor.phase == 9,
+                        ClientBodyTruncated => cursor.phase == 10 and (old(cursor.phase) == 10
+                            or (eof and old(cursor.phase) != 0 and old(cursor.phase) != 2
+                                and old(cursor.phase) != 8 and old(cursor.phase) != 9)),
+                        ClientBodyWaiting => eof == false and unchanged(cursor)
+                            and old(cursor.phase) != 0 and old(cursor.phase) != 8
+                            and old(cursor.phase) != 9 and old(cursor.phase) != 10,
+                        ClientBodyData => false,
+                        ClientBodyProgress => false,
+                    })
+            } else { true })
+            and (if input.len > 0 and old(cursor.phase) == 4 and 0 < old(cursor.remaining)
+                and old(cursor.remaining) <= old(cursor.body_left) {
+                result.payload == result.consumed and 0 < result.payload and result.payload <= old(cursor.remaining)
+                    and to_natural(cursor.remaining) + result.payload == old(cursor.remaining)
+                    and (if cursor.remaining > 0 { result.payload == input.len and cursor.phase == 4 } else { cursor.phase == 5 })
+                    and cursor.line_used == 0 and unchanged(line)
+            } else { true })
+            and (if input.len > 0 and (old(cursor.phase) == 5 or old(cursor.phase) == 6) {
+                result.payload == 0 and result.line_copied == false and cursor.line_used == 0 and unchanged(line)
+                    and cursor.remaining == old(cursor.remaining)
+                    and (match result.status {
+                        ClientBodyProgress => result.consumed == 1 and old(cursor.framing_left) > 0
+                            and (if old(cursor.phase) == 5 { input[0] == '\r' and cursor.phase == 6 }
+                                else { input[0] == '\n' and cursor.phase == 3 }),
+                        ClientBodyMalformed => result.consumed == 0 and old(cursor.framing_left) > 0
+                            and cursor.phase == 9 and (if old(cursor.phase) == 5 { input[0] != '\r' }
+                                else { input[0] != '\n' }),
+                        ClientBodyLimit => result.consumed == 0 and old(cursor.framing_left) == 0 and cursor.phase == 8,
+                        ClientBodyWaiting => false,
+                        ClientBodyData => false,
+                        ClientBodyFinished => false,
+                        ClientBodyTruncated => false,
+                    })
+            } else { true })
+            and (if input.len > 0 and (old(cursor.phase) == 3 or old(cursor.phase) == 7) {
+                result.payload == 0
+                and (if result.line_copied {
+                    result.consumed > 0 and to_natural(old(cursor.line_used)) + result.consumed <= line.len
+                        and same_bytes(line, 0, old(line), 0, old(cursor.line_used))
+                        and same_bytes(line, old(cursor.line_used), input, 0, result.consumed)
+                        and same_bytes(line, old(cursor.line_used) + result.consumed, old(line),
+                            old(cursor.line_used) + result.consumed, line.len - old(cursor.line_used) - result.consumed)
+                        and (if cursor.line_used == 0 {
+                            to_natural(old(cursor.line_used)) + result.consumed >= 2
+                                and line[old(cursor.line_used) + result.consumed - 2] == '\r'
+                                and line[old(cursor.line_used) + result.consumed - 1] == '\n'
+                                and byte_pattern_absent(byte_window(line, 0, old(cursor.line_used) + result.consumed - 1), 13, 10)
+                        } else { cursor.line_used == to_natural(old(cursor.line_used)) + result.consumed })
+                } else { result.consumed == 0 and unchanged(line) })
+            } else { true })
+        terminates
+
+    // Writes request line, Host, and Connection: close. Includes
+    // Content-Length for nonempty bodies and for POST, PUT, and PATCH.
+    function write_request_prefix(
+        output: &mutable Slice<UInt8>, method: ClientMethod, target: &Slice<UInt8>,
+        authority: &Slice<UInt8>, content_length: UnsignedWord,
+    ) -> UnsignedWord effects { write(output), read(target), read(authority) }
+        ensures result <= output.len and (if result == 0 { unchanged(output) } else { true })
+        terminates
+
+    function write_request_field(output: &mutable Slice<UInt8>, name: &Slice<UInt8>, value: &Slice<UInt8>)
+        -> UnsignedWord effects { write(output), read(name), read(value) }
+        ensures result <= output.len and (if result == 0 { unchanged(output) } else { true })
+        terminates
+
+    function finish_request_head(output: &mutable Slice<UInt8>) -> UnsignedWord effects { write(output) }
+        ensures if output.len >= 2 { result == 2 }
+            else { result == 0 and unchanged(output) }
+        terminates
+}

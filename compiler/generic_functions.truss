@@ -1,0 +1,372 @@
+// Copyright Bret Taylor
+
+// Generic signatures are checked after substituting their concrete types.
+// Every requested instance enters the ordinary body and proof check queue.
+const GENERIC_FUNCTION_WORDS: UnsignedWord = 17
+const GENERIC_FUNCTION_PRIVATE: UnsignedWord = 13
+const GENERIC_FUNCTION_INTERFACE: UnsignedWord = 14
+const GENERIC_FUNCTION_BODY: UnsignedWord = 15
+const GENERIC_FUNCTION_DOMAINS: UnsignedWord = 16
+const GENERIC_INSTANCE_WORDS: UnsignedWord = 1 + GENERIC_TYPE_ARITY
+const DECLARATION_TYPE_PARAMETER_BASE: UnsignedWord = 9 * TYPE_TAG_SPAN
+
+record GenericArguments { values: [UnsignedWord; GENERIC_TYPE_ARITY] }
+
+function declaration_type_parameter(ty: UnsignedWord) -> Bool {
+    ty >= DECLARATION_TYPE_PARAMETER_BASE and ty < DECLARATION_TYPE_PARAMETER_BASE + GENERIC_TYPE_ARITY
+}
+
+function generic_function_row(state: &Slice<UnsignedWord>, id: UnsignedWord) -> UnsignedWord
+    effects { read(state) } {
+    state[PARSER_GENERIC_TEMPLATE_OFFSET] + GENERIC_FUNCTION_WORDS * id
+}
+
+function generic_instance_row(state: &Slice<UnsignedWord>, id: UnsignedWord) -> UnsignedWord
+    effects { read(state) } {
+    state[PARSER_GENERIC_INSTANCE_OFFSET] + GENERIC_INSTANCE_WORDS * id
+}
+
+function find_generic_function(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    name: UnsignedWord, context: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let buckets = state[PARSER_GENERIC_INDEX_CAPACITY]
+    if buckets == 0 { return 0 }
+    let mutable bucket = function_name_hash(input, tokens, name, context) modulo buckets
+    let mutable examined: UnsignedWord = 0
+    while examined < buckets {
+        let selected = state[state[PARSER_GENERIC_INDEX_BASE] + bucket]
+        if selected == 0 { return 0 }
+        let id = selected - 1
+        if id >= state[PARSER_GENERIC_TEMPLATE_COUNT] { return 0 }
+        let row = generic_function_row(state, id)
+        if state[row + 1] == context and same_name(input, tokens, state[row], name) {
+            return id + 1
+        }
+        bucket = if bucket + 1 == buckets { 0 } else { bucket + 1 }
+        examined = examined + 1
+    }
+    0
+}
+
+function index_generic_function(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, id: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let buckets = state[PARSER_GENERIC_INDEX_CAPACITY]
+    if buckets == 0 { parser_capacity_error(state, 5); return false }
+    let row = generic_function_row(&state, id)
+    let mutable bucket = function_name_hash(input, tokens, state[row], state[row + 1]) modulo buckets
+    let mutable examined: UnsignedWord = 0
+    while examined < buckets {
+        let slot = state[PARSER_GENERIC_INDEX_BASE] + bucket
+        if state[slot] == 0 {
+            state[slot] = id + 1
+            return true
+        }
+        bucket = if bucket + 1 == buckets { 0 } else { bucket + 1 }
+        examined = examined + 1
+    }
+    parser_capacity_error(state, 5);
+    false
+}
+
+function collect_generic_function(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    name: UnsignedWord, private_helper: Bool,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let id = state[PARSER_GENERIC_TEMPLATE_COUNT]
+    if id >= state[PARSER_GENERIC_CAPACITY] { parser_capacity_error(state, 5); return false }
+    let row = generic_function_row(&state, id)
+    let parameters = collect_type_parameters(input, tokens, state, row + 5, true)
+    let signature = state[0]
+    let context = state[SCOPE_CONTEXT]
+    if parameters.count == 0 or template_signature(input, tokens, state, private_helper) == false { return false }
+    let body = state[0]
+    if context modulo 2 == 0 and template_block(input, tokens, state, 0) == false { return false }
+    state[row] = name
+    state[row + 1] = state[SCOPE_CONTEXT]
+    state[row + 2] = signature
+    state[row + 3] = state[0]
+    state[row + 4] = parameters.count
+    state[row + GENERIC_FUNCTION_PRIVATE] = if private_helper { 2 } else { 0 }
+    state[row + GENERIC_FUNCTION_BODY] = body
+    state[row + GENERIC_FUNCTION_DOMAINS] = parameters.domains
+    state[PARSER_GENERIC_TEMPLATE_COUNT] = id + 1
+    index_generic_function(input, tokens, state, id)
+}
+
+function active_generic_function_type(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let active = state[PARSER_GENERIC_FUNCTION]
+    if active == 0 { return 0 }
+    let instance = generic_instance_row(state, active - 1)
+    let template = generic_function_row(state, state[instance] - 1)
+    let mutable index: UnsignedWord = 0
+    while index < state[template + 4] {
+        if same_name(input, tokens, state[template + 5 + index], name) {
+            return state[instance + 1 + index]
+        }
+        index = index + 1
+    }
+    0
+}
+
+// Reuse the signature elaborator with one distinct formal type per binder.
+// No instance is indexed, scheduled, or lowered for a declaration package.
+function check_generic_contract_declaration(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, template: UnsignedWord, declaration: UnsignedWord) -> Bool
+    effects { read(input), read(tokens), read(state), write(state) } {
+    let row = generic_function_row(&state, template)
+    let formal = generic_instance_row(&state, declaration)
+    state[formal] = template + 1
+    let mutable index: UnsignedWord = 0
+    while index < state[row + 4] {
+        state[formal + 1 + index] = DECLARATION_TYPE_PARAMETER_BASE + index
+        index = index + 1
+    }
+    let prior = state[PARSER_GENERIC_FUNCTION]
+    let owner = state[SCOPE_SIGNATURE_OWNER]
+    let end = state[0]
+    state[function_record(declaration)] = state[row]
+    state[PARSER_GENERIC_FUNCTION] = declaration + 1
+    state[0] = state[row + 2]
+    let logical = package_logical_signature_needed(input, tokens, &state, row)
+    let valid = if logical { check_logical_contract_signature(input, tokens, state, end) }
+        else { collect_concrete_signature(input, tokens, state, declaration, 0) and state[0] == end }
+    if logical and valid {
+        state[function_record(declaration) + 7] = state[SCOPE_CONTEXT]
+        state[PARSER_FUNCTION_COUNT] = declaration + 1
+    }
+    state[0] = end
+    state[PARSER_GENERIC_FUNCTION] = prior
+    state[SCOPE_SIGNATURE_OWNER] = owner
+    valid
+}
+
+function generic_call_follows(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, count: UnsignedWord, start: UnsignedWord,
+) -> Bool effects { read(input), read(tokens) }
+{
+    if token_kind(tokens, count, start) != '<' { return false }
+    let mutable index = start + 1
+    let mutable depth: UnsignedWord = 1
+    let mutable arrays: UnsignedWord = 0
+    while depth != 0 {
+        let kind = token_kind(tokens, count, index)
+        if kind == '<' {
+            depth = depth + 1
+        } else if kind == '>' {
+            depth = depth - 1
+        } else if kind == '[' {
+            arrays = arrays + 1
+        } else if kind == ']' {
+            if arrays == 0 { return false }
+            arrays = arrays - 1
+        } else if kind == '(' {
+            if token_kind(tokens, count, index + 1) != ')' { return false }
+            index = index + 1
+        } else if kind == 1 {
+            if identifier_token(input, tokens, index) == false
+                and token_is(input, tokens, index, &"mutable") == false { return false }
+        } else if (kind != 2 and kind != ';' or arrays == 0)
+            and kind != '&' and kind != ',' and kind != '.'
+        {
+            return false
+        };
+        index = index + 1
+    }
+    arrays == 0 and token_kind(tokens, count, index) == '('
+}
+
+function lookup_generic_instance(
+    state: &Slice<UnsignedWord>, template: UnsignedWord, types: &Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(state), read(types) } {
+    let buckets = state[PARSER_INSTANCE_INDEX_CAPACITY]
+    if buckets == 0 { return 0 }
+    let mutable bucket = generic_instance_hash(template, types) modulo buckets
+    let mutable examined: UnsignedWord = 0
+    while examined < buckets {
+        let selected = state[state[PARSER_INSTANCE_INDEX_BASE] + bucket]
+        if selected == 0 { return 0 }
+        let id = selected - 1
+        if id >= state[3] { return 0 }
+        let instance = generic_instance_row(state, id)
+        if state[instance] == template {
+            let mutable index: UnsignedWord = 0
+            while index < types.len and state[instance + 1 + index] == types[index] {
+                index = index + 1
+            }
+            if index == types.len { return id + 1 }
+        }
+        bucket = if bucket + 1 == buckets { 0 } else { bucket + 1 }
+        examined = examined + 1
+    }
+    0
+}
+
+function generic_instance_hash(template: UnsignedWord, types: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(types) } {
+    let mutable hash = array_type_hash(template, types.len)
+    let mutable index: UnsignedWord = 0
+    while index < types.len {
+        hash = array_type_hash(hash, types[index])
+        index = index + 1
+    }
+    hash
+}
+
+function index_generic_instance(state: &mutable Slice<UnsignedWord>, id: UnsignedWord) -> Bool
+    effects { read(state), write(state) } {
+    let buckets = state[PARSER_INSTANCE_INDEX_CAPACITY]
+    if buckets == 0 { parser_capacity_error(state, 6); return false }
+    let instance = generic_instance_row(&state, id)
+    let template = state[instance]
+    let arity = state[generic_function_row(&state, template - 1) + 4]
+    let hash = generic_instance_hash(template, &state[instance + 1..instance + 1 + arity])
+    let mutable bucket = hash modulo buckets
+    let mutable examined: UnsignedWord = 0
+    while examined < buckets {
+        let slot = state[PARSER_INSTANCE_INDEX_BASE] + bucket
+        if state[slot] == 0 {
+            state[slot] = id + 1
+            return true
+        }
+        bucket = if bucket + 1 == buckets { 0 } else { bucket + 1 }
+        examined = examined + 1
+    }
+    parser_capacity_error(state, 6);
+    false
+}
+
+function specialize_generic_function(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    template: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let row = generic_function_row(&state, template - 1)
+    let arity = state[row + 4]
+    let domains = state[row + GENERIC_FUNCTION_DOMAINS]
+    let mutable types = GenericArguments { values: [0; GENERIC_TYPE_ARITY] }
+    let mutable starts: [UnsignedWord; GENERIC_TYPE_ARITY] = [0; GENERIC_TYPE_ARITY]
+    let mutable ends: [UnsignedWord; GENERIC_TYPE_ARITY] = [0; GENERIC_TYPE_ARITY]
+    let mutable index: UnsignedWord = 0
+    if accept(tokens, state, '<') == false { return 0 }
+    while index < arity {
+        starts[index] = state[0]
+        let ty = parse_type(input, tokens, state)
+        if ty <= 1 or array_type(ty) or borrowed_type(ty) {
+            return parse_error(state, 24)
+        }
+        if domains != 0 {
+            let domain = generic_parameter_domain(domains, index)
+            let admitted = domain == 0 or domain == GENERIC_DOMAIN_INTEGER and integer_type(ty)
+                or domain == GENERIC_DOMAIN_UNSIGNED_INTEGER and native_width(ty)
+                or domain == GENERIC_DOMAIN_EQUATABLE and (integer_type(ty) or ty == 2 or payload_free_enum(&state, ty))
+            if admitted == false { return parse_error_at(state, 7, starts[index]) }
+        }
+        types.values[index] = ty
+        ends[index] = state[0]
+        index = index + 1
+        if index < arity and accept(tokens, state, ',') == false { return parse_error(state, 24) }
+    }
+    accept(tokens, state, ',');
+    if accept(tokens, state, '>') == false { return parse_error(state, 24) }
+    let old_instance = lookup_generic_instance(&state, template, &types.values[0..arity])
+    if old_instance != 0 { return old_instance }
+    index = 0
+    while index < arity {
+        let call = GenericDependencyCall {
+            target: template, parameter: index, first: starts[index], end: ends[index],
+        }
+        if generic_dependency_argument(input, tokens, state, &call) == false { return 0 }
+        index = index + 1
+    }
+
+    if state[PARSER_GENERIC_INSTANCE_COUNT] == state[PARSER_INSTANCE_CAPACITY] {
+        return parser_capacity_error(state, 6)
+    }
+    let interface = state[row + GENERIC_FUNCTION_INTERFACE]
+    let head = if interface == 0 { 0 } else {
+        collect_generic_instance(input, tokens, state, interface, &types)
+    }
+    if interface != 0 and head == 0 { return 0 }
+    let target = collect_generic_instance(input, tokens, state, template, &types)
+    if target == 0 { return 0 }
+    if head != 0 and match_provider_signature(state, head - 1, target - 1) == false { return 0 }
+    state[PARSER_GENERIC_INSTANCE_COUNT] = state[PARSER_GENERIC_INSTANCE_COUNT] + 1
+    target
+}
+
+function collect_generic_instance(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    template: UnsignedWord, types: &GenericArguments,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state), read(types) } {
+    let id = state[3]
+    if id == state[PARSER_FUNCTION_CAPACITY] { return parser_capacity_error(state, 1) }
+    let row = generic_function_row(&state, template - 1)
+    let resume_at = state[0]
+    let context = state[SCOPE_CONTEXT]
+    let signature_owner = state[SCOPE_SIGNATURE_OWNER]
+    let active = state[PARSER_GENERIC_FUNCTION]
+    let instance = generic_instance_row(&state, id)
+    state[instance] = template
+    let mutable index: UnsignedWord = 0
+    while index < state[row + 4] {
+        state[instance + 1 + index] = types.values[index]
+        index = index + 1
+    }
+    let name = state[row]
+    state[function_record(id)] = name
+    state[SCOPE_CONTEXT] = state[row + 1]
+    state[0] = state[row + 2]
+    state[PARSER_GENERIC_FUNCTION] = id + 1
+    let accepted = collect_concrete_signature(input, tokens, state, id, state[row + GENERIC_FUNCTION_PRIVATE])
+        and state[0] == state[row + 3]
+    state[0] = resume_at
+    state[SCOPE_CONTEXT] = context
+    state[SCOPE_SIGNATURE_OWNER] = signature_owner
+    state[PARSER_GENERIC_FUNCTION] = active
+    if accepted == false { return parse_error_at(state, 24, name) }
+    if index_generic_instance(state, id) == false or generic_schedule_instance(state, id, template) == false { return 0 }
+    id + 1
+}
+
+function bind_generic_functions(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    binding: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let interface = scope_interface(binding)
+    let implementation_scope = scope_provider(binding)
+    let mutable id: UnsignedWord = 0
+    while id < state[PARSER_GENERIC_TEMPLATE_COUNT] {
+        let row = generic_function_row(&state, id)
+        let context = state[row + 1]
+        if context == interface {
+            let target = find_generic_function(input, tokens, &state, state[row], implementation_scope)
+            if target == 0 {
+                parse_error_at(state, 16, state[row]);
+                return false
+            }
+            let implementation_row = generic_function_row(&state, target - 1)
+            if state[implementation_row + GENERIC_FUNCTION_PRIVATE] != 0
+                or state[row + 4] != state[implementation_row + 4]
+            {
+                parse_error_at(state, 16, state[implementation_row]);
+                return false
+            }
+            if state[row + GENERIC_FUNCTION_DOMAINS] != state[implementation_row + GENERIC_FUNCTION_DOMAINS] {
+                parse_error_at(state, 7, state[implementation_row]);
+                return false
+            }
+            state[implementation_row + GENERIC_FUNCTION_INTERFACE] = id + 1
+        } else if context == implementation_scope and state[row + GENERIC_FUNCTION_PRIVATE] == 0 {
+            if find_generic_function(input, tokens, &state, state[row], interface) == 0 {
+                parse_error_at(state, 16, state[row]);
+                return false
+            }
+        };
+        id = id + 1
+    }
+    true
+}

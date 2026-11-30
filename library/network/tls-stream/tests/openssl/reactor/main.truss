@@ -1,0 +1,199 @@
+function clock() -> UInt64 imports C = Clock effects { host_io } {
+    match C.monotonic_nanoseconds() {
+        Reading(value) => value,
+        ClockUnavailable => 18446744073709551615,
+    }
+}
+
+function status(line: &Slice<UInt8>) -> Bool imports F = Files effects { host_io, read(line) } {
+    F.write_all_output(line)
+}
+
+function announce(port: UInt16) -> Bool imports F = Files, N = Numbers effects { host_io } {
+    let mutable line: [UInt8; 21] = [0; 21]
+    let count = N.format_decimal(UInt64(port), &mutable line[0..20])
+    if count == 0 or count >= line.len { return false }
+    line[count] = '\n'
+    F.write_all_output(&line[0..count + 1])
+}
+
+function argument(index: UnsignedWord, output: &mutable Slice<UInt8>) -> UnsignedWord
+    imports P = Process effects { host_io, write(output) }
+    ensures result <= output.len
+{
+    match P.copy_argument(index, output) {
+        Present(count) => if count > 1 and count <= output.len { count - 1 } else { 0 },
+        Missing => 0,
+        Truncated => 0,
+    }
+}
+
+function wait_accept(reactor: &mutable T.Reactor, slot: UInt8, stop: UInt64) -> UInt64
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor) }
+{
+    while clock() < stop {
+        let batch = T.wait(reactor, clock(), stop, true)
+        if batch.status == 2 or batch.status >= 4 { return 0 }
+        if batch.listener_ready {
+            let generation = T.accept(reactor, slot, stop)
+            if generation != 0 { return generation }
+        }
+    }
+    0
+}
+
+function authenticate(reactor: &mutable T.Reactor, slot: UInt8, generation: UInt64, stop: UInt64) -> Bool
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor) }
+{
+    while clock() < stop {
+        let batch = T.wait(reactor, clock(), stop, false)
+        if batch.status == 2 or batch.status >= 4 { return false }
+        if T.ready(reactor, batch, slot, clock()) {
+            match T.advance(reactor, slot, generation, clock()) {
+                TlsAuthenticated => { return true },
+                TlsPending(_) => (),
+                TlsVersionRejected => { return false },
+                TlsIdentityRejected => { return false },
+                TlsTrustRejected => { return false },
+                TlsAlpnRejected => { return false },
+                TlsInvalidConfiguration => { return false },
+                TlsHandshakeFailed => { return false },
+                TlsHandshakeTimedOut => { return false },
+                TlsHandshakeClosed => { return false },
+            }
+        }
+    }
+    false
+}
+
+function read_marker(reactor: &mutable T.Reactor, generation: UInt64, stop: UInt64) -> Bool
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor) }
+{
+    let mutable marker: [UInt8; 1] = [0; 1]
+    while clock() < stop {
+        let batch = T.wait(reactor, clock(), stop, false)
+        if batch.status == 2 or batch.status >= 4 { return false }
+        if T.ready(reactor, batch, 0, clock()) {
+            match T.receive(reactor, 0, generation, &mutable marker, clock()) {
+                TlsProgress(count) => { return count == 1 and marker[0] == 'X' },
+                TlsWouldBlock(_) => (),
+                TlsIdle => { return false },
+                TlsTransferTimedOut => { return false },
+                TlsClosed => { return false },
+                TlsTruncated => { return false },
+                TlsTransferIo => { return false },
+            }
+        }
+    }
+    false
+}
+
+function reuse_first(reactor: &mutable T.Reactor, historical: T.TlsBatch, original: UInt64, stop: UInt64) -> Bool
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor) }
+{
+    if T.retire(reactor, 0, original) == false or status(&"blocked\n") == false { return false }
+    let replacement = wait_accept(reactor, 0, stop)
+    if replacement == 0 or replacement == original { return false }
+    if T.ready(reactor, historical, 0, clock()) or T.retire(reactor, 0, original) { return false }
+    if authenticate(reactor, 0, replacement, stop) == false { return false }
+    if read_marker(reactor, replacement, stop) == false { return false }
+    status(&"independent\n")
+}
+
+function reply(reactor: &mutable T.Reactor, historical: T.TlsBatch, first: UInt64, second: UInt64,
+    stop: UInt64) -> Bool imports T = TlsReactor effects { host_io, read(reactor), write(reactor) }
+{
+    let payload: [UInt8; 4096] = ['S'; 4096]
+    let mutable chunks: UInt32 = 0
+    let mutable blocked = false
+    while clock() < stop and chunks < 1024 {
+        match T.send(reactor, 1, second, &payload, clock()) {
+            TlsProgress(count) => {
+                if count != 4096 { return false }
+                chunks = chunks + 1
+            },
+            TlsWouldBlock(_) => {
+                if blocked == false {
+                    if reuse_first(reactor, historical, first, stop) == false { return false }
+                    blocked = true
+                }
+                let mutable ready = false
+                while ready == false and clock() < stop {
+                    let batch = T.wait(reactor, clock(), stop, false)
+                    if batch.status == 2 or batch.status >= 4 { return false }
+                    ready = T.ready(reactor, batch, 1, clock())
+                }
+            },
+            TlsIdle => { return false },
+            TlsTransferTimedOut => { return false },
+            TlsClosed => { return false },
+            TlsTruncated => { return false },
+            TlsTransferIo => { return false },
+        }
+    }
+    blocked and chunks == 1024
+}
+
+function run(reactor: &mutable T.Reactor, stop: UInt64) -> UInt8
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor) }
+{
+    let first = wait_accept(reactor, 0, stop)
+    if first == 0 { return 3 }
+    let mutable advanced = false
+    let mutable historical = T.TlsBatch { status: 0, listener_ready: false, first_generation: 0,
+        second_generation: 0, first_events: 0, second_events: 0 }
+    while advanced == false and clock() < stop {
+        historical = T.wait(reactor, clock(), stop, false)
+        if historical.status == 2 or historical.status >= 4 { return 4 }
+        if T.ready(reactor, historical, 0, clock()) {
+            match T.advance(reactor, 0, first, clock()) {
+                TlsPending(direction) => { if direction == TlsRead { advanced = true } else { return 4 } },
+                TlsAuthenticated => { return 4 },
+                TlsVersionRejected => { return 4 },
+                TlsIdentityRejected => { return 4 },
+                TlsTrustRejected => { return 4 },
+                TlsAlpnRejected => { return 4 },
+                TlsInvalidConfiguration => { return 4 },
+                TlsHandshakeFailed => { return 4 },
+                TlsHandshakeTimedOut => { return 4 },
+                TlsHandshakeClosed => { return 4 },
+            }
+        }
+    }
+    if advanced == false or status(&"fragmented\n") == false { return 4 }
+    let second = wait_accept(reactor, 1, stop)
+    if second == 0 or authenticate(reactor, 1, second, stop) == false { return 5 }
+    if reply(reactor, historical, first, second, stop) == false { return 6 }
+    if T.request_wake(reactor) == false { return 7 }
+    let cancelled = T.wait(reactor, clock(), stop, true)
+    let latched = T.wait(reactor, clock(), stop, false)
+    if cancelled.status != 2 or latched.status != 2 or cancelled.listener_ready
+        or T.ready(reactor, historical, 0, clock()) { return 7 }
+    if status(&"cancelled\n") { 0 } else { 8 }
+}
+
+function serve(endpoint: &Slice<UInt8>, certificate: &Slice<UInt8>, private_key: &Slice<UInt8>) -> UInt8
+    imports T = TlsReactor effects { host_io, read(endpoint), read(certificate), read(private_key) }
+{
+    let start = clock()
+    if start > 18446744043709551615 { return 2 }
+    let mutable owner = T.listen(endpoint, 0, certificate, private_key, TlsHttpOne)
+    let port = T.local_port(&owner)
+    let result: UInt8 = if port == 0 or announce(port) == false { 2 } else {
+        run(&mutable owner, start + 30000000000)
+    }
+    T.close(owner)
+    result
+}
+
+function main() -> UInt8 imports P = Process effects { host_io } {
+    if P.argument_count() != 4 { return 2 }
+    let mutable certificate: [UInt8; 2048] = [0; 2048]
+    let mutable private_key: [UInt8; 2048] = [0; 2048]
+    let mutable endpoint: [UInt8; 46] = [0; 46]
+    let cert_end = argument(1, &mutable certificate)
+    let key_end = argument(2, &mutable private_key)
+    let address_end = argument(3, &mutable endpoint)
+    if cert_end == 0 or key_end == 0 or address_end == 0 { return 2 }
+    serve(&endpoint[0..address_end], &certificate[0..cert_end], &private_key[0..key_end])
+}

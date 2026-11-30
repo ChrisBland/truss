@@ -1,0 +1,137 @@
+implementation InlinePostgresQuery of PostgresQuery {
+    private record WordBytes { first: UInt8, second: UInt8, third: UInt8, fourth: UInt8 }
+
+    private function word_bytes(value: UInt32) -> WordBytes
+        ensures to_natural(value) == 16777216 * to_natural(result.first) + 65536 * to_natural(result.second)
+            + 256 * to_natural(result.third) + to_natural(result.fourth)
+        terminates
+    {
+        let upper = value / 256
+        let middle = upper / 256
+        let high = middle / 256
+        WordBytes { first: UInt8(high), second: UInt8(middle - 256 * high),
+            third: UInt8(upper - 256 * middle), fourth: UInt8(value - 256 * upper) }
+    }
+
+    private function write_word(output: &mutable Slice<UInt8>, value: UInt32) -> ()
+        effects { write(output) }
+        requires output.len == 4
+        ensures to_natural(value) == 16777216 * to_natural(output[0]) + 65536 * to_natural(output[1])
+            + 256 * to_natural(output[2]) + to_natural(output[3])
+        terminates
+    {
+        let bytes = word_bytes(value)
+        output[0] = bytes.first
+        output[1] = bytes.second
+        output[2] = bytes.third
+        output[3] = bytes.fourth
+    }
+
+    private function write_parse_prefix(output: &mutable Slice<UInt8>, length: UInt32) -> ()
+        effects { write(output) }
+        requires output.len == PARSE_SQL_OFFSET
+        ensures output[0] == 'P' and output[5] == 0
+            and to_natural(length) == 16777216 * to_natural(output[1]) + 65536 * to_natural(output[2])
+                + 256 * to_natural(output[3]) + to_natural(output[4])
+        terminates
+    {
+        let bytes = word_bytes(length)
+        output[0] = 'P'
+        output[1] = bytes.first
+        output[2] = bytes.second
+        output[3] = bytes.third
+        output[4] = bytes.fourth
+        output[5] = 0
+    }
+
+    private function write_types(output: &mutable Slice<UInt8>, types: &Slice<UInt32>) -> ()
+        effects { write(output), read(types) }
+        requires types.len <= 65535 and to_natural(output.len) == 2 + 4 * to_natural(types.len)
+        terminates
+    {
+        output[0] = UInt8(types.len / 256)
+        output[1] = UInt8(types.len modulo 256)
+        let mutable index: UnsignedWord = 0
+        while index < types.len
+            invariant index <= types.len and to_natural(output.len) == 2 + 4 * to_natural(types.len)
+            decreases types.len - index
+        {
+            let at = 2 + 4 * index
+            write_word(&mutable output[at..at + 4], types[index]);
+            index = index + 1
+        }
+    }
+
+    private function write_parse_frame(output: &mutable Slice<UInt8>, sql: &Slice<UInt8>, types: &Slice<UInt32>) -> ()
+        imports B = Bytes effects { write(output), read(sql), read(types) }
+        requires to_natural(output.len) == PARSE_OVERHEAD + to_natural(sql.len) + 4 * to_natural(types.len)
+            and output.len <= MAX_QUERY_FRAME and types.len <= 65535
+        ensures same_bytes(output, PARSE_SQL_OFFSET, old(sql), 0, sql.len)
+        terminates
+    {
+        let sql_end = PARSE_SQL_OFFSET + sql.len
+        write_parse_prefix(&mutable output[0..PARSE_SQL_OFFSET], UInt32(output.len - 1));
+        output[sql_end] = 0
+        write_types(&mutable output[sql_end + 1..output.len], types);
+        B.copy(&mutable output[PARSE_SQL_OFFSET..sql_end], 0, sql, 0, sql.len);
+    }
+
+    function write_parse(output: &mutable Slice<UInt8>, sql: &Slice<UInt8>, types: &Slice<UInt32>,
+        max_frame: UnsignedWord) -> UnsignedWord imports B = Bytes
+    {
+        if types.len > 65535 { return 0 }
+        let overhead = PARSE_OVERHEAD + 4 * types.len
+        if sql.len > MAX_QUERY_FRAME - overhead { return 0 }
+        let total = overhead + sql.len
+        if total > max_frame or total > output.len { return 0 }
+        match B.find_byte(sql, 0) {
+            Some(_) => { return 0 },
+            None => {},
+        }
+        proof { assert same_bytes(output, total, old(output), total, output.len - total) }
+        write_parse_frame(&mutable output[0..total], sql, types);
+        total
+    }
+
+    function write_execute(output: &mutable Slice<UInt8>, max_rows: UInt32, max_frame: UnsignedWord) -> UnsignedWord {
+        if max_rows > MAX_EXECUTE_ROWS or max_frame < 10 or output.len < 10 { return 0 }
+        proof { assert same_bytes(output, 10, old(output), 10, output.len - 10) }
+        output[0] = 'E'
+        output[1] = 0
+        output[2] = 0
+        output[3] = 0
+        output[4] = 9
+        output[5] = 0
+        let rows = word_bytes(max_rows)
+        output[6] = rows.first
+        output[7] = rows.second
+        output[8] = rows.third
+        output[9] = rows.fourth
+        10
+    }
+
+    function write_control(output: &mutable Slice<UInt8>, control: QueryControl, max_frame: UnsignedWord) -> UnsignedWord {
+        if control == DescribePortal {
+            if max_frame < 7 or output.len < 7 { return 0 }
+            proof { assert same_bytes(output, 7, old(output), 7, output.len - 7) }
+            output[0] = 'D'
+            output[1] = 0
+            output[2] = 0
+            output[3] = 0
+            output[4] = 6
+            output[5] = 'P'
+            output[6] = 0
+            return 7
+        }
+        if max_frame < 5 or output.len < 5 { return 0 }
+        proof { assert same_bytes(output, 5, old(output), 5, output.len - 5) }
+        output[0] = match control {
+            DescribePortal => 'D', SyncQuery => 'S', FlushQuery => 'H', TerminateSession => 'X',
+        }
+        output[1] = 0
+        output[2] = 0
+        output[3] = 0
+        output[4] = 4
+        5
+    }
+}

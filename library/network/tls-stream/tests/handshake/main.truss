@@ -1,0 +1,119 @@
+function step_code(state: T.TlsHandshakeState) -> UInt8 imports T = TlsStream {
+    match state {
+        TlsPending(_) => { return 1 },
+        TlsAuthenticated => { return 3 },
+        TlsVersionRejected => { return 4 },
+        TlsIdentityRejected => { return 5 },
+        TlsTrustRejected => { return 6 },
+        TlsAlpnRejected => { return 7 },
+        TlsInvalidConfiguration => { return 8 },
+        TlsHandshakeFailed => { return 9 },
+        TlsHandshakeTimedOut => { return 10 },
+        TlsHandshakeClosed => { return 11 },
+    }
+}
+
+function wait_code(state: T.TlsReadiness) -> UInt8 imports T = TlsStream terminates {
+    match state {
+        TlsReady(_) => 0,
+        TlsWaitTimeout => 1,
+        TlsWaitInterrupted => 2,
+        TlsWaitFailed => 3,
+    }
+}
+
+function advance_code(handshake: &mutable T.Handshake, now: UInt64, deadline: UInt64) -> UInt8
+    imports T = TlsStream effects { host_io, read(handshake), write(handshake) }
+{
+    step_code(T.advance(handshake, now, deadline))
+}
+
+function handshake_wait_code(handshake: &T.Handshake, direction: T.TlsDirection, milliseconds: UInt32) -> UInt8
+    imports T = TlsStream effects { host_io, read(handshake) }
+{
+    wait_code(T.wait_handshake(handshake, direction, milliseconds))
+}
+
+function check_handshake(endpoint: &Slice<UInt8>, name: &Slice<UInt8>, anchor: &Slice<UInt8>, alpn: T.TlsAlpn,
+    expected: T.TlsHandshakeState) -> Bool imports T = TlsStream
+    effects { host_io, read(endpoint), read(name), read(anchor) }
+{
+    let mutable handshake = T.start_client(endpoint, 443, name, anchor, Tls13Only, alpn, 10)
+    if advance_code(&mutable handshake, 8, 10) != 1 {
+        T.close_handshake(handshake)
+        return false
+    }
+    let result = advance_code(&mutable handshake, 9, 10)
+    let channel = T.finish(handshake)
+    let expected_open: T.TlsChannelState = if step_code(expected) == 3 { TlsChannelAuthenticated } else { TlsChannelClosed }
+    let state = T.channel_state(&channel)
+    let expected_protocol: T.TlsAlpn = if step_code(expected) == 3 { alpn } else { TlsNoAlpn }
+    let protocol = T.application_protocol(&channel)
+    T.close(channel)
+    result == step_code(expected) and state == expected_open and protocol == expected_protocol
+}
+
+function check_wait() -> Bool imports T = TlsStream effects { host_io } {
+    let mutable handshake = T.start_client(&"fixture-v13", 443, &"fixture.local", &"fixture-root", Tls13Only, TlsPostgresql, 10)
+    let first = handshake_wait_code(&handshake, TlsRead, 0) == 1
+    let pending = advance_code(&mutable handshake, 8, 10) == 1
+    let wrong_direction = handshake_wait_code(&handshake, TlsWrite, 50) == 1
+    let over_limit = handshake_wait_code(&handshake, TlsRead, 51) == 3
+    let ready = match T.wait_handshake(&handshake, TlsRead, 50) {
+        TlsReady(events) => events.socket_read and events.socket_write == false and events.plaintext == false and events.terminal == false,
+        TlsWaitTimeout => false,
+        TlsWaitInterrupted => false,
+        TlsWaitFailed => false,
+    }
+    let authenticated = advance_code(&mutable handshake, 9, 10) == 3
+    let channel = T.finish(handshake)
+    let protocol = T.application_protocol(&channel)
+    T.close(channel)
+    first and pending and wrong_direction and over_limit and ready and authenticated and protocol == TlsPostgresql
+}
+
+function expired(handshake: &mutable T.Handshake, now: UInt64, deadline: UInt64) -> Bool
+    imports T = TlsStream effects { host_io, read(handshake), write(handshake) }
+    requires now >= deadline
+    ensures result
+{
+    match T.advance(handshake, now, deadline) {
+        TlsHandshakeTimedOut => true,
+        TlsPending(_) => { proof { assert false }; false },
+        TlsAuthenticated => { proof { assert false }; false },
+        TlsVersionRejected => { proof { assert false }; false },
+        TlsIdentityRejected => { proof { assert false }; false },
+        TlsTrustRejected => { proof { assert false }; false },
+        TlsAlpnRejected => { proof { assert false }; false },
+        TlsInvalidConfiguration => { proof { assert false }; false },
+        TlsHandshakeFailed => { proof { assert false }; false },
+        TlsHandshakeClosed => { proof { assert false }; false },
+    }
+}
+
+function check_deadline() -> Bool imports T = TlsStream effects { host_io } {
+    let mutable handshake = T.start_client(&"fixture-v13", 443, &"fixture.local", &"fixture-root", Tls13Only, TlsHttpTwo, 10)
+    let timed_out = expired(&mutable handshake, 10, 10)
+    T.close_handshake(handshake)
+    let mutable changed = T.start_client(&"fixture-v13", 443, &"fixture.local", &"fixture-root", Tls13Only, TlsHttpTwo, 10)
+    let pending = advance_code(&mutable changed, 8, 10)
+    let rejected = advance_code(&mutable changed, 10, 12)
+    let channel = T.finish(changed)
+    let closed = T.channel_state(&channel)
+    T.close(channel)
+    timed_out and pending == 1 and rejected == 9 and closed == TlsChannelClosed
+}
+
+function main() -> UInt8 effects { host_io } {
+    if check_handshake(&"fixture-v13", &"fixture.local", &"fixture-root", TlsHttpTwo, TlsAuthenticated) == false { return 1 }
+    if check_handshake(&"fixture-v13", &"fixture.local", &"fixture-root", TlsNoAlpn, TlsAuthenticated) == false { return 2 }
+    if check_handshake(&"fixture-v12", &"fixture.local", &"fixture-root", TlsHttpTwo, TlsVersionRejected) == false { return 3 }
+    if check_handshake(&"fixture-v13", &"wrong.local", &"fixture-root", TlsHttpTwo, TlsIdentityRejected) == false { return 4 }
+    if check_handshake(&"fixture-v13", &"fixture.local", &"wrong-root", TlsHttpTwo, TlsTrustRejected) == false { return 5 }
+    if check_handshake(&"fixture-v13", &"fixture.local", &"fixture-root", TlsHttpOne, TlsAlpnRejected) == false { return 6 }
+    if check_handshake(&"fixture-v13", &"fixture.local", &"", TlsHttpTwo, TlsInvalidConfiguration) == false { return 7 }
+    if check_handshake(&"fixture-close", &"fixture.local", &"fixture-root", TlsHttpTwo, TlsHandshakeClosed) == false { return 8 }
+    if check_deadline() == false { return 9 }
+    if check_wait() == false { return 10 }
+    0
+}

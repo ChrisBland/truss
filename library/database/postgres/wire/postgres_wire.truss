@@ -1,0 +1,70 @@
+const BACKEND_HEADER_BYTES: UnsignedWord = 5
+const MAX_WIRE_LENGTH: UInt32 = 2147483647
+const STARTUP_OVERHEAD: UnsignedWord = 25
+
+record BackendHeader { kind: UInt8, length: UInt32 }
+record BackendSpan { header: BackendHeader, payload_end: UnsignedWord }
+
+enum BackendWindow {
+    NeedBackendHeader,
+    InvalidBackendLength(BackendHeader),
+    BackendPayloadLimit(BackendHeader),
+    NeedBackendPayload(BackendHeader),
+    BackendFrameReady(BackendSpan),
+}
+
+contract PostgresWire {
+    // Read the kind and raw length bits from a complete fixed prefix.
+    function read_header(input: &Slice<UInt8>) -> BackendHeader effects { read(input) }
+        requires input.len >= BACKEND_HEADER_BYTES
+        ensures result.kind == input[0] and to_natural(result.length) == 16777216 * to_natural(input[1])
+            + 65536 * to_natural(input[2]) + 256 * to_natural(input[3]) + to_natural(input[4])
+        terminates
+
+    // Inspect the first frame. The budget counts payload bytes and a ready
+    // frame exposes [5, payload_end). Extra bytes can contain another frame.
+    function inspect_frame(input: &Slice<UInt8>, max_payload: UInt32) -> BackendWindow
+        effects { read(input) }
+        ensures match result {
+            NeedBackendHeader => input.len < BACKEND_HEADER_BYTES,
+            InvalidBackendLength(header) => input.len >= BACKEND_HEADER_BYTES and header.kind == input[0]
+                and to_natural(header.length) == 16777216 * to_natural(input[1])
+                    + 65536 * to_natural(input[2]) + 256 * to_natural(input[3]) + to_natural(input[4])
+                and (header.length < 4 or header.length > MAX_WIRE_LENGTH),
+            BackendPayloadLimit(header) => input.len >= BACKEND_HEADER_BYTES and header.kind == input[0]
+                and to_natural(header.length) == 16777216 * to_natural(input[1])
+                    + 65536 * to_natural(input[2]) + 256 * to_natural(input[3]) + to_natural(input[4])
+                and header.length >= 4
+                and header.length <= MAX_WIRE_LENGTH and to_natural(header.length) > to_natural(max_payload) + 4,
+            NeedBackendPayload(header) => input.len >= BACKEND_HEADER_BYTES and header.kind == input[0]
+                and to_natural(header.length) == 16777216 * to_natural(input[1])
+                    + 65536 * to_natural(input[2]) + 256 * to_natural(input[3]) + to_natural(input[4])
+                and header.length >= 4
+                and header.length <= MAX_WIRE_LENGTH and to_natural(header.length) <= to_natural(max_payload) + 4
+                and to_natural(input.len) < to_natural(header.length) + 1,
+            BackendFrameReady(span) => input.len >= BACKEND_HEADER_BYTES and span.header.kind == input[0]
+                and to_natural(span.header.length) == 16777216 * to_natural(input[1])
+                    + 65536 * to_natural(input[2]) + 256 * to_natural(input[3]) + to_natural(input[4])
+                and span.header.length >= 4
+                and span.header.length <= MAX_WIRE_LENGTH and span.payload_end >= BACKEND_HEADER_BYTES
+                and span.payload_end <= input.len and to_natural(span.header.length) <= to_natural(max_payload) + 4
+                and to_natural(span.payload_end) == to_natural(span.header.length) + 1,
+        }
+        terminates
+
+    // Encode protocol 3.0 with explicit user and database. The budget counts
+    // the entire packet. A zero result leaves the output untouched.
+    function write_startup(output: &mutable Slice<UInt8>, user: &Slice<UInt8>, database: &Slice<UInt8>,
+        max_packet: UnsignedWord) -> UnsignedWord effects { write(output), read(user), read(database) }
+        ensures if result == 0 { unchanged(output) } else {
+            user.len > 0 and database.len > 0 and result <= output.len and result <= max_packet
+                and result <= MAX_WIRE_LENGTH
+                and to_natural(result) == to_natural(user.len) + to_natural(database.len) + STARTUP_OVERHEAD
+                and same_bytes(output, 13, old(user), 0, user.len)
+                and same_bytes(output, 23 + user.len, old(database), 0, database.len)
+                and forall(user_index, user.len, user[user_index] != 0)
+                and forall(database_index, database.len, database[database_index] != 0)
+                and same_bytes(output, result, old(output), result, output.len - result)
+        }
+        terminates
+}

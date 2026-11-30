@@ -1,0 +1,177 @@
+// Copyright Bret Taylor
+
+function service_argument(index: UnsignedWord, output: &mutable Slice<UInt8>) -> UnsignedWord
+    imports P = Process effects { host_io, write(output) }
+    ensures result <= output.len
+{
+    match P.copy_argument(index, output) {
+        Present(count) => if count > 1 and count <= output.len { count - 1 } else { 0 },
+        Missing => 0,
+        Truncated => 0,
+    }
+}
+
+function announce_listener(port: UInt16) -> Bool imports F = Files, N = Numbers effects { host_io } {
+    let mutable line: [UInt8; 21] = [0; 21]
+    let count = N.format_decimal(UInt64(port), &mutable line[0..20])
+    if count == 0 or count >= line.len { return false }
+    line[count] = '\n'
+    F.write_all_output(&line[0..count + 1])
+}
+
+function listen_counter_service(listener: T.Reactor, pool: &mutable W.Pool,
+    first_requests: &P.Endpoints, first_replies: &P.Endpoints,
+    second_requests: &P.Endpoints, second_replies: &P.Endpoints,
+    first_cancel: &P.Endpoints, second_cancel: &P.Endpoints) -> UInt8
+    imports P = Pipe, T = TlsReactor, W = ProcessWorkers
+    effects { host_io, read(pool), write(pool), read(first_requests), read(first_replies),
+        read(second_requests), read(second_replies), read(first_cancel), read(second_cancel) }
+{
+    let mutable reactor = listener
+    let port = T.local_port(&reactor)
+    let status: UInt8 = if port == 0 or announce_listener(port) == false { 3 }
+        else { serve_reactor(&mutable reactor, pool, first_requests, first_replies,
+            second_requests, second_replies, first_cancel, second_cancel) }
+    T.close(reactor)
+    status
+}
+
+function detach_counter_pipe(pipe: &mutable P.Endpoints) -> Bool
+    imports P = Pipe effects { host_io, read(pipe), write(pipe) }
+{
+    let read_closed = P.close_reader(pipe) == 0
+    let write_closed = P.close_writer(pipe) == 0
+    read_closed and write_closed
+}
+
+function run_counter_child(pool: &W.Pool, requests: &mutable P.Endpoints, replies: &mutable P.Endpoints,
+    unused_requests: &mutable P.Endpoints, unused_replies: &mutable P.Endpoints,
+    first_cancel: &mutable P.Endpoints, second_cancel: &mutable P.Endpoints, target: &Slice<UInt8>)
+    -> UInt8 imports P = Pipe, W = ProcessWorkers
+    effects { host_io, read(pool), read(requests), write(requests), read(replies), write(replies),
+        read(unused_requests), write(unused_requests), read(unused_replies), write(unused_replies),
+        read(first_cancel), write(first_cancel), read(second_cancel), write(second_cancel), read(target) }
+{
+    if detach_counter_pipe(first_cancel) == false or detach_counter_pipe(second_cancel) == false
+        or detach_counter_pipe(unused_requests) == false or detach_counter_pipe(unused_replies) == false
+        or P.close_writer(requests) != 0 or P.close_reader(replies) != 0 { return 3 }
+    serve_counter_worker(pool, &requests, &replies, target)
+}
+
+function run_cancel_child(pool: &W.Pool, target: &Slice<UInt8>, cancel_pipe: &mutable P.Endpoints,
+    unused_cancel: &mutable P.Endpoints, first_requests: &mutable P.Endpoints, first_replies: &mutable P.Endpoints,
+    second_requests: &mutable P.Endpoints, second_replies: &mutable P.Endpoints)
+    -> UInt8 imports P = Pipe, W = ProcessWorkers
+    effects { host_io, read(pool), read(target), read(cancel_pipe), write(cancel_pipe), read(unused_cancel), write(unused_cancel),
+        read(first_requests), write(first_requests), read(first_replies), write(first_replies),
+        read(second_requests), write(second_requests), read(second_replies), write(second_replies) }
+{
+    if detach_counter_pipe(first_requests) == false or detach_counter_pipe(first_replies) == false
+        or detach_counter_pipe(second_requests) == false or detach_counter_pipe(second_replies) == false
+        or detach_counter_pipe(unused_cancel) == false or P.close_writer(cancel_pipe) != 0 { return 3 }
+    serve_cancel_worker(pool, &cancel_pipe, target)
+}
+
+enum CounterStart { CounterSupervisor, CounterWorkerExit(UInt8) }
+
+function begin_counter_workers(pool: &mutable W.Pool, target: &Slice<UInt8>,
+    first_requests: &mutable P.Endpoints, first_replies: &mutable P.Endpoints,
+    second_requests: &mutable P.Endpoints, second_replies: &mutable P.Endpoints,
+    first_cancel: &mutable P.Endpoints, second_cancel: &mutable P.Endpoints)
+    -> CounterStart imports P = Pipe, W = ProcessWorkers
+    effects { host_io, read(pool), write(pool), read(target),
+        read(first_requests), write(first_requests), read(first_replies), write(first_replies),
+        read(second_requests), write(second_requests), read(second_replies), write(second_replies),
+        read(first_cancel), write(first_cancel), read(second_cancel), write(second_cancel) }
+{
+    match W.start_worker(pool) {
+        Child => { return CounterWorkerExit(run_counter_child(&pool, first_requests, first_replies,
+            second_requests, second_replies, first_cancel, second_cancel, target)) },
+        Started => {},
+        WorkerLimit => { return CounterWorkerExit(3) },
+        SpawnFailed(_) => { return CounterWorkerExit(3) },
+    };
+    match W.start_worker(pool) {
+        Child => { return CounterWorkerExit(run_counter_child(&pool, second_requests, second_replies,
+            first_requests, first_replies, first_cancel, second_cancel, target)) },
+        Started => {},
+        WorkerLimit => { return CounterWorkerExit(3) },
+        SpawnFailed(_) => { return CounterWorkerExit(3) },
+    };
+    match W.start_worker(pool) {
+        Child => { return CounterWorkerExit(run_cancel_child(&pool, target, first_cancel, second_cancel,
+            first_requests, first_replies, second_requests, second_replies)) },
+        Started => {},
+        WorkerLimit => { return CounterWorkerExit(3) },
+        SpawnFailed(_) => { return CounterWorkerExit(3) },
+    };
+    match W.start_worker(pool) {
+        Child => { return CounterWorkerExit(run_cancel_child(&pool, target, second_cancel, first_cancel,
+            first_requests, first_replies, second_requests, second_replies)) },
+        Started => {},
+        WorkerLimit => { return CounterWorkerExit(3) },
+        SpawnFailed(_) => { return CounterWorkerExit(3) },
+    };
+    if P.close_reader(first_requests) != 0 or P.close_writer(first_replies) != 0
+        or P.close_reader(second_requests) != 0 or P.close_writer(second_replies) != 0
+        or P.close_reader(first_cancel) != 0 or P.close_reader(second_cancel) != 0 { return CounterWorkerExit(3) }
+    CounterSupervisor
+}
+
+function run_service(target: &Slice<UInt8>, certificate: &Slice<UInt8>, key: &Slice<UInt8>)
+    -> UInt8 imports P = Pipe, T = TlsReactor, W = ProcessWorkers effects { host_io, read(target), read(certificate), read(key) }
+{
+    let mutable pool = W.begin()
+    let mutable first_requests = P.open()
+    let mutable first_replies = P.open()
+    let mutable second_requests = P.open()
+    let mutable second_replies = P.open()
+    let mutable first_cancel = P.open()
+    let mutable second_cancel = P.open()
+    let status: UInt8 = if P.open_error(&first_requests) != 0 or P.open_error(&first_replies) != 0
+        or P.open_error(&second_requests) != 0 or P.open_error(&second_replies) != 0
+        or P.open_error(&first_cancel) != 0 or P.open_error(&second_cancel) != 0 { 3 }
+    else {
+        match begin_counter_workers(&mutable pool, target, &mutable first_requests, &mutable first_replies,
+            &mutable second_requests, &mutable second_replies, &mutable first_cancel, &mutable second_cancel)
+        {
+            CounterSupervisor => {
+                let reactor = T.listen(&"127.0.0.1", 0, certificate, key, TlsHttpOne)
+                listen_counter_service(reactor, &mutable pool, &first_requests, &first_replies,
+                    &second_requests, &second_replies, &first_cancel, &second_cancel)
+            },
+            CounterWorkerExit(code) => code,
+        }
+    }
+    let first_in = P.close(first_requests)
+    let first_out = P.close(first_replies)
+    let second_in = P.close(second_requests)
+    let second_out = P.close(second_replies)
+    let first_cancel_closed = P.close(first_cancel)
+    let second_cancel_closed = P.close(second_cancel)
+    let reaped = W.close(pool)
+    if status == 0 and (first_in != 0 or first_out != 0 or second_in != 0 or second_out != 0
+            or first_cancel_closed != 0 or second_cancel_closed != 0 or reaped == false) { 3 }
+    else { status }
+}
+
+function main() -> UInt8 imports P = Process, F = Files effects { host_io } {
+    if P.argument_count() != 3 {
+        F.write_all_error(&"Usage: web-database-live TLS-CHAIN TLS-KEY < postgres-target\n");
+        return 2
+    }
+    let mutable certificate: [UInt8; 2048] = [0; 2048]
+    let mutable key: [UInt8; 2048] = [0; 2048]
+    let cert_length = service_argument(1, &mutable certificate)
+    let key_length = service_argument(2, &mutable key)
+    if cert_length == 0 or key_length == 0 { return 2 }
+    let mutable target: [UInt8; 1684] = [0; 1684]
+    match F.read_all_input(&mutable target) {
+        Complete(count) => {
+            if count == 0 or count > target.len { return 2 }
+            run_service(&target[0..count], &certificate[0..cert_length], &key[0..key_length])
+        },
+        Limit => 2,
+        ReadFailed(_) => 2,
+    }
+}

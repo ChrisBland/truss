@@ -1,0 +1,151 @@
+record ByteRow { offset: UInt64, length: UInt64, hash: UInt64, value: UInt64 }
+record ByteTable { rows: Storage<ByteRow>, arena: Storage<UInt8> }
+record ByteHit { index: UInt64, offset: UInt64, value: UInt64 }
+enum BytePut {
+    Inserted(ByteTable, UInt64, UInt64),
+    Replaced(ByteTable, ByteHit),
+    PutFailed(ByteTable, AllocationError),
+}
+
+enum ByteRemoval {
+    Removed(ByteTable, ByteHit),
+    Absent(ByteTable),
+}
+enum CompactionError {
+    InvalidSpans,
+    WorkspaceFailure(AllocationError),
+}
+enum ByteCompaction {
+    Compacted(ByteTable, UInt64),
+    CompactRejected(ByteTable, CompactionError),
+}
+
+contract ByteMap {
+    model predicate row_rejected(rows: Seq<ByteRow>, arena: Seq<UInt8>, key: Seq<UInt8>, row: UInt64) {
+        if row < rows.len {
+            if rows[row].length == key.len and to_natural(rows[row].offset) + rows[row].length <= arena.len {
+                exists(byte, key.len,
+                    slice(arena, rows[row].offset, to_natural(rows[row].offset) + rows[row].length)[byte] != key[byte])
+            } else { true }
+        } else { false }
+    }
+
+    model predicate rejected_prefix(rows: Seq<ByteRow>, arena: Seq<UInt8>, key: Seq<UInt8>, used: UInt64) {
+        used <= rows.len and forall(row, used, row_rejected(rows, arena, key, row))
+    }
+
+    model lemma extend_rejected_prefix(rows: Seq<ByteRow>, arena: Seq<UInt8>, key: Seq<UInt8>, used: UInt64) {
+        requires used < rows.len
+        requires rejected_prefix(rows, arena, key, used)
+        requires row_rejected(rows, arena, key, used)
+        ensures rejected_prefix(rows, arena, key, to_natural(used) + 1)
+        proof {
+            assert prove_forall(row, to_natural(used) + 1, row_rejected(rows, arena, key, row),
+                if row < used {
+                    instantiate(prior, used, row_rejected(rows, arena, key, prior), row)
+                } else { row == used })
+        }
+    }
+
+    function empty() -> Result<ByteTable, AllocationError> effects { host_io }
+        ensures match result {
+            Success(table) => table.rows.len == 0 and table.rows.capacity == 0
+                and table.arena.len == 0 and table.arena.capacity == 0,
+            Error(_) => false,
+        }
+
+    function lookup(rows: &Slice<ByteRow>, arena: &Slice<UInt8>, key: &Slice<UInt8>)
+        -> Option<ByteHit> effects { read(rows), read(arena), read(key) }
+        ensures match result {
+            Some(found) => if found.index < rows.len {
+                found.offset == rows[found.index].offset and key.len == rows[found.index].length
+                    and found.value == rows[found.index].value
+                    and same_bytes(arena, found.offset, key, 0, key.len)
+                    and rejected_prefix(snapshot(rows), snapshot(arena), snapshot(key), found.index)
+            } else { false },
+            None => rejected_prefix(snapshot(rows), snapshot(arena), snapshot(key), rows.len),
+        }
+        terminates
+
+    function put(rows: Storage<ByteRow>, arena: Storage<UInt8>, key: &Slice<UInt8>, value: UInt64)
+        -> BytePut effects { host_io, read(key) }
+        ensures match result {
+            Inserted(table, index, offset) => if index < table.rows.len {
+                index == old(rows.len) and table.rows.len == old(rows.len) + 1
+                    and offset == old(arena.len) and table.arena.len == offset + key.len
+                    and table.rows[index].offset == offset and table.rows[index].length == key.len
+                    and table.rows[index].value == value
+                    and same_elements_range(table.rows, old(rows), 0, index)
+                    and same_elements_range(table.arena, old(arena), 0, offset)
+                    and same_bytes(table.arena, offset, key, 0, key.len)
+                    and rejected_prefix(old(snapshot(rows)), old(snapshot(arena)), snapshot(key), old(rows.len))
+            } else { false },
+            Replaced(table, hit) => if hit.index < table.rows.len {
+                table.rows.len == old(rows.len) and same_allocation(table.rows, old(rows))
+                    and same_elements(table.arena, old(arena)) and same_allocation(table.arena, old(arena))
+                    and table.arena.capacity == old(arena.capacity)
+                    and table.rows[hit.index].length == key.len and table.rows[hit.index].value == value
+                    and table.rows[hit.index].offset == hit.offset
+                    and hit.offset <= table.arena.len and key.len <= table.arena.len - hit.offset
+                    and same_bytes(table.arena, hit.offset, key, 0, key.len)
+                    and exists(chosen, old(rows.len), old(rows[chosen].length) == key.len, hit.index)
+                    and exists(chosen, old(rows.len), old(rows[chosen].offset) == hit.offset, hit.index)
+                    and exists(chosen, old(rows.len), old(rows[chosen].value) == hit.value, hit.index)
+                    and same_elements_range(table.rows, old(rows), 0, hit.index)
+                    and same_elements_range(table.rows, old(rows), hit.index + 1, table.rows.len - (hit.index + 1))
+            } else { false },
+            PutFailed(table, _) => same_elements(table.rows, old(rows)) and same_allocation(table.rows, old(rows))
+                and table.rows.capacity == old(rows.capacity)
+                and same_elements(table.arena, old(arena)) and same_allocation(table.arena, old(arena))
+                and table.arena.capacity == old(arena.capacity)
+                and (old(rows.len) == old(rows.capacity) or key.len > old(arena.capacity) - old(arena.len)),
+        }
+
+    function remove(rows: Storage<ByteRow>, arena: Storage<UInt8>, key: &Slice<UInt8>)
+        -> ByteRemoval effects { read(key) }
+        ensures match result {
+            Removed(table, hit) => table.rows.len + 1 == old(rows.len)
+                and same_allocation(table.rows, old(rows)) and table.rows.capacity == old(rows.capacity)
+                and same_elements(table.arena, old(arena)) and same_allocation(table.arena, old(arena))
+                and table.arena.capacity == old(arena.capacity)
+                and exists(chosen, old(rows.len), old(rows[chosen].offset) == hit.offset, hit.index)
+                and exists(chosen, old(rows.len), old(rows[chosen].length) == key.len, hit.index)
+                and exists(chosen, old(rows.len), old(rows[chosen].value) == hit.value, hit.index)
+                and hit.offset <= table.arena.len and key.len <= table.arena.len - hit.offset
+                and same_bytes(table.arena, hit.offset, key, 0, key.len)
+                and hit.index <= table.rows.len
+                and same_elements_range(table.rows, old(rows), 0, hit.index)
+                and if hit.index < table.rows.len {
+                    same_elements_range(table.rows, old(rows), hit.index + 1, table.rows.len - (hit.index + 1))
+                        and table.rows[hit.index].offset == old(rows[rows.len - 1].offset)
+                        and table.rows[hit.index].length == old(rows[rows.len - 1].length)
+                        and table.rows[hit.index].hash == old(rows[rows.len - 1].hash)
+                        and table.rows[hit.index].value == old(rows[rows.len - 1].value)
+                } else { true },
+            Absent(table) => rejected_prefix(snapshot(table.rows), snapshot(table.arena), snapshot(key), table.rows.len)
+                and same_elements(table.rows, old(rows)) and same_allocation(table.rows, old(rows))
+                and table.rows.capacity == old(rows.capacity)
+                and same_elements(table.arena, old(arena)) and same_allocation(table.arena, old(arena))
+                and table.arena.capacity == old(arena.capacity),
+        }
+        terminates
+
+    function compact(rows: Storage<ByteRow>, arena: Storage<UInt8>) -> ByteCompaction effects { host_io }
+        ensures match result {
+            Compacted(table, reclaimed) => table.rows.len == old(rows.len)
+                and table.rows.capacity == table.rows.len
+                and table.arena.capacity == table.arena.len
+                and table.arena.len <= old(arena.len)
+                and reclaimed == old(arena.len) - table.arena.len
+                and forall(rank, old(rows.len), table.rows[rank].length == old(rows[rank].length))
+                and forall(rank, old(rows.len), table.rows[rank].hash == old(rows[rank].hash))
+                and forall(rank, old(rows.len), table.rows[rank].value == old(rows[rank].value))
+                and forall(rank, old(rows.len), same_bytes(table.arena, table.rows[rank].offset, old(arena), old(rows[rank].offset), old(rows[rank].length))),
+            CompactRejected(table, _) => same_elements(table.rows, old(rows)) and same_allocation(table.rows, old(rows))
+                and table.rows.capacity == old(rows.capacity)
+                and same_elements(table.arena, old(arena)) and same_allocation(table.arena, old(arena))
+                and table.arena.capacity == old(arena.capacity),
+        }
+
+    function close(table: ByteTable) -> () effects { host_io }
+}

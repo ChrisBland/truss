@@ -1,0 +1,310 @@
+record ClientReceivedHead { consumed: UnsignedWord, delivered: UnsignedWord, offers: UnsignedWord, complete: Bool }
+
+// Wire ends at the first terminal receive. Prefetched bytes precede this call.
+// Each fresh receive publishes the next contiguous prefix of the wire.
+function client_head_over_receives(head: &mutable Slice<UInt8>, wire: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+    widths: &Slice<UnsignedWord>, prefetched: UnsignedWord, capacity: UnsignedWord) -> ClientReceivedHead imports H = HttpClient
+    effects { read(head), write(head), read(wire), read(delimiter), read(widths) }
+    requires delimiter.len == 4
+        and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+    requires prefetched <= wire.len and prefetched <= capacity and capacity > 0
+    ensures result.offers <= widths.len and result.consumed <= result.delivered and result.delivered <= wire.len
+        and result.delivered >= prefetched and result.delivered - result.consumed <= capacity
+        and result.consumed <= head.len
+        and same_bytes(head, 0, wire, 0, result.consumed)
+        and (if result.complete {
+            result.consumed >= 4 and same_bytes(wire, result.consumed - 4, delimiter, 0, 4)
+                and byte_pattern_absent(byte_window(wire, 0, result.consumed - 1), 13, 10, 13, 10)
+        } else {
+            (result.consumed == wire.len or result.consumed == head.len)
+                and byte_pattern_absent(byte_window(wire, 0, result.consumed), 13, 10, 13, 10)
+        })
+    terminates
+{
+    let mutable used: UnsignedWord = 0
+    let mutable delivered = prefetched
+    let mutable next: UnsignedWord = 0
+    while used < head.len and used < wire.len
+        invariant used <= head.len and used <= delivered and delivered <= wire.len
+        invariant delivered - used <= capacity and prefetched <= delivered and next <= widths.len
+        invariant same_bytes(head, 0, wire, 0, used)
+        invariant byte_pattern_absent(byte_window(head, 0, used), 13, 10, 13, 10)
+        decreases head.len - used
+    {
+        if used == delivered {
+            let width = if next == widths.len { capacity } else { widths[next] }
+            if next < widths.len { next = next + 1 }
+            let received = client_receive_width(wire.len - delivered, capacity, width)
+            delivered = delivered + received
+        }
+        let step = H.append_first_head(head, &wire[used..delivered], delimiter, used)
+        let end = used + step.consumed
+        proof {
+            assert same_bytes(head, 0, wire, 0, used)
+            assert same_bytes(head, used, wire, used, step.consumed)
+            assert same_bytes(head, 0, wire, 0, end)
+        }
+        if step.complete {
+            proof {
+                assert same_bytes(wire, end - 4, delimiter, 0, 4)
+                assert byte_pattern_absent(byte_window(wire, 0, end - 1), 13, 10, 13, 10)
+            }
+            return ClientReceivedHead { consumed: end, delivered: delivered, offers: next, complete: true }
+        }
+        used = end
+    }
+    proof { assert byte_pattern_absent(byte_window(wire, 0, used), 13, 10, 13, 10) }
+    ClientReceivedHead { consumed: used, delivered: delivered, offers: next, complete: false }
+}
+
+function prove_client_head_agreement(wire: &Slice<UInt8>, delimiter: &Slice<UInt8>, limit: UnsignedWord,
+    left: ClientReceivedHead, right: ClientReceivedHead) -> Bool
+    effects { read(wire), read(delimiter) }
+    requires delimiter.len == 4
+        and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+    requires left.consumed <= wire.len and left.consumed <= limit
+    requires right.consumed <= wire.len and right.consumed <= limit
+    requires if left.complete {
+        left.consumed >= 4 and same_bytes(wire, left.consumed - 4, delimiter, 0, 4)
+            and byte_pattern_absent(byte_window(wire, 0, left.consumed - 1), 13, 10, 13, 10)
+    } else {
+        (left.consumed == wire.len or left.consumed == limit)
+            and byte_pattern_absent(byte_window(wire, 0, left.consumed), 13, 10, 13, 10)
+    }
+    requires if right.complete {
+        right.consumed >= 4 and same_bytes(wire, right.consumed - 4, delimiter, 0, 4)
+            and byte_pattern_absent(byte_window(wire, 0, right.consumed - 1), 13, 10, 13, 10)
+    } else {
+        (right.consumed == wire.len or right.consumed == limit)
+            and byte_pattern_absent(byte_window(wire, 0, right.consumed), 13, 10, 13, 10)
+    }
+    ensures result and left.consumed == right.consumed and left.complete == right.complete
+    terminates
+{
+    if left.complete {
+        if right.complete {
+            if left.consumed < right.consumed {
+                proof { assert byte_pattern_conflict(byte_window(wire, 0, right.consumed - 1), left.consumed - 4, byte_window(delimiter, 0, 4), 13, 10, 13, 10) }
+                return false
+            }
+            if right.consumed < left.consumed {
+                proof { assert byte_pattern_conflict(byte_window(wire, 0, left.consumed - 1), right.consumed - 4, byte_window(delimiter, 0, 4), 13, 10, 13, 10) }
+                return false
+            }
+        } else {
+            proof { assert byte_pattern_conflict(byte_window(wire, 0, right.consumed), left.consumed - 4, byte_window(delimiter, 0, 4), 13, 10, 13, 10) }
+            return false
+        }
+    } else if right.complete {
+        proof { assert byte_pattern_conflict(byte_window(wire, 0, left.consumed), right.consumed - 4, byte_window(delimiter, 0, 4), 13, 10, 13, 10) }
+        return false
+    }
+    true
+}
+
+record NextChunkHead {
+    cursor: ChunkTranscriptCursor, complete: Bool,
+}
+
+function receive_next_chunk_head(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, widths_left: &Slice<UnsignedWord>, widths_right: &Slice<UnsignedWord>,
+    start: ChunkTranscriptCursor, capacity: UnsignedWord) -> NextChunkHead
+    effects { read(left), write(left), read(right), write(right), read(wire), read(widths_left), read(widths_right) }
+    requires capacity > 0 and left.len == right.len
+    requires start.consumed <= start.left_published and start.left_published <= wire.len
+    requires start.consumed <= start.right_published and start.right_published <= wire.len
+    requires start.left_published - start.consumed <= capacity
+    requires start.right_published - start.consumed <= capacity
+    requires start.left_offers <= widths_left.len and start.right_offers <= widths_right.len
+    ensures start.consumed <= result.cursor.consumed and result.cursor.consumed <= wire.len
+        and result.cursor.consumed <= result.cursor.left_published and result.cursor.left_published <= wire.len
+        and result.cursor.consumed <= result.cursor.right_published and result.cursor.right_published <= wire.len
+        and result.cursor.left_published - result.cursor.consumed <= capacity
+        and result.cursor.right_published - result.cursor.consumed <= capacity
+        and result.cursor.left_offers <= widths_left.len and result.cursor.right_offers <= widths_right.len
+        and result.cursor.consumed - start.consumed <= left.len
+        and same_bytes(left, 0, wire, start.consumed, result.cursor.consumed - start.consumed)
+        and same_bytes(right, 0, wire, start.consumed, result.cursor.consumed - start.consumed)
+        and (if result.complete { result.cursor.consumed - start.consumed >= 4 }
+            else { result.cursor.consumed == wire.len or result.cursor.consumed - start.consumed == left.len })
+    terminates
+{
+    let offset = start.consumed
+    let l = start.left_offers
+    let r = start.right_offers
+    let delimiter = "\r\n\r\n"
+    let a = client_head_over_receives(left, &wire[offset..wire.len], &delimiter, &widths_left[l..widths_left.len],
+        start.left_published - offset, capacity)
+    let b = client_head_over_receives(right, &wire[offset..wire.len], &delimiter, &widths_right[r..widths_right.len],
+        start.right_published - offset, capacity)
+    let agree = prove_client_head_agreement(&wire[offset..wire.len], &delimiter, left.len, a, b)
+    proof {
+        assert agree
+        assert same_bytes(left, 0, wire, offset, a.consumed)
+        assert same_bytes(right, 0, wire, offset, a.consumed)
+    }
+    NextChunkHead {
+        cursor: ChunkTranscriptCursor {
+            consumed: offset + a.consumed, left_published: offset + a.delivered, right_published: offset + b.delivered,
+            left_offers: l + a.offers, right_offers: r + b.offers,
+        },
+        complete: a.complete,
+    }
+}
+
+record PairedChunkExchange {
+    cursor: ChunkTranscriptCursor, left_committed: UnsignedWord, right_committed: UnsignedWord,
+    acknowledged: UnsignedWord, status: UInt8,
+}
+
+function receive_paired_chunk_response(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, widths_left: &Slice<UnsignedWord>, widths_right: &Slice<UnsignedWord>,
+    start: ChunkTranscriptCursor, limits: ChunkTransportLimits, capacity: UnsignedWord)
+    -> PairedChunkExchange imports C = HttpClient
+    effects { read(left), write(left), read(right), write(right), read(wire), read(widths_left), read(widths_right) }
+    requires capacity > 0 and limits.terminal <= ScriptReceiveFailure and limits.decode.line <= LINE_BYTES
+    requires start.consumed <= start.left_published and start.left_published <= wire.len
+    requires start.consumed <= start.right_published and start.right_published <= wire.len
+    requires start.left_published - start.consumed <= capacity
+    requires start.right_published - start.consumed <= capacity
+    requires start.left_offers <= widths_left.len and start.right_offers <= widths_right.len
+    requires wire.len - start.consumed <= left.len and wire.len - start.consumed <= right.len
+    ensures start.consumed <= result.left_committed and result.left_committed <= result.cursor.consumed
+        and start.consumed <= result.right_committed and result.right_committed <= result.cursor.consumed
+        and result.cursor.consumed <= result.cursor.left_published and result.cursor.left_published <= wire.len
+        and result.cursor.consumed <= result.cursor.right_published and result.cursor.right_published <= wire.len
+        and result.cursor.left_published - result.left_committed <= capacity
+        and result.cursor.right_published - result.right_committed <= capacity
+        and result.cursor.left_offers <= widths_left.len and result.cursor.right_offers <= widths_right.len
+        and result.acknowledged <= result.cursor.consumed - start.consumed and result.acknowledged <= limits.writable
+        and (if result.status != ChunkWriteStopped {
+            result.left_committed == result.cursor.consumed and result.right_committed == result.cursor.consumed
+        } else { result.cursor.consumed < wire.len and result.acknowledged == limits.writable })
+    and same_bytes(left, 0, right, 0, result.acknowledged)
+    terminates
+{
+    let mutable head_left: [UInt8; HEAD_BYTES] = [0; HEAD_BYTES]
+    let mutable head_right: [UInt8; HEAD_BYTES] = [0; HEAD_BYTES]
+    let head = receive_next_chunk_head(&mutable head_left, &mutable head_right, wire,
+        widths_left, widths_right, start, capacity)
+    let at = head.cursor.consumed
+    if head.complete == false {
+        let status = if at - start.consumed == HEAD_BYTES { ChunkLimit }
+            else { transport_chunk_status(ChunkTruncated, limits.terminal) }
+        return PairedChunkExchange { cursor: head.cursor, left_committed: at, right_committed: at,
+            acknowledged: 0, status: status }
+    }
+    let count = at - start.consumed
+    proof { assert same_bytes(head_left, 0, head_right, 0, count) }
+    let parsed_left = C.parse_get_response(&head_left[0..count])
+    let parsed_right = C.parse_get_response(&head_right[0..count])
+    proof {
+        assert parsed_left.framing == parsed_right.framing
+        assert parsed_left.status == parsed_right.status
+        assert parsed_left.minor == parsed_right.minor
+        assert parsed_left.length == parsed_right.length
+    }
+    if parsed_left.framing != 5 {
+        return PairedChunkExchange { cursor: head.cursor, left_committed: at, right_committed: at,
+            acknowledged: 0, status: ChunkMalformed }
+    }
+    let l = head.cursor.left_offers
+    let r = head.cursor.right_offers
+    let body = paired_chunk_transport(left, right, &wire[at..wire.len],
+        &widths_left[l..widths_left.len], &widths_right[r..widths_right.len], limits,
+        ClientReceiveSetup { left_prefetched: head.cursor.left_published - at,
+            right_prefetched: head.cursor.right_published - at, capacity: capacity })
+    PairedChunkExchange {
+        cursor: ChunkTranscriptCursor {
+            consumed: at + body.logical, left_published: at + body.left_published,
+            right_published: at + body.right_published,
+            left_offers: l + body.left_offers, right_offers: r + body.right_offers,
+        },
+        left_committed: at + body.left_committed, right_committed: at + body.right_committed,
+        acknowledged: body.acknowledged, status: body.status,
+    }
+}
+
+record ContinuousChunkPair {
+    first_end: UnsignedWord, second_start: UnsignedWord, started_second: Bool,
+    result: PairedChunkExchange, acknowledged: UnsignedWord,
+}
+
+function receive_two_paired_chunk_responses(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, widths_left: &Slice<UnsignedWord>, widths_right: &Slice<UnsignedWord>,
+    limits: ChunkTransportLimits, setup: ClientReceiveSetup) -> ContinuousChunkPair
+    effects { read(left), write(left), read(right), write(right), read(wire), read(widths_left), read(widths_right) }
+    requires wire.len <= left.len and wire.len <= right.len
+    requires setup.capacity > 0 and limits.terminal <= ScriptReceiveFailure and limits.decode.line <= LINE_BYTES
+    requires setup.left_prefetched <= wire.len and setup.left_prefetched <= setup.capacity
+    requires setup.right_prefetched <= wire.len and setup.right_prefetched <= setup.capacity
+    ensures result.first_end <= result.result.cursor.consumed and result.result.cursor.consumed <= wire.len
+        and (if result.started_second { result.second_start == result.first_end }
+            else { result.result.cursor.consumed == result.first_end })
+    and result.result.left_committed <= result.result.cursor.consumed
+    and result.result.right_committed <= result.result.cursor.consumed
+    and result.result.cursor.consumed <= result.result.cursor.left_published
+    and result.result.cursor.consumed <= result.result.cursor.right_published
+    and result.result.cursor.left_published <= wire.len and result.result.cursor.right_published <= wire.len
+    and result.result.cursor.left_published - result.result.left_committed <= setup.capacity
+    and result.result.cursor.right_published - result.result.right_committed <= setup.capacity
+    and result.result.cursor.left_offers <= widths_left.len
+    and result.result.cursor.right_offers <= widths_right.len
+    and result.acknowledged <= result.result.cursor.consumed and result.acknowledged <= limits.writable
+    and same_bytes(left, 0, right, 0, result.acknowledged)
+    and same_bytes(wire, result.result.cursor.consumed, old(wire),
+        result.result.cursor.consumed, wire.len - result.result.cursor.consumed)
+    terminates
+{
+    let initial = ChunkTranscriptCursor {
+        consumed: 0, left_published: setup.left_prefetched, right_published: setup.right_prefetched,
+        left_offers: 0, right_offers: 0,
+    }
+    let first = receive_paired_chunk_response(left, right, wire, widths_left, widths_right, initial, limits, setup.capacity)
+    let boundary = first.cursor.consumed
+    let prefix = first.acknowledged
+    if first.status != ChunkComplete {
+        return ContinuousChunkPair { first_end: boundary, second_start: 0, started_second: false,
+            result: first, acknowledged: prefix }
+    }
+    let second = receive_paired_chunk_response(&mutable left[prefix..left.len], &mutable right[prefix..right.len],
+        wire, widths_left, widths_right, first.cursor,
+        ChunkTransportLimits { decode: limits.decode, writable: limits.writable - prefix, terminal: limits.terminal },
+        setup.capacity)
+    let acknowledged = prefix + second.acknowledged
+    proof {
+        assert same_bytes(left, 0, right, 0, prefix)
+        assert same_bytes(left, prefix, right, prefix, second.acknowledged)
+        assert same_bytes(left, 0, right, 0, acknowledged)
+    }
+    ContinuousChunkPair { first_end: boundary, second_start: boundary, started_second: true,
+        result: second, acknowledged: acknowledged }
+}
+
+function check_continuous_chunk_handoff() -> Bool imports X = Bytes {
+    let first = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n"
+    let second = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\n"
+    let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\nnext"
+    let a_widths: [UnsignedWord; 7] = [1, 3, 2, 5, 1, 1, 2]
+    let b_widths: [UnsignedWord; 4] = [5, 2, 1, 64]
+    let mutable left: [UInt8; 160] = [18; 160]
+    let mutable right: [UInt8; 160] = [19; 160]
+    let limits = PairedChunkLimits { decoded: 8, framing: 64, line: 32 }
+    let prefetch = ClientReceiveSetup { left_prefetched: 0, right_prefetched: 60, capacity: 64 }
+    let complete = receive_two_paired_chunk_responses(&mutable left, &mutable right, &wire,
+        &a_widths, &b_widths, ChunkTransportLimits { decode: limits, writable: 8, terminal: ScriptReceiveEof }, prefetch)
+    if complete.started_second == false or complete.result.status != ChunkComplete
+        or complete.first_end != first.len or complete.second_start != first.len
+        or complete.result.cursor.consumed != first.len + second.len or complete.acknowledged != 5
+        or X.matching_prefix(&left, 0, &"abxyz") != 5 or X.matching_prefix(&right, 0, &"abxyz") != 5 { return false }
+    let short = receive_two_paired_chunk_responses(&mutable left, &mutable right, &wire,
+        &a_widths, &b_widths, ChunkTransportLimits { decode: limits, writable: 3, terminal: ScriptReceiveEof }, prefetch)
+    if short.started_second == false or short.result.status != ChunkWriteStopped
+        or short.first_end != first.len or short.second_start != first.len or short.acknowledged != 3
+        or X.matching_prefix(&left, 0, &"abx") != 3 or X.matching_prefix(&right, 0, &"abx") != 3 { return false }
+    let cut = first.len + 7
+    let truncated = receive_two_paired_chunk_responses(&mutable left, &mutable right, &wire[0..cut],
+        &a_widths, &b_widths, ChunkTransportLimits { decode: limits, writable: 8, terminal: ScriptReceiveEof }, prefetch)
+    truncated.started_second and truncated.result.status == ChunkTruncated and truncated.acknowledged == 2
+        and truncated.second_start == first.len and truncated.result.cursor.consumed == cut
+}

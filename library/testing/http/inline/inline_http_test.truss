@@ -1,0 +1,67 @@
+implementation InlineHttpTest of HttpTest {
+    function read_request(input: &Slice<UInt8>, max_head: UnsignedWord, max_body: UnsignedWord, eof: Bool)
+        -> RequestResult imports H = Http, S = HttpServer, M = HttpMessage
+    {
+        if input.len == 0 and eof { return RequestEnd }
+        let limit = if max_head < input.len { max_head } else { input.len }
+        let head_end = H.framing_head_end(&input[0..limit])
+        if head_end == 0 {
+            if input.len >= max_head { return RequestRejected(431) }
+            return if eof { RequestTruncated } else { RequestHeadPending }
+        }
+        let plan = S.inspect_head(&input[0..head_end], max_head, max_body)
+        if plan.status != 0 { return RequestRejected(plan.status) }
+        if plan.chunked { return RequestChunked }
+        let selected = H.take_payload(input.len - head_end, plan.body_remaining)
+        let body = M.receive_body(true, plan.body_remaining, selected.consumed, eof)
+        if body.truncated { return RequestTruncated }
+        if body.complete == false { return RequestBodyPending }
+        proof { assert body.accepted == plan.body_remaining }
+        let body_end = head_end + body.accepted
+        RequestReady(RequestSpan { method: plan.method, minor: plan.minor, path_start: plan.path_start,
+            path_end: plan.path_end, head_end: head_end, body_end: body_end, implicit_root: plan.implicit_root,
+            asterisk: plan.asterisk })
+    }
+
+    private function rejected_response() -> ResponseWrite
+        ensures result.complete == false and result.head_end == 0 and result.end == 0
+        terminates
+    {
+        ResponseWrite { complete: false, head_end: 0, end: 0 }
+    }
+
+    function write_response(output: &mutable Slice<UInt8>, scratch: &mutable Slice<UInt8>, minor: UInt8,
+        status: UInt16, head_only: Bool, content_type: &Slice<UInt8>, body: &Slice<UInt8>) -> ResponseWrite
+        imports H = Http
+    {
+        if status < 200 { return rejected_response() }
+        let no_body = status == 204 or status == 304
+        let framing: H.HttpResponseFraming = if no_body { ResponseNoBody } else { ResponseFixedLength }
+        let declared = if no_body { 0 } else { body.len }
+        let payload = if no_body or head_only { 0 } else { body.len }
+        if payload > output.len { return rejected_response() }
+        let head = H.response_head(minor, status, framing, declared, false)
+        let head_end = H.write_response_head(scratch, &head, content_type)
+        if head_end == 0 or head_end > output.len - payload { return rejected_response() }
+        let end = copy_response(output, &scratch, head_end, body, payload)
+        ResponseWrite { complete: true, head_end: head_end, end: end }
+    }
+
+    private function copy_response(output: &mutable Slice<UInt8>, head: &Slice<UInt8>, head_end: UnsignedWord,
+        body: &Slice<UInt8>, payload: UnsignedWord) -> UnsignedWord imports B = Bytes
+        effects { write(output), read(head), read(body) }
+        requires head_end <= head.len and payload <= body.len
+        requires to_natural(head_end) + to_natural(payload) <= to_natural(output.len)
+        ensures result == head_end + payload and result <= output.len
+            and same_bytes(output, 0, head, 0, head_end)
+            and same_bytes(output, head_end, body, 0, payload)
+            and same_bytes(output, result, old(output), result, output.len - result)
+        terminates
+    {
+        let end = head_end + payload
+        proof { assert same_bytes(output, end, old(output), end, output.len - end) }
+        B.copy(&mutable output[0..head_end], 0, head, 0, head_end);
+        B.copy(&mutable output[head_end..end], 0, body, 0, payload);
+        end
+    }
+}

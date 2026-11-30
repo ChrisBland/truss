@@ -1,0 +1,5 @@
+# Checked WordCounts hash lifecycle
+
+The cross-compiler lifecycle test stages the current `truss/collections/word-counts` contract and `truss/collections/word-counts/hash` provider. The fixture counts `xpaxp` through collision wrap, index growth, and repeated hits. It also discards the index from a nonempty valid table to exercise rebuilding before the next insertion.
+
+The test runs the native executable and replays the source proof with both compilers. It independently checks the exact lookup and indexed insertion call closures with historical probe rules disabled. Altered implementations exercise an early stop on an occupied bucket, a wrong wrapped slot, an unproved absence claim, publication of the wrong row marker, modification of a neighboring bucket, and a count update that changes the key spelling. Each invalid implementation must fail the corresponding source check and strict replay. [Lifecycle tests](../../../tests/stage_one/word_probe_lifecycle.rs) · [Shared current caller](../../../../library/collections/word-counts/tests/heap/observation.truss)

@@ -1,0 +1,243 @@
+const PATH_BYTES: UnsignedWord = 103
+const TMP_PREFIX_BYTES: UnsignedWord = 5
+
+function socket_path(path: &mutable Slice<UInt8>) -> Bool
+    imports R = Random, H = Hex effects { host_io, write(path) }
+    requires path.len == PATH_BYTES
+{
+    let mutable random: [UInt8; 46] = [0; 46]
+    match R.fill(&mutable random) {
+        EntropyFilled => {},
+        EntropyTooLarge => { return false },
+        EntropyUnavailable => { return false },
+    }
+    path[0] = '/'
+    path[1] = 't'
+    path[2] = 'm'
+    path[3] = 'p'
+    path[4] = '/'
+    path[5] = 't'
+    path[6] = 'r'
+    path[7] = 'u'
+    path[8] = 's'
+    path[9] = 's'
+    path[10] = '-'
+    match H.encode(&random, &mutable path[11..path.len]) {
+        HexWritten(count) => count == 92,
+        HexOddLength => false,
+        HexInvalidDigit(_) => false,
+        HexNoSpace => false,
+    }
+}
+
+function deadline(interval: UnsignedWord) -> UnsignedWord imports C = Clock effects { host_io } {
+    match C.monotonic_nanoseconds() {
+        Reading(now) => if interval <= 18446744073709551615 - now { now + interval } else { 0 },
+        ClockUnavailable => 0,
+    }
+}
+
+function opened(status: U.UnixOpen) -> Bool imports U = UnixSocket {
+    match status {
+        UnixOpened => true,
+        UnixInvalidPath => false,
+        UnixOpenTimedOut => false,
+        UnixOpenFailed(_) => false,
+    }
+}
+
+function sent(stream: &U.Stream, bytes: &Slice<UInt8>, stop: UnsignedWord) -> Bool
+    imports U = UnixSocket effects { host_io, read(stream), read(bytes) }
+{
+    match U.send_until(stream, bytes, stop) {
+        UnixTransferred(count) => count == bytes.len,
+        UnixIdle => bytes.len == 0,
+        UnixEnd => false,
+        UnixTimedOut => false,
+        UnixTransferFailed(_) => false,
+    }
+}
+
+function remove_path(path: &Slice<UInt8>) -> Bool imports R = RootedDirectories effects { host_io, read(path) }
+    requires path.len == PATH_BYTES
+{
+    let directory = R.open_root(&"/tmp\0")
+    if R.open_error(&directory) == 0 {
+        return remove_entry(directory, &path[TMP_PREFIX_BYTES..path.len])
+    }
+    R.close(directory);
+    // Darwin spells the physical directory /private/tmp.
+    let physical = R.open_root(&"/private/tmp\0")
+    remove_entry(physical, &path[TMP_PREFIX_BYTES..path.len])
+}
+
+function remove_entry(directory: R.Directory, name: &Slice<UInt8>) -> Bool
+    imports R = RootedDirectories effects { host_io, read(name) }
+{
+    let removed = R.open_error(&directory) == 0 and R.remove(&directory, name) == 0
+    let status = R.close(directory)
+    removed and status == 0
+}
+
+function registered(reactor: &mutable U.Reactor, stop: UnsignedWord) -> Option<U.UnixPollToken>
+    imports U = UnixSocket effects { host_io, read(reactor), write(reactor) }
+{
+    match U.reactor_accept(reactor, stop) {
+        UnixRegistered(token) => Some(token),
+        UnixAcceptFull => None,
+        UnixAcceptFailed(_) => None,
+    }
+}
+
+function ready_for(batch: &U.UnixReadyBatch, token: U.UnixPollToken, flag: UInt8) -> Bool
+    imports U = UnixSocket effects { read(batch) }
+{
+    if batch.status != UnixPollReady { return false }
+    if token.slot == 1 {
+        return batch.first_generation == token.generation
+            and bitwise_and(batch.first, flag) != 0
+    }
+    if token.slot == 2 {
+        return batch.second_generation == token.generation
+            and bitwise_and(batch.second, flag) != 0
+    }
+    false
+}
+
+function stale(reactor: &mutable U.Reactor, token: U.UnixPollToken, stop: UnsignedWord) -> Bool
+    imports U = UnixSocket effects { host_io, read(reactor), write(reactor) }
+{
+    let mutable byte: [UInt8; 1] = [165]
+    let refused_read = match U.reactor_receive(&reactor, token, &mutable byte, stop) {
+        UnixTransferFailed(error) => error == 9 and byte[0] == 165,
+        UnixTransferred(_) => false, UnixIdle => false, UnixEnd => false, UnixTimedOut => false,
+    }
+    let refused_send = match U.reactor_send(&reactor, token, &"stale", stop) {
+        UnixTransferFailed(error) => error == 9,
+        UnixTransferred(_) => false, UnixIdle => false, UnixEnd => false, UnixTimedOut => false,
+    }
+    U.reactor_accepts(&reactor, token) == false and refused_read and refused_send
+        and U.reactor_interest(reactor, token, false, false) == false
+        and U.reactor_retire(reactor, token) == false
+}
+
+function read_message(reactor: &U.Reactor, token: U.UnixPollToken, bytes: &Slice<UInt8>, stop: UnsignedWord) -> Bool
+    imports U = UnixSocket, B = Bytes effects { host_io, read(reactor), read(bytes) }
+{
+    let mutable output: [UInt8; 4] = [165; 4]
+    if bytes.len >= output.len { return false }
+    match U.reactor_receive(reactor, token, &mutable output[0..bytes.len + 1], stop) {
+        UnixTransferred(count) => count == bytes.len and output[bytes.len] == 165 and B.starts_with(&output[0..count], 0, bytes),
+        UnixTransferFailed(_) => false, UnixIdle => false, UnixEnd => false, UnixTimedOut => false,
+    }
+}
+
+function full_pair(reactor: &mutable U.Reactor, first: U.UnixPollToken, second: U.UnixPollToken,
+    client_a: &U.Stream, client_b: &U.Stream, stop: UnsignedWord) -> UInt8
+    imports U = UnixSocket effects { host_io, read(reactor), write(reactor), read(client_a), read(client_b) }
+{
+    if U.reactor_wait(&reactor, 0).status != UnixPollIdle { return 11 }
+    if U.reactor_interest(reactor, first, false, true) == false { return 12 }
+    let writable = U.reactor_wait(&reactor, 20)
+    if ready_for(&writable, first, 2) == false or writable.second != 0 { return 13 }
+    if U.reactor_interest(reactor, first, true, false) == false { return 14 }
+    if sent(client_a, &[65, 0, 67], stop) == false or sent(client_b, &"B", stop) == false { return 15 }
+    if U.reactor_interest(reactor, first, false, false) == false { return 41 }
+    let only_second = U.reactor_wait(&reactor, 20)
+    if only_second.first != 0 or ready_for(&only_second, second, 1) == false { return 42 }
+    if U.reactor_interest(reactor, first, true, false) == false { return 43 }
+    let both = U.reactor_wait(&reactor, 20)
+    if ready_for(&both, first, 1) == false or ready_for(&both, second, 1) == false or both.listener != 0 { return 16 }
+    if read_message(&reactor, second, &"B", stop) == false
+        or read_message(&reactor, first, &[65, 0, 67], stop) == false { return 17 }
+    let ready = U.UnixPollToken { slot: 1, generation: both.first_generation }
+    if U.reactor_retire(reactor, ready) == false or stale(reactor, ready, stop) == false { return 18 }
+    0
+}
+
+function replacement_exchange(reactor: &mutable U.Reactor, old: U.UnixPollToken, client: &U.Stream,
+    stop: UnsignedWord) -> UInt8
+    imports U = UnixSocket effects { host_io, read(reactor), write(reactor), read(client) }
+{
+    let batch = U.reactor_wait(&reactor, 20)
+    if batch.status != UnixPollReady or bitwise_and(batch.listener, 1) == 0 { return 21 }
+    let fresh = match registered(reactor, stop) { Some(token) => token, None => { return 22 } }
+    if fresh.slot != old.slot or fresh.generation <= old.generation or stale(reactor, old, stop) == false { return 23 }
+    if sent(client, &"N", stop) == false or U.shutdown_write(client) == false { return 24 }
+    let readable = U.reactor_wait(&reactor, 20)
+    if ready_for(&readable, fresh, 1) == false or read_message(&reactor, fresh, &"N", stop) == false { return 25 }
+    let mutable sentinel: [UInt8; 1] = [165]
+    let ended = match U.reactor_receive(&reactor, fresh, &mutable sentinel, stop) {
+        UnixEnd => sentinel[0] == 165,
+        UnixTransferred(_) => false, UnixIdle => false, UnixTimedOut => false, UnixTransferFailed(_) => false,
+    }
+    if ended == false { return 26 }
+    let sent_back = match U.reactor_send(&reactor, fresh, &[0, 65], stop) {
+        UnixTransferred(count) => count == 2,
+        UnixTransferFailed(_) => false, UnixIdle => false, UnixEnd => false, UnixTimedOut => false,
+    }
+    if sent_back == false { return 44 }
+    let mutable reply: [UInt8; 3] = [165; 3]
+    let matched = match U.receive_until(client, &mutable reply, stop) {
+        UnixTransferred(count) => count == 2 and reply[0] == 0 and reply[1] == 65 and reply[2] == 165,
+        UnixTransferFailed(_) => false, UnixIdle => false, UnixEnd => false, UnixTimedOut => false,
+    }
+    if matched == false { return 45 }
+    if U.reactor_retire(reactor, fresh) == false or stale(reactor, fresh, stop) == false { return 27 }
+    0
+}
+
+function exercise(reactor: &mutable U.Reactor, path: &Slice<UInt8>, stop: UnsignedWord) -> UInt8
+    imports U = UnixSocket effects { host_io, read(reactor), write(reactor), read(path) }
+{
+    if U.reactor_wait(&reactor, 1).status != UnixPollIdle { return 31 }
+    let invalid = U.reactor_wait(&reactor, 51)
+    if invalid.status != UnixPollFailed or invalid.error != 22 or invalid.listener != 0 { return 46 }
+    let a = U.connect_until(path, stop)
+    let b = U.connect_until(path, stop)
+    let first_wait = U.reactor_wait(&reactor, 20)
+    let result: UInt8 = if first_wait.status == UnixPollReady and bitwise_and(first_wait.listener, 1) != 0 {
+        pair_and_replacement(reactor, &a, &b, path, stop)
+    } else { 32 }
+    let a_closed = U.close_stream(a)
+    let b_closed = U.close_stream(b)
+    if a_closed == false or b_closed == false { 33 } else { result }
+}
+
+function pair_and_replacement(reactor: &mutable U.Reactor, a: &U.Stream, b: &U.Stream, path: &Slice<UInt8>,
+    stop: UnsignedWord) -> UInt8 imports U = UnixSocket
+    effects { host_io, read(reactor), write(reactor), read(a), read(b), read(path) }
+{
+    let first = match registered(reactor, stop) { Some(token) => token, None => { return 34 } }
+    let second = match registered(reactor, stop) { Some(token) => token, None => { return 35 } }
+    if first.slot != 1 or second.slot != 2 or first.generation == 0 or second.generation == 0 { return 36 }
+    match U.reactor_accept(reactor, 0) {
+        UnixAcceptFull => {},
+        UnixRegistered(_) => { return 37 }, UnixAcceptFailed(_) => { return 38 },
+    }
+    let paired = full_pair(reactor, first, second, a, b, stop)
+    if paired != 0 { return paired }
+    let next = U.connect_until(path, stop)
+    let status = replacement_exchange(reactor, first, &next, stop)
+    let closed = U.close_stream(next)
+    if closed == false { return 39 }
+    if U.reactor_accepts(&reactor, second) == false { return 40 }
+    status
+}
+
+function main() -> UInt8 imports U = UnixSocket effects { host_io } {
+    let mutable path: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
+    if socket_path(&mutable path) == false { return 1 }
+    let listener = U.listen(&path)
+    if opened(U.listener_status(&listener)) == false {
+        U.close_listener(listener);
+        return 2
+    }
+    let mutable reactor = U.reactor(listener)
+    let result: UInt8 = if opened(U.reactor_status(&reactor)) {
+        exercise(&mutable reactor, &path, deadline(3000000000))
+    } else { 4 }
+    let closed = U.reactor_close(reactor)
+    let removed = remove_path(&path)
+    if closed == false or removed == false { 3 } else { result }
+}

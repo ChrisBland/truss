@@ -1,0 +1,193 @@
+enum FileTransfer { Progress(UnsignedWord), EndOfInput, Interrupted, Failed(UInt32) }
+enum ApprovedFileTransfer {
+    ApprovedProgress(UnsignedWord), ApprovedEnd, ApprovedInterrupted, ApprovedMismatch, ApprovedFailed(UInt32),
+}
+record FileWriteReport { complete: Bool, count: UnsignedWord }
+enum FileReadAll { Complete(UnsignedWord), Limit, ReadFailed(UInt32) }
+enum FileLength { Regular(UnsignedWord), LengthUnavailable }
+enum FileSync { Synchronized, SyncInterrupted, SyncFailed(UInt32) }
+enum FileResize { Resized, ResizeInterrupted, ResizeFailed(UInt32) }
+enum BufferedFileStatus {
+    FileBufferProgress, FileBufferEnded, FileBufferIdle, FileBufferInterrupted,
+    FileBufferWouldBlock, FileBufferCancelled, FileBufferFailed,
+}
+record BufferedFileStep { status: BufferedFileStatus, count: UnsignedWord, error: UInt32 }
+record DirectoryBatch { count: UInt32, ok: Bool }
+record DirectoryEntry {
+    bytes: UnsignedWord,
+    name_offset: UnsignedWord,
+    name_length: UnsignedWord,
+    directory: Bool,
+    regular_file: Bool,
+}
+
+contract Files {
+    opaque resource type File
+    opaque resource type Directory
+
+    // Paths use the host's byte encoding and end in NUL.
+    function open_read(path: &Slice<UInt8>) -> File effects { host_io, read(path) }
+    // Open an existing file for reading and writing, preserving its contents.
+    function open_update(path: &Slice<UInt8>) -> File effects { host_io, read(path) }
+    // Create a new file exclusively at path, failing if it already exists.
+    function create_new(path: &Slice<UInt8>, mode: UInt16) -> File effects { host_io, read(path) }
+    function create_temporary(template: &mutable Slice<UInt8>) -> File
+        effects { host_io, read(template), write(template) }
+    function open_error(file: &File) -> UInt32 effects { read(file) }
+    // The regular file's byte length at the time of the descriptor query.
+    // Open files remain queryable when their directory entry is removed.
+    function regular_length(file: &File) -> FileLength effects { host_io, read(file) }
+    // Observe the extent of one borrowed file under the caller's stability premise.
+    function stable_regular_length(file: &File) -> FileLength effects { host_io, read(file) }
+        requires stable_file(file)
+        ensures match result {
+            Regular(count) => count == file_extent(file),
+            LengthUnavailable => true,
+        }
+
+    // Partial transfers return the count. EndOfInput comes from nonempty reads.
+    // Error codes are opaque provider-specific diagnostics.
+    function read(file: &File, output: &mutable Slice<UInt8>) -> FileTransfer
+        effects { host_io, read(file), write(output) }
+        ensures match result {
+            Progress(count) => count <= output.len and (count > 0 or output.len == 0)
+                and (if count == 0 { unchanged(output) } else { true }),
+            EndOfInput => output.len > 0,
+            Interrupted => output.len > 0,
+            Failed(_) => true,
+        }
+    function write(file: &File, input: &Slice<UInt8>) -> FileTransfer
+        effects { host_io, read(file), read(input) }
+        ensures match result {
+            Progress(count) => count <= input.len,
+            EndOfInput => false,
+            Interrupted => input.len > 0,
+            Failed(_) => true,
+        }
+    // A single attempt on a writable tail or a pending byte view.
+    function buffered_read(file: &File, tail: &mutable Slice<UInt8>, cancelled: Bool) -> BufferedFileStep
+        effects { host_io, read(file), write(tail) }
+        ensures result.count <= tail.len and (if cancelled { result.count == 0 and unchanged(tail) } else { true })
+    function buffered_write(file: &File, pending: &Slice<UInt8>, cancelled: Bool) -> BufferedFileStep
+        effects { host_io, read(file), read(pending) }
+        ensures result.count <= pending.len and (if cancelled { result.count == 0 } else { true })
+    // Transfer at the supplied byte offset while preserving the file position.
+    function read_at(file: &File, offset: UnsignedWord, output: &mutable Slice<UInt8>) -> FileTransfer
+        effects { host_io, read(file), write(output) }
+        ensures match result {
+            Progress(count) => count <= output.len and (count > 0 or output.len == 0)
+                and (if count == 0 { unchanged(output) } else { true }),
+            EndOfInput => output.len > 0,
+            Interrupted => output.len > 0,
+            Failed(_) => true,
+        }
+    // Return the exact observed window of the stable file. An error
+    // or interruption contributes no accepted bytes.
+    function read_at_stable(file: &File, offset: UnsignedWord, output: &mutable Slice<UInt8>) -> FileTransfer
+        effects { host_io, read(file), write(output) }
+        requires stable_file(file)
+        requires offset <= file_extent(file)
+        ensures match result {
+            Progress(count) => count <= output.len and count <= file_extent(file) - offset
+                and (count > 0 or output.len == 0) and same_bytes(output, 0, file_image(file), offset, count),
+            EndOfInput => offset == file_extent(file) and output.len > 0,
+            Interrupted => true,
+            Failed(_) => true,
+        }
+    // Validate the reported positioned read against an immutable approved image.
+    // On a mismatch the offered destination can contain unapproved bytes.
+    function read_at_approved(file: &File, approved: &Slice<UInt8>, offset: UnsignedWord,
+        output: &mutable Slice<UInt8>) -> ApprovedFileTransfer
+        effects { host_io, read(file), read(approved), read(output), write(output) }
+        requires offset <= approved.len
+        ensures match result {
+            ApprovedProgress(count) => count <= output.len and count <= approved.len - offset
+                and (count > 0 or output.len == 0) and same_bytes(output, 0, approved, offset, count),
+            ApprovedEnd => offset == approved.len and output.len > 0,
+            ApprovedInterrupted => true,
+            ApprovedMismatch => true,
+            ApprovedFailed(_) => true,
+        }
+    function write_at(file: &File, offset: UnsignedWord, input: &Slice<UInt8>) -> FileTransfer
+        effects { host_io, read(file), read(input) }
+        ensures match result {
+            Progress(count) => count <= input.len,
+            EndOfInput => false,
+            Interrupted => input.len > 0,
+            Failed(_) => true,
+        }
+    // Request synchronization of this file's data and metadata from the host.
+    function sync(file: &File) -> FileSync effects { host_io, read(file) }
+    function resize(file: &File, length: UnsignedWord) -> FileResize effects { host_io, read(file) }
+    function read_input(output: &mutable Slice<UInt8>) -> FileTransfer effects { host_io, write(output) }
+        ensures match result {
+            Progress(count) => count <= output.len and (count > 0 or output.len == 0)
+                and (if count == 0 { unchanged(output) } else { true }),
+            EndOfInput => output.len > 0,
+            Interrupted => output.len > 0,
+            Failed(_) => output.len > 0,
+        }
+
+    // These routines retry interruptions and handle short progress.
+    // read_all consumes one extra byte to distinguish an exact fit from overflow.
+    function read_all(file: &File, output: &mutable Slice<UInt8>) -> FileReadAll
+        effects { host_io, read(file), write(output) }
+        ensures match result {
+            Complete(count) => count <= output.len,
+            Limit => true,
+            ReadFailed(_) => true,
+        }
+    function read_all_input(output: &mutable Slice<UInt8>) -> FileReadAll
+        effects { host_io, write(output) }
+        ensures match result {
+            Complete(count) => count <= output.len,
+            Limit => true,
+            ReadFailed(_) => true,
+        }
+    function write_all(file: &File, input: &Slice<UInt8>) -> Bool
+        effects { host_io, read(file), read(input) }
+    function write_all_output(input: &Slice<UInt8>) -> Bool effects { host_io, read(input) }
+    function write_all_error(input: &Slice<UInt8>) -> Bool effects { host_io, read(input) }
+
+    // Report the acknowledged input prefix, including bytes accepted before a failed attempt.
+    // An invalid File reports failure and zero, even when the input is empty.
+    function write_all_count(file: &File, input: &Slice<UInt8>) -> FileWriteReport
+        effects { host_io, read(file), read(input) }
+        ensures result.count <= input.len and (if result.complete { result.count == input.len } else { true })
+    function write_all_output_count(input: &Slice<UInt8>) -> FileWriteReport
+        effects { host_io, read(input) }
+        ensures if result.complete { result.count == input.len } else { result.count < input.len }
+    function write_all_error_count(input: &Slice<UInt8>) -> FileWriteReport
+        effects { host_io, read(input) }
+        ensures if result.complete { result.count == input.len } else { result.count < input.len }
+
+    function set_executable(file: &File, executable: Bool) -> Bool effects { host_io, read(file) }
+    function close(file: File) -> Bool effects { host_io }
+    function make_directory(path: &Slice<UInt8>) -> Bool effects { host_io, read(path) }
+    function rename(old_path: &Slice<UInt8>, new_path: &Slice<UInt8>) -> Bool
+        effects { host_io, read(old_path), read(new_path) }
+    function remove(path: &Slice<UInt8>) -> Bool effects { host_io, read(path) }
+
+    function open_directory(path: &Slice<UInt8>, follow: Bool) -> Directory
+        effects { host_io, read(path) }
+    function directory_open(directory: &Directory) -> Bool effects { read(directory) }
+    function close_directory(directory: Directory) -> Bool effects { host_io }
+
+    // A batch with count zero and ok true marks the end of the directory.
+    // Batch bytes are interpreted by the provider that produced them.
+    function read_directory(directory: &Directory, output: &mutable Slice<UInt8>) -> DirectoryBatch
+        effects { host_io, read(directory), write(output) }
+        ensures result.ok or result.count == 0
+    // The entry contains a counted name within input. Bytes is the extent
+    // of this entry, or zero for an invalid offset or malformed batch.
+    function directory_entry(input: &Slice<UInt8>, offset: UnsignedWord) -> DirectoryEntry
+        effects { read(input) }
+        ensures if result.bytes > 0 {
+            result.bytes <= input.len - offset and offset <= result.name_offset
+                and result.name_length > 0
+                and result.name_offset + result.name_length < offset + result.bytes
+        } else {
+            result.name_length == 0
+        }
+        terminates
+}

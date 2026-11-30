@@ -1,0 +1,91 @@
+implementation InlineDeflateFixedWriter of DeflateFixedWriter {
+    function empty() -> DeflateWriteWindow {
+        DeflateWriteWindow { first: 0, last: 0, tail_used: 0, tail_byte: 0, finished: false }
+    }
+
+    private function valid(window: &DeflateWriteWindow, capacity: UnsignedWord) -> Bool effects { read(window) }
+        ensures if result { window.first <= window.last and window.last <= capacity and window.tail_used < 8
+                and (if window.finished { window.tail_used == 0 and window.tail_byte == 0 } else { true })
+        } else { true }
+        terminates
+    {
+        if window.first > window.last or window.last > capacity or window.tail_used >= 8 { return false }
+        if window.finished and (window.tail_used != 0 or window.tail_byte != 0) { return false }
+        shift_right(window.tail_byte, window.tail_used) == 0
+    }
+
+    private function stage(input: &Slice<UInt8>, window: &mutable DeflateWriteWindow, final: Bool,
+        scratch: &mutable Slice<UInt8>, pending: &mutable Slice<UInt8>) -> DeflateStage
+        imports D = DeflateFixed
+        effects { read(input), read(window), write(window), read(scratch), write(scratch), write(pending) }
+        requires window.first == window.last and window.finished == false
+        ensures match result {
+            DeflateStaged(count) => count == input.len and window.first == 0 and window.last > 0
+                and window.last <= pending.len and window.last <= scratch.len and window.tail_used < 8
+                and window.finished == final
+                and (if final { window.last >= 2 and window.tail_used == 0 and window.tail_byte == 0 } else { true })
+                and same_bytes(pending, 0, scratch, 0, window.last)
+                and same_bytes(pending, window.last, old(pending), window.last, pending.len - window.last),
+            DeflateWriteNoSpace => unchanged(window) and unchanged(pending),
+            DeflateWriteInvalid => unchanged(window) and unchanged(scratch) and unchanged(pending),
+            DeflatePending => false,
+            DeflateEmptyInput => false,
+        }
+        terminates
+    {
+        let tail = D.DeflateFixedTail { used: window.tail_used, byte: window.tail_byte }
+        match D.encode_block(input, tail, final, scratch, pending) {
+            DeflateFixedBlockEncoded(block) => {
+                window.first = 0
+                window.last = block.count
+                window.tail_used = block.tail.used
+                window.tail_byte = block.tail.byte
+                window.finished = final
+                DeflateStaged(input.len)
+            },
+            DeflateFixedBlockScratchLimit => DeflateWriteNoSpace,
+            DeflateFixedBlockNoSpace => DeflateWriteNoSpace,
+            DeflateFixedBlockBadTail => DeflateWriteInvalid,
+        }
+    }
+
+    function stage_input(input: &Slice<UInt8>, window: &mutable DeflateWriteWindow, scratch: &mutable Slice<UInt8>,
+        pending: &mutable Slice<UInt8>) -> DeflateStage
+    {
+        if valid(&window, pending.len) == false { return DeflateWriteInvalid }
+        if window.first < window.last { return DeflatePending }
+        if window.finished { return DeflateWriteInvalid }
+        if input.len == 0 { return DeflateEmptyInput }
+        // Leave room for the block header, end marker, and incoming tail.
+        let capacity = if scratch.len < pending.len { scratch.len } else { pending.len }
+        if capacity < 4 { return DeflateWriteNoSpace }
+        let fit = (capacity - 2) / 2
+        let bound = if fit < DEFLATE_FIXED_CHUNK_LIMIT { fit } else { DEFLATE_FIXED_CHUNK_LIMIT }
+        let accepted = if input.len < bound { input.len } else { bound }
+        if accepted == 0 { return DeflateWriteNoSpace }
+        stage(&input[0..accepted], window, false, scratch, pending)
+    }
+
+    function finish(window: &mutable DeflateWriteWindow, scratch: &mutable Slice<UInt8>,
+        pending: &mutable Slice<UInt8>) -> DeflateStage
+    {
+        if valid(&window, pending.len) == false { return DeflateWriteInvalid }
+        if window.first < window.last { return DeflatePending }
+        if window.finished { return DeflateWriteInvalid }
+        stage(&"", window, true, scratch, pending)
+    }
+
+    function commit_output(window: &mutable DeflateWriteWindow, capacity: UnsignedWord, offered_end: UnsignedWord,
+        status: UInt8, count: UnsignedWord, error: UInt32) -> Bool imports S = Stream
+    {
+        if valid(&window, capacity) == false or offered_end > window.last or status == 1 { return false }
+        let advance = S.advance(window.first, offered_end, S.Transfer { status: status, count: count, error: error })
+        if advance.accepted == false { return false }
+        window.first = advance.next
+        true
+    }
+
+    function complete(window: &DeflateWriteWindow) -> Bool {
+        window.finished and window.first == window.last
+    }
+}

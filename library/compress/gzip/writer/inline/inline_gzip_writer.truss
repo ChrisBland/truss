@@ -1,0 +1,92 @@
+implementation InlineGzipWriter of GzipWriter {
+    const HEADER_BYTES: UnsignedWord = 10
+    const BLOCK_OVERHEAD: UnsignedWord = 5
+    const BLOCK_LIMIT: UnsignedWord = 65535
+    const FINISH_BYTES: UnsignedWord = 13
+
+    function empty() -> GzipWriteWindow {
+        GzipWriteWindow { first: 0, last: 0, phase: GZIP_WRITE_HEADER, crc: 0, size: 0 }
+    }
+
+    private function valid(window: &GzipWriteWindow, capacity: UnsignedWord) -> Bool effects { read(window) }
+        ensures result == (window.first <= window.last and window.last <= capacity
+                and window.last <= BLOCK_LIMIT + BLOCK_OVERHEAD and window.phase <= GZIP_WRITE_FINAL
+                and window.size < GZIP_SIZE_MODULUS)
+        terminates
+    {
+        window.first <= window.last and window.last <= capacity
+            and window.last <= BLOCK_LIMIT + BLOCK_OVERHEAD and window.phase <= GZIP_WRITE_FINAL
+            and window.size < GZIP_SIZE_MODULUS
+    }
+
+    function stage_header(window: &mutable GzipWriteWindow, scratch: &mutable Slice<UInt8>) -> GzipStage
+        imports B = Bytes {
+        if valid(&window, scratch.len) == false { return GzipStageInvalid }
+        if window.first < window.last { return GzipPending }
+        if window.phase != GZIP_WRITE_HEADER { return GzipStageInvalid }
+        if scratch.len < HEADER_BYTES { return GzipNoSpace }
+        let canonical: [UInt8; 10] = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255]
+        B.copy(&mutable scratch[0..HEADER_BYTES], 0, &canonical, 0, HEADER_BYTES);
+        window.first = 0
+        window.last = HEADER_BYTES
+        window.phase = GZIP_WRITE_BODY
+        window.crc = 0
+        window.size = 0
+        GzipStaged(0)
+    }
+
+    function stage_input(input: &Slice<UInt8>, window: &mutable GzipWriteWindow, scratch: &mutable Slice<UInt8>)
+        -> GzipStage imports D = Deflate, C = Crc32 {
+        if valid(&window, scratch.len) == false { return GzipStageInvalid }
+        if window.first < window.last { return GzipPending }
+        if window.phase != GZIP_WRITE_BODY { return GzipStageInvalid }
+        if input.len == 0 { return GzipEmptyInput }
+        if scratch.len <= BLOCK_OVERHEAD { return GzipNoSpace }
+        let available = scratch.len - BLOCK_OVERHEAD
+        let limit = if available < BLOCK_LIMIT { available } else { BLOCK_LIMIT }
+        let accepted = if input.len < limit { input.len } else { limit }
+        let extent = accepted + BLOCK_OVERHEAD
+        match D.encode_stored_window(&input[0..accepted], scratch, 0, extent) {
+            DeflateStoreNoSpace => GzipNoSpace,
+            DeflateStored(_, _) => {
+                // The single-block encoder's first byte contains only BFINAL.
+                scratch[0] = 0
+                window.first = 0
+                window.last = extent
+                window.crc = C.update(window.crc, &input[0..accepted], Crc32Ieee)
+                let size = window.size + accepted
+                window.size = if size < GZIP_SIZE_MODULUS { size } else { size - GZIP_SIZE_MODULUS }
+                GzipStaged(accepted)
+            },
+        }
+    }
+
+    function finish(window: &mutable GzipWriteWindow, scratch: &mutable Slice<UInt8>) -> GzipStage
+        imports E = ByteOrder, B = Bytes {
+        if valid(&window, scratch.len) == false { return GzipStageInvalid }
+        if window.first < window.last { return GzipPending }
+        if window.phase != GZIP_WRITE_BODY { return GzipStageInvalid }
+        if scratch.len < FINISH_BYTES { return GzipNoSpace }
+        let empty_final: [UInt8; 5] = [1, 0, 0, 255, 255]
+        B.copy(&mutable scratch[0..BLOCK_OVERHEAD], 0, &empty_final, 0, BLOCK_OVERHEAD);
+        E.write_little_32(&mutable scratch[5..9], window.crc)
+        E.write_little_32(&mutable scratch[9..13], UInt32(window.size))
+        window.first = 0
+        window.last = FINISH_BYTES
+        window.phase = GZIP_WRITE_FINAL
+        GzipStaged(0)
+    }
+
+    function commit_output(window: &mutable GzipWriteWindow, capacity: UnsignedWord, offered_end: UnsignedWord,
+        status: UInt8, count: UnsignedWord, error: UInt32) -> Bool imports S = Stream {
+        if valid(&window, capacity) == false or offered_end > window.last or status == 1 { return false }
+        let advance = S.advance(window.first, offered_end, S.Transfer { status: status, count: count, error: error })
+        if advance.accepted == false { return false }
+        window.first = advance.next
+        true
+    }
+
+    function output_complete(window: &GzipWriteWindow) -> Bool {
+        window.phase == GZIP_WRITE_FINAL and window.first == window.last
+    }
+}

@@ -1,0 +1,376 @@
+implementation InlineHttpStaticResponse of HttpStaticResponse {
+    const ABSENT: UInt8 = 0
+    const PRESENT: UInt8 = 1
+    const INVALID: UInt8 = 2
+    const NO_MATCH: UInt8 = 3
+    const MATCHED: UInt8 = 4
+    const WILDCARD: UInt8 = 5
+
+    private record FieldView { kind: UInt8, start: UnsignedWord, end: UnsignedWord }
+    private record ByteRange { kind: UInt8, start: UnsignedWord, end: UnsignedWord }
+
+    private function fold(byte: UInt8) -> UInt8 effects {} terminates {
+        if byte >= 'A' and byte <= 'Z' { byte + 32 } else { byte }
+    }
+
+    private function name_is(name: &Slice<UInt8>, expected: &Slice<UInt8>) -> Bool
+        effects { read(name), read(expected) } terminates
+    {
+        if name.len != expected.len { return false }
+        let mutable at: UnsignedWord = 0
+        while at < name.len invariant at <= name.len and name.len == expected.len decreases name.len - at {
+            if fold(name[at]) != expected[at] { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function tag_byte(byte: UInt8) -> Bool effects {} terminates {
+        byte == 33 or (byte >= 35 and byte <= 126)
+    }
+
+    // Return the byte after the closing quote, or zero for a malformed tag.
+    private function tag_end(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) } ensures if result == 0 { true } else { start < result and result <= input.len }
+        terminates
+    {
+        if start >= input.len or input[start] != '"' { return 0 }
+        let mutable at = start + 1
+        while at < input.len invariant start < at and at <= input.len decreases input.len - at {
+            if input[at] == '"' { return at + 1 }
+            if tag_byte(input[at]) == false { return 0 }
+            at = at + 1
+        }
+        0
+    }
+
+    private function valid_tag(tag: &Slice<UInt8>) -> Bool effects { read(tag) } terminates {
+        tag.len >= 2 and tag.len <= 66 and tag_end(tag, 0) == tag.len
+    }
+
+    private function exact(value: &Slice<UInt8>, tag: &Slice<UInt8>) -> Bool
+        imports B = Bytes effects { read(value), read(tag) } terminates
+    {
+        value.len == tag.len and B.starts_with(value, 0, tag)
+    }
+
+    private function skip_ows(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= input.len
+        ensures start <= result and result <= input.len
+        terminates
+    {
+        let mutable at = start
+        while at < input.len invariant start <= at and at <= input.len decreases input.len - at {
+            if input[at] != ' ' and input[at] != '\t' { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function tag_list(input: &Slice<UInt8>, tag: &Slice<UInt8>, allow_weak: Bool) -> UInt8
+        effects { read(input), read(tag) } terminates
+    {
+        if input.len == 1 and input[0] == '*' { return WILDCARD }
+        let mutable at: UnsignedWord = 0
+        let mutable matched = false
+        let mutable listed = false
+        while at < input.len invariant at <= input.len decreases input.len - at {
+            let start = skip_ows(input, at)
+            if start == input.len { return if matched { MATCHED } else if listed { NO_MATCH } else { INVALID } }
+            if input[start] == ',' {
+                at = start + 1
+            } else {
+                let weak = input.len - start >= 2 and input[start] == 'W' and input[start + 1] == '/'
+                let quote = if weak { start + 2 } else { start }
+                let end = tag_end(input, quote)
+                if end == 0 { return INVALID }
+                let after = skip_ows(input, end)
+                if after < input.len and input[after] != ',' { return INVALID }
+                if (allow_weak or weak == false) and exact(&input[quote..end], tag) { matched = true }
+                listed = true
+                at = if after < input.len { after + 1 } else { after }
+            }
+        }
+        if matched { MATCHED } else if listed { NO_MATCH } else { INVALID }
+    }
+
+    private function condition(head: &Slice<UInt8>, name: &Slice<UInt8>, tag: &Slice<UInt8>, allow_weak: Bool) -> UInt8
+        imports H = Http effects { read(head), read(name), read(tag) } terminates
+    {
+        let mutable at: UnsignedWord = 0
+        let mutable state = ABSENT
+        while at < head.len invariant at <= head.len decreases head.len - at {
+            let field = H.next_header(head, at)
+            if field.kind == HeaderEnd { return state }
+            if field.kind != HeaderField or field.next <= at { return INVALID }
+            if name_is(&head[field.name_start..field.name_end], name) {
+                let found = tag_list(&head[field.value_start..field.value_end], tag, allow_weak)
+                if found == INVALID or state == WILDCARD or (found == WILDCARD and state != ABSENT) { return INVALID }
+                if found != NO_MATCH or state == ABSENT { state = found }
+            }
+            at = field.next
+        }
+        INVALID
+    }
+
+    private function unique_field(head: &Slice<UInt8>, name: &Slice<UInt8>) -> FieldView
+        imports H = Http effects { read(head), read(name) }
+        ensures result.start <= result.end and result.end <= head.len
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        let mutable view = FieldView { kind: ABSENT, start: 0, end: 0 }
+        let invalid = FieldView { kind: INVALID, start: 0, end: 0 }
+        while at < head.len
+            invariant at <= head.len and view.start <= view.end and view.end <= head.len
+            decreases head.len - at
+        {
+            let field = H.next_header(head, at)
+            if field.kind == HeaderEnd { return view }
+            if field.kind != HeaderField or field.next <= at { return invalid }
+            if name_is(&head[field.name_start..field.name_end], name) {
+                if view.kind == PRESENT { return invalid }
+                view = FieldView { kind: PRESENT, start: field.value_start, end: field.value_end }
+            }
+            at = field.next
+        }
+        invalid
+    }
+
+    private function separator(input: &Slice<UInt8>) -> UnsignedWord
+        effects { read(input) } ensures result <= input.len terminates
+    {
+        let mutable at: UnsignedWord = 0
+        while at < input.len invariant at <= input.len decreases input.len - at {
+            if input[at] == '-' { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function suffix(input: &Slice<UInt8>, size: UnsignedWord) -> ByteRange
+        imports N = Numbers effects { read(input) }
+        ensures result.start <= result.end and result.end <= size
+            and (if result.kind == MATCHED { result.start < result.end } else { true })
+        terminates
+    {
+        let count = match N.parse_decimal(input) {
+            NumberParsed(value) => value,
+            NumberEmpty => { return ByteRange { kind: INVALID, start: 0, end: 0 } },
+            NumberInvalidByte(_) => { return ByteRange { kind: INVALID, start: 0, end: 0 } },
+            NumberOverflow(_) => { return ByteRange { kind: INVALID, start: 0, end: 0 } },
+        }
+        if count == 0 or size == 0 { return ByteRange { kind: NO_MATCH, start: 0, end: 0 } }
+        let start = if count < size { size - count } else { 0 }
+        ByteRange { kind: MATCHED, start: start, end: size }
+    }
+
+    private function interval(input: &Slice<UInt8>, split: UnsignedWord, size: UnsignedWord) -> ByteRange
+        imports N = Numbers effects { read(input) }
+        requires split < input.len
+        ensures result.start <= result.end and result.end <= size
+            and (if result.kind == MATCHED { result.start < result.end } else { true })
+        terminates
+    {
+        let invalid = ByteRange { kind: INVALID, start: 0, end: 0 }
+        let start = match N.parse_decimal(&input[0..split]) {
+            NumberParsed(value) => value, NumberEmpty => { return invalid },
+            NumberInvalidByte(_) => { return invalid }, NumberOverflow(_) => { return invalid },
+        }
+        let after = split + 1
+        let end = if after == input.len { size } else {
+            let last = match N.parse_decimal(&input[after..input.len]) {
+                NumberParsed(value) => value, NumberEmpty => { return invalid },
+                NumberInvalidByte(_) => { return invalid }, NumberOverflow(_) => { return invalid },
+            }
+            if last < start { return invalid }
+            if last >= size { size } else { last + 1 }
+        }
+        if start >= end { return ByteRange { kind: NO_MATCH, start: 0, end: 0 } }
+        ByteRange { kind: MATCHED, start: start, end: end }
+    }
+
+    private function parse_interval(input: &Slice<UInt8>, size: UnsignedWord) -> ByteRange
+        effects { read(input) }
+        ensures result.start <= result.end and result.end <= size
+            and (if result.kind == MATCHED { result.start < result.end } else { true })
+        terminates
+    {
+        let split = separator(input)
+        if split == input.len { return ByteRange { kind: INVALID, start: 0, end: 0 } }
+        if split == 0 { suffix(&input[1..input.len], size) } else { interval(input, split, size) }
+    }
+
+    private function parse_range(value: &Slice<UInt8>, size: UnsignedWord) -> ByteRange
+        effects { read(value) }
+        ensures result.start <= result.end and result.end <= size
+            and (if result.kind == MATCHED { result.start < result.end } else { true })
+        terminates
+    {
+        if value.len < 6 or value[5] != '=' or name_is(&value[0..5], &"bytes") == false {
+            return ByteRange { kind: INVALID, start: 0, end: 0 }
+        }
+        parse_interval(&value[6..value.len], size)
+    }
+
+    private function select_range(head: &Slice<UInt8>, size: UnsignedWord, tag: &Slice<UInt8>) -> ByteRange
+        effects { read(head), read(tag) }
+        ensures result.start <= result.end and result.end <= size
+            and (if result.kind == MATCHED { result.start < result.end } else { true })
+        terminates
+    {
+        let field = unique_field(head, &"range")
+        let ignored = ByteRange { kind: INVALID, start: 0, end: 0 }
+        if field.kind != PRESENT { return ignored }
+        let validator = unique_field(head, &"if-range")
+        if validator.kind == INVALID
+            or (validator.kind == PRESENT and exact(&head[validator.start..validator.end], tag) == false)
+        {
+            return ignored
+        }
+        parse_range(&head[field.start..field.end], size)
+    }
+
+    private function no_body(minor: UInt8, size: UnsignedWord, status: UInt16) -> StaticChoice effects {}
+        requires minor <= 1 and (status == 304 or status == 412 or status == 416)
+        ensures match result {
+            StaticSelected(plan) => plan.minor == minor and plan.size == size and plan.status == status
+                and plan.start == 0 and plan.end == 0 and plan.send_body == false,
+            StaticRequestError(_) => false,
+            StaticMetadataInvalid => false,
+        }
+        terminates
+    {
+        StaticSelected(StaticFilePlan { minor: minor, status: status, size: size, start: 0, end: 0, send_body: false })
+    }
+
+    function choose(head: &Slice<UInt8>, maximum: UnsignedWord, size: UnsignedWord, tag: &Slice<UInt8>) -> StaticChoice
+        imports H = Http
+    {
+        if head.len > maximum { return StaticRequestError(431) }
+        if valid_tag(tag) == false { return StaticMetadataInvalid }
+        let request = H.parse_request_framing(head)
+        if request.status != 0 {
+            return StaticRequestError(if request.status >= 400 and request.status <= 599 { request.status } else { 400 })
+        }
+        let get = request.method == 1
+        if get == false and request.method != 3 { return StaticRequestError(405) }
+        if request.content_length != 0 or request.chunked != 0 { return StaticRequestError(400) }
+        let matched = condition(head, &"if-match", tag, false)
+        if matched == INVALID { return StaticRequestError(400) }
+        if matched == NO_MATCH { return no_body(request.minor, size, 412) }
+        let cached = condition(head, &"if-none-match", tag, true)
+        if cached == INVALID { return StaticRequestError(400) }
+        if cached == MATCHED or cached == WILDCARD { return no_body(request.minor, size, 304) }
+        if get {
+            let range = select_range(head, size, tag)
+            if range.kind == NO_MATCH { return no_body(request.minor, size, 416) }
+            if range.kind == MATCHED {
+                return StaticSelected(StaticFilePlan {
+                    minor: request.minor, status: 206, size: size, start: range.start, end: range.end, send_body: true,
+                })
+            }
+        }
+        StaticSelected(StaticFilePlan {
+            minor: request.minor, status: 200, size: size, start: 0, end: size, send_body: get and size > 0,
+        })
+    }
+
+    // Only private field staging uses append. A failed append makes its
+    // offset zero, which the caller does not publish.
+    private function append(output: &mutable Slice<UInt8>, at: UnsignedWord, value: &Slice<UInt8>) -> UnsignedWord
+        imports B = Bytes effects { write(output), read(value) }
+        ensures result <= output.len
+        terminates
+    {
+        let copied = B.copy(output, at, value, 0, value.len)
+        copied.next
+    }
+
+    private function append_decimal(output: &mutable Slice<UInt8>, at: UnsignedWord, value: UnsignedWord) -> UnsignedWord
+        imports N = Numbers effects { write(output) }
+        ensures result <= output.len
+        terminates
+    {
+        let mutable digits: [UInt8; 20] = [0; 20]
+        let count = N.format_decimal(value, &mutable digits)
+        append(output, at, &digits[0..count])
+    }
+
+    private function range_field(plan: &StaticFilePlan, fields: &mutable Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(plan), write(fields) }
+        requires plan.status == 416 or (plan.status == 206 and plan.end > 0)
+        ensures result <= fields.len
+        terminates
+    {
+        let mut_at = append(fields, start, &"Content-Range: bytes ")
+        if mut_at == 0 { return 0 }
+        let mutable at = mut_at
+        if plan.status == 416 {
+            at = append(fields, at, &"*/")
+        } else {
+            at = append_decimal(fields, at, plan.start)
+            if at == 0 { return 0 }
+            at = append(fields, at, &"-")
+            if at == 0 { return 0 }
+            at = append_decimal(fields, at, plan.end - 1)
+            if at == 0 { return 0 }
+            at = append(fields, at, &"/")
+        }
+        if at == 0 { return 0 }
+        at = append_decimal(fields, at, plan.size)
+        if at == 0 { return 0 }
+        append(fields, at, &"\r\n")
+    }
+
+    private function stage_fields(plan: &StaticFilePlan, tag: &Slice<UInt8>, fields: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { read(plan), read(tag), write(fields) }
+        requires plan.status != 206 or plan.end > 0
+        ensures result <= fields.len
+        terminates
+    {
+        let mutable at = append(fields, 0, &"ETag: ")
+        if at == 0 { return 0 }
+        at = append(fields, at, tag)
+        if at == 0 { return 0 }
+        at = append(fields, at, &"\r\n")
+        if at == 0 { return 0 }
+        if plan.status == 200 or plan.status == 206 or plan.status == 416 {
+            at = append(fields, at, &"Accept-Ranges: bytes\r\n")
+            if at == 0 { return 0 }
+        }
+        if plan.status == 206 or plan.status == 416 { range_field(plan, fields, at) } else { at }
+    }
+
+    private function valid_plan(plan: &StaticFilePlan) -> Bool effects { read(plan) }
+        ensures if result { plan.minor <= 1 and plan.start <= plan.end and plan.end <= plan.size
+            and (if plan.status == 206 { plan.end > 0 } else { true }) } else { true }
+        terminates
+    {
+        if plan.minor > 1 or plan.start > plan.end or plan.end > plan.size { return false }
+        if plan.status == 200 { return plan.start == 0 and plan.end == plan.size }
+        if plan.status == 206 { return plan.start < plan.end and plan.send_body }
+        (plan.status == 304 or plan.status == 412 or plan.status == 416)
+            and plan.start == 0 and plan.end == 0 and plan.send_body == false
+    }
+
+    function write_head(plan: &StaticFilePlan, tag: &Slice<UInt8>, content_type: &Slice<UInt8>, output: &mutable Slice<UInt8>)
+        -> UnsignedWord imports H = Http
+    {
+        if valid_tag(tag) == false or valid_plan(plan) == false { return 0 }
+        let mutable fields: [UInt8; 192] = [0; 192]
+        let used = stage_fields(plan, tag, &mutable fields)
+        if used == 0 { return 0 }
+        if plan.status == 304 {
+            let wire = H.response_head(plan.minor, 304, ResponseNoBody, 0, false)
+            return H.write_response_head_with_fields(output, &wire, &"", &fields[0..used])
+        }
+        let wire = H.response_head(plan.minor, plan.status, ResponseFixedLength, plan.end - plan.start, false)
+        if plan.status == 200 or plan.status == 206 {
+            H.write_response_head_with_fields(output, &wire, content_type, &fields[0..used])
+        } else {
+            H.write_response_head_with_fields(output, &wire, &"", &fields[0..used])
+        }
+    }
+}

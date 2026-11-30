@@ -1,0 +1,201 @@
+// For an LF-free offer the published scan stays open. A selected complete
+// line instead goes through the published trailer grammar.
+const NEEDS_TRAILER_INPUT: UInt8 = 0
+const TRUNCATED_TRAILER: UInt8 = 1
+const MALFORMED_TRAILER: UInt8 = 2
+const COMPLETED_TRAILER_LINE: UInt8 = 3
+
+record TrailerOutcome { consumed: UnsignedWord, reason: UInt8 }
+
+function consume_incomplete_trailer(input: &Slice<UInt8>, widths: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(input), read(widths) }
+    requires forall(i, input.len, input[i] != '\n')
+    ensures result == input.len
+    terminates
+{
+    let mutable at: UnsignedWord = 0
+    let mutable carry: UInt8 = 0
+    let mutable next: UnsignedWord = 0
+    while next < widths.len
+        invariant at <= input.len and carry < 2 and next <= widths.len
+        decreases to_natural(widths.len) - to_natural(next)
+    {
+        let end = bound_offer(at, input.len, widths[next])
+        let offer = scan_without_lf(&input[at..end], carry, 2)
+        at = at + offer.consumed
+        carry = offer.matched
+        next = next + 1
+    }
+    let finish = scan_without_lf(&input[at..input.len], carry, 2)
+    at + finish.consumed
+}
+
+function incomplete_trailer_outcome(input: &Slice<UInt8>, left: &Slice<UnsignedWord>,
+    right: &Slice<UnsignedWord>, eof: Bool) -> TrailerOutcome
+    effects { read(input), read(left), read(right) }
+    requires forall(i, input.len, input[i] != '\n')
+    ensures result.consumed == input.len
+        and (if eof { result.reason == TRUNCATED_TRAILER } else { result.reason == NEEDS_TRAILER_INPUT })
+    terminates
+{
+    let one = consume_incomplete_trailer(input, left)
+    let other = consume_incomplete_trailer(input, right)
+    proof { assert one == other }
+    let reason: UInt8 = if eof { TRUNCATED_TRAILER } else { NEEDS_TRAILER_INPUT }
+    TrailerOutcome { consumed: one, reason: reason }
+}
+
+function complete_trailer_outcome(input: &Slice<UInt8>, lf: UnsignedWord, left: &Slice<UnsignedWord>,
+    right: &Slice<UnsignedWord>) -> TrailerOutcome imports H = Http
+    effects { read(input), read(left), read(right) }
+    requires lf > 0 and lf < input.len
+    requires input[lf - 1] == '\r' and input[lf] == '\n'
+    requires forall(i, lf, input[i] != '\n')
+    ensures result.consumed == lf + 1 and result.consumed <= input.len
+        and (result.reason == MALFORMED_TRAILER or result.reason == COMPLETED_TRAILER_LINE)
+        and same_bytes(input, result.consumed, old(input), result.consumed, input.len - result.consumed)
+    terminates
+{
+    let one = exact_schedule(input, lf, left)
+    let other = exact_schedule(input, lf, right)
+    proof { assert one == other }
+    let kind = H.parse_trailer_line(&input[0..one])
+    let reason: UInt8 = if kind == MalformedTrailer { MALFORMED_TRAILER } else { COMPLETED_TRAILER_LINE }
+    TrailerOutcome { consumed: one, reason: reason }
+}
+
+function check_outcome_model() -> UInt8 {
+    let widths: [UnsignedWord; 6] = [0, 2, 3, 1, 1, 90]
+    let partial = "Content-Len"
+    if lf_free(&partial, partial.len) == false { return 30 }
+    let waiting = incomplete_trailer_outcome(&partial, &widths[0..0], &widths[0..6], false)
+    let truncated = incomplete_trailer_outcome(&partial, &widths[0..6], &widths[0..0], true)
+    if waiting.reason != NEEDS_TRAILER_INPUT or truncated.reason != TRUNCATED_TRAILER
+        or waiting.consumed != partial.len or truncated.consumed != partial.len { return 31 }
+    let complete = "Content-Length: 0\r\nnext"
+    if complete[17] != '\r' or complete[18] != '\n' or lf_free(&complete, 18) == false { return 32 }
+    let invalid = complete_trailer_outcome(&complete, 18, &widths[0..0], &widths[0..6])
+    if invalid.reason != MALFORMED_TRAILER or invalid.consumed != 19 or complete[19] != 'n' { return 33 }
+    0
+}
+
+const BODY_TRAILERS_PHASE: UInt8 = 7
+const BODY_TRUNCATED_PHASE: UInt8 = 10
+const BODY_CLOSE_PHASE: UInt8 = 2
+const BODY_DONE_PHASE: UInt8 = 0
+
+function eof_trailer_decision(cursor: &mutable C.ClientBodyCursor, eof: Bool) -> C.ClientBodyStep
+    imports C = HttpClient effects { read(cursor), write(cursor) }
+    requires cursor.phase == BODY_TRAILERS_PHASE
+    ensures result.consumed == 0 and result.payload == 0 and result.line_copied == false
+        and cursor.body_left == old(cursor.body_left) and cursor.framing_left == old(cursor.framing_left)
+        and (if eof { cursor.phase == BODY_TRUNCATED_PHASE } else { cursor.phase == BODY_TRAILERS_PHASE })
+    terminates
+{
+    if eof == false { return C.ClientBodyStep { status: ClientBodyWaiting, consumed: 0, payload: 0, line_copied: false } }
+    if cursor.phase == BODY_CLOSE_PHASE {
+        cursor.phase = BODY_DONE_PHASE
+        return C.ClientBodyStep { status: ClientBodyFinished, consumed: 0, payload: 0, line_copied: false }
+    }
+    cursor.phase = BODY_TRUNCATED_PHASE
+    C.ClientBodyStep { status: ClientBodyTruncated, consumed: 0, payload: 0, line_copied: false }
+}
+
+// Keep the status as the return value for the checked tag cases.
+function eof_trailer_status(cursor: &mutable C.ClientBodyCursor, eof: Bool) -> C.ClientBodyStatus
+    imports C = HttpClient effects { read(cursor), write(cursor) }
+    requires cursor.phase == BODY_TRAILERS_PHASE
+    ensures (if eof { cursor.phase == BODY_TRUNCATED_PHASE } else { cursor.phase == BODY_TRAILERS_PHASE })
+        and (match result {
+            ClientBodyWaiting => eof == false,
+            ClientBodyTruncated => eof == true,
+            ClientBodyProgress => false,
+            ClientBodyData => false,
+            ClientBodyFinished => false,
+            ClientBodyMalformed => false,
+            ClientBodyLimit => false,
+        })
+    terminates
+{
+    if eof == false { return ClientBodyWaiting }
+    if cursor.phase == BODY_CLOSE_PHASE {
+        cursor.phase = BODY_DONE_PHASE
+        return ClientBodyFinished
+    }
+    cursor.phase = BODY_TRUNCATED_PHASE
+    ClientBodyTruncated
+}
+
+const BODY_INVALID_PHASE: UInt8 = 9
+
+function complete_trailer_status(cursor: &mutable C.ClientBodyCursor, line: &Slice<UInt8>) -> C.ClientBodyStatus
+    imports C = HttpClient, H = Http effects { read(cursor), write(cursor), read(line) }
+    requires cursor.phase == BODY_TRAILERS_PHASE
+    ensures cursor.body_left == old(cursor.body_left) and cursor.framing_left == old(cursor.framing_left)
+        and (match result {
+            ClientBodyProgress => cursor.phase == BODY_TRAILERS_PHASE,
+            ClientBodyFinished => cursor.phase == BODY_DONE_PHASE,
+            ClientBodyMalformed => cursor.phase == BODY_INVALID_PHASE,
+            ClientBodyWaiting => false,
+            ClientBodyData => false,
+            ClientBodyTruncated => false,
+            ClientBodyLimit => false,
+        })
+    terminates
+{
+    let kind = H.parse_trailer_line(line)
+    if kind == TrailerField { return ClientBodyProgress }
+    if kind == TrailersDone {
+        cursor.phase = BODY_DONE_PHASE
+        return ClientBodyFinished
+    }
+    cursor.phase = BODY_INVALID_PHASE
+    ClientBodyMalformed
+}
+
+function real_incomplete_trailer(input: &Slice<UInt8>, cut: UnsignedWord) -> Bool
+    imports C = HttpClient effects { read(input) }
+{
+    if cut > input.len or input.len >= 32 { return false }
+    let response = read_head(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let mutable cursor = C.begin_body(response, 5, 64)
+    let mutable line: [UInt8; 32] = [165; 32]
+    let zero = C.step_body(&mutable cursor, &mutable line[0..32], &"0\r\n", false)
+    if zero.status != ClientBodyProgress or zero.consumed != 3 { return false }
+    if cut > 0 {
+        let first = C.step_body(&mutable cursor, &mutable line[0..32], &input[0..cut], false)
+        if first.status != ClientBodyProgress or first.consumed != cut or first.payload != 0 { return false }
+    };
+    if cut < input.len {
+        let second = C.step_body(&mutable cursor, &mutable line[0..32], &input[cut..input.len], false)
+        if second.status != ClientBodyProgress or second.consumed != input.len - cut or second.payload != 0 { return false }
+    };
+    let pending = C.step_body(&mutable cursor, &mutable line[0..32], &"", false)
+    if pending.status != ClientBodyWaiting or pending.consumed != 0 or pending.payload != 0 { return false }
+    let end = C.step_body(&mutable cursor, &mutable line[0..32], &"", true)
+    if end.status != ClientBodyTruncated or end.consumed != 0 or end.payload != 0 { return false }
+    let after = C.step_body(&mutable cursor, &mutable line[0..32], &"\nnext", false)
+    after.status == ClientBodyTruncated and after.consumed == 0 and after.payload == 0
+}
+
+function check_outcome_native() -> UInt8 imports C = HttpClient {
+    let input = "Content-Len\r"
+    let mutable cut: UnsignedWord = 0
+    while cut <= input.len {
+        if real_incomplete_trailer(&input, cut) == false { return 34 }
+        cut = cut + 1
+    }
+    let mutable witness = C.ClientBodyCursor { phase: 7, remaining: 0, body_left: 5,
+        framing_left: 48, line_used: 12, line_match: 1 }
+    let mutable invalid_cursor = witness
+    let invalid = complete_trailer_status(&mutable invalid_cursor, &"Content-Length: 0\r\n")
+    if invalid != ClientBodyMalformed { return 37 }
+    let mutable status_cursor = witness
+    let marked_wait = eof_trailer_status(&mutable status_cursor, false)
+    let marked_eof = eof_trailer_status(&mutable status_cursor, true)
+    if marked_wait != ClientBodyWaiting or marked_eof != ClientBodyTruncated { return 36 }
+    let pending = eof_trailer_decision(&mutable witness, false)
+    let end = eof_trailer_decision(&mutable witness, true)
+    if pending.status != ClientBodyWaiting or end.status != ClientBodyTruncated { return 35 }
+    0
+}

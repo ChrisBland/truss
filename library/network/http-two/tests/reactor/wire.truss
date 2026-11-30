@@ -1,0 +1,66 @@
+const MAX_FRAME: UInt32 = 16384
+const INPUT_BYTES: UnsignedWord = 16417
+const OUTPUT_BYTES: UnsignedWord = 64
+const PREFACE_BYTES: UnsignedWord = 24
+const SEND_BYTES: UnsignedWord = 7
+const TABLE_BYTES: UnsignedWord = 4096
+const BLOCK_BYTES: UnsignedWord = 16384
+const STREAM_SLOTS: UnsignedWord = 2
+
+enum PeerPhase { Handshake, Preface, Framed }
+enum ReplyEnd { ReplyContinues, ReplyEnds, ReplyEof, ReplyResets }
+
+record Peer {
+    slot: UInt8, generation: UInt64, phase: PeerPhase,
+    used: UnsignedWord, sent: UnsignedWord, queued: UnsignedWord, blocked: Bool,
+    send_credit: UInt32, reserved: UInt32, closing: Bool,
+    pending_stream: UInt32, reply_end: ReplyEnd, next_slot: UnsignedWord,
+}
+
+enum Turn { ContinuePeer, RetirePeer, CancelFixture }
+
+function new_peer(slot: UInt8, generation: UInt64) -> Peer {
+    Peer { slot: slot, generation: generation, phase: Handshake,
+        used: 0, sent: 0, queued: 0, blocked: false, send_credit: 65535,
+        reserved: 0, closing: false, pending_stream: 0, reply_end: ReplyContinues, next_slot: 0 }
+}
+
+function encode(output: &mutable Slice<UInt8>, kind: UInt8, flags: UInt8, stream: UInt32,
+    payload: &Slice<UInt8>) -> UnsignedWord imports H = HttpTwo, B = Bytes
+    effects { write(output), read(payload) }
+    ensures result <= output.len
+{
+    if output.len < 9 or payload.len > output.len - 9 or payload.len > 16777215 { return 0 }
+    let header = H.FrameHeader { payload_length: UInt32(payload.len), kind: kind, flags: flags, stream_id: stream }
+    if H.write_header(output, &header) == false { return 0 }
+    let copied = B.copy(output, 9, payload, 0, payload.len)
+    if copied.ok { copied.next } else { 0 }
+}
+
+function queue_control(peer: &mutable Peer, output: &mutable Slice<UInt8>, kind: UInt8, flags: UInt8,
+    stream: UInt32, payload: &Slice<UInt8>) -> Turn effects { read(peer), write(peer), write(output), read(payload) }
+    ensures peer.send_credit == old(peer.send_credit)
+{
+    let start = peer.queued
+    if peer.sent != 0 or peer.blocked or peer.pending_stream != 0 or peer.reserved != 0 or start > output.len { return RetirePeer }
+    let written = encode(&mutable output[start..output.len], kind, flags, stream, payload)
+    if written == 0 or written > output.len - start { return RetirePeer }
+    peer.queued = start + written
+    ContinuePeer
+}
+
+function queue_reset(peer: &mutable Peer, output: &mutable Slice<UInt8>, stream: UInt32, error: UInt8)
+    -> Turn effects { read(peer), write(peer), write(output) }
+{
+    let payload: [UInt8; 4] = [0, 0, 0, error]
+    queue_control(peer, output, 3, 0, stream, &payload)
+}
+
+function queue_goaway(peer: &mutable Peer, output: &mutable Slice<UInt8>, last_stream: UInt32, error: UInt8)
+    -> Turn imports E = ByteOrder effects { read(peer), write(peer), write(output) }
+{
+    let mutable payload: [UInt8; 8] = [0, 0, 0, 0, 0, 0, 0, error]
+    E.write_big_32(&mutable payload[0..4], last_stream)
+    peer.closing = true
+    queue_control(peer, output, 7, 0, 0, &payload)
+}

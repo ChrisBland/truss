@@ -1,0 +1,162 @@
+function dictionary_status(state: &mutable R.Decoder, dictionary: &Slice<UInt8>, history: &mutable Slice<UInt8>)
+    -> UInt8 imports R = ZlibReader effects { read(state), write(state), read(dictionary), write(history) }
+{
+    match R.install_dictionary(state, dictionary, history) {
+        ZlibDictionaryInstalled(_) => 0, ZlibDictionaryMismatch => 1,
+        ZlibDictionaryInactive => 2, ZlibDictionaryWorkspace => 3,
+    }
+}
+
+function input_needed(result: R.ZlibReadStep) -> Bool imports R = ZlibReader {
+    match result {
+        ZlibNeedsInput => true, ZlibNeedsOutput => false, ZlibProvisional(_) => false,
+        ZlibDictionaryRequired(_) => false, ZlibVerified(_) => false, ZlibRejected(_) => false,
+    }
+}
+
+function inactive(input: &Slice<UInt8>, state: &mutable R.Decoder, history: &mutable Slice<UInt8>,
+    literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>) -> Bool
+    imports R = ZlibReader
+    effects { read(input), read(state), write(state), read(history), write(history),
+        read(literals), write(literals), read(distances), write(distances) }
+{
+    let mutable empty: [UInt8; 0] = []
+    match R.read_step(input, &mutable empty, state, history, literals, distances) {
+        ZlibRejected(reason) => reason == ZlibReaderInactive,
+        ZlibNeedsInput => false, ZlibNeedsOutput => false, ZlibProvisional(_) => false,
+        ZlibDictionaryRequired(_) => false, ZlibVerified(_) => false,
+    }
+}
+
+function dictionary_request(input: &Slice<UInt8>, state: &mutable R.Decoder, history: &mutable Slice<UInt8>,
+    literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>) -> Bool
+    imports R = ZlibReader
+    effects { read(input), read(state), write(state), read(history), write(history),
+        read(literals), write(literals), read(distances), write(distances) }
+    requires input.len >= 6
+{
+    let mutable empty: [UInt8; 0] = []
+    let early = R.read_step(&input[0..5], &mutable empty, state, history, literals, distances)
+    if input_needed(early) == false { return false }
+    match R.read_step(&input[0..6], &mutable empty, state, history, literals, distances) {
+        ZlibDictionaryRequired(request) => request.consumed == 6 and request.id == 2920354270,
+        ZlibProvisional(_) => false, ZlibNeedsInput => false, ZlibNeedsOutput => false,
+        ZlibVerified(_) => false, ZlibRejected(_) => false,
+    }
+}
+
+function receive(input: &Slice<UInt8>, expected: &Slice<UInt8>, state: &mutable R.Decoder,
+    history: &mutable Slice<UInt8>, literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>) -> Bool
+    imports R = ZlibReader, B = Bytes
+    effects { read(input), read(expected), read(state), write(state), read(history), write(history),
+        read(literals), write(literals), read(distances), write(distances) }
+{
+    let mutable staging: [UInt8; 64] = [0; 64]
+    let mutable output: [UInt8; 1] = [0; 1]
+    let mutable first: UnsignedWord = 0
+    let mutable last: UnsignedWord = 0
+    let mutable made: UnsignedWord = 0
+    let mutable room: UnsignedWord = 0
+    while true invariant first <= last and last <= input.len and made <= staging.len and room <= output.len {
+        let step = R.read_step(&input[first..last], &mutable output[0..room], state, history, literals, distances)
+        match step {
+            ZlibProvisional(extent) => {
+                if extent.consumed > last - first or extent.written > room or extent.written > staging.len - made {
+                    return false
+                }
+                if B.copy(&mutable staging, made, &output, 0, extent.written).ok == false { return false }
+                first = first + extent.consumed
+                made = made + extent.written
+                if extent.written != 0 { room = 0 }
+            },
+            ZlibNeedsInput => {
+                if last == input.len { return false }
+                last = last + 1
+            },
+            ZlibNeedsOutput => {
+                if room != 0 { return false }
+                room = 1
+            },
+            ZlibVerified(consumed) => {
+                if consumed > last - first or first + consumed != input.len or made != expected.len { return false }
+                return B.starts_with(&staging, 0, expected)
+            },
+            ZlibDictionaryRequired(_) => { return false },
+            ZlibRejected(_) => { return false },
+        };
+    }
+    false
+}
+
+function first_lifecycle(state: &mutable R.Decoder, history: &mutable Slice<UInt8>,
+    literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>) -> UInt8
+    imports R = ZlibReader, B = Bytes
+    effects { read(state), write(state), read(history), write(history),
+        read(literals), write(literals), read(distances), write(distances) }
+    requires history.len == 32768
+{
+    let dictionary = "dictionary exact\0bytes and repeated common text"
+    let expected = "common text\0dictionary exact\0bytes and repeated common text"
+    let stream: [UInt8; 18] = [120, 187, 174, 17, 17, 222, 67, 98, 50, 164, 144, 166, 21, 0, 157, 64, 22, 76]
+    let frame: [UInt8; 32768] = [199; 32768]
+    if dictionary_status(state, &dictionary, history) != 2 { return 1 }
+    if dictionary_request(&stream, state, history, literals, distances) == false { return 2 }
+    if dictionary_status(state, &"wrong", history) != 1 { return 3 }
+    if dictionary_status(state, &dictionary, &mutable history[0..32767]) != 3 { return 4 }
+    if B.starts_with(&history, 0, &frame) == false { return 5 }
+    if inactive(&stream[6..18], state, history, literals, distances) == false { return 6 }
+    match R.install_dictionary(state, &dictionary, history) {
+        ZlibDictionaryInstalled(retained) => { if retained != dictionary.len { return 7 } },
+        ZlibDictionaryMismatch => { return 7 }, ZlibDictionaryInactive => { return 7 },
+        ZlibDictionaryWorkspace => { return 7 },
+    }
+    if B.starts_with(&history, 0, &dictionary) == false or history[dictionary.len] != 199 { return 8 }
+    if dictionary_status(state, &dictionary, history) != 2 { return 9 }
+    if receive(&stream[6..18], &expected, state, history, literals, distances) == false { return 10 }
+    0
+}
+
+function check_large(stream: &Slice<UInt8>, expected: UnsignedWord, state: &mutable R.Decoder) -> UInt8
+    imports R = ZlibReader effects { read(stream), read(state), write(state) }
+    requires stream.len == 13 and (expected == 512 or expected == 32768)
+{
+    let mutable dictionary: [UInt8; 32774] = [65; 32774]
+    let mutable history: [UInt8; 32768] = [199; 32768]
+    let mutable literals: [UInt16; 304] = [0; 304]
+    let mutable distances: [UInt16; 304] = [0; 304]
+    let mutable empty: [UInt8; 0] = []
+    R.reset(state)
+    match R.read_step(&stream[0..6], &mutable empty, state, &mutable history, &mutable literals, &mutable distances) {
+        ZlibDictionaryRequired(request) => { if request.id != 3101590375 or request.consumed != 6 { return 11 } },
+        ZlibProvisional(_) => { return 11 }, ZlibNeedsInput => { return 11 }, ZlibNeedsOutput => { return 11 },
+        ZlibVerified(_) => { return 11 }, ZlibRejected(_) => { return 11 },
+    }
+    dictionary[0] = 66
+    if dictionary_status(state, &dictionary, &mutable history) != 1 { return 12 }
+    if history[0] != 199 or history[32767] != 199 { return 13 }
+    dictionary[0] = 65
+    match R.install_dictionary(state, &dictionary, &mutable history) {
+        ZlibDictionaryInstalled(retained) => { if retained != expected { return 14 } },
+        ZlibDictionaryMismatch => { return 14 }, ZlibDictionaryInactive => { return 14 },
+        ZlibDictionaryWorkspace => { return 14 },
+    }
+    if history[0] != 65 or history[expected - 1] != 65 { return 15 }
+    if expected < history.len and history[expected] != 199 { return 16 }
+    if receive(&stream[6..13], &"AAAAAA", state, &mutable history, &mutable literals, &mutable distances) {
+        0
+    } else { 17 }
+}
+
+function main() -> UInt8 imports R = ZlibReader {
+    let mutable state = R.begin()
+    let mutable history: [UInt8; 32768] = [199; 32768]
+    let mutable literals: [UInt16; 304] = [0; 304]
+    let mutable distances: [UInt16; 304] = [0; 304]
+    let small: [UInt8; 13] = [24, 180, 184, 222, 131, 103, 131, 0, 0, 5, 91, 1, 135]
+    let full: [UInt8; 13] = [120, 187, 184, 222, 131, 103, 131, 0, 0, 5, 91, 1, 135]
+    let first = first_lifecycle(&mutable state, &mutable history, &mutable literals, &mutable distances)
+    let second = if first != 0 { first } else { check_large(&small, 512, &mutable state) }
+    let third = if second != 0 { second } else { check_large(&full, 32768, &mutable state) }
+    R.close(state)
+    third
+}

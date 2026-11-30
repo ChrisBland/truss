@@ -1,0 +1,115 @@
+const BODY_DONE: UInt8 = 0
+const BODY_FIXED: UInt8 = 1
+const BODY_CLOSE: UInt8 = 2
+const BODY_CHUNK: UInt8 = 4
+const BODY_CR: UInt8 = 5
+
+function prove_fixed_payload(cursor: &mutable C.ClientBodyCursor, available: UnsignedWord, requested: UnsignedWord)
+    -> C.ClientBodyStep imports C = HttpClient, H = Http effects { read(cursor), write(cursor) }
+    requires cursor.phase == BODY_FIXED and requested > 0 and requested <= cursor.body_left and available > 0
+    ensures result.payload == result.consumed and result.consumed <= available and result.consumed <= requested
+        and to_natural(cursor.remaining) + to_natural(result.consumed) == to_natural(requested)
+        and (result.consumed == available or cursor.remaining == 0)
+        and to_natural(cursor.body_left) + to_natural(result.consumed) == to_natural(old(cursor.body_left))
+        and cursor.framing_left == old(cursor.framing_left) and result.line_copied == false
+        and (if cursor.remaining == 0 { cursor.phase == BODY_DONE } else { cursor.phase == BODY_FIXED })
+    terminates
+{
+    let span = H.take_payload(available, requested)
+    let count = span.consumed
+    cursor.body_left = cursor.body_left - count
+    if cursor.phase != BODY_CLOSE {
+        cursor.remaining = span.remaining
+        if cursor.remaining == 0 {
+            cursor.phase = if cursor.phase == BODY_CHUNK { BODY_CR } else { BODY_DONE }
+        }
+    };
+    C.ClientBodyStep { status: ClientBodyData, consumed: count, payload: count, line_copied: false }
+}
+
+function cap_fixed_offer(at: UnsignedWord, end: UnsignedWord, offered: UnsignedWord) -> UnsignedWord
+    requires at <= end
+    ensures at <= result and result <= end
+    terminates
+{
+    if offered <= at { at } else { if offered <= end { offered } else { end } }
+}
+
+record FixedExtent { consumed: UnsignedWord, remaining: UnsignedWord }
+
+function fixed_schedule(input: &Slice<UInt8>, origin: UnsignedWord, declared: UnsignedWord,
+    ends: &Slice<UnsignedWord>) -> FixedExtent imports H = Http
+    effects { read(input), read(ends) }
+    requires origin <= input.len
+    ensures result.consumed <= input.len - origin
+        and to_natural(result.consumed) + to_natural(result.remaining) == to_natural(declared)
+        and (result.consumed == input.len - origin or result.remaining == 0)
+        and same_bytes(input, origin + result.consumed, old(input), origin + result.consumed,
+            input.len - origin - result.consumed)
+    terminates
+{
+    let mutable remaining = declared
+    let mutable next: UnsignedWord = 0
+    let mutable at = origin
+    while next < ends.len
+        invariant origin <= at and at <= input.len and next <= ends.len
+        invariant to_natural(at) - to_natural(origin) + to_natural(remaining) == to_natural(declared)
+        decreases to_natural(ends.len) - to_natural(next)
+    {
+        let end = cap_fixed_offer(at, input.len, ends[next])
+        let span = H.take_payload(end - at, remaining)
+        at = at + span.consumed
+        remaining = span.remaining
+        if remaining == 0 { return FixedExtent { consumed: at - origin, remaining: 0 } }
+        next = next + 1
+    }
+    let span = H.take_payload(input.len - at, remaining)
+    at = at + span.consumed
+    FixedExtent { consumed: at - origin, remaining: span.remaining }
+}
+
+function check_complete() -> UInt8 imports C = HttpClient {
+    let response = C.ClientResponse { kind: ClientFixedBody, status: 200, minor: 1, length: 4 }
+    let mutable actual = C.begin_body(response, 128, 128)
+    let mutable line: [UInt8; 8] = [0; 8]
+    let observed = C.step_body(&mutable actual, &mutable line[0..8], &"ABCDxy", false)
+    let done = C.step_body(&mutable actual, &mutable line[0..8], &"xy", false)
+    let ends: [UnsignedWord; 4] = [0, 1, 2, 4]
+    let mutable check = C.begin_body(response, 128, 128)
+    if check.phase != BODY_FIXED or check.body_left < 4 { return 2 }
+    let measured = prove_fixed_payload(&mutable check, 6, 4)
+    if measured.consumed != observed.consumed or check.phase != BODY_DONE { return 3 }
+    let exact = fixed_schedule(&"skipABCDxy", 4, 4, &ends[0..4])
+    if exact.consumed != 4 or exact.remaining != 0 or observed.consumed != exact.consumed
+        or done.consumed != 0 or done.status != ClientBodyFinished { return 1 }
+    0
+}
+
+function check_early_eof() -> UInt8 imports C = HttpClient {
+    let response = C.ClientResponse { kind: ClientFixedBody, status: 200, minor: 1, length: 4 }
+    let mutable line: [UInt8; 8] = [0; 8]
+    let ends: [UnsignedWord; 4] = [0, 1, 2, 4]
+    let mutable truncated = C.begin_body(response, 128, 128)
+    let partial = C.step_body(&mutable truncated, &mutable line[0..8], &"AB", true)
+    let ended = C.step_body(&mutable truncated, &mutable line[0..8], &"", true)
+    if partial.payload != 2 or ended.consumed != 0 or ended.status != ClientBodyTruncated { return 4 }
+    let incomplete = fixed_schedule(&"skipAB", 4, 4, &ends[0..4])
+    if incomplete.consumed != 2 or incomplete.remaining != 2 { return 5 }
+    0
+}
+
+function check_empty_body() -> UInt8 imports C = HttpClient {
+    let mutable line: [UInt8; 8] = [0; 8]
+    let empty_response = C.ClientResponse { kind: ClientFixedBody, status: 200, minor: 1, length: 0 }
+    let mutable empty = C.begin_body(empty_response, 0, 0)
+    let at_boundary = C.step_body(&mutable empty, &mutable line[0..8], &"not payload", false)
+    if at_boundary.consumed == 0 and at_boundary.status == ClientBodyFinished { 0 } else { 6 }
+}
+
+function main() -> UInt8 {
+    let complete = check_complete()
+    if complete != 0 { return complete }
+    let early_eof = check_early_eof()
+    if early_eof != 0 { return early_eof }
+    check_empty_body()
+}

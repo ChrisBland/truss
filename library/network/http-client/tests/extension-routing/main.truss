@@ -1,0 +1,204 @@
+function whitespace(byte: UInt8) -> Bool terminates { byte == ' ' or byte == '\t' }
+
+function trim_left(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+    requires start <= end and end <= input.len
+    ensures start <= result and result <= end
+    terminates
+{
+    let mutable at = start
+    while at < end and whitespace(input[at])
+        invariant start <= at and at <= end
+        decreases to_natural(end) - to_natural(at)
+    { at = at + 1 }
+    at
+}
+
+function token_byte(byte: UInt8) -> Bool terminates {
+    if byte < '0' {
+        return byte == '!' or (byte >= '#' and byte <= '\'')
+            or byte == '*' or byte == '+' or byte == '-' or byte == '.'
+    }
+    if byte < 'A' { return byte <= '9' }
+    if byte < 'a' { return byte <= 'Z' or (byte >= '^' and byte <= '`') }
+    byte <= 'z' or byte == '|' or byte == '~'
+}
+
+function token_end(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+    requires start <= end and end <= input.len
+    ensures start <= result and result <= end
+    terminates
+{
+    let mutable at = start
+    while at < end and token_byte(input[at])
+        invariant start <= at and at <= end
+        decreases to_natural(end) - to_natural(at)
+    { at = at + 1 }
+    at
+}
+
+function quoted_end(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+    requires start < end and end <= input.len
+    ensures result == 0 or (start < result and result <= end)
+    terminates
+{
+    let mutable at = start + 1
+    while at < end
+        invariant start < at and at <= end
+        decreases to_natural(end) - to_natural(at)
+    {
+        if input[at] == '"' { return at + 1 }
+        if input[at] == '\\' {
+            if end - at < 2 { return 0 }
+            at = at + 2
+        } else {
+            at = at + 1
+        };
+    }
+    0
+}
+
+function bare_parameter(required: Bool, name_end: UnsignedWord) -> UnsignedWord
+    ensures if required { result == 0 } else { result == name_end }
+    terminates
+{
+    if required { 0 } else { name_end }
+}
+
+function token_value(start: UnsignedWord, end: UnsignedWord) -> UnsignedWord
+    ensures if start == end { result == 0 } else { result == end }
+    terminates
+{
+    if start == end { 0 } else { end }
+}
+
+function prove_parameter_bare(
+    input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord, required_value: Bool,
+) -> UnsignedWord effects { read(input) }
+    requires start <= end and end <= input.len
+    ensures result == 0 or (start < result and result <= end)
+    terminates
+{
+    let name = trim_left(input, start, end)
+    let name_end = token_end(input, name, end)
+    if name_end == name { return 0 }
+    let equal = trim_left(input, name_end, end)
+    if equal == end or input[equal] != '=' {
+        return if required_value {
+            let modeled = bare_parameter(true, name_end)
+            proof { assert modeled == 0 }
+            0
+        } else {
+            let modeled = bare_parameter(false, name_end)
+            proof { assert modeled == name_end }
+            name_end
+        }
+    }
+    let value = trim_left(input, equal + 1, end)
+    if value == end { return 0 }
+    if input[value] == '"' { return quoted_end(input, value, end) }
+    let value_end = token_end(input, value, end)
+    if value == value_end { 0 } else { value_end }
+}
+
+function prove_parameter_token(
+    input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord, required_value: Bool,
+) -> UnsignedWord effects { read(input) }
+    requires start <= end and end <= input.len
+    ensures result == 0 or (start < result and result <= end)
+    terminates
+{
+    let name = trim_left(input, start, end)
+    let name_end = token_end(input, name, end)
+    if name_end == name { return 0 }
+    let equal = trim_left(input, name_end, end)
+    if equal == end or input[equal] != '=' {
+        return if required_value { 0 } else { name_end }
+    }
+    let value = trim_left(input, equal + 1, end)
+    if value == end { return 0 }
+    if input[value] == '"' { return quoted_end(input, value, end) }
+    let value_end = token_end(input, value, end)
+    if value == value_end {
+        let modeled = token_value(value, value_end)
+        proof { assert modeled == 0 }
+        0
+    } else {
+        let modeled = token_value(value, value_end)
+        proof { assert modeled == value_end }
+        value_end
+    }
+}
+
+function observe(input: &Slice<UInt8>, start: UnsignedWord, required: Bool, end: UnsignedWord)
+    -> Bool effects { read(input) }
+{
+    if start > input.len { return false }
+    prove_parameter_bare(input, start, input.len, required) == end
+        and prove_parameter_token(input, start, input.len, required) == end
+}
+
+function read_head(input: &Slice<UInt8>) -> C.ClientResponse imports C = HttpClient effects { read(input) } {
+    let mutable head: [UInt8; 64] = [0; 64]
+    let mutable cursor = C.begin_head()
+    let received = C.append_head(&mutable head[0..64], &mutable cursor, input)
+    C.parse_response(&head[0..received.consumed], ClientGet)
+}
+
+const BODY_SIZE: UInt8 = 3
+const BODY_CHUNK: UInt8 = 4
+const BODY_INVALID: UInt8 = 9
+
+function check_offer(wire: &Slice<UInt8>, end: UnsignedWord, cut: UnsignedWord, valid: Bool) -> Bool
+    imports C = HttpClient effects { read(wire) }
+{
+    if cut > wire.len or end >= wire.len or end >= 64 { return false }
+    let response = read_head(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let mutable cursor = C.begin_body(response, 2, 64)
+    let mutable line: [UInt8; 64] = [165; 64]
+    let expected: C.ClientBodyStatus = if valid { ClientBodyProgress } else { ClientBodyMalformed }
+    let first = C.step_body(&mutable cursor, &mutable line[0..64], &wire[0..cut], false)
+    if first.payload != 0 or first.consumed > end { return false }
+    if cut < end {
+        if first.consumed != cut or cursor.phase != BODY_SIZE or cursor.line_used != cut { return false }
+        if cut == 0 {
+            if first.status != ClientBodyWaiting { return false }
+        } else if first.status != ClientBodyProgress { return false };
+        let second = C.step_body(&mutable cursor, &mutable line[0..64], &wire[cut..wire.len], false)
+        if second.payload != 0 or second.consumed != end - cut or second.status != expected { return false }
+    } else if first.consumed != end or first.status != expected { return false };
+    let phase = if valid { BODY_CHUNK } else { BODY_INVALID }
+    let remaining: UnsignedWord = if valid { 2 } else { 0 }
+    cursor.phase == phase and cursor.remaining == remaining and cursor.body_left == 2
+        and cursor.framing_left == 64 - end and cursor.line_used == 0 and cursor.line_match == 0
+        and wire[end] == 'n'
+}
+
+function check_cuts(wire: &Slice<UInt8>, valid: Bool) -> Bool effects { read(wire) } {
+    if wire.len < 5 or wire.len >= 64 { return false }
+    let end = wire.len - 4
+    let mutable cut: UnsignedWord = 0
+    while cut <= wire.len {
+        if check_offer(wire, end, cut, valid) == false { return false }
+        cut = cut + 1
+    }
+    true
+}
+
+function main() -> UInt8 {
+    if observe(&"x flag;next", 1, false, 6) == false { return 1 }
+    if observe(&"x flag;next", 1, true, 0) == false { return 2 }
+    if observe(&"x name = value;next", 1, true, 14) == false { return 3 }
+    if observe(&"x name = \"value;literal\";next", 1, true, 24) == false { return 4 }
+    if observe(&"x name = ", 1, false, 0) == false { return 5 }
+    if observe(&"x =value", 1, false, 0) == false { return 6 }
+    if check_cuts(&"2;flag \t;mode=text\r\nnext", true) == false { return 7 }
+    if check_cuts(&"2;\tName \t=  \"x;y\";hint=value\r\nnext", true) == false { return 8 }
+    if check_cuts(&"2;flag \t\r\nnext", false) == false { return 9 }
+    if check_cuts(&"2;=text\r\nnext", false) == false { return 10 }
+    if check_cuts(&"2;name= \t\r\nnext", false) == false { return 11 }
+    if check_cuts(&"2;name=/\r\nnext", false) == false { return 12 }
+    0
+}

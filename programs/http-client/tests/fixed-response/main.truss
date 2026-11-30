@@ -1,0 +1,179 @@
+const FixedComplete: UInt8 = 0
+const FixedNetworkFailure: UInt8 = 2
+const FixedTimedOut: UInt8 = 3
+const OutsideFixedMode: UInt8 = 4
+const FixedLimit: UInt8 = 5
+const FixedTruncated: UInt8 = 6
+const FixedHttpFailure: UInt8 = 8
+
+const ZeroProgressReport: UInt8 = 0
+const EofReport: UInt8 = 1
+const TimeoutReport: UInt8 = 2
+const FailedReport: UInt8 = 3
+
+record FixedExtent { delivered: UnsignedWord, remaining: UnsignedWord }
+
+function fixed_output(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>, origin: UnsignedWord,
+    declared: UnsignedWord, widths: &Slice<UnsignedWord>) -> FixedExtent
+    effects { read(output), write(output), read(wire), read(widths) }
+    requires origin <= wire.len and wire.len - origin <= output.len
+    ensures result.delivered <= wire.len - origin
+        and to_natural(result.delivered) + to_natural(result.remaining) == to_natural(declared)
+        and (result.delivered == wire.len - origin or result.remaining == 0)
+        and same_bytes(output, 0, wire, origin, result.delivered)
+        and same_bytes(output, result.delivered, old(output), result.delivered, output.len - result.delivered)
+    terminates
+{
+    let delivered = fixed_delivery_by_offers(output, wire, widths,
+        FixedDeliveryRequest { origin: origin, declared: declared, acceptance: wire.len - origin })
+    proof { assert delivered.output_failed == false }
+    FixedExtent { delivered: delivered.delivered, remaining: delivered.remaining }
+}
+
+function body_status(remaining: UnsignedWord, http_status: UInt16, report: UInt8) -> UInt8
+    ensures if remaining == 0 {
+        if http_status >= 400 { result == FixedHttpFailure } else { result == FixedComplete }
+    } else {
+        if report == EofReport { result == FixedTruncated }
+        else { if report == TimeoutReport { result == FixedTimedOut } else { result == FixedNetworkFailure } }
+    }
+    terminates
+{
+    if remaining == 0 { return if http_status >= 400 { FixedHttpFailure } else { FixedComplete } }
+    if report == EofReport { return FixedTruncated }
+    if report == TimeoutReport { return FixedTimedOut }
+    FixedNetworkFailure
+}
+
+record FixedPair {
+    head_end: UnsignedWord, end_one: UnsignedWord, end_other: UnsignedWord,
+    delivered: UnsignedWord, remaining: UnsignedWord, status: UInt8,
+}
+
+record FixedMode { origin: UnsignedWord, declared: UnsignedWord, http_status: UInt16, report: UInt8 }
+
+function start_fixed_pair(output: &mutable Slice<UInt8>, other: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    mode: FixedMode,
+    left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>) -> FixedPair
+    effects { read(output), write(output), read(other), write(other), read(wire), read(left), read(right) }
+    requires mode.origin <= wire.len and output.len >= wire.len and other.len >= wire.len and mode.report <= FailedReport
+    ensures result.head_end == mode.origin and result.end_one == result.end_other and result.end_one <= wire.len
+        and result.end_one == to_natural(mode.origin) + to_natural(result.delivered)
+        and to_natural(result.delivered) + to_natural(result.remaining) == to_natural(mode.declared)
+        and same_bytes(output, 0, wire, mode.origin, result.delivered)
+        and same_bytes(output, 0, other, 0, result.delivered)
+    terminates
+{
+    let a = fixed_output(output, wire, mode.origin, mode.declared, left)
+    let b = fixed_output(other, wire, mode.origin, mode.declared, right)
+    proof {
+        assert a.delivered == b.delivered
+        assert a.remaining == b.remaining
+        assert same_bytes(output, 0, other, 0, a.delivered)
+    }
+    let final_status = body_status(a.remaining, mode.http_status, mode.report)
+    FixedPair { head_end: mode.origin, end_one: mode.origin + a.delivered, end_other: mode.origin + b.delivered,
+        delivered: a.delivered, remaining: a.remaining, status: final_status }
+}
+
+function bounded_head_amount(available: UnsignedWord, limit: UnsignedWord) -> UnsignedWord
+    ensures result <= available and result <= limit and (result == available or result == limit)
+    terminates
+{
+    if available <= limit { available } else { limit }
+}
+
+record FirstHead { end: UnsignedWord, status: UInt8 }
+
+function first_head_in_window(wire: &Slice<UInt8>, limit: UnsignedWord, report: UInt8) -> FirstHead
+    imports H = Http effects { read(wire) }
+    requires limit > 0
+    ensures result.end <= wire.len and result.end <= limit
+    terminates
+{
+    let inspected = bounded_head_amount(wire.len, limit)
+    let end = H.framing_head_end(&wire[0..inspected])
+    if end != 0 {
+        proof {
+            assert 4 <= end and end <= inspected
+            assert wire[end - 4] == '\r' and wire[end - 3] == '\n'
+            assert wire[end - 2] == '\r' and wire[end - 1] == '\n'
+        }
+        return FirstHead { end: end, status: FixedComplete }
+    }
+    if inspected == limit { return FirstHead { end: limit, status: FixedLimit } }
+    proof { assert inspected == wire.len and inspected < limit }
+    FirstHead { end: inspected, status: body_status(1, 0, report) }
+}
+
+function fixed_response_from_first_head(output: &mutable Slice<UInt8>, other: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>, head_limit: UnsignedWord,
+    body_limit: UnsignedWord, report: UInt8) -> FixedPair
+    imports C = HttpClient
+    effects { read(output), write(output), read(other), write(other), read(wire), read(left), read(right) }
+    requires output.len >= wire.len and other.len >= wire.len and head_limit > 0 and report <= FailedReport
+    ensures result.head_end <= result.end_one and result.end_one == result.end_other and result.end_one <= wire.len
+        and result.end_one == to_natural(result.head_end) + to_natural(result.delivered)
+        and same_bytes(output, 0, wire, result.head_end, result.delivered)
+        and same_bytes(output, 0, other, 0, result.delivered)
+        and same_bytes(wire, result.end_one, old(wire), result.end_one, wire.len - result.end_one)
+    terminates
+{
+    let head = first_head_in_window(wire, head_limit, report)
+    let end = head.end
+    if head.status != FixedComplete {
+        return FixedPair { head_end: end, end_one: end, end_other: end, delivered: 0, remaining: 0,
+            status: head.status }
+    }
+    let response = C.parse_response(&wire[0..end], ClientGet)
+    if response.kind != ClientFixedBody {
+        return FixedPair { head_end: end, end_one: end, end_other: end, delivered: 0, remaining: 0, status: OutsideFixedMode }
+    }
+    if response.length > body_limit {
+        return FixedPair { head_end: end, end_one: end, end_other: end, delivered: 0, remaining: 0, status: FixedLimit }
+    }
+    start_fixed_pair(output, other, wire,
+        FixedMode { origin: end, declared: response.length, http_status: response.status, report: report }, left, right)
+}
+
+function main() -> UInt8 effects { host_io } {
+    if check_live_chunk_transport() == false { return 33 }
+    if check_paired_chunk_write_limit() == false { return 34 }
+    if check_paired_chunk_transport() == false { return 35 }
+    if check_chunk_head_handoff() == false { return 36 }
+    if check_two_chunked_handoffs() == false { return 37 }
+
+    if check_no_body_pairs() == false { return 27 }
+    if check_chunk_ledger() == false { return 28 }
+    if check_pair_ledger() == false { return 29 }
+    if check_paired_chunk_lines() == false { return 30 }
+    if check_continuous_chunk_handoff() == false { return 38 }
+    if check_paired_chunk_body() == false { return 31 }
+    if check_shared_chunk_boundary() == false { return 32 }
+    if check_contiguous_composition() == false { return 39 }
+    if first_short_fixed_write() == false { return 22 }
+    if compare_close_delivery() == false { return 23 }
+    if compare_close_native_cases() == false { return 24 }
+    if every_chunk_terminal() == false { return 25 }
+    if try_line_limits() == false { return 26 }
+    let full = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nABCDHTTP/1.1 204 No Content\r\n\r\n"
+    let partial = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nAB"
+    if every_fixed_cut(&full, FixedComplete, &"ABCD", 32, FailedReport) == false { return 10 }
+    if every_fixed_cut(&partial, FixedTruncated, &"AB", 32, EofReport) == false { return 11 }
+    if every_fixed_cut(&partial, FixedTimedOut, &"AB", 32, TimeoutReport) == false { return 12 }
+    if every_fixed_cut(&partial, FixedNetworkFailure, &"AB", 32, FailedReport) == false { return 13 }
+    if every_fixed_cut(&partial, FixedNetworkFailure, &"AB", 32, ZeroProgressReport) == false { return 14 }
+    if every_fixed_cut(&full, FixedLimit, &"", 3, EofReport) == false { return 15 }
+    let zeros = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nnext"
+    if every_fixed_cut(&zeros, FixedComplete, &"", 32, TimeoutReport) == false { return 16 }
+    let narrow: [UnsignedWord; 4] = [1, 2, 3, 4]
+    if compare_fixed_case(&full, &narrow, FixedComplete, &"ABCD", 8, 64, 32, EofReport) == false { return 17 }
+    if compare_fixed_case(&full, &narrow, FixedLimit, &"", 8, 16, 32, EofReport) == false { return 18 }
+    let exact_head = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"
+    if compare_fixed_case(&full, &narrow, FixedComplete, &"ABCD", 8, exact_head.len, 32, FailedReport) == false { return 20 }
+    let rejected = "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\nABnext"
+    if every_fixed_cut(&rejected, FixedHttpFailure, &"AB", 32, FailedReport) == false { return 21 }
+    let partial_head = "HTTP/1.1 200 OK\r\nContent-L"
+    if every_fixed_cut(&partial_head, FixedTruncated, &"", 32, EofReport) == false { return 19 }
+    0
+}

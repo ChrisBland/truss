@@ -1,0 +1,374 @@
+implementation LinearByteMap of ByteMap {
+    const BYTE_LIMIT: UInt64 = 9223372036854775807
+    const ROW_LIMIT: UInt64 = BYTE_LIMIT / 32
+    private record ReserveFailure { original: ByteTable, reason: AllocationError }
+
+    function empty() -> Result<ByteTable, AllocationError> {
+        let rows = try allocate<ByteRow>(0)
+        let arena = match allocate<UInt8>(0) {
+            Success(owner) => owner,
+            Error(reason) => { release_storage(rows); return Error(reason) },
+        }
+        Success(ByteTable { rows: rows, arena: arena })
+    }
+
+    private function fingerprint(key: &Slice<UInt8>) -> UInt64 imports K = ByteViewKeys
+        effects { read(key) } terminates
+    {
+        K.hash(key)
+    }
+
+    function lookup(rows: &Slice<ByteRow>, arena: &Slice<UInt8>, key: &Slice<UInt8>)
+        -> Option<ByteHit> imports B = Bytes
+    {
+        let mutable index: UInt64 = 0
+        while index < rows.len
+            invariant index <= rows.len
+            invariant rejected_prefix(snapshot(rows), snapshot(arena), snapshot(key), index)
+            decreases rows.len - index
+        {
+            let entry = rows[index]
+            if entry.length == key.len and entry.offset <= arena.len and key.len <= arena.len - entry.offset {
+                let matched = B.matching_prefix(arena, entry.offset, key)
+                if matched == key.len {
+                    return Some(ByteHit { index: index, offset: entry.offset, value: entry.value })
+                }
+                proof {
+                    assert arena[to_natural(entry.offset) + matched] != key[matched]
+                    assert witness(byte, key.len,
+                        slice(snapshot(arena), rows[index].offset,
+                            to_natural(rows[index].offset) + rows[index].length)[byte] != snapshot(key)[byte],
+                        matched)
+                }
+            }
+            proof {
+                assert row_rejected(snapshot(rows), snapshot(arena), snapshot(key), index)
+                apply extend_rejected_prefix(snapshot(rows), snapshot(arena), snapshot(key), index)
+            }
+            index = index + 1
+        }
+        proof { assert index == rows.len }
+        None
+    }
+
+    private function allocation_size(capacity: UInt64, required: UInt64, limit: UInt64) -> UInt64
+        requires capacity <= limit and required <= limit
+        ensures result >= required and result >= capacity and result <= limit
+        terminates
+    {
+        if required <= capacity { return capacity }
+        let room = limit - capacity
+        let more = if capacity < room { capacity } else { room }
+        let doubled = capacity + more
+        if required > doubled { required } else { doubled }
+    }
+
+    private function install<Element>(original: Storage<Element>, scratch: Storage<Element>) -> Storage<Element>
+        effects { host_io }
+        requires scratch.len == 0 and scratch.capacity >= original.len
+        ensures same_elements(result, old(original)) and result.len == old(original.len)
+            and result.capacity == old(scratch.capacity)
+    {
+        let mutable before = original
+        let mutable after = scratch
+        let transferred = transfer_initialized(before, after)
+        proof { assert transferred }
+        release_storage(before)
+        after
+    }
+
+    private function reserve(rows: Storage<ByteRow>, arena: Storage<UInt8>, extra: UInt64)
+        -> Result<ByteTable, ReserveFailure> effects { host_io }
+        requires rows.len < ROW_LIMIT and extra <= BYTE_LIMIT - arena.len
+        ensures match result {
+            Success(table) => table.rows.len == old(rows.len) and table.rows.len < table.rows.capacity
+                and table.arena.len == old(arena.len) and extra <= table.arena.capacity - table.arena.len
+                and same_elements(table.rows, old(rows)) and same_elements(table.arena, old(arena)),
+            Error(failure) => same_elements(failure.original.rows, old(rows))
+                and same_allocation(failure.original.rows, old(rows)) and failure.original.rows.capacity == old(rows.capacity)
+                and same_elements(failure.original.arena, old(arena))
+                and same_allocation(failure.original.arena, old(arena)) and failure.original.arena.capacity == old(arena.capacity)
+                and (old(rows.len) == old(rows.capacity) or extra > old(arena.capacity) - old(arena.len)),
+        }
+    {
+        let required_bytes = arena.len + extra
+        if rows.len < rows.capacity and required_bytes <= arena.capacity {
+            return Success(ByteTable { rows: rows, arena: arena })
+        }
+        let row_target = allocation_size(rows.capacity, rows.len + 1, ROW_LIMIT)
+        let byte_target = allocation_size(arena.capacity, required_bytes, BYTE_LIMIT)
+        let new_rows = match allocate<ByteRow>(row_target) {
+            Success(owner) => owner,
+            Error(reason) => {
+                return Error(ReserveFailure { original: ByteTable { rows: rows, arena: arena }, reason: reason })
+            },
+        }
+        let new_bytes = match allocate<UInt8>(byte_target) {
+            Success(owner) => owner,
+            Error(reason) => {
+                release_storage(new_rows)
+                return Error(ReserveFailure { original: ByteTable { rows: rows, arena: arena }, reason: reason })
+            },
+        }
+        let grown_rows = install<ByteRow>(rows, new_rows)
+        let grown_bytes = install<UInt8>(arena, new_bytes)
+        Success(ByteTable { rows: grown_rows, arena: grown_bytes })
+    }
+
+    private function pad(arena: Storage<UInt8>, extra: UInt64) -> Storage<UInt8>
+        requires extra <= arena.capacity - arena.len
+        ensures result.len == old(arena.len) + extra and result.capacity == old(arena.capacity)
+            and same_elements_range(result, old(arena), 0, old(arena.len))
+        terminates
+    {
+        let capacity = arena.capacity
+        let start = arena.len
+        let end = start + extra
+        let mutable ready = arena
+        while ready.len < end
+            invariant start <= ready.len and ready.len <= end and ready.capacity == capacity
+            invariant same_elements_range(ready, old(arena), 0, start)
+            decreases end - ready.len
+        {
+            let added = initialize_next(ready, UInt8(0))
+            proof { assert added }
+        }
+        ready
+    }
+
+    private function append(
+        rows: Storage<ByteRow>, arena: Storage<UInt8>, key: &Slice<UInt8>, value: UInt64,
+    ) -> ByteTable imports B = Bytes effects { read(key) }
+        requires rows.len < rows.capacity and key.len <= arena.capacity - arena.len
+        ensures result.rows.len == old(rows.len) + 1 and result.arena.len == old(arena.len) + key.len
+            and result.rows[old(rows.len)].offset == old(arena.len)
+            and result.rows[old(rows.len)].length == key.len and result.rows[old(rows.len)].value == value
+            and same_elements_range(result.rows, old(rows), 0, old(rows.len))
+            and same_elements_range(result.arena, old(arena), 0, old(arena.len))
+            and same_bytes(result.arena, old(arena.len), key, 0, key.len)
+        terminates
+    {
+        let offset = arena.len
+        let hash = fingerprint(key)
+        let mutable ready = pad(arena, key.len)
+        let written = B.copy(&mutable ready[offset..ready.len], 0, key, 0, key.len)
+        proof { assert written.ok }
+        let mutable updated = rows
+        let added = initialize_next(updated, ByteRow { offset: offset, length: key.len, hash: hash, value: value })
+        proof { assert added }
+        ByteTable { rows: updated, arena: ready }
+    }
+
+    function put(rows: Storage<ByteRow>, arena: Storage<UInt8>, key: &Slice<UInt8>, value: UInt64) -> BytePut {
+        let mutable current = rows
+        match lookup(&current, &arena, key) {
+            Some(found) => {
+                let prior = current[found.index]
+                current[found.index] = ByteRow {
+                    offset: prior.offset, length: prior.length, hash: prior.hash, value: value,
+                }
+                return Replaced(ByteTable { rows: current, arena: arena }, found)
+            },
+            None => {},
+        }
+        if current.len >= ROW_LIMIT or key.len > BYTE_LIMIT - arena.len {
+            return PutFailed(ByteTable { rows: current, arena: arena }, SizeOverflow)
+        }
+        let ready = match reserve(current, arena, key.len) {
+            Success(table) => table,
+            Error(failure) => { return PutFailed(failure.original, failure.reason) },
+        }
+        let grown_rows = ready.rows
+        let bytes = ready.arena
+        let index = grown_rows.len
+        let offset = bytes.len
+        Inserted(append(grown_rows, bytes, key, value), index, offset)
+    }
+
+    private function replace_slot(rows: &mutable Slice<ByteRow>, index: UInt64, source: UInt64)
+        -> () effects { read(rows), write(rows) }
+        requires index < rows.len and source < rows.len
+        ensures same_elements_except(rows, index)
+            and rows[index].offset == old(rows[source].offset)
+            and rows[index].length == old(rows[source].length)
+            and rows[index].hash == old(rows[source].hash)
+            and rows[index].value == old(rows[source].value)
+        terminates
+    {
+        rows[index] = rows[source]
+    }
+
+    function remove(rows: Storage<ByteRow>, arena: Storage<UInt8>, key: &Slice<UInt8>) -> ByteRemoval {
+        let mutable current = rows
+        let found = match lookup(&current, &arena, key) {
+            Some(hit) => hit,
+            None => { return Absent(ByteTable { rows: current, arena: arena }) },
+        }
+        let last = current.len - 1
+        if found.index < last {
+            replace_slot(&mutable current, found.index, last)
+        }
+        pop_initialized(current);
+        Removed(ByteTable { rows: current, arena: arena }, found)
+    }
+
+    private function footprint(rows: &Slice<ByteRow>, size: UInt64) -> Option<UInt64>
+        effects { read(rows) }
+        ensures match result { Some(total) => total <= size, None => true, }
+        terminates
+    {
+        let mutable index: UInt64 = 0
+        let mutable total: UInt64 = 0
+        while index < rows.len
+            invariant index <= rows.len and total <= size
+            decreases rows.len - index
+        {
+            let row = rows[index]
+            if row.offset > size or row.length > size - row.offset or row.length > size - total {
+                return None
+            }
+            total = total + row.length
+            index = index + 1
+        }
+        Some(total)
+    }
+
+    private function copy_window(
+        destination: &mutable Slice<UInt8>, at: UInt64, source: &Slice<UInt8>, offset: UInt64, length: UInt64,
+    ) -> () imports B = Bytes effects { read(destination), write(destination), read(source) }
+        requires at <= destination.len and length <= destination.len - at
+            and offset <= source.len and length <= source.len - offset
+        ensures same_bytes(destination, 0, old(destination), 0, at)
+            and same_bytes(destination, at, old(source), offset, length)
+            and same_bytes(destination, at + length, old(destination), at + length,
+                destination.len - (at + length))
+        terminates
+    {
+        let end = at + length
+        proof {
+            assert same_bytes(destination, 0, old(destination), 0, at)
+            assert same_bytes(destination, end, old(destination), end, destination.len - end)
+        }
+        B.copy(&mutable destination[at..end], 0, source, offset, length);
+    }
+
+    private function pack(
+        rows: &Slice<ByteRow>, arena: &Slice<UInt8>, new_rows: Storage<ByteRow>, new_bytes: Storage<UInt8>,
+        used: UInt64,
+    ) -> Option<ByteTable> effects { host_io, read(rows), read(arena) }
+        requires new_rows.len == 0 and new_rows.capacity == rows.len
+            and new_bytes.len == 0 and new_bytes.capacity == used
+        ensures match result {
+            Some(table) => table.rows.len == rows.len and table.rows.capacity == rows.len
+                and table.arena.len == used and table.arena.capacity == used
+                and forall(rank, rows.len, table.rows[rank].length == rows[rank].length)
+                and forall(rank, rows.len, table.rows[rank].hash == rows[rank].hash)
+                and forall(rank, rows.len, table.rows[rank].value == rows[rank].value)
+                and forall(rank, rows.len, same_bytes(table.arena, table.rows[rank].offset, arena, rows[rank].offset, rows[rank].length)),
+            None => true,
+        }
+    {
+        let mutable packed_rows = new_rows
+        let mutable packed_bytes = pad(new_bytes, used)
+        let count = rows.len
+        let mutable index: UInt64 = 0
+        let mutable at: UInt64 = 0
+        while index < count
+            invariant index <= count and packed_rows.len == index and packed_rows.capacity == count
+            invariant at <= used and packed_bytes.len == used and packed_bytes.capacity == used
+            invariant forall(rank, index, packed_rows[rank].length == rows[rank].length)
+            invariant forall(rank, index, packed_rows[rank].hash == rows[rank].hash)
+            invariant forall(rank, index, packed_rows[rank].value == rows[rank].value)
+            invariant forall(rank, index, same_bytes(packed_bytes[0..at], packed_rows[rank].offset, arena, rows[rank].offset, rows[rank].length))
+            decreases count - index
+        {
+            let row = rows[index]
+            if row.offset > arena.len or row.length > arena.len - row.offset
+                or row.length > used - at
+            {
+                release_storage(packed_rows)
+                release_storage(packed_bytes)
+                return None
+            }
+            copy_window(&mutable packed_bytes, at, arena, row.offset, row.length)
+            let added = initialize_next(packed_rows, ByteRow {
+                offset: at, length: row.length, hash: row.hash, value: row.value,
+            })
+            proof { assert added }
+            at = at + row.length
+            index = index + 1
+        }
+        if at != used {
+            release_storage(packed_rows)
+            release_storage(packed_bytes)
+            return None
+        }
+        Some(ByteTable { rows: packed_rows, arena: packed_bytes })
+    }
+
+    private function compact_workspace(count: UInt64, size: UInt64) -> Result<ByteTable, AllocationError>
+        effects { host_io }
+        ensures match result {
+            Success(table) => table.rows.len == 0 and table.rows.capacity == count
+                and table.arena.len == 0 and table.arena.capacity == size,
+            Error(_) => true,
+        }
+    {
+        let rows_workspace = match allocate<ByteRow>(count) {
+            Success(owner) => owner,
+            Error(reason) => { return Error(reason) },
+        }
+        let bytes_workspace = match allocate<UInt8>(size) {
+            Success(owner) => owner,
+            Error(reason) => {
+                release_storage(rows_workspace)
+                return Error(reason)
+            },
+        }
+        Success(ByteTable { rows: rows_workspace, arena: bytes_workspace })
+    }
+
+    private function rebuild(rows: &Slice<ByteRow>, arena: &Slice<UInt8>)
+        -> Result<ByteTable, CompactionError> effects { host_io, read(rows), read(arena) }
+        ensures match result {
+            Success(table) => table.rows.len == rows.len and table.rows.capacity == rows.len
+                and table.arena.capacity == table.arena.len and table.arena.len <= arena.len
+                and forall(rank, rows.len, table.rows[rank].length == rows[rank].length)
+                and forall(rank, rows.len, table.rows[rank].hash == rows[rank].hash)
+                and forall(rank, rows.len, table.rows[rank].value == rows[rank].value)
+                and forall(rank, rows.len, same_bytes(table.arena, table.rows[rank].offset, arena, rows[rank].offset, rows[rank].length)),
+            Error(_) => true,
+        }
+    {
+        let used = match footprint(rows, arena.len) {
+            Some(measured) => measured,
+            None => { return Error(InvalidSpans) },
+        }
+        let scratch = match compact_workspace(rows.len, used) {
+            Success(table) => table,
+            Error(reason) => { return Error(WorkspaceFailure(reason)) },
+        }
+        match pack(rows, arena, scratch.rows, scratch.arena, used) {
+            Some(table) => Success(table),
+            None => Error(InvalidSpans),
+        }
+    }
+
+    function compact(rows: Storage<ByteRow>, arena: Storage<UInt8>) -> ByteCompaction {
+        let packed = match rebuild(&rows, &arena) {
+            Success(table) => table,
+            Error(reason) => { return CompactRejected(ByteTable { rows: rows, arena: arena }, reason) },
+        }
+        let compact_rows = packed.rows
+        let compact_bytes = packed.arena
+        let reclaimed = arena.len - compact_bytes.len
+        release_storage(rows)
+        release_storage(arena)
+        Compacted(ByteTable { rows: compact_rows, arena: compact_bytes }, reclaimed)
+    }
+
+    function close(table: ByteTable) -> () {
+        release_storage(table.rows)
+        release_storage(table.arena)
+    }
+}

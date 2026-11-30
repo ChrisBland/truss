@@ -1,0 +1,354 @@
+implementation InlineJsonStream of JsonStream {
+    const STATUS_PROGRESS: UInt8 = 0
+    const STATUS_END: UInt8 = 1
+
+    function empty() -> JsonReadWindow {
+        JsonReadWindow { first: 0, last: 0, depth: 0, started: false, final_input: false }
+    }
+
+    private record ParsedToken {
+        kind: UInt8, start: UnsignedWord, end: UnsignedWord,
+        depth: UnsignedWord, started: Bool, closing: Bool,
+    }
+
+    private function kernel_step(input: &Slice<UInt8>, cursor: &mutable J.JsonCursor, stack: &mutable Slice<UInt8>)
+        -> J.JsonEvent imports J = Json effects { read(input), read(cursor), write(cursor), read(stack), write(stack) }
+        requires cursor.offset <= input.len and cursor.depth <= stack.len
+        ensures result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end {
+                old(cursor.offset) <= result.start and cursor.offset == result.end and cursor.depth <= stack.len
+            } else { true })
+        terminates
+    {
+        J.next(input, cursor, stack)
+    }
+
+    private function probe(input: &Slice<UInt8>, first: UnsignedWord, depth: UnsignedWord, started: Bool,
+        stack: &mutable Slice<UInt8>) -> ParsedToken
+        imports J = Json effects { read(input), read(stack), write(stack) }
+        requires first <= input.len and depth <= stack.len
+        ensures result.start <= result.end and result.end <= input.len and result.kind <= 9
+            and (if result.start < result.end {
+                first <= result.start and result.depth <= stack.len
+            } else { true })
+        terminates
+    {
+        let mutable cursor = J.JsonCursor { offset: first, depth: depth, started: started }
+        let event = kernel_step(input, &mutable cursor, stack)
+        let kind: UInt8 = match event.kind {
+            JsonObject => 0, JsonArray => 1, JsonKey => 2, JsonString => 3,
+            JsonNumber => 4, JsonBoolean => 5, JsonNull => 6,
+            JsonEnd => 7, JsonMalformed => 8, JsonDepthLimit => 9,
+        }
+        ParsedToken { kind: kind, start: event.start, end: event.end, depth: cursor.depth,
+            started: cursor.started, closing: event.closing }
+    }
+
+    function next(buffer: &Slice<UInt8>, window: &mutable JsonReadWindow, stack: &Slice<UInt8>,
+        trial: &mutable Slice<UInt8>) -> JsonReadResult imports B = Bytes
+    {
+        let first = window.first
+        let last = window.last
+        let depth = window.depth
+        let finished = window.final_input
+        if first > last or last > buffer.len or depth > stack.len or trial.len != stack.len {
+            return JsonWindowInvalid
+        }
+        if B.copy(&mutable trial[0..depth], 0, stack, 0, depth).ok == false { return JsonWindowInvalid }
+
+        let event = probe(&buffer[0..last], first, depth, window.started, &mutable trial[0..stack.len])
+        if event.start == event.end {
+            if event.kind == 9 { return JsonDepthExceeded(event.end) }
+            if finished == false {
+                return if first == 0 and last == buffer.len { JsonWindowFull } else { JsonInputRequired }
+            }
+            if event.kind == 7 and depth == 0 and window.started and event.end == last { return JsonInputEnd }
+            return JsonInputSyntax(event.end)
+        }
+        if finished == false and event.end == last {
+            let lead = buffer[event.start]
+            if lead == '-' or (48 <= lead and lead <= 57) {
+                return if first == 0 and last == buffer.len { JsonWindowFull } else { JsonInputRequired }
+            }
+        }
+        let kind = if event.kind == 0 { JsonObjectToken } else
+        if event.kind == 1 { JsonArrayToken } else
+        if event.kind == 2 { JsonKeyToken } else
+        if event.kind == 3 { JsonStringToken } else
+        if event.kind == 4 { JsonNumberToken } else
+        if event.kind == 5 { JsonBooleanToken } else
+        if event.kind == 6 { JsonNullToken } else { return JsonWindowInvalid }
+        window.first = event.end
+        window.depth = event.depth
+        window.started = event.started
+        JsonTokenReady(JsonReadToken { kind: kind, start: event.start, end: event.end, closing: event.closing })
+    }
+
+    function relocate(source: &Slice<UInt8>, destination: &mutable Slice<UInt8>, window: &mutable JsonReadWindow)
+        -> Bool imports B = Bytes
+    {
+        let first = window.first
+        let last = window.last
+        if first > last or last > source.len { return false }
+        let pending = last - first
+        if pending > destination.len { return false }
+        proof { assert same_bytes(destination, pending, old(destination), pending, destination.len - pending) }
+        if B.copy(&mutable destination[0..pending], 0, source, first, pending).ok == false { return false }
+        window.first = 0
+        window.last = pending
+        true
+    }
+
+    function commit_input(window: &mutable JsonReadWindow, capacity: UnsignedWord, offered_end: UnsignedWord,
+        status: UInt8, count: UnsignedWord, error: UInt32) -> Bool imports S = Stream
+    {
+        let last = window.last
+        if window.final_input or window.first > last or last > offered_end or offered_end > capacity
+            or (status == STATUS_END and offered_end == last) { return false }
+        let advance = S.advance(last, offered_end, S.Transfer { status: status, count: count, error: error })
+        if advance.accepted == false { return false }
+        if status == STATUS_PROGRESS { window.last = advance.next }
+        window.final_input = status == STATUS_END
+        true
+    }
+
+    const ROOT_EMPTY: UInt8 = 0
+    const ROOT_DONE: UInt8 = 1
+    const ARRAY_EMPTY: UInt8 = 2
+    const ARRAY_ITEMS: UInt8 = 3
+    const OBJECT_EMPTY: UInt8 = 4
+    const OBJECT_VALUE: UInt8 = 5
+    const OBJECT_MEMBERS: UInt8 = 6
+    const INVALID_SLOT: UInt8 = 7
+
+    private record WriteSlot { phase: UInt8, separator: UInt8 }
+    private record MarkBytes { byte: UInt8, quote: UInt8 }
+    private record MarkPlan {
+        accepted: Bool, byte: UInt8, change: UInt8, phase: UInt8,
+        parent: UInt8, separator: UInt8, quoted: Bool,
+    }
+
+    function output_empty() -> JsonWriteWindow {
+        JsonWriteWindow { first: 0, last: 0, depth: 0, phase: ROOT_EMPTY, quoted: false }
+    }
+
+    private function value_slot(phase: UInt8) -> WriteSlot
+        ensures result.separator == 0 or result.separator == ',' or result.separator == ':'
+        terminates
+    {
+        if phase == ROOT_EMPTY { return WriteSlot { phase: ROOT_DONE, separator: 0 } }
+        if phase == ARRAY_EMPTY { return WriteSlot { phase: ARRAY_ITEMS, separator: 0 } }
+        if phase == ARRAY_ITEMS { return WriteSlot { phase: ARRAY_ITEMS, separator: ',' } }
+        if phase == OBJECT_VALUE { return WriteSlot { phase: OBJECT_MEMBERS, separator: ':' } }
+        WriteSlot { phase: INVALID_SLOT, separator: 0 }
+    }
+
+    private function key_slot(phase: UInt8) -> WriteSlot
+        ensures result.separator == 0 or result.separator == ','
+        terminates
+    {
+        if phase == OBJECT_EMPTY { return WriteSlot { phase: OBJECT_VALUE, separator: 0 } }
+        if phase == OBJECT_MEMBERS { return WriteSlot { phase: OBJECT_VALUE, separator: ',' } }
+        WriteSlot { phase: INVALID_SLOT, separator: 0 }
+    }
+
+    private function mark_bytes(mark: JsonOutputMark) -> MarkBytes
+        terminates
+    {
+        match mark {
+            JsonOpenArray => MarkBytes { byte: '[', quote: 0 },
+            JsonCloseArray => MarkBytes { byte: ']', quote: 0 },
+            JsonOpenObject => MarkBytes { byte: '{', quote: 0 },
+            JsonCloseObject => MarkBytes { byte: '}', quote: 0 },
+            JsonOpenKey => MarkBytes { byte: 34, quote: 1 },
+            JsonOpenString => MarkBytes { byte: 34, quote: 2 },
+            JsonCloseString => MarkBytes { byte: 34, quote: 3 },
+            JsonWriteNull => MarkBytes { byte: 'n', quote: 0 },
+            JsonWriteTrue => MarkBytes { byte: 't', quote: 0 },
+            JsonWriteFalse => MarkBytes { byte: 'f', quote: 0 },
+        }
+    }
+
+    private function plan_mark(mark: JsonOutputMark, phase: UInt8, quoted: Bool) -> MarkPlan
+        ensures result.change <= 2 and result.parent <= OBJECT_MEMBERS
+            and (if result.accepted { result.phase <= OBJECT_MEMBERS } else { true })
+            and (result.separator == 0 or result.separator == ',' or result.separator == ':')
+        terminates
+    {
+        let atom = mark_bytes(mark)
+        if quoted or atom.quote == 3 {
+            return MarkPlan { accepted: quoted and atom.quote == 3 and phase <= OBJECT_MEMBERS,
+                byte: atom.byte, change: 0, phase: phase, parent: 0, separator: 0, quoted: false }
+        }
+        if atom.byte == ']' or atom.byte == '}' {
+            let closable = if atom.byte == ']' { phase == ARRAY_EMPTY or phase == ARRAY_ITEMS }
+                else { phase == OBJECT_EMPTY or phase == OBJECT_MEMBERS }
+            return MarkPlan { accepted: closable, byte: atom.byte, change: 2,
+                phase: phase, parent: 0, separator: 0, quoted: false }
+        }
+
+        let slot = if atom.quote == 1 { key_slot(phase) } else { value_slot(phase) }
+        if slot.phase > OBJECT_MEMBERS {
+            return MarkPlan { accepted: false, byte: 0, change: 0, phase: 0, parent: 0, separator: 0, quoted: false }
+        }
+        if atom.byte == '[' or atom.byte == '{' {
+            return MarkPlan { accepted: true, byte: atom.byte, change: 1,
+                phase: if atom.byte == '[' { ARRAY_EMPTY } else { OBJECT_EMPTY },
+                parent: slot.phase, separator: slot.separator, quoted: false }
+        }
+        MarkPlan { accepted: true, byte: atom.byte, change: 0,
+            phase: slot.phase, parent: 0, separator: slot.separator, quoted: atom.quote != 0 }
+    }
+
+    private function write_mark(byte: UInt8, separator: UInt8, scratch: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { write(scratch) }
+        ensures result <= 6 and result <= scratch.len
+            and (if result == 0 { unchanged(scratch) } else { true })
+        terminates
+    {
+        let first: UnsignedWord = if separator == 0 { 0 } else { 1 }
+        let width: UnsignedWord = if byte == 'f' { 5 } else if byte == 'n' or byte == 't' { 4 } else { 1 }
+        let count = first + width
+        if count > scratch.len { return 0 }
+        if separator != 0 { scratch[0] = separator }
+        scratch[first] = byte
+        if byte == 't' {
+            scratch[first + 1] = 'r'
+            scratch[first + 2] = 'u'
+            scratch[first + 3] = 'e'
+        } else if byte == 'f' {
+            scratch[first + 1] = 'a'
+            scratch[first + 2] = 'l'
+            scratch[first + 3] = 's'
+            scratch[first + 4] = 'e'
+        } else if byte == 'n' {
+            scratch[first + 1] = 'u'
+            scratch[first + 2] = 'l'
+            scratch[first + 3] = 'l'
+        }
+        count
+    }
+
+    function stage_mark(mark: JsonOutputMark, window: &mutable JsonWriteWindow,
+        parents: &mutable Slice<UInt8>, scratch: &mutable Slice<UInt8>) -> JsonWriteResult
+    {
+        let first = window.first
+        let last = window.last
+        let depth = window.depth
+        if first > last or depth > parents.len { return JsonOutputInvalid }
+        if first < last {
+            return if last <= scratch.len { JsonOutputPending } else { JsonOutputInvalid }
+        }
+        let plan = plan_mark(mark, window.phase, window.quoted)
+        if plan.accepted == false { return JsonOutputInvalid }
+
+        let mutable phase = plan.phase
+        if plan.change == 1 {
+            if depth == parents.len { return JsonOutputDepthLimit }
+        } else if plan.change == 2 {
+            if depth == 0 { return JsonOutputInvalid }
+            phase = parents[depth - 1]
+            if phase > OBJECT_MEMBERS { return JsonOutputInvalid }
+        }
+        let emitted = write_mark(plan.byte, plan.separator, scratch)
+        if emitted == 0 { return JsonOutputNoSpace }
+        if plan.change == 1 {
+            parents[depth] = plan.parent
+            window.depth = depth + 1
+        } else if plan.change == 2 {
+            window.depth = depth - 1
+        }
+        window.first = 0
+        window.last = emitted
+        window.phase = phase
+        window.quoted = plan.quoted
+        JsonOutputStaged
+    }
+
+    private function valid_number(input: &Slice<UInt8>) -> Bool
+        imports J = Json effects { read(input) }
+        terminates
+    {
+        let token = J.number_prefix(input, 0)
+        token.phase == JsonNumberFound and token.end == input.len
+    }
+
+    private function store_separator(separator: UInt8, slot: &mutable Slice<UInt8>) -> ()
+        effects { write(slot) } requires slot.len == 1 ensures slot[0] == separator terminates
+    {
+        slot[0] = separator
+    }
+
+    function stage_number(input: &Slice<UInt8>, window: &mutable JsonWriteWindow,
+        scratch: &mutable Slice<UInt8>) -> JsonWriteResult imports B = Bytes
+    {
+        let first = window.first
+        let last = window.last
+        if first > last { return JsonOutputInvalid }
+        if first < last {
+            return if last <= scratch.len { JsonOutputPending } else { JsonOutputInvalid }
+        }
+        if window.quoted or input.len == 0 { return JsonOutputInvalid }
+        let slot = value_slot(window.phase)
+        if slot.phase > OBJECT_MEMBERS { return JsonOutputInvalid }
+        if valid_number(input) == false { return JsonOutputInvalid }
+        if slot.separator == 0 {
+            if input.len > scratch.len { return JsonOutputNoSpace }
+            B.copy(&mutable scratch[0..input.len], 0, input, 0, input.len);
+            window.last = input.len
+        } else {
+            if input.len >= scratch.len { return JsonOutputNoSpace }
+            let count = input.len + 1
+            B.copy(&mutable scratch[1..count], 0, input, 0, input.len);
+            store_separator(slot.separator, &mutable scratch[0..1])
+            window.last = count
+        }
+        window.first = 0
+        window.phase = slot.phase
+        JsonOutputStaged
+    }
+
+    private function scalar_spelling(scalar: UInt32, scratch: &mutable Slice<UInt8>) -> UnsignedWord
+        imports J = Json effects { write(scratch) }
+        ensures result <= 6 and result <= scratch.len
+            and (if result == 0 { unchanged(scratch) } else { true })
+        terminates
+    {
+        J.write_string_scalar(scalar, scratch)
+    }
+
+    function stage_scalar(scalar: UInt32, window: &mutable JsonWriteWindow,
+        scratch: &mutable Slice<UInt8>) -> JsonWriteResult
+    {
+        let first = window.first
+        let last = window.last
+        if first > last { return JsonOutputInvalid }
+        if first < last {
+            return if last <= scratch.len { JsonOutputPending } else { JsonOutputInvalid }
+        }
+        if window.quoted == false or scalar > 1114111 or (55296 <= scalar and scalar <= 57343) {
+            return JsonOutputInvalid
+        }
+        let emitted = scalar_spelling(scalar, scratch)
+        if emitted == 0 { return JsonOutputNoSpace }
+        window.first = 0
+        window.last = emitted
+        JsonOutputStaged
+    }
+
+    function commit_output(window: &mutable JsonWriteWindow, capacity: UnsignedWord, offered_end: UnsignedWord,
+        status: UInt8, count: UnsignedWord, error: UInt32) -> Bool imports S = Stream
+    {
+        let first = window.first
+        let last = window.last
+        if offered_end > last or last > capacity or status == STATUS_END { return false }
+        let advance = S.advance(first, offered_end, S.Transfer { status: status, count: count, error: error })
+        if advance.accepted == false { return false }
+        if status == STATUS_PROGRESS { window.first = advance.next }
+        true
+    }
+
+    function output_complete(window: &JsonWriteWindow) -> Bool {
+        window.first == window.last and window.depth == 0 and window.phase == ROOT_DONE and window.quoted == false
+    }
+}

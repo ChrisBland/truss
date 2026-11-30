@@ -1,0 +1,1416 @@
+// Copyright Bret Taylor
+
+// Bounded affine terms and Boolean predicates for source verification.
+// Terms store signed 128-bit constants and sparse, ordered coefficients.
+// IDs are one based. Zero represents an unsupported operation or limit.
+
+const PROOF_VALUE_TERM_CAPACITY: UnsignedWord = 1024
+const PROOF_VALUE_PREDICATE_CAPACITY: UnsignedWord = 2048
+const PROOF_VALUE_COEFFICIENT_CAPACITY: UnsignedWord = 8192
+const PROOF_VALUE_TERM_BASE: UnsignedWord = 4 + LINEAR_SYMBOLS
+const PROOF_VALUE_PREDICATE_BASE: UnsignedWord = PROOF_VALUE_TERM_BASE + 4 * PROOF_VALUE_TERM_CAPACITY
+const PROOF_VALUE_COEFFICIENT_BASE: UnsignedWord =
+PROOF_VALUE_PREDICATE_BASE + 3 * PROOF_VALUE_PREDICATE_CAPACITY
+const PROOF_VALUE_WORD_CAPACITY: UnsignedWord =
+PROOF_VALUE_COEFFICIENT_BASE + 3 * PROOF_VALUE_COEFFICIENT_CAPACITY
+const PROOF_VALUE_PENDING_CAPACITY: UnsignedWord = 4096
+const PROOF_VALUE_PENDING_WORDS: UnsignedWord = 2 * PROOF_VALUE_PENDING_CAPACITY
+const PROOF_VALUE_PATH_LIMIT: UnsignedWord = 128
+const PROOF_VALUE_STEP_LIMIT: UnsignedWord = 32768
+const PROOF_VALUE_ROW_FINGERPRINTS: UnsignedWord = (LINEAR_ROWS + 1) * LINEAR_ROW_WORDS
+const PROOF_VALUE_PREMISE_WORDS: UnsignedWord = PROOF_VALUE_ROW_FINGERPRINTS + LINEAR_ROWS + 1
+const PROOF_AFFINE_ROW_BUCKETS: UnsignedWord = 128
+const PROOF_ENGINE_CACHE_BYTE_CAPACITY: UnsignedWord = PROOF_CACHE_MAX_BYTES
+const PROOF_ENGINE_CACHE_COLLECT: UnsignedWord = 1
+const PROOF_ENGINE_CACHE_REPLAY_ONLY: UnsignedWord = 2
+const PROOF_ENGINE_CACHE_SEEDED: UnsignedWord = 3
+// The explicit CLI request still uses the strict engine mode. It may
+// reconstruct one historical traversal after all current traversals fail.
+const PROOF_REQUEST_STRICT_REPLAY: UnsignedWord = 4
+const PROOF_ENGINE_CACHE_SEEDED_CHECK: UnsignedWord = 5
+const PROOF_ENGINE_CACHE_START: UnsignedWord = PROOF_VALUE_WORD_CAPACITY + 2 + PROOF_SEQUENCE_WORDS
+const PROOF_CACHED_ENGINE_WORD_CAPACITY: UnsignedWord =
+PROOF_ENGINE_CACHE_START + 15
+
+record ProofValuePath {
+    next: UnsignedWord,
+    pending: UnsignedWord,
+    premises: UnsignedWord,
+}
+
+record ProofValueBudget {
+    steps: UnsignedWord,
+    branches: UnsignedWord,
+    facts: UnsignedWord,
+}
+
+function proof_value_term_row(term: UnsignedWord) -> UnsignedWord {
+    PROOF_VALUE_TERM_BASE + 4 * (term - 1)
+}
+
+function proof_value_predicate_row(predicate: UnsignedWord) -> UnsignedWord {
+    PROOF_VALUE_PREDICATE_BASE + 3 * (predicate - 1)
+}
+
+function proof_value_coefficient_row(index: UnsignedWord) -> UnsignedWord {
+    PROOF_VALUE_COEFFICIENT_BASE + 3 * index
+}
+
+function proof_value_term_valid(term: UnsignedWord, workspace: &Slice<UnsignedWord>) -> Bool
+    effects { read(workspace) }
+{
+    term != 0 and term <= workspace[0]
+}
+
+function proof_value_predicate_valid(predicate: UnsignedWord, workspace: &Slice<UnsignedWord>) -> Bool
+    effects { read(workspace) }
+{
+    predicate != 0 and predicate <= workspace[1]
+}
+
+function proof_value_term_integer(term: UnsignedWord, workspace: &Slice<UnsignedWord>) -> ProofInteger
+    effects { read(workspace) }
+{
+    let row = proof_value_term_row(term)
+    ProofInteger { low: workspace[row], high: workspace[row + 1], valid: true }
+}
+
+function proof_term_value(term: UnsignedWord, workspace: &Slice<UnsignedWord>) -> ProofInteger
+    effects { read(workspace) }
+{
+    if workspace.len < PROOF_VALUE_WORD_CAPACITY or proof_value_term_valid(term, workspace) == false {
+        return proof_integer_invalid()
+    }
+    if workspace[proof_value_term_row(term) + 3] != 0 { return proof_integer_invalid() }
+    proof_value_term_integer(term, &workspace)
+}
+
+// An affine term with a nonnegative constant and coefficients is nonnegative
+// for every assignment to the arena's nonnegative mathematical symbols.
+function proof_term_nonnegative(term: UnsignedWord, workspace: &Slice<UnsignedWord>) -> Bool
+    effects { read(workspace) }
+{
+    if workspace.len < PROOF_VALUE_WORD_CAPACITY or proof_value_term_valid(term, workspace) == false
+        or proof_integer_negative(proof_value_term_integer(term, workspace)) { return false }
+    let row = proof_value_term_row(term)
+    let first = workspace[row + 2]
+    let end = first + workspace[row + 3]
+    let mutable coefficient = first
+    while coefficient < end {
+        let entry = proof_value_coefficient_row(coefficient)
+        if workspace[entry + 2] >= PROOF_SIGN_BIT { return false }
+        coefficient = coefficient + 1
+    }
+    true
+}
+
+function proof_term_same(left: UnsignedWord, right: UnsignedWord, workspace: &Slice<UnsignedWord>)
+    -> Bool effects { read(workspace) }
+{
+    if workspace.len < PROOF_VALUE_WORD_CAPACITY or proof_value_term_valid(left, workspace) == false
+        or proof_value_term_valid(right, workspace) == false
+    { return false }
+    if left == right { return true }
+    let a = proof_value_term_row(left)
+    let b = proof_value_term_row(right)
+    let count = workspace[a + 3]
+    if workspace[a] != workspace[b] or workspace[a + 1] != workspace[b + 1]
+        or count != workspace[b + 3]
+    { return false }
+    let first = proof_value_coefficient_row(workspace[a + 2])
+    let second = proof_value_coefficient_row(workspace[b + 2])
+    let mutable word: UnsignedWord = 0
+    while word < 3 * count {
+        if workspace[first + word] != workspace[second + word] { return false }
+        word = word + 1
+    }
+    true
+}
+
+// An exact equality on one affine form fixes the sign of every comparison
+// whose coefficients agree and whose constant may differ.
+function proof_compare_at_known_equality(
+    goal: UnsignedWord, known: UnsignedWord, truth: Bool, workspace: &Slice<UnsignedWord>,
+) -> Bool effects { read(workspace) } {
+    if proof_value_predicate_valid(goal, workspace) == false
+        or proof_value_predicate_valid(known, workspace) == false { return false }
+    let first = proof_value_predicate_row(goal)
+    let second = proof_value_predicate_row(known)
+    let kind = workspace[first]
+    if kind < 30 or kind > 35 { return false }
+    let left = workspace[first + 1]
+    let right = workspace[second + 1]
+    if proof_value_term_valid(left, workspace) == false or proof_value_term_valid(right, workspace) == false { return false }
+    let a = proof_value_term_row(left)
+    let b = proof_value_term_row(right)
+    let count = workspace[a + 3]
+    if count != workspace[b + 3] { return false }
+    let x = proof_value_coefficient_row(workspace[a + 2])
+    let y = proof_value_coefficient_row(workspace[b + 2])
+    let mutable i: UnsignedWord = 0
+    while i < 3 * count {
+        if workspace[x + i] != workspace[y + i] { return false }
+        i = i + 1
+    }
+    let value = proof_integer_subtract(proof_value_term_integer(left, workspace),
+        proof_value_term_integer(right, workspace))
+    if value.valid == false { return false }
+    let negative = proof_integer_negative(value)
+    let zero = proof_integer_zero(value)
+    let result = if kind == 30 { zero }
+        else if kind == 31 { zero == false }
+        else if kind == 32 { negative }
+        else if kind == 33 { negative or zero }
+        else if kind == 34 { negative == false and zero == false }
+        else { negative == false }
+    result == truth
+}
+
+// Once a function has a substantial affine arena, reuse exact terms
+// before committing another copy of their sparse coefficients.
+function proof_value_reuse_term(
+    value: ProofInteger, first: UnsignedWord, count: UnsignedWord,
+    workspace: &Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(workspace) } {
+    let offsets = proof_value_coefficient_row(first)
+    let mutable candidate = workspace[0]
+    while candidate > 0 {
+        let row = proof_value_term_row(candidate)
+        if workspace[row] == value.low and workspace[row + 1] == value.high and workspace[row + 3] == count {
+            let saved = proof_value_coefficient_row(workspace[row + 2])
+            let mutable j: UnsignedWord = 0
+            while j < 3 * count and workspace[offsets + j] == workspace[saved + j] { j = j + 1 }
+            if j == 3 * count { return candidate }
+        }
+        candidate = candidate - 1
+    }
+    0
+}
+
+function proof_value_symbol_weight(symbol: UnsignedWord) -> UnsignedWord {
+    wrapping_multiply(bitwise_xor(symbol, 11400714819323198485), 1099511628211)
+}
+
+function proof_value_modulo_negative(word: UnsignedWord) -> UnsignedWord {
+    wrapping_add(bitwise_not(word), 1)
+}
+
+function proof_value_save_term(
+    value: ProofInteger, first: UnsignedWord, count: UnsignedWord,
+    workspace: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(workspace), write(workspace) } {
+    if value.valid == false { return 0 }
+    let reuse = if workspace.len > PROOF_REUSE_HEAP_TERMS { workspace[PROOF_REUSE_HEAP_TERMS] } else { 0 }
+    if reuse == PROOF_REUSE_COMPOSITIONAL_TERMS or workspace[0] >= 3 * PROOF_VALUE_TERM_CAPACITY / 4
+        or reuse != 0 and workspace[0] >= PROOF_VALUE_TERM_CAPACITY / 2
+    {
+        let same = proof_value_reuse_term(value, first, count, &workspace)
+        if same != 0 { return same }
+    }
+    if workspace[0] >= PROOF_VALUE_TERM_CAPACITY { return proof_budget_exhausted(workspace) }
+    let id = workspace[0] + 1
+    let row = proof_value_term_row(id)
+    workspace[row] = value.low
+    workspace[row + 1] = value.high
+    workspace[row + 2] = first
+    workspace[row + 3] = count
+    if workspace.len > PROOF_TERM_FINGERPRINTS + id {
+        // Evaluate the term at fixed symbol weights modulo 2^64 for
+        // candidate selection in the exact affine checks.
+        let mutable fingerprint = value.low
+        let mutable at = proof_value_coefficient_row(first)
+        let end = at + 3 * count
+        while at < end {
+            let symbol = workspace[at]
+            let weight = proof_value_symbol_weight(symbol)
+            fingerprint = wrapping_add(fingerprint, wrapping_multiply(workspace[at + 1], weight))
+            at = at + 3
+        }
+        workspace[PROOF_TERM_FINGERPRINTS + id] = fingerprint
+    }
+    workspace[0] = id
+    workspace[3] = first + count
+    id
+}
+
+function proof_term_constant(value: UnsignedWord, workspace: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(workspace), write(workspace) }
+{
+    proof_term_integer(proof_integer(value), workspace)
+}
+
+function proof_term_integer(value: ProofInteger, workspace: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(workspace), write(workspace) }
+{
+    if workspace.len < PROOF_VALUE_WORD_CAPACITY { return 0 }
+    proof_value_save_term(value, workspace[3], 0, workspace)
+}
+
+function proof_value_symbol_maximum(bits: UnsignedWord) -> UnsignedWord {
+    if bits == 1 { return 1 }
+    if bits == 8 { return 255 }
+    if bits == 16 { return 65535 }
+    if bits == 32 { return 4294967295 }
+    if bits == 64 { return PROOF_WORD_MAX }
+    0
+}
+
+function proof_term_symbol(bits: UnsignedWord, workspace: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(workspace), write(workspace) }
+{
+    let signed = signed_integer_type(bits)
+    let width = if signed { integer_bits(bits) } else { bits }
+    let maximum = proof_value_symbol_maximum(width)
+    if maximum == 0 { return 0 }
+    let lower = if signed { integer_lower_bound(bits) } else { proof_integer(0) }
+    proof_term_fresh_symbol(maximum, lower, workspace)
+}
+
+function proof_term_natural_symbol(workspace: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(workspace), write(workspace) }
+{
+    proof_term_fresh_symbol(0, proof_integer(0), workspace)
+}
+
+function proof_term_fresh_symbol(maximum: UnsignedWord, lower: ProofInteger, workspace: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(workspace), write(workspace) }
+{
+    if workspace.len < PROOF_VALUE_WORD_CAPACITY { return 0 }
+    if workspace[2] >= LINEAR_SYMBOLS or workspace[3] >= PROOF_VALUE_COEFFICIENT_CAPACITY
+        or workspace[0] >= PROOF_VALUE_TERM_CAPACITY
+    { return proof_budget_exhausted(workspace) }
+    let symbol = workspace[2]
+    let first = workspace[3]
+    let row = proof_value_coefficient_row(first)
+    workspace[row] = symbol
+    workspace[row + 1] = 1
+    workspace[row + 2] = 0
+    workspace[4 + symbol] = maximum
+    workspace[2] = symbol + 1
+    proof_value_save_term(lower, first, 1, workspace)
+}
+
+function proof_value_term_coefficient(
+    term: UnsignedWord, symbol: UnsignedWord, workspace: &Slice<UnsignedWord>,
+) -> ProofInteger effects { read(workspace) } {
+    let term_row = proof_value_term_row(term)
+    let first = workspace[term_row + 2]
+    let count = workspace[term_row + 3]
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let row = proof_value_coefficient_row(first + i)
+        if workspace[row] == symbol {
+            return ProofInteger { low: workspace[row + 1], high: workspace[row + 2], valid: true }
+        }
+        if workspace[row] > symbol { return proof_integer(0) }
+        i = i + 1
+    }
+    proof_integer(0)
+}
+
+function proof_term_arithmetic(
+    operation: UnsignedWord, left: UnsignedWord, right: UnsignedWord,
+    workspace: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(workspace), write(workspace) } {
+    if workspace.len < PROOF_VALUE_WORD_CAPACITY or operation < 20 or operation > 22
+        or proof_value_term_valid(left, &workspace) == false
+        or proof_value_term_valid(right, &workspace) == false
+    { return 0 }
+    let a = proof_value_term_integer(left, &workspace)
+    let b = proof_value_term_integer(right, &workspace)
+    let value = if operation == 20 { proof_integer_add(a, b) }
+        else if operation == 21 { proof_integer_subtract(a, b) } else { proof_integer_scale(a, b) }
+    if value.valid == false { return 0 }
+    let left_count = workspace[proof_value_term_row(left) + 3]
+    let right_count = workspace[proof_value_term_row(right) + 3]
+    if operation == 22 and left_count != 0 and right_count != 0 { return 0 }
+    let first = workspace[3]
+    let mutable used = first
+    let mutable symbol: UnsignedWord = 0
+    while symbol < workspace[2] and (left_count != 0 or right_count != 0) {
+        let x = proof_value_term_coefficient(left, symbol, &workspace)
+        let y = proof_value_term_coefficient(right, symbol, &workspace)
+        let coefficient = if operation == 20 { proof_integer_add(x, y) }
+            else if operation == 21 { proof_integer_subtract(x, y) }
+            else if left_count == 0 { proof_integer_scale(y, a) }
+            else { proof_integer_scale(x, b) }
+        if coefficient.valid == false { return 0 }
+        if proof_integer_zero(coefficient) == false {
+            if used >= PROOF_VALUE_COEFFICIENT_CAPACITY { return proof_budget_exhausted(workspace) }
+            let row = proof_value_coefficient_row(used)
+            workspace[row] = symbol
+            workspace[row + 1] = coefficient.low
+            workspace[row + 2] = coefficient.high
+            used = used + 1
+        }
+        symbol = symbol + 1
+    }
+    proof_value_save_term(value, first, used - first, workspace)
+}
+
+function proof_value_predicate(
+    operation: UnsignedWord, left: UnsignedWord, right: UnsignedWord,
+    workspace: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(workspace), write(workspace) } {
+    if workspace.len > PROOF_REUSE_HEAP_TERMS and workspace[PROOF_REUSE_HEAP_TERMS] == PROOF_REUSE_COMPOSITIONAL_TERMS {
+        let mutable candidate = workspace[1]
+        while candidate != 0 {
+            let row = proof_value_predicate_row(candidate)
+            if workspace[row] == operation and workspace[row + 1] == left and workspace[row + 2] == right { return candidate }
+            candidate = candidate - 1
+        }
+    }
+    if workspace[1] >= PROOF_VALUE_PREDICATE_CAPACITY { return proof_budget_exhausted(workspace) }
+    let id = workspace[1] + 1
+    let row = proof_value_predicate_row(id)
+    workspace[row] = operation
+    workspace[row + 1] = left
+    workspace[row + 2] = right
+    workspace[1] = id
+    id
+}
+
+function proof_predicate_constant(value: Bool, workspace: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(workspace), write(workspace) }
+{
+    if workspace.len < PROOF_VALUE_WORD_CAPACITY { return 0 }
+    proof_value_predicate(1, if value { 1 } else { 0 }, 0, workspace)
+}
+
+function proof_compare(
+    operation: UnsignedWord, left: UnsignedWord, right: UnsignedWord,
+    workspace: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(workspace), write(workspace) } {
+    if operation < 30 or operation > 35 { return 0 }
+    let difference = proof_term_arithmetic(21, left, right, workspace)
+    if difference == 0 { return 0 }
+    if workspace[proof_value_term_row(difference) + 3] == 0 {
+        let value = proof_value_term_integer(difference, &workspace)
+        let negative = proof_integer_negative(value)
+        let zero = proof_integer_zero(value)
+        let result = if operation == 30 { zero }
+            else if operation == 31 { zero == false }
+            else if operation == 32 { negative }
+            else if operation == 33 { negative or zero }
+            else if operation == 34 { negative == false and zero == false }
+            else { negative == false }
+        return proof_predicate_constant(result, workspace)
+    }
+    proof_value_predicate(operation, difference, 0, workspace)
+}
+
+function proof_predicate_combine(
+    operation: UnsignedWord, left: UnsignedWord, right: UnsignedWord,
+    workspace: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(workspace), write(workspace) } {
+    if workspace.len < PROOF_VALUE_WORD_CAPACITY
+        or proof_value_predicate_valid(left, &workspace) == false
+        or proof_value_predicate_valid(right, &workspace) == false
+        or operation != 30 and operation != 31 and operation != 40 and operation != 41
+    { return 0 }
+    let left_row = proof_value_predicate_row(left)
+    let right_row = proof_value_predicate_row(right)
+    let left_constant = workspace[left_row] == 1
+    if left_constant or workspace[right_row] == 1 {
+        let constant = if left_constant { left } else { right }
+        let other = if left_constant { right } else { left }
+        let value = workspace[proof_value_predicate_row(constant) + 1] == 1
+        if operation == 40 { return if value { other } else { constant } }
+        if operation == 41 { return if value { constant } else { other } }
+        if (operation == 30) == value { return other }
+        return proof_predicate_negate(other, workspace)
+    }
+    let kind = if operation == 30 or operation == 31 { operation + 12 } else { operation }
+    proof_value_predicate(kind, left, right, workspace)
+}
+
+function proof_predicate_negate(predicate: UnsignedWord, workspace: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(workspace), write(workspace) }
+{
+    if workspace.len < PROOF_VALUE_WORD_CAPACITY
+        or proof_value_predicate_valid(predicate, &workspace) == false
+    { return 0 }
+    let row = proof_value_predicate_row(predicate)
+    if workspace[row] == 1 { return proof_predicate_constant(workspace[row + 1] == 0, workspace) }
+    proof_value_predicate(2, predicate, 0, workspace)
+}
+
+function proof_value_fact(predicate: UnsignedWord, truth: Bool) -> UnsignedWord {
+    predicate * 2 + (if truth { 1 } else { 0 })
+}
+
+// Pending predicates form a linked stack. Each disjunct can reuse slots above
+// its inherited cursor without overwriting any work shared by the other arm.
+function proof_value_push(
+    queue: &mutable Slice<UnsignedWord>, path: &mutable ProofValuePath, fact: UnsignedWord,
+    workspace: &mutable Slice<UnsignedWord>,
+) -> Bool effects { write(queue), read(path), write(path), read(workspace), write(workspace) } {
+    if path.pending + 1 >= queue.len / 2 {
+        proof_budget_exhausted(workspace);
+        return false
+    }
+    path.pending = path.pending + 1
+    let row = 2 * path.pending
+    queue[row] = fact
+    queue[row + 1] = path.next
+    path.next = path.pending
+    true
+}
+
+// Mode 0 is d >= 0, 1 is d - 1 >= 0, 2 is -d >= 0, and 3 is -d - 1 >= 0.
+// Return 0 to continue, 1 for a closed path, 2 for invalid arithmetic,
+// and 3 for the explicit premise-row budget.
+function proof_value_add_row(
+    workspace: &mutable Slice<UnsignedWord>, rows: &mutable Slice<UnsignedWord>, path: &mutable ProofValuePath,
+    term: UnsignedWord, mode: UnsignedWord,
+) -> UInt8 effects { read(workspace), write(workspace), read(rows), write(rows), read(path), write(path) } {
+    let row = path.premises
+    let term_row = proof_value_term_row(term)
+    let negate = mode >= 2
+    let base = proof_value_term_integer(term, &workspace)
+    let signed = if negate { proof_integer_negate(base) } else { base }
+    let value = if mode modulo 2 == 1 { proof_integer_subtract(signed, proof_integer(1)) } else { signed }
+    if value.valid == false { return 2 }
+    let count = workspace[term_row + 3]
+    if count == 0 {
+        if proof_integer_negative(value) { return 1 }
+        return 0
+    }
+    let compact = workspace.len > PROOF_PRUNE_LOGICAL_BRANCHES
+        and workspace[PROOF_PRUNE_LOGICAL_BRANCHES] >= PROOF_SEARCH_COMPACT
+    if row > LINEAR_ROWS or row == LINEAR_ROWS and compact == false {
+        proof_budget_exhausted(workspace);
+        return 3
+    }
+    let first = workspace[term_row + 2]
+    let mutable column: UnsignedWord = 0
+    while column <= workspace[2] {
+        linear_set_coefficient(rows, row, column, proof_integer(0))
+        column = column + 1
+    }
+    linear_set_coefficient(rows, row, 0, value)
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let coefficient_row = proof_value_coefficient_row(first + i)
+        let coefficient = ProofInteger {
+            low: workspace[coefficient_row + 1], high: workspace[coefficient_row + 2], valid: true,
+        }
+        let adjusted = if negate { proof_integer_negate(coefficient) } else { coefficient }
+        if adjusted.valid == false { return 2 }
+        linear_set_coefficient(rows, row, workspace[coefficient_row] + 1, adjusted)
+        i = i + 1
+    }
+    if rows.len >= PROOF_VALUE_PREMISE_WORDS and workspace.len > PROOF_TERM_FINGERPRINTS + term {
+        let fingerprint = wrapping_add(workspace[PROOF_TERM_FINGERPRINTS + term], proof_value_modulo_negative(base.low))
+        rows[PROOF_VALUE_ROW_FINGERPRINTS + row] = if negate { proof_value_modulo_negative(fingerprint) } else { fingerprint }
+    }
+    if rows.len >= PROOF_VALUE_PREMISE_WORDS and workspace.len > PROOF_REUSE_HEAP_TERMS
+        and workspace[PROOF_PRUNE_LOGICAL_BRANCHES] >= PROOF_SEARCH_ADMITTED_ROWS {
+        // Keep direct contradiction checks in the same scope as path closing.
+        if workspace[PROOF_REUSE_HEAP_TERMS] == PROOF_REUSE_COMPOSITIONAL_TERMS
+            and proof_value_opposite_rows(&rows, row + 1, workspace[2]) { return 1 }
+        if proof_value_row_dominated(&rows, row, workspace[2]) { return 0 }
+    }
+    if compact {
+        // The latest row is scratch until its exact coefficients and bound
+        // differ from every live premise. Duplicate rows require no certificate.
+        let mutable earlier: UnsignedWord = 0
+        while earlier < row {
+            if linear_same_row(&rows, earlier, row, workspace[2]) { return 0 }
+            earlier = earlier + 1
+        }
+        if row == LINEAR_ROWS { proof_budget_exhausted(workspace); return 3 }
+    }
+    path.premises = row + 1
+    0
+}
+
+// An earlier, stronger row with identical coefficients already entails
+// the candidate. Keep the earlier row intact for sibling branches.
+function proof_value_row_dominated(rows: &Slice<UnsignedWord>, candidate: UnsignedWord, symbols: UnsignedWord)
+    -> Bool effects { read(rows) } {
+    let hash = rows[PROOF_VALUE_ROW_FINGERPRINTS + candidate]
+    let bound = linear_coefficient(rows, candidate, 0)
+    let mutable prior: UnsignedWord = 0
+    while prior < candidate {
+        if rows[PROOF_VALUE_ROW_FINGERPRINTS + prior] == hash
+            and proof_integer_order(linear_coefficient(rows, prior, 0), bound) != 2 {
+            let first = prior * LINEAR_ROW_WORDS
+            let second = candidate * LINEAR_ROW_WORDS
+            let end = 2 * (symbols + 1)
+            let mutable cell: UnsignedWord = 2
+            while cell < end and rows[first + cell] == rows[second + cell] { cell = cell + 1 }
+            if cell == end { return true }
+        }
+        prior = prior + 1
+    }
+    false
+}
+
+function proof_value_negated_comparison(operation: UnsignedWord) -> UnsignedWord {
+    if operation == 30 { return 31 }
+    if operation == 31 { return 30 }
+    if operation == 32 { return 35 }
+    if operation == 33 { return 34 }
+    if operation == 34 { return 33 }
+    32
+}
+
+// The engine tail keeps the cache in packed words so proof traversal can
+// share it through the existing workspace parameter. The wire format stays
+// byte-for-byte compatible with the affine cache reader and writer.
+// Accepted proofs still pass the same arithmetic replay. Only a known
+// derivation budget is distinguished from an invalid input or overflow.
+function proof_value_affine_implies(
+    rows: &Slice<UnsignedWord>, count: UnsignedWord, goal: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    workspace: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(rows), read(goal), read(workspace), write(workspace) } {
+    let status = linear_implies(rows, count, goal, symbols)
+    if status == LINEAR_DERIVATION_BUDGET { proof_budget_exhausted(workspace); return false }
+    status == 1
+}
+
+// The checker has admitted exactly the rows below count on this path.
+// Adding two of these inequalities closes the path when every variable
+// cancels and their checked constant sum is strictly negative.
+function proof_value_opposite_rows(rows: &Slice<UnsignedWord>, count: UnsignedWord, symbols: UnsignedWord)
+    -> Bool effects { read(rows) } {
+    if count < 2 { return false }
+    let last = count - 1
+    let constant = linear_coefficient(rows, last, 0)
+    let mutable first_column: UnsignedWord = 1
+    while first_column <= symbols and proof_integer_zero(linear_coefficient(rows, last, first_column)) {
+        first_column = first_column + 1
+    }
+    if first_column > symbols { return proof_integer_negative(constant) }
+    let coefficient = proof_integer_negate(linear_coefficient(rows, last, first_column))
+    if coefficient.valid == false { return false }
+    let mutable row = last
+    while row != 0 {
+        row = row - 1
+        let pivot = linear_coefficient(rows, row, first_column)
+        if coefficient.low == pivot.low and coefficient.high == pivot.high {
+            let bound = proof_integer_add(constant, linear_coefficient(rows, row, 0))
+            if bound.valid and proof_integer_negative(bound) {
+                let mutable column: UnsignedWord = 1
+                let mutable cancelled = true
+                while column <= symbols and cancelled {
+                    let sum = proof_integer_add(linear_coefficient(rows, row, column),
+                        linear_coefficient(rows, last, column))
+                    cancelled = sum.valid and proof_integer_zero(sum)
+                    column = column + 1
+                }
+                if cancelled { return true }
+            }
+        }
+    }
+    false
+}
+
+function proof_value_sum_row_coefficients(rows: &Slice<UnsignedWord>, a: UnsignedWord, b: UnsignedWord, c: UnsignedWord,
+    column: UnsignedWord) -> ProofInteger effects { read(rows) } {
+    let first = linear_coefficient(rows, a, column)
+    let second = linear_coefficient(rows, b, column)
+    let third = linear_coefficient(rows, c, column)
+    proof_integer_add(proof_integer_add(first, second), third)
+}
+
+// A cancellation must sum to zero at the fixed weights. Use this test
+// to select two distinct earlier rows and check their sum with the last
+// live row exactly. Unavailable matches and arithmetic overflow fall
+// through to the ordinary affine checker.
+function proof_value_three_row_contradiction(rows: &Slice<UnsignedWord>, count: UnsignedWord, symbols: UnsignedWord)
+    -> Bool effects { read(rows) } {
+    if count < 3 or rows.len < PROOF_VALUE_PREMISE_WORDS { return false }
+    let last = count - 1
+    let reference = rows[PROOF_VALUE_ROW_FINGERPRINTS + last]
+    if reference == 0 { return false }
+    let mutable heads: [UnsignedWord; PROOF_AFFINE_ROW_BUCKETS] = [0; PROOF_AFFINE_ROW_BUCKETS]
+    let mutable links: [UnsignedWord; LINEAR_ROWS] = [0; LINEAR_ROWS]
+    let mutable first: UnsignedWord = 0
+    while first < last {
+        let hash = rows[PROOF_VALUE_ROW_FINGERPRINTS + first]
+        if hash != 0 {
+            let expected = proof_value_modulo_negative(wrapping_add(reference, hash))
+            let key = bitwise_xor(expected, shift_right(expected, 32)) modulo PROOF_AFFINE_ROW_BUCKETS
+            let mutable second = heads[key]
+            while second != 0 {
+                let prior = second - 1
+                if rows[PROOF_VALUE_ROW_FINGERPRINTS + prior] == expected {
+                    let bound = proof_value_sum_row_coefficients(rows, last, first, prior, 0)
+                    if bound.valid and proof_integer_negative(bound) {
+                        let mutable column: UnsignedWord = 1
+                        let mutable cancelled = true
+                        while column <= symbols and cancelled {
+                            let sum = proof_value_sum_row_coefficients(rows, last, first, prior, column)
+                            cancelled = sum.valid and proof_integer_zero(sum)
+                            column = column + 1
+                        }
+                        if cancelled { return true }
+                    }
+                }
+                second = links[prior]
+            }
+            let bucket = bitwise_xor(hash, shift_right(hash, 32)) modulo PROOF_AFFINE_ROW_BUCKETS
+            links[first] = heads[bucket]
+            heads[bucket] = first + 1
+        }
+        first = first + 1
+    }
+    false
+}
+
+function proof_value_close_path(
+    rows: &Slice<UnsignedWord>, count: UnsignedWord, workspace: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(rows), read(workspace), write(workspace) } {
+    let symbols = workspace[2]
+    // The compositional checker can check this certificate-free step
+    // during both search and replay. Legacy proofs keep their receipt keys.
+    if workspace.len > PROOF_REUSE_HEAP_TERMS
+        and workspace[PROOF_REUSE_HEAP_TERMS] == PROOF_REUSE_COMPOSITIONAL_TERMS
+        and (proof_value_opposite_rows(rows, count, symbols) or proof_value_three_row_contradiction(rows, count, symbols)) {
+        return true
+    }
+    let mutable contradiction: [UnsignedWord; LINEAR_ROW_WORDS] = [0; LINEAR_ROW_WORDS]
+    linear_set_coefficient(&mutable contradiction, 0, 0, proof_integer_negate(proof_integer(1)))
+    let mode = workspace[PROOF_ENGINE_CACHE_START]
+    if mode == 0 {
+        return proof_value_affine_implies(rows, count, &contradiction, symbols, workspace)
+    }
+
+    // Canonicalization initializes every active column and its sparse key.
+    // Reuse that scratch beyond the certificate store between goals.
+    let matrix_at = workspace[PROOF_STORE_DATA] + workspace[PROOF_STORE_DATA_CAPACITY]
+    if matrix_at > workspace.len or PROOF_CACHE_WORK_WORDS > workspace.len - matrix_at { return false }
+    let work_end = matrix_at + PROOF_CACHE_WORK_WORDS
+    proof_value_close_cached_work(rows, count, &contradiction, symbols, mode,
+        &mutable workspace[0..matrix_at], &mutable workspace[matrix_at..work_end])
+}
+
+function proof_value_close_cached_work(
+    rows: &Slice<UnsignedWord>, count: UnsignedWord, contradiction: &Slice<UnsignedWord>,
+    symbols: UnsignedWord, mode: UnsignedWord, workspace: &mutable Slice<UnsignedWord>,
+    scratch: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(rows), read(contradiction), read(workspace), write(workspace), read(scratch), write(scratch) } {
+    let matrix_end = PROOF_CACHE_MATRIX_WORDS
+    let end = scratch.len
+    proof_value_close_cached_path(rows, count, contradiction, symbols, mode, workspace,
+        &mutable scratch[0..matrix_end], &mutable scratch[matrix_end..end])
+}
+
+function proof_value_close_cached_path(
+    rows: &Slice<UnsignedWord>, count: UnsignedWord, contradiction: &Slice<UnsignedWord>,
+    symbols: UnsignedWord, mode: UnsignedWord, workspace: &mutable Slice<UnsignedWord>,
+    matrix: &mutable Slice<UnsignedWord>, keys: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(rows), read(contradiction), read(workspace), write(workspace), read(matrix), write(matrix),
+    read(keys), write(keys) } {
+    let mutable order: [UnsignedWord; PROOF_CACHE_ORDER_WORDS] = [0; PROOF_CACHE_ORDER_WORDS]
+    let canonical = proof_cache_index_rows(rows, count, contradiction, symbols, matrix, keys, &mutable order)
+    let mutable digest: [UInt8; 32] = [0; 32]
+    let compact = workspace[PROOF_REUSE_HEAP_TERMS] == PROOF_REUSE_COMPOSITIONAL_TERMS
+    if canonical > LINEAR_ROWS or proof_cache_key(&matrix, &keys, &order[0..canonical + 1], &mutable digest, compact) == false {
+        if mode == PROOF_ENGINE_CACHE_REPLAY_ONLY { return false }
+        let proved = proof_value_affine_implies(rows, count, contradiction, symbols, workspace)
+        if proved and mode != PROOF_ENGINE_CACHE_SEEDED_CHECK { workspace[PROOF_STORE_EXHAUSTED] = 2 }
+        return proved
+    }
+    let position = proof_store_lookup(&workspace, &digest)
+    if position.exact and proof_store_replay(&matrix, &order[0..canonical + 1], symbols, &workspace, position.index) {
+        if mode == PROOF_ENGINE_CACHE_SEEDED or mode == PROOF_ENGINE_CACHE_SEEDED_CHECK {
+            proof_store_observe_seed(workspace, position.index)
+        }
+        return true
+    }
+    if mode == PROOF_ENGINE_CACHE_REPLAY_ONLY {
+        workspace[PROOF_REPLAY_MISSES] = workspace[PROOF_REPLAY_MISSES] + 1
+        return false
+    }
+    if mode == PROOF_ENGINE_CACHE_SEEDED_CHECK {
+        return proof_value_affine_implies(rows, count, contradiction, symbols, workspace)
+    }
+    if position.exact { return false }
+
+    let stored = proof_store_collect(&matrix, &order[0..canonical + 1], symbols, &digest, workspace, position.index)
+    if stored != 0 { return stored == 1 }
+    let proved = proof_value_affine_implies(rows, count, contradiction, symbols, workspace)
+    if proved { workspace[PROOF_STORE_EXHAUSTED] = 2 }
+    proved
+}
+
+// Immutable parameter roots are stable. Mutable views require a content
+// version present in the current flow or its entry snapshot.
+function proof_observed_version_live(content: UnsignedWord, flow: &Slice<UnsignedWord>)
+    -> Bool effects { read(flow) }
+{
+    if content >= PROOF_IMMUTABLE_SEQUENCE_BASE and content < PROOF_IMMUTABLE_VIEW_BASE { return true }
+    if content <= PROOF_BYTES_VERSION_BASE or flow[PROOF_TRACK_BYTES] == 0 { return false }
+    let current = proof_bytes_current(flow)
+    let entry = proof_bytes_entry(flow)
+    let mutable root: UnsignedWord = 0
+    while root < PROOF_BYTES_ROOT_CAPACITY {
+        if content == flow[current + root] or content == flow[entry + root] { return true }
+        root = root + 1
+    }
+    false
+}
+
+// Compare one known equality with the exact difference of two absolute indices.
+// Keep failed probes out of the bounded affine term arena.
+function proof_index_difference(
+    known: UnsignedWord, first: UnsignedWord, second: UnsignedWord, workspace: &Slice<UnsignedWord>,
+) -> Bool effects { read(workspace) } {
+    if workspace.len > PROOF_TERM_FINGERPRINTS + PROOF_VALUE_TERM_CAPACITY {
+        let wanted = workspace[PROOF_TERM_FINGERPRINTS + known]
+        let a = workspace[PROOF_TERM_FINGERPRINTS + first]
+        let b = workspace[PROOF_TERM_FINGERPRINTS + second]
+        if a != wrapping_add(wanted, b) and b != wrapping_add(wanted, a) { return false }
+    }
+    // A fingerprint match still needs exact signed coefficient equality.
+    let expected = proof_value_term_integer(known, workspace)
+    let actual = proof_integer_subtract(proof_value_term_integer(first, workspace),
+        proof_value_term_integer(second, workspace))
+    if actual.valid == false { return false }
+    let opposite = proof_integer_negate(actual)
+    let mutable forward = actual.low == expected.low and actual.high == expected.high
+    let mutable reverse = opposite.valid and opposite.low == expected.low and opposite.high == expected.high
+    let mutable symbol: UnsignedWord = 0
+    while symbol < workspace[2] and (forward or reverse) {
+        let wanted = proof_value_term_coefficient(known, symbol, workspace)
+        let a = proof_value_term_coefficient(first, symbol, workspace)
+        let b = proof_value_term_coefficient(second, symbol, workspace)
+        let difference = proof_integer_subtract(a, b)
+        if difference.valid == false { return false }
+        let negative = proof_integer_negate(difference)
+        forward = forward and difference.low == wanted.low and difference.high == wanted.high
+        reverse = reverse and negative.valid and negative.low == wanted.low and negative.high == wanted.high
+        symbol = symbol + 1
+    }
+    forward or reverse
+}
+
+function proof_index_equalities(
+    index_difference: UnsignedWord, workspace: &mutable Slice<UnsignedWord>,
+    rows: &mutable Slice<UnsignedWord>, path: &mutable ProofValuePath, flow: &Slice<UnsignedWord>,
+) -> UInt8 effects { read(workspace), write(workspace), read(rows), write(rows), read(path), write(path), read(flow) } {
+    if workspace.len < PROOF_SEQUENCE_START + PROOF_SEQUENCE_READ_WORDS { return 0 }
+    let count = workspace[PROOF_SEQUENCE_START]
+    if count > PROOF_SEQUENCE_CAPACITY { return 3 }
+    let scalar = flow[PROOF_TRACK_READS] == PROOF_READ_SCALAR_CONGRUENCE
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let first = PROOF_SEQUENCE_START + 1 + 4 * i
+        let lane = workspace[first + 2]
+        if (lane >= PROOF_RECORD_FIELD_STRIDE or scalar and integer_type(lane))
+            and proof_observed_version_live(workspace[first], flow) {
+            let mutable j = i + 1
+            while j < count {
+                let second = PROOF_SEQUENCE_START + 1 + 4 * j
+                if workspace[first] == workspace[second] and lane == workspace[second + 2]
+                    and workspace[first + 3] != workspace[second + 3]
+                    and proof_index_difference(index_difference, workspace[first + 1], workspace[second + 1], &workspace)
+                {
+                    let difference = proof_term_arithmetic(21, workspace[first + 3], workspace[second + 3], workspace)
+                    if difference == 0 { return 3 }
+                    let same = proof_value_add_row(workspace, rows, path, difference, 0)
+                    if same != 0 { return same }
+                    let opposite = proof_value_add_row(workspace, rows, path, difference, 2)
+                    if opposite != 0 { return opposite }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    0
+}
+
+const PROOF_DISEQUALITY_UNKNOWN: UnsignedWord = 0
+const PROOF_DISEQUALITY_POSITIVE: UnsignedWord = 1
+const PROOF_DISEQUALITY_NEGATIVE: UnsignedWord = 2
+const PROOF_DISEQUALITY_CONTRADICTION: UnsignedWord = 3
+
+// With the same coefficients, shifting a known bound toward the same
+// half-line preserves its direction. Equality can fix either sign.
+function proof_value_shifted_direction(term: UnsignedWord, known: UnsignedWord, comparison: UnsignedWord,
+    workspace: &Slice<UnsignedWord>) -> UnsignedWord effects { read(workspace) } {
+    if proof_value_term_valid(term, workspace) == false or proof_value_term_valid(known, workspace) == false {
+        return PROOF_DISEQUALITY_UNKNOWN
+    }
+    let a = proof_value_term_row(term)
+    let b = proof_value_term_row(known)
+    let count = workspace[a + 3]
+    if count != workspace[b + 3] { return PROOF_DISEQUALITY_UNKNOWN }
+    let first = proof_value_coefficient_row(workspace[a + 2])
+    let second = proof_value_coefficient_row(workspace[b + 2])
+    let mutable at: UnsignedWord = 0
+    while at < 3 * count {
+        if workspace[first + at] != workspace[second + at] { return PROOF_DISEQUALITY_UNKNOWN }
+        at = at + 1
+    }
+    let shift = proof_integer_subtract(proof_value_term_integer(term, workspace),
+        proof_value_term_integer(known, workspace))
+    if shift.valid == false { return PROOF_DISEQUALITY_UNKNOWN }
+    let negative = proof_integer_negative(shift)
+    let zero = proof_integer_zero(shift)
+    if comparison == 30 {
+        return if zero { PROOF_DISEQUALITY_CONTRADICTION }
+            else { if negative { PROOF_DISEQUALITY_NEGATIVE } else { PROOF_DISEQUALITY_POSITIVE } }
+    }
+    if (comparison == 32 or comparison == 33) and (negative or zero) { return PROOF_DISEQUALITY_NEGATIVE }
+    if (comparison == 34 or comparison == 35) and negative == false { return PROOF_DISEQUALITY_POSITIVE }
+    PROOF_DISEQUALITY_UNKNOWN
+}
+
+// A true conjunction and a false disjunction each fix both child assumptions.
+function proof_value_direction_from_fact(term: UnsignedWord, fact: UnsignedWord,
+    remaining: &mutable Slice<UnsignedWord>, workspace: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(remaining), write(remaining), read(workspace) } {
+    if remaining[0] == 0 or proof_value_predicate_valid(fact / 2, workspace) == false {
+        return PROOF_DISEQUALITY_UNKNOWN
+    }
+    remaining[0] = remaining[0] - 1
+    let truth = fact modulo 2 == 1
+    let row = proof_value_predicate_row(fact / 2)
+    let kind = workspace[row]
+    let first = workspace[row + 1]
+    if kind >= 30 and kind <= 35 {
+        let comparison = if truth { kind } else { proof_value_negated_comparison(kind) }
+        return proof_value_shifted_direction(term, first, comparison, workspace)
+    }
+    if kind == 2 {
+        return proof_value_direction_from_fact(term, proof_value_fact(first, truth == false), remaining, workspace)
+    }
+    if kind == 40 and truth or kind == 41 and truth == false {
+        let left = proof_value_direction_from_fact(term, proof_value_fact(first, truth), remaining, workspace)
+        if left != PROOF_DISEQUALITY_UNKNOWN { return left }
+        return proof_value_direction_from_fact(term, proof_value_fact(workspace[row + 2], truth), remaining, workspace)
+    }
+    PROOF_DISEQUALITY_UNKNOWN
+}
+
+// A queued comparison is an assumption of the current path, including
+// comparisons chosen by an enclosing disjunction. A sibling reuses only
+// entries after the common pending watermark.
+function proof_value_disequality_direction(
+    term: UnsignedWord, queue: &Slice<UnsignedWord>, pending: UnsignedWord, workspace: &Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(queue), read(workspace) } {
+    let mutable remaining: [UnsignedWord; 1] = [192]
+    let mutable entry = pending
+    while entry != 0 {
+        let fact = queue[2 * entry]
+        let predicate = fact / 2
+        let row = proof_value_predicate_row(predicate)
+        let kind = workspace[row]
+        if kind >= 30 and kind <= 35 {
+            let comparison = if fact modulo 2 == 1 { kind } else { proof_value_negated_comparison(kind) }
+            let known = workspace[row + 1]
+            if proof_term_same(term, known, workspace) {
+                if comparison == 30 { return PROOF_DISEQUALITY_CONTRADICTION }
+                if comparison == 32 or comparison == 33 { return PROOF_DISEQUALITY_NEGATIVE }
+                if comparison == 34 or comparison == 35 { return PROOF_DISEQUALITY_POSITIVE }
+            } else if workspace[PROOF_PRUNE_LOGICAL_BRANCHES] >= PROOF_SEARCH_PATH_FACTS {
+                let direction = proof_value_shifted_direction(term, known, comparison, workspace)
+                if direction != PROOF_DISEQUALITY_UNKNOWN { return direction }
+            }
+        } else if workspace[PROOF_PRUNE_LOGICAL_BRANCHES] >= PROOF_SEARCH_PATH_FACTS {
+            let direction = proof_value_direction_from_fact(term, fact, &mutable remaining, workspace)
+            if direction != PROOF_DISEQUALITY_UNKNOWN { return direction }
+        }
+        entry = entry - 1
+    }
+    PROOF_DISEQUALITY_UNKNOWN
+}
+
+// Keep exact assumptions selected on this path before distributing
+// another Boolean choice. Queue indices above pending belong to siblings.
+function proof_value_queue_knows(
+    predicate: UnsignedWord, truth: Bool, queue: &Slice<UnsignedWord>, pending: UnsignedWord,
+    workspace: &Slice<UnsignedWord>,
+) -> Bool effects { read(queue), read(workspace) } {
+    let mutable remaining: [UnsignedWord; 1] = [192]
+    let mutable at = pending
+    while at != 0 and remaining[0] != 0 {
+        if proof_value_contains_fact(queue[2 * at], predicate, truth, &mutable remaining, workspace) { return true }
+        at = at - 1
+    }
+    false
+}
+
+function proof_value_check_path(
+    workspace: &mutable Slice<UnsignedWord>, rows: &mutable Slice<UnsignedWord>,
+    queue: &mutable Slice<UnsignedWord>, path: &mutable ProofValuePath,
+    budget: &mutable ProofValueBudget, flow: &Slice<UnsignedWord>,
+) -> Bool effects { read(workspace), write(workspace), read(rows), write(rows), read(queue), write(queue),
+    read(path), write(path), read(budget), write(budget), read(flow) } {
+    while path.next != 0 {
+        if budget.steps == 0 { proof_budget_exhausted(workspace); return false }
+        budget.steps = budget.steps - 1
+        let entry = 2 * path.next
+        let fact = queue[entry]
+        path.next = queue[entry + 1]
+        let id = fact / 2
+        let truth = fact modulo 2 == 1
+        if proof_value_predicate_valid(id, &workspace) == false { return false }
+        let at = proof_value_predicate_row(id)
+        let kind = workspace[at]
+        let left = workspace[at + 1]
+        let right = workspace[at + 2]
+        // The negated goal and initial fact slots are shared by all
+        // alternatives. A matching opposite closes this path before it
+        // expands the rest of a conditional contract.
+        let mutable i: UnsignedWord = 1
+        while i < budget.facts + 2 {
+            let known = queue[2 * i]
+            if known modulo 2 != fact modulo 2 {
+                let other = known / 2
+                if other == id { return true }
+                if kind >= 30 and kind <= 35 {
+                    let row = proof_value_predicate_row(other)
+                    if workspace[row] == kind and proof_term_same(left, workspace[row + 1], &workspace) {
+                        return true
+                    }
+                }
+            }
+            i = i + 1
+        }
+        // Another queued fact that proves the opposite closes the path.
+        // Entries past the current watermark belong to other paths.
+        if workspace.len > PROOF_PRUNE_LOGICAL_BRANCHES
+            and workspace[PROOF_PRUNE_LOGICAL_BRANCHES] >= PROOF_SEARCH_PATH_FACTS
+            and proof_value_queue_knows(id, truth == false, &queue, path.pending, &workspace) {
+            return true
+        }
+        if kind == 1 {
+            if (left == 1) != truth { return true }
+        } else if kind == 2 {
+            if proof_value_push(queue, path, proof_value_fact(left, truth == false), workspace) == false { return false }
+        } else if kind >= 30 and kind <= 35 {
+            let comparison = if truth { kind } else { proof_value_negated_comparison(kind) }
+            let direction = if comparison == 31 and workspace.len > PROOF_PRUNE_LOGICAL_BRANCHES
+                and workspace[PROOF_PRUNE_LOGICAL_BRANCHES] != 0 {
+                proof_value_disequality_direction(left, &queue, path.pending, &workspace)
+            } else { PROOF_DISEQUALITY_UNKNOWN }
+            if direction == PROOF_DISEQUALITY_CONTRADICTION { return true }
+            if comparison == 31 and direction == PROOF_DISEQUALITY_UNKNOWN {
+                if budget.branches == 0 { proof_budget_exhausted(workspace); return false }
+                budget.branches = budget.branches - 1
+                let mutable alternative = ProofValuePath {
+                    next: path.next, pending: path.pending, premises: path.premises,
+                }
+                let status = proof_value_add_row(workspace, rows, &mutable alternative, left, 1)
+                if status >= 2 or status == 0 and
+                proof_value_check_path(workspace, rows, queue, &mutable alternative, budget, flow) == false
+                { return false }
+            }
+            let mode = if comparison == 30 or comparison == 35 { 0 }
+                else if comparison == 34 or direction == PROOF_DISEQUALITY_POSITIVE { 1 }
+                else if comparison == 33 { 2 } else { 3 }
+            let status = proof_value_add_row(workspace, rows, path, left, mode)
+            if status != 0 { return status == 1 }
+            if comparison == 30 {
+                let opposite = proof_value_add_row(workspace, rows, path, left, 2)
+                if opposite != 0 { return opposite == 1 }
+                let congruent = proof_index_equalities(left, workspace, rows, path, flow)
+                if congruent != 0 { return congruent == 1 }
+            }
+        } else if kind == 40 or kind == 41 {
+            let both = (kind == 40) == truth
+            // On a retry, reuse an independently established guard before
+            // branching on either side of this disjunctive obligation.
+            let prune = workspace.len > PROOF_PRUNE_LOGICAL_BRANCHES
+                and workspace[PROOF_PRUNE_LOGICAL_BRANCHES] != 0 and flow.len > 3
+            let mutable checks: [UnsignedWord; 1] = [64]
+            if both {
+                if proof_value_push(queue, path, proof_value_fact(right, truth), workspace) == false
+                    or proof_value_push(queue, path, proof_value_fact(left, truth), workspace) == false { return false }
+            } else if prune == false or (proof_value_queue_knows(left, truth, &queue, path.pending, &workspace) == false
+                    and proof_live_guard_exact(left, truth, &mutable checks, flow, &workspace) == false) {
+                if prune == false or (proof_value_queue_knows(left, truth == false, &queue, path.pending, &workspace) == false
+                        and proof_live_guard_exact(left, truth == false, &mutable checks, flow, &workspace) == false) {
+                    if budget.branches == 0 { proof_budget_exhausted(workspace); return false }
+                    budget.branches = budget.branches - 1
+                    let mutable alternative = ProofValuePath {
+                        next: path.next, pending: path.pending, premises: path.premises,
+                    }
+                    if proof_value_push(queue, &mutable alternative, proof_value_fact(left, truth), workspace) == false
+                        or proof_value_check_path(workspace, rows, queue, &mutable alternative, budget, flow) == false
+                    { return false }
+                    if proof_value_push(queue, path, proof_value_fact(right, truth), workspace) == false
+                        or proof_value_push(queue, path, proof_value_fact(left, truth == false), workspace) == false
+                    { return false }
+                } else if proof_value_push(queue, path, proof_value_fact(right, truth), workspace) == false { return false }
+            }
+        } else if kind == 42 or kind == 43 {
+            let equal = (kind == 42) == truth
+            let prune = workspace.len > PROOF_PRUNE_LOGICAL_BRANCHES and workspace[PROOF_PRUNE_LOGICAL_BRANCHES] != 0
+            if prune and proof_value_queue_knows(left, true, &queue, path.pending, &workspace) {
+                if proof_value_push(queue, path, proof_value_fact(right, equal), workspace) == false { return false }
+            } else if prune and proof_value_queue_knows(left, false, &queue, path.pending, &workspace) {
+                if proof_value_push(queue, path, proof_value_fact(right, equal == false), workspace) == false { return false }
+            } else {
+                if budget.branches == 0 { proof_budget_exhausted(workspace); return false }
+                budget.branches = budget.branches - 1
+                let mutable alternative = ProofValuePath {
+                    next: path.next, pending: path.pending, premises: path.premises,
+                }
+                if proof_value_push(queue, &mutable alternative, proof_value_fact(right, equal == false), workspace) == false
+                    or proof_value_push(queue, &mutable alternative, proof_value_fact(left, false), workspace) == false
+                    or proof_value_check_path(workspace, rows, queue, &mutable alternative, budget, flow) == false
+                { return false }
+                if proof_value_push(queue, path, proof_value_fact(right, equal), workspace) == false
+                    or proof_value_push(queue, path, proof_value_fact(left, true), workspace) == false
+                { return false }
+            }
+        } else {
+            return false
+        }
+    }
+    proof_value_close_path(&rows, path.premises, workspace)
+}
+
+function proof_prove(
+    predicate: UnsignedWord, truth: Bool, facts: &Slice<UnsignedWord>,
+    flow: &Slice<UnsignedWord>, workspace: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(facts), read(flow), read(workspace), write(workspace) } {
+    // Simple comparisons can follow from the affine premises alone.
+    // Try that checked subset before expanding a choice in an unrelated fact.
+    if workspace.len >= PROOF_VALUE_WORD_CAPACITY and facts.len < PROOF_VALUE_PENDING_CAPACITY - 1
+        and proof_value_predicate_valid(predicate, &workspace)
+    {
+        let goal = workspace[proof_value_predicate_row(predicate)]
+        if goal >= 30 and goal <= 35 {
+            let mutable at: UnsignedWord = 0
+            while at < facts.len {
+                let fact = facts[at] / 2
+                if proof_value_predicate_valid(fact, &workspace) {
+                    let kind = workspace[proof_value_predicate_row(fact)]
+                    if kind >= 41 or kind == 40 and facts[at] modulo 2 == 0 {
+                        return proof_prove_with_facts(predicate, truth, facts, flow, workspace, true)
+                            or proof_prove_with_facts(predicate, truth, facts, flow, workspace, false)
+                    }
+                }
+                at = at + 1
+            }
+        }
+    }
+    proof_prove_with_facts(predicate, truth, facts, flow, workspace, false)
+}
+
+function proof_prove_with_facts(
+    predicate: UnsignedWord, truth: Bool, facts: &Slice<UnsignedWord>,
+    flow: &Slice<UnsignedWord>, workspace: &mutable Slice<UnsignedWord>, atomic_only: Bool,
+) -> Bool effects { read(facts), read(flow), read(workspace), write(workspace) } {
+    let path_limit = if workspace.len > PROOF_PRUNE_LOGICAL_BRANCHES
+        and workspace[PROOF_PRUNE_LOGICAL_BRANCHES] >= PROOF_SEARCH_PATH_FACTS { 2 * PROOF_VALUE_PATH_LIMIT }
+    else { PROOF_VALUE_PATH_LIMIT }
+    if workspace.len <= PROOF_PRUNE_LOGICAL_BRANCHES
+        or workspace[PROOF_PRUNE_LOGICAL_BRANCHES] != PROOF_SEARCH_REDUCED_PREMISES {
+        return proof_prove_with_path_limit(predicate, truth, facts, flow, workspace, atomic_only, path_limit)
+    }
+    let prior = workspace[PROOF_FAILURE_KIND]
+    let misses = workspace[PROOF_REPLAY_MISSES]
+    if proof_prove_with_path_limit(predicate, truth, facts, flow, workspace, atomic_only, path_limit) { return true }
+    let failure = workspace[PROOF_FAILURE_KIND]
+    let full_misses = workspace[PROOF_REPLAY_MISSES]
+    let replay_miss = workspace[PROOF_ENGINE_CACHE_START] == PROOF_ENGINE_CACHE_REPLAY_ONLY
+        and proof_replay_missed(misses, &workspace)
+    if (prior != 0 and prior != PROOF_BUDGET_FAILURE) or (failure != PROOF_BUDGET_FAILURE and replay_miss == false) {
+        return false
+    }
+    // Keep natural nonnegativity, reserving the remaining rows for path
+    // facts. A successful certificate uses only this subset of the premises.
+    workspace[PROOF_FAILURE_KIND] = prior
+    workspace[PROOF_REPLAY_MISSES] = misses
+    if proof_prove_with_width_bounds(predicate, truth, facts, flow, workspace, atomic_only, path_limit, false) { return true }
+    if workspace[PROOF_FAILURE_KIND] == 0 { workspace[PROOF_FAILURE_KIND] = failure }
+    if workspace[PROOF_REPLAY_MISSES] == misses { workspace[PROOF_REPLAY_MISSES] = full_misses }
+    false
+}
+
+// Conjunctions whose sign requires both operands carry each atomic fact
+// directly. This subset never invents a branch condition.
+function proof_value_queue_atomic_conjuncts(
+    queue: &mutable Slice<UnsignedWord>, path: &mutable ProofValuePath, fact: UnsignedWord,
+    remaining: &mutable Slice<UnsignedWord>, workspace: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(queue), write(queue), read(path), write(path), read(remaining), write(remaining), read(workspace), write(workspace) } {
+    if remaining[0] == 0 { return true }
+    remaining[0] = remaining[0] - 1
+    if proof_value_predicate_valid(fact / 2, &workspace) == false { return false }
+    let row = proof_value_predicate_row(fact / 2)
+    let kind = workspace[row]
+    let truth = fact modulo 2 == 1
+    if kind == 1 or kind >= 30 and kind <= 35 {
+        return proof_value_push(queue, path, fact, workspace)
+    }
+    let left = workspace[row + 1]
+    let right = workspace[row + 2]
+    if kind == 2 {
+        return proof_value_queue_atomic_conjuncts(queue, path, proof_value_fact(left, truth == false), remaining, workspace)
+    }
+    if kind == 40 and truth or kind == 41 and truth == false {
+        return proof_value_queue_atomic_conjuncts(queue, path, proof_value_fact(right, truth), remaining, workspace)
+            and proof_value_queue_atomic_conjuncts(queue, path, proof_value_fact(left, truth), remaining, workspace)
+    }
+    true
+}
+
+// Preserve the exact formula of an implied comparison, disjunction or
+// conditional when a stronger live conjunction already contains it.
+function proof_value_contains_fact(
+    fact: UnsignedWord, predicate: UnsignedWord, truth: Bool,
+    remaining: &mutable Slice<UnsignedWord>, workspace: &Slice<UnsignedWord>,
+) -> Bool effects { read(remaining), write(remaining), read(workspace) } {
+    if remaining[0] == 0 or proof_value_predicate_valid(fact / 2, workspace) == false { return false }
+    remaining[0] = remaining[0] - 1
+    let sign = fact modulo 2 == 1
+    if sign == truth and proof_bytes_match_guard(predicate, fact / 2, 128, workspace) != 0 { return true }
+    let row = proof_value_predicate_row(fact / 2)
+    let kind = workspace[row]
+    let goal = proof_value_predicate_row(predicate)
+    if kind >= 30 and kind <= 35 and workspace[goal] == (if sign == truth { kind }
+        else { proof_value_negated_comparison(kind) })
+        and proof_term_same(workspace[row + 1], workspace[goal + 1], workspace) { return true }
+    // A signed equality fixes comparisons on the same coefficient vector,
+    // including when the equality was nested in a selected conjunction.
+    if ((kind == 30 and sign) or (kind == 31 and sign == false))
+        and proof_compare_at_known_equality(predicate, fact / 2, truth, workspace) { return true }
+    let left = workspace[row + 1]
+    if kind == 2 {
+        return proof_value_contains_fact(proof_value_fact(left, sign == false), predicate, truth, remaining, workspace)
+    }
+    if kind == 40 and sign or kind == 41 and sign == false {
+        let right = workspace[row + 2]
+        return proof_value_contains_fact(proof_value_fact(left, sign), predicate, truth, remaining, workspace)
+            or proof_value_contains_fact(proof_value_fact(right, sign), predicate, truth, remaining, workspace)
+    }
+    false
+}
+
+function proof_value_goal_exact(
+    predicate: UnsignedWord, truth: Bool, facts: &Slice<UnsignedWord>,
+    remaining: &mutable Slice<UnsignedWord>, workspace: &Slice<UnsignedWord>,
+) -> Bool effects { read(facts), read(remaining), write(remaining), read(workspace) } {
+    if remaining[0] == 0 or proof_value_predicate_valid(predicate, workspace) == false { return false }
+    remaining[0] = remaining[0] - 1
+    let row = proof_value_predicate_row(predicate)
+    let kind = workspace[row]
+    let left = workspace[row + 1]
+    if kind == 1 { return (left == 1) == truth }
+    let mutable at = facts.len
+    while at != 0 and remaining[0] != 0 {
+        at = at - 1
+        if proof_value_contains_fact(facts[at], predicate, truth, remaining, workspace) { return true }
+    }
+    if kind == 2 { return proof_value_goal_exact(left, truth == false, facts, remaining, workspace) }
+    if kind != 40 and kind != 41 { return false }
+    let right = workspace[row + 2]
+    if (kind == 40) == truth {
+        return proof_value_goal_exact(left, truth, facts, remaining, workspace)
+            and proof_value_goal_exact(right, truth, facts, remaining, workspace)
+    }
+    proof_value_goal_exact(left, truth, facts, remaining, workspace)
+        or proof_value_goal_exact(right, truth, facts, remaining, workspace)
+}
+
+function proof_value_project_fact(
+    fact: UnsignedWord, predicate: UnsignedWord, truth: Bool, facts: &Slice<UnsignedWord>,
+    remaining: &mutable Slice<UnsignedWord>, workspace: &Slice<UnsignedWord>,
+) -> Bool effects { read(facts), read(remaining), write(remaining), read(workspace) } {
+    if remaining[0] == 0 or proof_value_predicate_valid(fact / 2, workspace) == false { return false }
+    remaining[0] = remaining[0] - 1
+    let sign = fact modulo 2 == 1
+    if sign == truth and proof_bytes_match_guard(predicate, fact / 2, 128, workspace) != 0 { return true }
+    let row = proof_value_predicate_row(fact / 2)
+    let kind = workspace[row]
+    let left = workspace[row + 1]
+    if kind == 2 {
+        return proof_value_project_fact(proof_value_fact(left, sign == false), predicate, truth, facts, remaining, workspace)
+    }
+    if kind != 40 and kind != 41 { return false }
+    let right = workspace[row + 2]
+    if (kind == 40) == sign {
+        return proof_value_project_fact(proof_value_fact(left, sign), predicate, truth, facts, remaining, workspace)
+            or proof_value_project_fact(proof_value_fact(right, sign), predicate, truth, facts, remaining, workspace)
+    }
+    // When one operand cannot have the known sign, the other must have it.
+    if kind == 41 and proof_value_goal_exact(left, false, facts, remaining, workspace) {
+        return proof_value_project_fact(proof_value_fact(right, true), predicate, truth, facts, remaining, workspace)
+    }
+    if kind == 41 and proof_value_goal_exact(right, false, facts, remaining, workspace) {
+        return proof_value_project_fact(proof_value_fact(left, true), predicate, truth, facts, remaining, workspace)
+    }
+    if kind == 40 and proof_value_goal_exact(left, true, facts, remaining, workspace) {
+        return proof_value_project_fact(proof_value_fact(right, false), predicate, truth, facts, remaining, workspace)
+    }
+    if kind == 40 and proof_value_goal_exact(right, true, facts, remaining, workspace) {
+        return proof_value_project_fact(proof_value_fact(left, false), predicate, truth, facts, remaining, workspace)
+    }
+    false
+}
+
+// A live signed premise can imply a structurally smaller signed formula
+// when each of its alternatives proves that formula.
+function proof_value_implies_formula(
+    fact: UnsignedWord, goal: UnsignedWord, truth: Bool,
+    remaining: &mutable Slice<UnsignedWord>, workspace: &Slice<UnsignedWord>,
+) -> Bool effects { read(remaining), write(remaining), read(workspace) } {
+    if remaining[0] == 0 or proof_value_predicate_valid(fact / 2, workspace) == false
+        or proof_value_predicate_valid(goal, workspace) == false { return false }
+    remaining[0] = remaining[0] - 1
+    let sign = fact modulo 2 == 1
+    let premise = proof_value_predicate_row(fact / 2)
+    let target = proof_value_predicate_row(goal)
+    let premise_kind = workspace[premise]
+    let goal_kind = workspace[target]
+    let a = workspace[premise + 1]
+    let b = workspace[premise + 2]
+    let x = workspace[target + 1]
+    let y = workspace[target + 2]
+    if sign == truth and proof_bytes_match_guard(fact / 2, goal, 128, workspace) != 0 { return true }
+    if premise_kind == 1 and (a == 1) != sign or goal_kind == 1 and (x == 1) == truth { return true }
+    if premise_kind >= 30 and premise_kind <= 35 and goal_kind >= 30 and goal_kind <= 35 {
+        return (if sign == truth { premise_kind } else { proof_value_negated_comparison(premise_kind) }) == goal_kind
+            and proof_term_same(a, x, workspace)
+    }
+    if premise_kind == 2 {
+        return proof_value_implies_formula(proof_value_fact(a, sign == false), goal, truth, remaining, workspace)
+    }
+    if goal_kind == 2 {
+        return proof_value_implies_formula(fact, x, truth == false, remaining, workspace)
+    }
+    if (premise_kind == 40 or premise_kind == 41) and (premise_kind == 40) != sign {
+        return proof_value_implies_formula(proof_value_fact(a, sign), goal, truth, remaining, workspace)
+            and proof_value_implies_formula(proof_value_fact(b, sign), goal, truth, remaining, workspace)
+    }
+    if (goal_kind == 40 or goal_kind == 41) and (goal_kind == 40) == truth {
+        return proof_value_implies_formula(fact, x, truth, remaining, workspace)
+            and proof_value_implies_formula(fact, y, truth, remaining, workspace)
+    }
+    if (goal_kind == 40 or goal_kind == 41) and (proof_value_implies_formula(fact, x, truth, remaining, workspace)
+            or proof_value_implies_formula(fact, y, truth, remaining, workspace)) { return true }
+    (premise_kind == 40 or premise_kind == 41) and
+    (proof_value_implies_formula(proof_value_fact(a, sign), goal, truth, remaining, workspace)
+            or proof_value_implies_formula(proof_value_fact(b, sign), goal, truth, remaining, workspace))
+}
+
+function proof_value_initial_rows(
+    rows: &mutable Slice<UnsignedWord>, workspace: &Slice<UnsignedWord>, upper_bounds: Bool,
+) -> UnsignedWord effects { write(rows), read(workspace) } {
+    if rows.len < PROOF_VALUE_PREMISE_WORDS or workspace.len < PROOF_VALUE_WORD_CAPACITY { return 0 }
+    let symbol_count = workspace[2]
+    if symbol_count > LINEAR_SYMBOLS { return 0 }
+    // Retain the archived premise order unless this is the explicit retry.
+    let compact_width = workspace.len > PROOF_PRUNE_LOGICAL_BRANCHES
+        and workspace[PROOF_PRUNE_LOGICAL_BRANCHES] >= PROOF_SEARCH_COMPACT_WIDTH
+    let negative_one = proof_integer_negate(proof_integer(1))
+    let mutable symbol: UnsignedWord = 0
+    let mutable premises: UnsignedWord = 0
+    while symbol < symbol_count
+        invariant premises <= 2 * symbol
+        invariant symbol <= symbol_count
+    {
+        let next_symbol = symbol + 1
+        proof { assert next_symbol <= symbol_count }
+        linear_set_coefficient(rows, premises, next_symbol, proof_integer(1))
+        let weight = proof_value_symbol_weight(symbol)
+        rows[PROOF_VALUE_ROW_FINGERPRINTS + premises] = weight
+        premises = premises + 1
+        let maximum = workspace[4 + symbol]
+        // Zero denotes a mathematical natural with only a lower bound.
+        if maximum != 0 and upper_bounds {
+            linear_set_coefficient(rows, premises, 0, proof_integer(maximum))
+            linear_set_coefficient(rows, premises, next_symbol, negative_one)
+            rows[PROOF_VALUE_ROW_FINGERPRINTS + premises] = proof_value_modulo_negative(weight)
+            premises = premises + 1
+        } else if compact_width == false { premises = premises + 1 }
+        symbol = next_symbol
+    }
+    premises
+}
+
+function proof_prove_with_path_limit(
+    predicate: UnsignedWord, truth: Bool, facts: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    workspace: &mutable Slice<UnsignedWord>, atomic_only: Bool, path_limit: UnsignedWord,
+) -> Bool effects { read(facts), read(flow), read(workspace), write(workspace) } {
+    proof_prove_with_width_bounds(predicate, truth, facts, flow, workspace, atomic_only, path_limit, true)
+}
+
+function proof_prove_with_width_bounds(
+    predicate: UnsignedWord, truth: Bool, facts: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    workspace: &mutable Slice<UnsignedWord>, atomic_only: Bool, path_limit: UnsignedWord, upper_bounds: Bool,
+) -> Bool effects { read(facts), read(flow), read(workspace), write(workspace) } {
+    if workspace.len < PROOF_VALUE_WORD_CAPACITY or workspace[2] > LINEAR_SYMBOLS or path_limit == 0
+        or proof_value_predicate_valid(predicate, &workspace) == false
+    { return false }
+    if facts.len >= PROOF_VALUE_PENDING_CAPACITY - 1 {
+        proof_budget_exhausted(workspace);
+        return false
+    }
+    let predicate_row = proof_value_predicate_row(predicate)
+    if workspace[predicate_row] == 1 and (workspace[predicate_row + 1] == 1) == truth {
+        // A true constant goal needs no premises or affine certificate.
+        return true
+    }
+    // A direct path fact proves its identical goal before unrelated
+    // conditional premises need to be expanded.
+    let kind = workspace[predicate_row]
+    let mutable prior: UnsignedWord = 0
+    while prior < facts.len {
+        let known = facts[prior]
+        if proof_value_predicate_valid(known / 2, &workspace) {
+            let same_truth = (known modulo 2 != 0) == truth
+            if same_truth and (known / 2 == predicate
+                    or (kind == 2 or kind >= 40) and proof_bytes_match_guard(predicate, known / 2, 128, &workspace) != 0)
+            { return true }
+            let row = proof_value_predicate_row(known / 2)
+            if kind >= 30 and kind <= 35
+                and workspace[row] == (if same_truth { kind } else { proof_value_negated_comparison(kind) })
+                and proof_term_same(workspace[predicate_row + 1], workspace[row + 1], &workspace) { return true }
+        }
+        prior = prior + 1
+    }
+    if workspace.len > PROOF_PRUNE_LOGICAL_BRANCHES and workspace[PROOF_PRUNE_LOGICAL_BRANCHES] != 0 {
+        let mutable exact: [UnsignedWord; 1] = [512]
+        if proof_value_goal_exact(predicate, truth, facts, &mutable exact, &workspace) { return true }
+        let mutable branches: [UnsignedWord; 1] = [1024]
+        let mutable at = facts.len
+        while at != 0 and branches[0] != 0 {
+            at = at - 1
+            if proof_value_project_fact(facts[at], predicate, truth, facts, &mutable branches, &workspace) { return true }
+        }
+        let mutable match_budget: [UnsignedWord; 1] = [1024]
+        at = facts.len
+        while at != 0 and match_budget[0] != 0 {
+            at = at - 1
+            if proof_value_implies_formula(facts[at], predicate, truth, &mutable match_budget, &workspace) { return true }
+        }
+    }
+    let mutable rows: [UnsignedWord; PROOF_VALUE_PREMISE_WORDS] = [0; PROOF_VALUE_PREMISE_WORDS]
+    let premises = proof_value_initial_rows(&mutable rows, &workspace, upper_bounds)
+    let mutable queue: [UnsignedWord; PROOF_VALUE_PENDING_WORDS] = [0; PROOF_VALUE_PENDING_WORDS]
+    let mutable path = ProofValuePath { next: 0, pending: 0, premises: premises }
+    if proof_value_push(&mutable queue, &mutable path, proof_value_fact(predicate, truth == false), workspace) == false {
+        return false
+    }
+    let mutable i = facts.len
+    let flatten = atomic_only and workspace.len > PROOF_PRUNE_LOGICAL_BRANCHES
+        and workspace[PROOF_PRUNE_LOGICAL_BRANCHES] != 0
+    let mutable remaining: [UnsignedWord; 1] = [512]
+    while i > 0 {
+        i = i - 1
+        let fact = facts[i]
+        if proof_value_predicate_valid(fact / 2, &workspace) == false { return false }
+        let fact_kind = workspace[proof_value_predicate_row(fact / 2)]
+        if flatten {
+            if proof_value_queue_atomic_conjuncts(&mutable queue, &mutable path, fact, &mutable remaining, workspace) == false {
+                return false
+            }
+        } else if atomic_only == false or fact_kind == 1 or fact_kind >= 30 and fact_kind <= 35 {
+            if proof_value_push(&mutable queue, &mutable path, fact, workspace) == false { return false }
+        }
+    }
+    let mutable budget = ProofValueBudget {
+        steps: PROOF_VALUE_STEP_LIMIT, branches: path_limit - 1, facts: path.pending - 1,
+    }
+    proof_value_check_path(workspace, &mutable rows, &mutable queue, &mutable path, &mutable budget, flow)
+}

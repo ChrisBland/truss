@@ -1,0 +1,140 @@
+// Copyright Bret Taylor
+
+// Each pending cleanup records a lexical local, its callee, and the source
+// token used by ownership diagnostics. Frame slots remain live until exit.
+const CLEANUP_WORDS: UnsignedWord = 3
+const RESULT_LAYOUT: UnsignedWord = 2
+const CLEANUP_STORAGE_TARGET: UnsignedWord = 18446744073709551600
+const CLEANUP_TASK_TARGET: UnsignedWord = 18446744073709551601
+const CLEANUP_CHANNEL_SENDER_TARGET: UnsignedWord = 18446744073709551602
+const CLEANUP_MUTEX_TARGET: UnsignedWord = 18446744073709551603
+
+function pending_cleanup(state: &Slice<UnsignedWord>, local: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    let mutable index = state[PARSER_CLEANUP_COUNT]
+    while index != 0 {
+        index = index - 1
+        if state[state[PARSER_CLEANUP_OFFSET] + CLEANUP_WORDS * index] == local { return true }
+    }
+    false
+}
+
+function parse_cleanup_target(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let name = state[0]
+    if identifier_token(input, tokens, name) == false or accept(tokens, state, 1) == false { return 0 }
+    if accept(tokens, state, '.') == false {
+        if token_is(input, tokens, name, &"release_storage") { return CLEANUP_STORAGE_TARGET }
+        if token_is(input, tokens, name, &"release_mutex") { return CLEANUP_MUTEX_TARGET }
+        let target = find_function(input, tokens, &state, name)
+        if target == 0 and token_is(input, tokens, name, &"join") { return CLEANUP_TASK_TARGET }
+        if target == 0 and token_is(input, tokens, name, &"close_sender") { return CLEANUP_CHANNEL_SENDER_TARGET }
+        return target
+    }
+    let binding = find_scope_alias(input, tokens, &state, state[4], name)
+    let method = state[0]
+    if binding == 0 or identifier_token(input, tokens, method) == false or accept(tokens, state, 1) == false { return 0 }
+    find_public_provider_function(input, tokens, &state, binding, method)
+}
+
+function parse_defer(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let start = state[0] - 1
+    let target = parse_cleanup_target(input, tokens, state)
+    if target == 0 or target == state[11] or accept(tokens, state, '(') == false {
+        return parse_error_at(state, 32, start)
+    }
+    let name = state[0]
+    let local = find_local(input, tokens, &state, name)
+    if local == 0 or accept(tokens, state, 1) == false { return parse_error_at(state, 32, start) }
+    accept(tokens, state, ',');
+    if accept(tokens, state, ')') == false { return parse_error_at(state, 32, start) }
+    let local_row = local_record(&state, local - 1)
+    let ty = state[local_row + 1]
+    let needed = if target == CLEANUP_STORAGE_TARGET {
+        if storage_type(ty) == false or heap_owned_element(&state, storage_element(ty)) {
+            return parse_error_at(state, 32, start)
+        }
+        8
+    } else if target == CLEANUP_CHANNEL_SENDER_TARGET {
+        if channel_endpoint(ty) == false or channel_receiver(ty) { return parse_error_at(state, 32, start) }
+        0
+    } else if target == CLEANUP_TASK_TARGET {
+        if task_type(ty) == false or task_output(ty) != 1 { return parse_error_at(state, 32, start) }
+        8
+    } else if target == CLEANUP_MUTEX_TARGET {
+        if mutex_type(ty) == false { return parse_error_at(state, 32, start) }
+        8
+    } else {
+        let callee = function_record(target - 1)
+        if owned_type(&state, ty) == false or state[callee + 1] != 1 or state[callee + 2] != 1
+            or state[callee + 8] != ty { return parse_error_at(state, 32, start) }
+        state[callee + 5]
+    }
+    if pending_cleanup(&state, local) { return parse_error_at(state, 33, name) }
+    if call_effects_allowed(state[function_record(state[4]) + 5], needed) == false {
+        return parse_error_at(state, SOURCE_UNDECLARED_EFFECT, start)
+    }
+    let count = state[PARSER_CLEANUP_COUNT]
+    if count == state[PARSER_LOCAL_CAPACITY] { return parser_capacity_error(state, 2) }
+    let row = state[PARSER_CLEANUP_OFFSET] + CLEANUP_WORDS * count
+    state[row] = local
+    state[row + 1] = target
+    state[row + 2] = name
+    state[PARSER_CLEANUP_COUNT] = count + 1
+    owned_instruction(words, state, OWNED_USE_INSTRUCTION, ty, state[local_row + 2], name)
+    accept(tokens, state, ';');
+    1
+}
+
+function emit_cleanups(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, first: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    let mutable index = state[PARSER_CLEANUP_COUNT]
+    while index > first {
+        index = index - 1
+        let row = state[PARSER_CLEANUP_OFFSET] + CLEANUP_WORDS * index
+        let local = local_record(&state, state[row] - 1)
+        let ty = state[local + 1]
+        let slot = state[local + 2]
+        owned_instruction(words, state, OWNED_MOVE_INSTRUCTION, ty, slot, state[row + 2])
+        let target = state[row + 1]
+        if target == CLEANUP_STORAGE_TARGET {
+            emit_storage_release(words, state, slot, ty)
+        } else if target == CLEANUP_CHANNEL_SENDER_TARGET {
+            let element = channel_element(ty)
+            load_value(words, state, slot, ty)
+            instruction(words, state, NATIVE_CHANNEL_CLOSE_SENDER, element, value_words(element), 0)
+        } else if target == CLEANUP_TASK_TARGET {
+            load_value(words, state, slot, ty)
+            instruction(words, state, NATIVE_JOIN_TASK, 0, ty, 0)
+        } else if target == CLEANUP_MUTEX_TARGET {
+            load_value(words, state, slot, ty)
+            instruction(words, state, NATIVE_MUTEX_RELEASE, 0, mutex_record(ty), 0)
+        } else {
+            load_value(words, state, slot, ty)
+            let token = state[row + 2]
+            emit_resolved_call(words, state, target - 1, value_words(ty), token, token + 1)
+        };
+    }
+}
+
+function result_layout(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> UnsignedWord
+    effects { read(state) }
+{
+    if enum_type(state, ty) == false { return 0 }
+    let row = aggregate_layout(state, aggregate_id(ty))
+    if state[row + 7] == RESULT_LAYOUT { row } else { 0 }
+}
+
+function parse_try(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_TRY
+    pm_run(input, tokens, words, state)
+}

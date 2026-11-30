@@ -1,0 +1,499 @@
+// Copyright Bret Taylor
+
+const TEST_RUN: UnsignedWord = 1
+const TEST_CHECK: UnsignedWord = 2
+const TEST_REPLAY: UnsignedWord = 3
+const TEST_REJECT: UnsignedWord = 4
+
+record TestCase {
+    kind: UnsignedWord,
+    length: UnsignedWord,
+    next: UnsignedWord,
+    expected: UnsignedWord,
+    expected_end: UnsignedWord,
+    tracked: Bool,
+    location: ManifestSpan,
+    overlay: ManifestSpan,
+}
+
+record TestDirectoryOption { path: ManifestSpan, next: UnsignedWord, valid: Bool }
+record TestManifest { count: UnsignedWord, extended: Bool }
+record TestExecution {
+    first_forwarded: UnsignedWord,
+    count: UnsignedWord,
+    distinct: Bool,
+    affected: Bool,
+    list: Bool,
+    target: PackageTargetMode,
+}
+
+function test_name_character(byte: UInt8) -> Bool {
+    (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z')
+        or (byte >= '0' and byte <= '9') or byte == '-' or byte == '_'
+}
+
+function test_name_end(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+{
+    let mutable at = start
+    while at < end and test_name_character(input[at]) { at = at + 1 }
+    at
+}
+
+function test_diagnostic_valid(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> Bool imports Byte = Bytes effects { read(input) }
+{
+    if end - start <= 6
+        or (Byte.starts_with(input, start, &"source.") == false and Byte.starts_with(input, start, &"proof.") == false)
+    { return false }
+    let mutable at = if input[start] == 's' { start + 7 } else { start + 6 }
+    if at >= end { return false }
+    while at < end {
+        let byte = input[at]
+        if (byte >= 'a' and byte <= 'z') == false and (byte >= '0' and byte <= '9') == false and byte != '-' {
+            return false
+        }
+        at = at + 1
+    }
+    true
+}
+
+function test_fixture_end(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+{
+    let mutable at = start
+    while at < end and input[at] != ' ' { at = at + 1 }
+    at
+}
+
+function test_fixture_path_valid(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> Bool effects { read(input) }
+{
+    let mutable segment = start
+    let mutable at = start
+    while at <= end {
+        if at == end or input[at] == '/' {
+            let length = at - segment
+            if length == 0 or source_path_matches(input, segment, length, &".")
+                or source_path_matches(input, segment, length, &"..")
+            { return false }
+            segment = at + 1
+        } else if test_name_character(input[at]) == false and input[at] != '.' { return false };
+        at = at + 1
+    }
+    true
+}
+
+function test_directory_option(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord, keyword: &Slice<UInt8>)
+    -> TestDirectoryOption effects { read(input), read(keyword) }
+{
+    let empty = ManifestSpan { start: 0, length: 0 }
+    if start >= end { return TestDirectoryOption { path: empty, next: start, valid: true } }
+    let keyword_end = test_fixture_end(input, start, end)
+    if source_path_matches(input, start, keyword_end - start, keyword) == false {
+        return TestDirectoryOption { path: empty, next: start, valid: true }
+    }
+    if keyword_end == end { return TestDirectoryOption { path: empty, next: start, valid: false } }
+    let first = keyword_end + 1
+    let last = test_fixture_end(input, first, end)
+    let valid = source_path_matches(input, first, last - first, &".") or test_fixture_path_valid(input, first, last)
+    TestDirectoryOption { path: ManifestSpan { start: first, length: last - first }, next: last + 1, valid: valid }
+}
+
+function test_empty_case(kind: UnsignedWord, length: UnsignedWord, next: UnsignedWord) -> TestCase {
+    let empty = ManifestSpan { start: 0, length: 0 }
+    TestCase { kind: kind, length: length, next: next, expected: 0, expected_end: 0, tracked: false,
+        location: empty, overlay: empty }
+}
+
+function test_tracked_case(
+    input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord, length: UnsignedWord, next: UnsignedWord,
+) -> TestCase effects { read(input) } {
+    let invalid = test_empty_case(0, 0, next)
+    let mode_end = test_fixture_end(input, start, end)
+    if source_path_matches(input, start, mode_end - start, &"tracked") == false { return invalid }
+    let paths = if mode_end == end { end } else { mode_end + 1 }
+    let mutable at = paths
+    if mode_end != end and at == end { return invalid }
+    while at < end {
+        let path_end = test_fixture_end(input, at, end)
+        if test_fixture_path_valid(input, at, path_end) == false { return invalid }
+        if path_end == end { at = end }
+        else {
+            at = path_end + 1
+            if at == end { return invalid }
+        };
+    }
+    let mutable entry = test_empty_case(TEST_RUN, length, next)
+    entry.expected = paths
+    entry.expected_end = end
+    entry.tracked = true
+    entry
+}
+
+function test_case(input: &Slice<UInt8>, start: UnsignedWord) -> TestCase effects { read(input) } {
+    let mutable end = start
+    while end < input.len and input[end] != '\n' { end = end + 1 }
+    let next = if end < input.len { end + 1 } else { end }
+    if end < input.len and end > start and input[end - 1] == '\r' { end = end - 1 }
+    let name_end = test_name_end(input, start, end)
+    let length = name_end - start
+    let simple = test_empty_case(TEST_RUN, length, next)
+    if name_end == end { return simple }
+    let invalid = test_empty_case(0, 0, next)
+    if length == 0 or input[name_end] != ' ' { return invalid }
+    let location = test_directory_option(input, name_end + 1, end, &"at")
+    if location.valid == false { return invalid }
+    let overlay = test_directory_option(input, location.next, end, &"with")
+    if overlay.valid == false { return invalid }
+    let mutable entry = if overlay.next > end { simple } else {
+        test_case_mode(input, overlay.next, end, length, next)
+    }
+    entry.location = location.path
+    entry.overlay = overlay.path
+    entry
+}
+
+function test_case_mode(input: &Slice<UInt8>, mode_start: UnsignedWord, end: UnsignedWord, length: UnsignedWord,
+    next: UnsignedWord) -> TestCase effects { read(input) }
+{
+    let mode_end = test_name_end(input, mode_start, end)
+    let mode_length = mode_end - mode_start
+    if mode_end == end {
+        let kind = if source_path_matches(input, mode_start, mode_length, &"run") { TEST_RUN }
+            else if source_path_matches(input, mode_start, mode_length, &"check") { TEST_CHECK }
+            else if source_path_matches(input, mode_start, mode_length, &"replay") { TEST_REPLAY }
+            else { 0 }
+        return test_empty_case(kind, length, next)
+    }
+    if input[mode_end] == ' ' and source_path_matches(input, mode_start, mode_length, &"run") {
+        return test_tracked_case(input, mode_end + 1, end, length, next)
+    }
+    if input[mode_end] != ' ' or source_path_matches(input, mode_start, mode_length, &"reject") == false
+        or test_diagnostic_valid(input, mode_end + 1, end) == false
+    { return test_empty_case(0, 0, next) }
+    let mutable entry = test_empty_case(TEST_REJECT, length, next)
+    entry.expected = mode_end + 1
+    entry.expected_end = end
+    entry
+}
+
+function test_manifest(input: &Slice<UInt8>) -> TestManifest effects { read(input) } {
+    let mutable count: UnsignedWord = 0
+    let mutable extended = false
+    let mutable start: UnsignedWord = 0
+    while start < input.len {
+        let entry = test_case(input, start)
+        if entry.kind == 0 { return TestManifest { count: 0, extended: false } }
+        if entry.length != 0 {
+            count = count + 1
+            let end = start + entry.length
+            if end < input.len and input[end] == ' ' { extended = true }
+        };
+        start = entry.next
+    }
+    TestManifest { count: count, extended: extended }
+}
+
+function compiler_tests(argc: UnsignedWord) -> UInt8 effects { host_io, write_stderr } {
+    let mutable selectors = match workspace_words(argc) {
+        Success(words) => words,
+        Error(_) => { compiler_error_text(&"truss: could not allocate test selection\n"); return 1 },
+    }
+    defer release_storage(selectors)
+    let mutable root: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable argument: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable has_root = false
+    let mutable list = false
+    let mutable paths = false
+    let mutable affected = false
+    let mutable has_target = false
+    let mutable triple = Arm64DarwinTarget
+    let mutable count: UnsignedWord = 0
+    root[0] = '.'
+    let mutable i: UnsignedWord = 2
+    while i < argc {
+        let size = copy_argument(i, &mutable argument)
+        if size <= 1 or size > argument.len { return compiler_usage() }
+        let length = size - 1
+        if i == 2 and package_help_option(&argument, length) { return compiler_help() }
+        if source_path_matches(&argument, 0, length, &"--list") {
+            if list { return compiler_usage() }
+            list = true
+        } else if source_path_matches(&argument, 0, length, &"--paths") {
+            if paths { return compiler_usage() }
+            paths = true
+        } else if source_path_matches(&argument, 0, length, &"--affected") {
+            if affected { return compiler_usage() }
+            affected = true
+        } else if source_path_matches(&argument, 0, length, &"--target") {
+            if has_target { return compiler_usage() }
+            i = i + 1
+            let used = copy_argument(i, &mutable argument)
+            if used <= 1 or used > argument.len { return compiler_usage() }
+            triple = match package_parse_target(&argument, used - 1) {
+                Some(target) => target,
+                None => { return compiler_usage() },
+            }
+            has_target = true
+        } else if source_path_matches(&argument, 0, length, &"--case") {
+            i = i + 1
+            let used = copy_argument(i, &mutable argument)
+            if used <= 1 or used > argument.len or test_name_end(&argument, 0, used - 1) != used - 1 {
+                compiler_error_text(&"truss: --case needs a valid test name\n")
+                return 1
+            }
+            selectors[count] = i
+            count = count + 1
+        } else {
+            if argument[0] == '-' or has_root { return compiler_usage() }
+            filesystem_append(&mutable root, 0, &argument, 0, size);
+            has_root = true
+        };
+        i = i + 1
+    }
+    if affected and count != 0 {
+        compiler_error_text(&"truss: --affected cannot be combined with --case\n")
+        return 1
+    }
+    if paths and (list == false or affected) {
+        compiler_error_text(&"truss: --paths requires --list without --affected\n")
+        return 1
+    }
+    package_tests(&root, argc, list, affected, paths, &mutable selectors[0..count], package_target_mode(triple, false))
+}
+
+function package_tests(
+    root: &Slice<UInt8>, first_forwarded: UnsignedWord, list: Bool, affected: Bool, paths: Bool, selectors: &mutable Slice<UnsignedWord>,
+    target: PackageTargetMode,
+) -> UInt8 imports Storage = Memory
+    effects { host_io, read(root), read(selectors), write(selectors), write_stderr }
+{
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let manifest_name = "package.tests"
+    if filesystem_join(&mutable path, root, &manifest_name, 0, manifest_name.len) == false { return package_path_error() }
+    let bytes = match package_read_bytes(&path) {
+        Success(region) => region,
+        Error(_) => { compiler_error_text(&"truss: could not read package.tests\n"); return 1 },
+    }
+    defer Storage.release(bytes)
+    let manifest = test_manifest(&bytes)
+    if manifest.count == 0 {
+        compiler_error_text(&"truss: package.tests needs one test package name per line with an optional case expectation\n")
+        return 1
+    }
+    if (manifest.extended or affected or selectors.len != 0)
+        and test_resolve_selection(&bytes, manifest.count, manifest.extended or affected, selectors) == false
+    {
+        return 1
+    }
+    if list and affected == false { return test_list(root, &bytes, &selectors, paths) }
+    let execution = TestExecution {
+        first_forwarded: first_forwarded, count: manifest.count,
+        distinct: manifest.extended, affected: affected, list: list, target: target,
+    }
+    if manifest.count == 1 or selectors.len == 1 or list {
+        let mutable unused: [UnsignedWord; 1] = [0]
+        return run_test_suite(root, &bytes, &selectors, &execution, &mutable unused[0..0])
+    }
+    run_package_tests(root, &bytes, &selectors, &execution)
+}
+
+// The index stores manifest offsets plus one. Probe collisions compare the
+// whole name and the empty slot always terminates a search.
+function test_index_slot(input: &Slice<UInt8>, index: &Slice<UnsignedWord>, name: &Slice<UInt8>)
+    -> UnsignedWord effects { read(input), read(index), read(name) }
+{
+    let span = ManifestSpan { start: 0, length: name.len }
+    let mutable slot = manifest_name_hash(name, span) modulo index.len
+    while index[slot] != 0 {
+        let offset = index[slot] - 1
+        let end = test_name_end(input, offset, input.len)
+        if source_path_matches(input, offset, end - offset, name) { return slot }
+        slot = if slot + 1 == index.len { 0 } else { slot + 1 }
+    }
+    slot
+}
+
+function test_resolve_selection(
+    input: &Slice<UInt8>, count: UnsignedWord, distinct: Bool, selectors: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(input), read(selectors), write(selectors), write_stderr } {
+    if count > WORKSPACE_MAX_WORDS / 2 {
+        compiler_error_text(&"truss: could not allocate test case index\n")
+        return false
+    }
+    let mutable index = match workspace_words(2 * count) {
+        Success(words) => words,
+        Error(_) => { compiler_error_text(&"truss: could not allocate test case index\n"); return false },
+    }
+    defer release_storage(index)
+    let mutable offset: UnsignedWord = 0
+    while offset < input.len {
+        let entry = test_case(input, offset)
+        if entry.length != 0 {
+            let end = offset + entry.length
+            let slot = test_index_slot(input, &index, &input[offset..end])
+            if index[slot] == 0 {
+                index[slot] = offset + 1
+            } else if distinct {
+                compiler_error_text(&"truss: duplicate test case: ")
+                compiler_error_text(&input[offset..end])
+                compiler_error_text(&"\n")
+                return false
+            };
+        };
+        offset = entry.next
+    }
+    let mutable argument: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable i: UnsignedWord = 0
+    while i < selectors.len {
+        let size = copy_argument(selectors[i], &mutable argument)
+        if size <= 1 or size > argument.len { return false }
+        let slot = test_index_slot(input, &index, &argument[0..size - 1])
+        if index[slot] == 0 {
+            compiler_error_text(&"truss: unknown test case: ")
+            compiler_error_text(&argument[0..size - 1])
+            compiler_error_text(&"\n")
+            return false
+        }
+        selectors[i] = index[slot] - 1
+        i = i + 1
+    }
+    true
+}
+
+function test_case_selected(
+    input: &Slice<UInt8>, selectors: &Slice<UnsignedWord>, start: UnsignedWord, length: UnsignedWord,
+) -> Bool effects { read(input), read(selectors) } {
+    if selectors.len == 0 { return true }
+    let mutable i: UnsignedWord = 0
+    while i < selectors.len {
+        let offset = selectors[i]
+        let end = test_name_end(input, offset, input.len)
+        if source_path_matches(input, offset, end - offset, &input[start..start + length]) { return true }
+        i = i + 1
+    }
+    false
+}
+
+function test_list(root: &Slice<UInt8>, input: &Slice<UInt8>, selectors: &Slice<UnsignedWord>, paths: Bool) -> UInt8
+    effects { host_io, read(root), read(input), read(selectors), write_stderr }
+{
+    let mutable start: UnsignedWord = 0
+    while start < input.len {
+        let entry = test_case(input, start)
+        if entry.length != 0 and test_case_selected(input, selectors, start, entry.length) {
+            let written = if paths { test_list_path(root, input, start, &entry) }
+                else { test_list_case(&input[start..start + entry.length], entry.kind) }
+            if written == false { return 1 }
+        };
+        start = entry.next
+    }
+    0
+}
+
+function test_list_case(name: &Slice<UInt8>, kind: UnsignedWord) -> Bool effects { host_io, read(name) } {
+    if filesystem_write_descriptor(1, name, name.len) == false { return false }
+    if kind == TEST_CHECK { filesystem_write_descriptor(1, &"\tcheck\n", 7) }
+    else if kind == TEST_REPLAY { filesystem_write_descriptor(1, &"\treplay\n", 8) }
+    else if kind == TEST_REJECT { filesystem_write_descriptor(1, &"\treject\n", 8) }
+    else { filesystem_write_descriptor(1, &"\trun\n", 5) }
+}
+
+function run_package_tests(
+    root: &Slice<UInt8>, input: &Slice<UInt8>, selectors: &Slice<UnsignedWord>, execution: &TestExecution,
+) -> UInt8 effects { host_io, read(root), read(input), read(selectors), read(execution), write_stderr } {
+    let mutable cache = match workspace_words(PACKAGE_TOKEN_WORKSPACE) {
+        Success(words) => words,
+        Error(_) => {
+            let mutable unused: [UnsignedWord; 1] = [0]
+            return run_test_suite(root, input, selectors, execution, &mutable unused[0..0])
+        },
+    }
+    defer release_storage(cache)
+    run_test_suite(root, input, selectors, execution, &mutable cache)
+}
+
+function test_real_directory(path: &Slice<UInt8>) -> Bool imports FileIo = Files effects { host_io, read(path) } {
+    let directory = FileIo.open_directory(path, false)
+    let opened = FileIo.directory_open(&directory)
+    let closed = FileIo.close_directory(directory)
+    opened and closed
+}
+
+function test_resolve_directory(root: &Slice<UInt8>, input: &Slice<UInt8>, span: &ManifestSpan, output: &mutable Slice<UInt8>)
+    -> Bool effects { host_io, read(root), read(input), read(span), read(output), write(output) }
+{
+    let root_end = filesystem_string_length(root)
+    if root_end == 0 or root_end == FILE_FAILURE { return false }
+    if source_path_matches(input, span.start, span.length, &".") {
+        return filesystem_append(output, 0, root, 0, root_end + 1) != FILE_FAILURE
+    }
+    filesystem_join(output, root, input, span.start, span.length)
+        and test_fixture_ancestors(output, root_end + 1) and test_real_directory(&output)
+}
+
+function test_case_directories(root: &Slice<UInt8>, input: &Slice<UInt8>, start: UnsignedWord, entry: &TestCase,
+    case_path: &mutable Slice<UInt8>, overlay: &mutable Slice<UInt8>)
+    -> Bool effects { host_io, read(root), read(input), read(entry), read(case_path), write(case_path), read(overlay), write(overlay) }
+{
+    let package_ready = if entry.location.length != 0 { test_resolve_directory(root, input, &entry.location, case_path) }
+        else {
+            let mutable tests: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+            filesystem_join(&mutable tests, root, &"tests", 0, 5) and test_real_directory(&tests)
+                and filesystem_join(case_path, &tests, input, start, entry.length) and test_real_directory(&case_path)
+        }
+    if package_ready == false { return false }
+    if entry.overlay.length != 0 { return test_resolve_directory(root, input, &entry.overlay, overlay) }
+    overlay[0] = 0
+    true
+}
+
+function test_list_path(root: &Slice<UInt8>, input: &Slice<UInt8>, start: UnsignedWord, entry: &TestCase)
+    -> Bool effects { host_io, read(root), read(input), read(entry), write_stderr }
+{
+    let mutable case_path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable overlay: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if test_case_directories(root, input, start, entry, &mutable case_path, &mutable overlay) == false {
+        compiler_error_text(&"truss: test package and source paths must be directories within the suite\n")
+        return false
+    }
+    let written = if entry.location.length != 0 {
+        filesystem_write_descriptor(1, &input[entry.location.start..entry.location.start + entry.location.length], entry.location.length)
+    } else {
+        filesystem_write_descriptor(1, &"tests/", 6)
+            and filesystem_write_descriptor(1, &input[start..start + entry.length], entry.length)
+    }
+    written and filesystem_write_descriptor(1, &"\n", 1)
+}
+
+function package_test_case(
+    root: &Slice<UInt8>, destination: &Slice<UInt8>, execution: &TestExecution,
+    entry: &TestCase, expected: &Slice<UInt8>, package_cache: &mutable Slice<UnsignedWord>, test_inputs: &mutable Slice<UInt8>,
+    overlay: &Slice<UInt8>,
+) -> Bool effects { host_io, read(root), read(destination), read(execution), read(entry), read(expected), read(overlay),
+    read(package_cache), write(package_cache), read(test_inputs), write(test_inputs), write_stderr }
+{
+    let action = if entry.kind == TEST_RUN { PACKAGE_RUN } else { PACKAGE_CHECK }
+    let options = PackageActionOptions {
+        replay_only: entry.kind == TEST_REPLAY, diagnostic_json: false,
+        capture_error: entry.kind == TEST_REJECT, retain_run_proof: entry.kind == TEST_RUN,
+        source_overlay: overlay.len != 0, debug_traps: false,
+    }
+    let request = package_new_request(action, execution.first_forwarded, &options, execution.target)
+    let outcome = package_command_scoped(root, destination, overlay, package_cache, request, test_inputs, &"")
+    if test_inputs.len == TEST_PACKAGE_INPUT_BYTES
+        and (test_inputs[TEST_INPUT_PREVIEW] != 0 or test_inputs[TEST_INPUT_RESULT] == TEST_INPUT_UNCHANGED)
+    { return outcome.status == 0 }
+    if entry.kind != TEST_REJECT { return outcome.status == 0 }
+    if outcome.source_error != 0 and compiler_diagnostic_matches(outcome.source_error, expected) { return true }
+    compiler_error_text(&"truss: expected source rejection ")
+    compiler_error_text(expected)
+    if outcome.status == 0 { compiler_error_text(&", but the source was accepted") }
+    else if outcome.source_error != 0 {
+        compiler_error_text(&", got ")
+        compiler_diagnostic_code(outcome.source_error)
+    };
+    compiler_error_text(&"\n")
+    false
+}

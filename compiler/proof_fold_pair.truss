@@ -1,0 +1,200 @@
+// Copyright Bret Taylor
+
+const PROOF_RADIX_FOLD_PAIR: UnsignedWord = 115
+
+function parse_proof_fold_pair(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let name = state[0]
+    if identifier_token(input, tokens, name) == false or accept(tokens, state, 1) == false
+        or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let place = proof_place(input, tokens, &state, name)
+    if slice_type(place.ty) == false or sequence_element(&state, place.ty) != 8 or place.result_value {
+        return proof_invalid(state)
+    }
+    let first = parse_proof_expression(input, tokens, state, 0)
+    if first.sort != 1 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let second = parse_proof_expression(input, tokens, state, 0)
+    if second.sort != 1 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let width_token = state[0]
+    if accept(tokens, state, 2) == false or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let radix_token = state[0]
+    if accept(tokens, state, 2) == false or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let alphabet_token = state[0]
+    let hex = token_is(input, tokens, alphabet_token, &"ascii_hex")
+    let alphabet_kind = if hex { 1 } else { 2 }
+    if accept(tokens, state, alphabet_kind) == false or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let span_token = state[0]
+    if accept(tokens, state, 2) == false or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let first_minimum_token = state[0]
+    if accept(tokens, state, 2) == false or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let second_minimum_token = state[0]
+    if accept(tokens, state, 2) == false or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let expected = parse_proof_expression(input, tokens, state, 0)
+    if expected.sort != 1 or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    let width = decimal_value(input, tokens, width_token)
+    let radix = decimal_value(input, tokens, radix_token)
+    let bias = if hex { 0 } else { decimal_value(input, tokens, alphabet_token) }
+    let span = decimal_value(input, tokens, span_token)
+    if width == 0 or span == 0 or radix < 2 or hex and radix != 16 { return proof_invalid(state) }
+    if state[PARSER_PROOF_MODEL_VALIDATING] == 0 {
+        let signature = state[PROOF_SIGNATURE_MODE] != 0
+        let id = if signature { state[SCOPE_SIGNATURE_OWNER] - 1 } else { state[4] }
+        let field = proof_function_row(&state, id) + PROOF_INDEXED_READS
+        if signature { state[field] = 2 } else if state[field] == 0 { state[field] = 1 }
+    }
+    let offsets = add_proof_node(state, PROOF_BYTES_WINDOW, place.slot, first.node, second.node)
+    let extent = add_proof_node(state, PROOF_BYTES_WINDOW, width, span, expected.node)
+    let minima = add_proof_node(state, PROOF_BYTES_WINDOW, decimal_value(input, tokens, first_minimum_token),
+        decimal_value(input, tokens, second_minimum_token), 0)
+    let arguments = add_proof_node(state, PROOF_BYTES_WINDOW, offsets, extent, minima)
+    let mode = if hex { PROOF_FOLD_ASCII_HEX } else { radix }
+    ParsedProof { node: add_proof_node(state, PROOF_RADIX_FOLD_PAIR, arguments, mode, bias), sort: PROOF_BYTES_SORT }
+}
+
+// An exact matching fold supplies its own mathematical accumulator.
+function proof_fold_pair_operand(
+    wanted: &ProofByteRange, radix: UnsignedWord, bias: UnsignedWord, zero: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(wanted), read(flow), read(engine), write(engine) } {
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], &engine)
+        let row = known.source
+        if known.kind == PROOF_RANGE_FOLD and row >= PROOF_FOLD_BASE + 1 and row + 3 < PROOF_FOLD_END
+            and engine[row + 2] == radix and engine[row + 3] == bias
+        {
+            if wanted.guard != 0 {
+                // Importing the compound guarantee can create a fresh witness.
+                // Reuse exact available operands without speculative searches.
+                if known.destination == wanted.destination
+                    and proof_term_same(known.start, wanted.start, &engine)
+                    and proof_term_same(known.length, wanted.length, &engine)
+                    and proof_term_same(engine[row], zero, &engine)
+                    and (known.guard == 0
+                            or proof_bytes_match_guard(known.guard, wanted.guard, 128, &engine) != 0)
+                { return engine[row + 1] }
+            } else if proof_bytes_compare(30, engine[row], zero, flow, engine)
+                and proof_bytes_compare(30, known.length, wanted.length, flow, engine)
+            {
+                let equality = ProofByteRange {
+                    destination: wanted.destination, start: wanted.start, source: known.destination, offset: known.start,
+                    length: wanted.length, kind: PROOF_RANGE_BYTES, guard: 0,
+                }
+                if proof_bytes_known(&equality, flow, engine)
+                    and (known.guard == 0 or proof_establish(flow, known.guard, true, engine))
+                { return engine[row + 1] }
+            }
+        }
+        i = i - 1
+    }
+    0
+}
+
+function proof_fold_pair_fact(
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+    guard: UnsignedWord, predicate: UnsignedWord,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    if predicate == 0 { return false }
+    if guard == 0 { return proof_establish(&flow, predicate, true, engine) }
+    let inverse = proof_predicate_negate(guard, engine)
+    proof_fact(flow, proof_predicate_combine(41, inverse, predicate, engine), true)
+}
+
+function proof_fold_pair_remember(
+    wanted: &ProofByteRange, radix: UnsignedWord, bias: UnsignedWord,
+    zero: UnsignedWord, value: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(wanted), read(flow), write(flow), read(engine), write(engine) } {
+    let values = ProofFoldValues { initial: zero, expected: value, radix: radix, bias: bias }
+    let payload = proof_fold_payload(&values, engine)
+    if payload == 0 { return false }
+    let own = ProofByteRange {
+        destination: wanted.destination, source: wanted.destination, start: wanted.start, offset: wanted.start,
+        length: wanted.length, kind: PROOF_RANGE_BYTES, guard: wanted.guard,
+    }
+    let fact = ProofByteRange {
+        destination: wanted.destination, source: payload, start: wanted.start, offset: zero,
+        length: wanted.length, kind: PROOF_RANGE_FOLD, guard: wanted.guard,
+    }
+    proof_bytes_add(&own, flow, engine) and proof_bytes_add(&fact, flow, engine)
+}
+
+function proof_fold_pair_formula(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let args = proof_node_row(parser, parser[row + 1])
+    let offsets = proof_node_row(parser, parser[args + 1])
+    let extent = proof_node_row(parser, parser[args + 2])
+    let minima = proof_node_row(parser, parser[args + 3])
+    let slot = PROOF_LOCAL_BASE + parser[offsets + 1]
+    let pointer = flow[slot]
+    let length = flow[slot + 1]
+    let radix = parser[row + 2]
+    let bias = parser[row + 3]
+    let zero = proof_term_constant(0, engine)
+    let count = proof_term_constant(parser[extent + 1], engine)
+    let span = proof_term_constant(parser[extent + 2], engine)
+    let saved = flow[3]
+    if guard != 0 and proof_fact(flow, guard, true) == false { return false }
+    let first = proof_expression(parser[offsets + 2], parser, &flow, engine, false)
+    let second = proof_expression(parser[offsets + 3], parser, &flow, engine, false)
+    let limit = proof_expression(parser[extent + 3], parser, &flow, engine, false)
+    if first == 0 or second == 0 or limit == 0 or count == 0 or span == 0 or zero == 0 { return false }
+    let first_point = proof_bytes_address(pointer, first, &flow, engine, false)
+    let second_point = proof_bytes_address(pointer, second, &flow, engine, false)
+    if first_point.root == 0 or first_point.index == 0 or second_point.root == 0 or second_point.index == 0 {
+        return false
+    }
+    let first_window = ProofByteRange {
+        destination: first_point.root, source: 0, start: first_point.index, offset: zero, length: count,
+        kind: PROOF_RANGE_FOLD, guard: guard,
+    }
+    let second_window = ProofByteRange {
+        destination: second_point.root, source: 0, start: second_point.index, offset: zero, length: count,
+        kind: PROOF_RANGE_FOLD, guard: guard,
+    }
+    let first_known = proof_fold_pair_operand(&first_window, radix, bias, zero, &flow, engine)
+    let second_known = proof_fold_pair_operand(&second_window, radix, bias, zero, &flow, engine)
+    flow[3] = saved
+    if guard == 0 {
+        if first_known == 0 or second_known == 0
+            or proof_bytes_bounds(first, count, length, &flow, engine) == false
+            or proof_bytes_bounds(second, count, length, &flow, engine) == false { return false }
+    } else if proof_bytes_assume_bounds(first, count, length, guard, flow, engine) == false
+        or proof_bytes_assume_bounds(second, count, length, guard, flow, engine) == false { return false }
+    let left = if first_known != 0 { first_known } else { proof_term_natural_symbol(engine) }
+    let right = if second_known != 0 { second_known } else { proof_term_natural_symbol(engine) }
+    if first_known == 0 and proof_fold_pair_remember(&first_window, radix, bias, zero, left, flow, engine) == false {
+        return false
+    }
+    if second_known == 0 and proof_fold_pair_remember(&second_window, radix, bias, zero, right, flow, engine) == false {
+        return false
+    }
+    let left_min = proof_term_constant(parser[minima + 1], engine)
+    let right_min = proof_term_constant(parser[minima + 2], engine)
+    let first_residue = proof_term_arithmetic(21, left, left_min, engine)
+    let second_residue = proof_term_arithmetic(21, right, right_min, engine)
+    let scaled = proof_term_arithmetic(22, span, first_residue, engine)
+    let value = proof_term_arithmetic(20, scaled, second_residue, engine)
+    let left_lower = proof_compare(35, first_residue, zero, engine)
+    let left_upper = proof_compare(32, first_residue, span, engine)
+    let right_lower = proof_compare(35, second_residue, zero, engine)
+    let right_upper = proof_compare(32, second_residue, span, engine)
+    let equal = proof_compare(30, value, limit, engine)
+    if guard == 0 {
+        return proof_establish(&flow, left_lower, true, engine)
+            and proof_establish(&flow, left_upper, true, engine)
+            and proof_establish(&flow, right_lower, true, engine)
+            and proof_establish(&flow, right_upper, true, engine)
+            and proof_establish(&flow, equal, true, engine)
+    }
+    let left_bounds = proof_predicate_combine(40, left_lower, left_upper, engine)
+    let right_bounds = proof_predicate_combine(40, right_lower, right_upper, engine)
+    let bounds = proof_predicate_combine(40, left_bounds, right_bounds, engine)
+    let conclusion = proof_predicate_combine(40, bounds, equal, engine)
+    proof_fold_pair_fact(flow, engine, guard, conclusion)
+}

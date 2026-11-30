@@ -1,0 +1,154 @@
+// Copyright Bret Taylor
+
+// Concrete record applications can form long finite dependency chains. Keep
+// their pending bodies in parser scratch; the native call stack only parses
+// one type or finalizes one already-resolved body at a time.
+const CONCRETE_LAYOUT_FRAME_WORDS: UnsignedWord = 6
+
+function concrete_layout_context(state: &mutable Slice<UnsignedWord>, id: UnsignedWord) -> Bool
+    effects { read(state), write(state) } {
+    let row = aggregate_layout(&state, id)
+    let context = state[state[PARSER_LAYOUT_SCOPE_OFFSET] + id]
+    if opaque_layout_flag(state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id]) {
+        if state[row + 1] == 0 { parse_error_at(state, 19, state[row]); return false }
+        state[SCOPE_CONTEXT] = scope_provider(scope_binding(context))
+    } else { state[SCOPE_CONTEXT] = context };
+    state[SCOPE_SIGNATURE_OWNER] = 0
+    state[PARSER_GENERIC_FUNCTION] = 0
+    state[PARSER_GENERIC_LAYOUT] = if state[row + 6] == 0 and state[row + GENERIC_RECORD_TEMPLATE] != 0 {
+        id + 1
+    } else { 0 }
+    true
+}
+
+function concrete_layout_push(state: &mutable Slice<UnsignedWord>, previous: UnsignedWord, id: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(state) } {
+    let row = aggregate_layout(&state, id)
+    let frame = parser_allocate_scratch(state, CONCRETE_LAYOUT_FRAME_WORDS)
+    if frame == 0 { return 0 }
+    state[frame] = previous
+    state[frame + 1] = id
+    state[frame + 2] = 2 * state[row + 1]
+    state[row + 4] = 1
+    if state[row + 6] == 0 and state[row + GENERIC_RECORD_TEMPLATE] != 0 {
+        state[aggregate_layout(&state, state[row + GENERIC_RECORD_TEMPLATE] - 1) + 4] = 1
+    }
+    frame
+}
+
+// Like the declaration dependency scanner, bit zero of the cursor denotes
+// an enum payload. Parsing actual types also discovers substituted generic
+// applications. A requested child leaves this cursor at its original type.
+function concrete_layout_step(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, frame: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let id = state[frame + 1]
+    let row = aggregate_layout(&state, id)
+    let end = state[row + 2]
+    let cursor = state[frame + 2]
+    let at = cursor / 2
+    let payload = cursor modulo 2 != 0
+    if state[row + 6] == 0 {
+        if identifier_token(input, tokens, at) == false or token_kind(tokens, state[1], at + 1) != ':' {
+            parse_error_at(state, 12, at); return cursor
+        }
+        state[0] = at + 2
+    } else if payload == false {
+        if identifier_token(input, tokens, at) == false { parse_error_at(state, 12, at); return cursor }
+        if token_kind(tokens, state[1], at + 1) == '(' { return 2 * (at + 2) + 1 }
+        let next = if at + 1 < end and token_kind(tokens, state[1], at + 1) == ',' { at + 2 } else { at + 1 }
+        return 2 * next
+    } else if token_kind(tokens, state[1], at) == ')' {
+        let next = if at + 1 < end and token_kind(tokens, state[1], at + 1) == ',' { at + 2 } else { at + 1 }
+        return 2 * next
+    } else { state[0] = at };
+    let pending = state[frame + 5]
+    let resumed = if pending == 0 { 0 } else {
+        let child = aggregate_layout(&state, pending - 1)
+        state[0] = state[frame + 4]
+        aggregate_code(pending - 1, state[child + 3])
+    }
+    state[frame + 5] = 0
+    state[PARSER_LAYOUT_REQUESTED] = 0
+    let continuation = state[frame + 3]
+    let field = state[0]
+    let qualified = continuation == 0 and resumed == 0 and state[row + 6] == 0
+        and state[row + GENERIC_RECORD_TEMPLATE] == 0 and token_kind(tokens, state[1], field + 1) == '.'
+    let result = if qualified {
+        TypeWalkResult { value: parse_resource_field(input, tokens, state), frame: 0 }
+    } else {
+        type_parse_continue(input, tokens, state, continuation, resumed)
+    }
+    if result.value == 0 {
+        let requested = state[PARSER_LAYOUT_REQUESTED]
+        if requested == 0 and state[15] == 0 { parse_error_at(state, 12, at); }
+        state[frame + 3] = result.frame
+        state[frame + 4] = state[0]
+        state[frame + 5] = requested
+        return cursor
+    }
+    state[frame + 3] = 0
+    let after = state[0]
+    let next = if after < end and token_kind(tokens, state[1], after) == ',' { after + 1 } else { after }
+    2 * next + if payload { 1 } else { 0 }
+}
+
+function concrete_layout_walk(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, root: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let mutable frame = concrete_layout_push(state, 0, root)
+    if frame == 0 { return 0 }
+    while frame != 0 {
+        let id = state[frame + 1]
+        let row = aggregate_layout(&state, id)
+        if concrete_layout_context(state, id) == false { return 0 }
+        let cursor = state[frame + 2]
+        if cursor / 2 < state[row + 2] {
+            let next = concrete_layout_step(input, tokens, state, frame)
+            if state[15] != 0 { return 0 }
+            let child = state[PARSER_LAYOUT_REQUESTED]
+            if child != 0 {
+                state[PARSER_LAYOUT_REQUESTED] = 0
+                let pushed = concrete_layout_push(state, frame, child - 1)
+                if pushed == 0 { return 0 }
+                frame = pushed
+            } else {
+                if next == cursor { return parse_error_at(state, 12, cursor / 2) }
+                state[frame + 2] = next
+            };
+        } else {
+            state[PARSER_LAYOUT_REQUESTED] = 0
+            let value = resolve_layout_fields(input, tokens, state, id)
+            if value == 0 { return 0 }
+            if state[row + 6] == 0 and state[row + GENERIC_RECORD_TEMPLATE] != 0 {
+                state[aggregate_layout(&state, state[row + GENERIC_RECORD_TEMPLATE] - 1) + 4] = 0
+            }
+            let previous = state[frame]
+            parser_release_scratch(state, frame)
+            frame = previous
+            if frame == 0 { return value }
+        };
+    }
+    0
+}
+
+function resolve_concrete_layout(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, id: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let scratch = parser_allocate_scratch(state, 0)
+    if scratch == 0 { return 0 }
+    let context = state[SCOPE_CONTEXT]
+    let owner = state[SCOPE_SIGNATURE_OWNER]
+    let generic = state[PARSER_GENERIC_LAYOUT]
+    let function_generic = state[PARSER_GENERIC_FUNCTION]
+    state[PARSER_LAYOUT_DRIVER_ACTIVE] = 1
+    let resolved = concrete_layout_walk(input, tokens, state, id)
+    state[PARSER_LAYOUT_DRIVER_ACTIVE] = 0
+    state[PARSER_LAYOUT_REQUESTED] = 0
+    state[SCOPE_CONTEXT] = context
+    state[SCOPE_SIGNATURE_OWNER] = owner
+    state[PARSER_GENERIC_LAYOUT] = generic
+    state[PARSER_GENERIC_FUNCTION] = function_generic
+    parser_release_scratch(state, scratch)
+    resolved
+}

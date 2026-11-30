@@ -1,0 +1,328 @@
+// Reuse the verified metadata scanner in this package. Compose each accepted
+// size line with its payload and separator, then check the terminal empty line.
+function append_fragment(output: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+    destination: UnsignedWord, origin: UnsignedWord, used: UnsignedWord, count: UnsignedWord)
+    -> UnsignedWord imports B = Bytes effects { read(output), write(output), read(input) }
+    requires to_natural(destination) + to_natural(used) + to_natural(count) <= to_natural(output.len)
+    requires to_natural(origin) + to_natural(used) + to_natural(count) <= to_natural(input.len)
+    requires same_bytes(output, destination, input, origin, used)
+    ensures result == used + count and same_bytes(output, destination, input, origin, result)
+    terminates
+{
+    let first = destination + used
+    let last = first + count
+    B.copy(&mutable output[first..last], 0, input, origin + used, count);
+    proof { assert same_bytes(output, destination, input, origin, used) }
+    proof { assert same_bytes(output, first, input, origin + used, count) }
+    proof { assert same_bytes(output, destination, input, origin, used + count) }
+    used + count
+}
+
+function offered_count(length: UnsignedWord, desired: UnsignedWord) -> UnsignedWord
+    ensures result <= length
+    terminates
+{
+    if length <= desired { length } else { desired }
+}
+
+function copy_payload(output: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+    destination: UnsignedWord, origin: UnsignedWord, length: UnsignedWord, widths: &Slice<UnsignedWord>)
+    -> UnsignedWord imports H = Http effects { read(output), write(output), read(input), read(widths) }
+    requires to_natural(destination) + to_natural(length) <= to_natural(output.len)
+    requires to_natural(origin) + to_natural(length) <= to_natural(input.len)
+    ensures result == length and same_bytes(output, destination, input, origin, result)
+    terminates
+{
+    let mutable used: UnsignedWord = 0
+    let mutable remaining = length
+    let mutable next: UnsignedWord = 0
+    while next < widths.len
+        invariant next <= widths.len and to_natural(used) + to_natural(remaining) == to_natural(length)
+        invariant same_bytes(output, destination, input, origin, used)
+        decreases to_natural(widths.len) - to_natural(next)
+    {
+        let available = offered_count(input.len - (origin + used), widths[next])
+        let take = H.take_payload(available, remaining)
+        used = append_fragment(output, input, destination, origin, used, take.consumed)
+        remaining = take.remaining
+        next = next + 1
+    }
+    let last = H.take_payload(input.len - (origin + used), remaining)
+    proof { assert last.remaining == 0 }
+    append_fragment(output, input, destination, origin, used, last.consumed)
+}
+
+function append_payload_pair(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+    written: UnsignedWord, origin: UnsignedWord, length: UnsignedWord,
+    one: &Slice<UnsignedWord>, two: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(left), write(left), read(right), write(right), read(input), read(one), read(two) }
+    requires to_natural(written) + to_natural(length) <= to_natural(left.len)
+    requires to_natural(written) + to_natural(length) <= to_natural(right.len)
+    requires to_natural(origin) + to_natural(length) <= to_natural(input.len)
+    requires same_bytes(left, 0, right, 0, written)
+    ensures result == written + length and same_bytes(left, 0, right, 0, result)
+    terminates
+{
+    let left_count = copy_payload(&mutable left[written..left.len], input, 0, origin, length, one)
+    let right_count = copy_payload(&mutable right[written..right.len], input, 0, origin, length, two)
+    proof { assert left_count == right_count }
+    proof { assert same_bytes(left, written, input, origin, length) }
+    proof { assert same_bytes(right, written, input, origin, length) }
+    proof { assert same_bytes(left, written, right, written, length) }
+    proof { assert same_bytes(left, 0, right, 0, written) }
+    let end = written + left_count
+    proof { assert same_bytes(left, 0, right, 0, end) }
+    end
+}
+
+record Piece {
+    next: UnsignedWord,
+    payload: UnsignedWord,
+    length: UnsignedWord,
+    valid: Bool,
+    done: Bool,
+}
+
+function find_line_lf(input: &Slice<UInt8>) -> UnsignedWord imports H = Http
+    effects { read(input) }
+    ensures result == 0 or result < input.len
+    terminates
+{
+    let found = H.scan_line_delimiter(input, 0)
+    if found.complete == false or found.consumed < 2 { return 0 }
+    found.consumed - 1
+}
+
+function terminal_end(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+    imports H = Http effects { read(input) }
+    requires start <= input.len
+    ensures if result == 0 { true } else { result == start + 2 and result <= input.len }
+    terminates
+{
+    if input.len - start < 2 { return 0 }
+    let end = start + 2
+    if input[start] != '\r' or input[start + 1] != '\n' { return 0 }
+    let trailer = H.parse_trailer_line(&input[start..end])
+    if trailer != TrailersDone { return 0 }
+    end
+}
+
+function finish_piece(input: &Slice<UInt8>, start: UnsignedWord) -> Piece
+    effects { read(input) }
+    requires start <= input.len
+    ensures result.next <= input.len
+        and to_natural(result.payload) + to_natural(result.length) <= to_natural(input.len)
+        and (if result.valid { result.next > 0 } else { true })
+        and (if result.done {
+            result.valid and result.length == 0 and to_natural(result.next) == to_natural(result.payload) + 2
+        } else { true })
+    terminates
+{
+    let stop = terminal_end(input, start)
+    if stop == 0 {
+        return Piece { next: 0, payload: 0, length: 0, valid: false, done: false }
+    }
+    Piece { next: stop, payload: start, length: 0, valid: true, done: true }
+}
+
+function dispatch_terminal(input: &Slice<UInt8>, start: UnsignedWord) -> Piece
+    effects { read(input) }
+    requires start <= input.len
+    ensures result.next <= input.len
+        and to_natural(result.payload) + to_natural(result.length) <= to_natural(input.len)
+        and (if result.valid { result.next > 0 } else { true })
+    terminates
+{
+    finish_piece(input, start)
+}
+
+function paired_header_end(input: &Slice<UInt8>, left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(input), read(left), read(right) }
+    ensures result <= input.len
+    terminates
+{
+    let lf = find_line_lf(input)
+    if lf == 0 or lf >= input.len { return 0 }
+    if input[lf - 1] != '\r' or input[lf] != '\n' { return 0 }
+    if lf_free(input, lf) == false { return 0 }
+    let one_end = exact_schedule(input, lf, left)
+    let other_end = exact_schedule(input, lf, right)
+    proof { assert one_end == other_end }
+    one_end
+}
+
+function admitted_piece(input: &Slice<UInt8>, left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>)
+    -> Piece imports H = Http effects { read(input), read(left), read(right) }
+    ensures result.next <= input.len and to_natural(result.payload) + to_natural(result.length) <= to_natural(input.len)
+        and (if result.valid { result.next > 0 } else { true })
+    terminates
+{
+    let invalid = Piece { next: 0, payload: 0, length: 0, valid: false, done: false }
+    let head_end = paired_header_end(input, left, right)
+    if head_end == 0 { return invalid }
+    let chunk = H.parse_chunk_head(&input[0..head_end])
+    if chunk.kind == LastChunk { return dispatch_terminal(input, head_end) }
+    if chunk.kind != DataChunk or chunk.length == 0 { return invalid }
+    if chunk.length > input.len - head_end { return invalid }
+    let delimiter = head_end + chunk.length
+    if input.len - delimiter < 2 { return invalid }
+    if input[delimiter] != '\r' or input[delimiter + 1] != '\n' { return invalid }
+    Piece { next: delimiter + 2, payload: head_end, length: chunk.length, valid: true, done: false }
+}
+
+record PairedBody { consumed: UnsignedWord, delivered: UnsignedWord, done: Bool }
+
+function paired_body(
+    output: &mutable Slice<UInt8>, other: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>,
+) -> PairedBody effects { read(output), write(output), read(other), write(other), read(wire),
+    read(left), read(right) }
+    ensures result.consumed <= wire.len and result.delivered <= output.len and result.delivered <= other.len
+        and same_bytes(output, 0, other, 0, result.delivered)
+        and same_bytes(wire, result.consumed, old(wire), result.consumed, wire.len - result.consumed)
+    terminates
+{
+    let mutable consumed: UnsignedWord = 0
+    let mutable decoded: UnsignedWord = 0
+    while consumed < wire.len
+        invariant consumed <= wire.len and decoded <= output.len and decoded <= other.len
+        invariant same_bytes(output, 0, other, 0, decoded)
+        decreases to_natural(wire.len) - to_natural(consumed)
+    {
+        let step = admitted_piece(&wire[consumed..wire.len], left, right)
+        if step.valid == false { return PairedBody { consumed: consumed, delivered: decoded, done: false } }
+        if step.done { return PairedBody { consumed: consumed + step.next, delivered: decoded, done: true } }
+        if step.length > output.len - decoded or step.length > other.len - decoded {
+            return PairedBody { consumed: consumed, delivered: decoded, done: false }
+        }
+        decoded = append_payload_pair(output, other, wire, decoded, consumed + step.payload, step.length, left, right)
+        consumed = consumed + step.next
+    }
+    PairedBody { consumed: consumed, delivered: decoded, done: false }
+}
+
+const KEEP_GOING: UInt8 = 0
+const FINISHED: UInt8 = 1
+const FAILED: UInt8 = 2
+
+record NextOffer { consumed: UnsignedWord, delivered: UnsignedWord, state: UInt8 }
+
+function actual_step(
+    output: &mutable Slice<UInt8>, wire: &Slice<UInt8>, line: &mutable Slice<UInt8>,
+    cursor: &mutable C.ClientBodyCursor, consumed: UnsignedWord, stop: UnsignedWord, delivered: UnsignedWord,
+) -> NextOffer imports C = HttpClient, B = Bytes
+    effects { read(output), write(output), read(wire), read(line), write(line), read(cursor), write(cursor) }
+    requires consumed < stop and stop <= wire.len and delivered <= output.len
+    requires to_natural(delivered) + to_natural(cursor.body_left) <= to_natural(output.len)
+    ensures consumed <= result.consumed and result.consumed <= stop
+        and delivered <= result.delivered and result.delivered <= output.len
+        and to_natural(cursor.body_left) + to_natural(result.delivered)
+        == to_natural(old(cursor.body_left)) + to_natural(delivered)
+        and to_natural(cursor.framing_left) + to_natural(result.consumed) + to_natural(delivered)
+        == to_natural(old(cursor.framing_left)) + to_natural(consumed) + to_natural(result.delivered)
+        and same_bytes(output, delivered, wire, consumed, result.delivered - delivered)
+    terminates
+{
+    let step = C.step_body(cursor, line, &wire[consumed..stop], false)
+    let copied = B.copy(output, delivered, wire, consumed, step.payload)
+    let next = consumed + step.consumed
+    let total = copied.next
+    if step.status == ClientBodyFinished {
+        return NextOffer { consumed: next, delivered: total, state: FINISHED }
+    }
+    if step.consumed == 0 or (step.status != ClientBodyData and step.status != ClientBodyProgress) {
+        return NextOffer { consumed: next, delivered: total, state: FAILED }
+    }
+    NextOffer { consumed: next, delivered: total, state: KEEP_GOING }
+}
+
+function actual_body(
+    output: &mutable Slice<UInt8>, wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+) -> PairedBody imports C = HttpClient
+    effects { read(output), write(output), read(wire), read(widths) }
+{
+    let response = read_head(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let mutable cursor = C.begin_body(response, output.len, wire.len)
+    let mutable line: [UInt8; 64] = [165; 64]
+    let mutable consumed: UnsignedWord = 0
+    let mutable delivered: UnsignedWord = 0
+    let mutable i: UnsignedWord = 0
+    while consumed < wire.len {
+        let stop = if i < widths.len { bound_offer(consumed, wire.len, widths[i]) } else { wire.len }
+        if i < widths.len { i = i + 1 };
+        while consumed < stop {
+            if stop > wire.len or delivered > output.len {
+                return PairedBody { consumed: consumed, delivered: delivered, done: false }
+            }
+            if cursor.body_left > output.len - delivered {
+                return PairedBody { consumed: consumed, delivered: delivered, done: false }
+            }
+            let step = actual_step(output, wire, &mutable line[0..64], &mutable cursor, consumed, stop, delivered)
+            consumed = step.consumed
+            delivered = step.delivered
+            if step.state != KEEP_GOING {
+                return PairedBody { consumed: consumed, delivered: delivered, done: step.state == FINISHED }
+            }
+        }
+    }
+    PairedBody { consumed: consumed, delivered: delivered, done: false }
+}
+
+function same_witness(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    expected: &Slice<UInt8>, end: UnsignedWord) -> Bool
+    imports B = Bytes effects { read(wire), read(widths), read(expected) }
+{
+    if expected.len >= 8 or end >= wire.len { return false }
+    let mutable one: [UInt8; 8] = [165; 8]
+    let mutable two: [UInt8; 8] = [25; 8]
+    let mutable native: [UInt8; 8] = [170; 8]
+    let model = paired_body(&mutable one[0..8], &mutable two[0..8], wire,
+        &widths[0..0], widths)
+    let actual = actual_body(&mutable native[0..8], wire, widths)
+    let size = expected.len
+    if model.done == false or actual.done == false or model.delivered != size or actual.delivered != size {
+        return false
+    }
+    if model.consumed != end or actual.consumed != end { return false }
+    if B.matching_prefix(&one[0..size], 0, &two[0..size]) != size
+        or B.matching_prefix(&one[0..size], 0, &native[0..size]) != size
+        or B.matching_prefix(&native[0..size], 0, expected) != size
+    { return false }
+    wire[end] == 'H' and one[size] == 165 and two[size] == 25 and native[size] == 170
+}
+
+function all_two_cuts(wire: &Slice<UInt8>, expected: &Slice<UInt8>, end: UnsignedWord) -> Bool
+    effects { read(wire), read(expected) }
+{
+    if wire.len >= 64 { return false }
+    let mutable first: UnsignedWord = 0
+    while first <= wire.len {
+        let mutable second = first
+        while second <= wire.len {
+            let widths: [UnsignedWord; 2] = [first, second - first]
+            if same_witness(wire, &widths[0..2], expected, end) == false { return false }
+            second = second + 1
+        }
+        first = first + 1
+    }
+    true
+}
+
+function check_composition() -> UInt8 {
+    let input = "2\r\n\r\n\r\n3\r\nxyz\r\n0\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"
+    let varied: [UnsignedWord; 6] = [0, 2, 0, 1, 1, 40]
+    let mutable one: [UInt8; 8] = [165; 8]
+    let mutable two: [UInt8; 8] = [25; 8]
+    let body = paired_body(&mutable one[0..8], &mutable two[0..8], &input,
+        &varied[0..0], &varied[0..6])
+    if body.done == false or body.delivered != 5 or body.consumed != 20 { return 9 }
+    if one[0] != '\r' or one[1] != '\n' or one[2] != 'x' or one[3] != 'y' or one[4] != 'z' { return 10 }
+    if two[0] != '\r' or two[1] != '\n' or two[2] != 'x' or two[3] != 'y' or two[4] != 'z' { return 11 }
+    if input[body.consumed] != 'H' or one[5] != 165 or two[5] != 25 { return 12 }
+    if same_witness(&input, &varied[0..6], &"\r\nxyz", 20) == false { return 13 }
+    if all_two_cuts(&input, &"\r\nxyz", 20) == false { return 14 }
+    let extension = "1;x=a\r\nq\r\n2\r\nab\r\n1\r\n!\r\n0\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"
+    if same_witness(&extension, &varied[0..6], &"qab!", 28) == false { return 16 }
+    if all_two_cuts(&extension, &"qab!", 28) == false { return 17 }
+    0
+}

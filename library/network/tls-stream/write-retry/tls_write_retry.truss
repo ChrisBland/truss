@@ -1,0 +1,79 @@
+const WRITE_IDLE: UInt8 = 0
+const WRITE_INITIAL: UInt8 = 1
+const WRITE_AWAIT_READ: UInt8 = 2
+const WRITE_AWAIT_WRITE: UInt8 = 3
+const WRITE_IN_FLIGHT: UInt8 = 4
+const WRITE_ENDED: UInt8 = 5
+const WRITE_REPORT_READ: UInt8 = 0
+const WRITE_REPORT_WRITE: UInt8 = 1
+const WRITE_REPORT_ACKNOWLEDGED: UInt8 = 2
+const WRITE_REPORT_CLOSED: UInt8 = 3
+const WRITE_REPORT_FAILED: UInt8 = 4
+
+record TlsWriteRetryState { phase: UInt8, count: UnsignedWord, deadline: UInt64 }
+
+enum TlsRetryPreparation { RetryPrepared, RetryOccupied, RetryInvalidOffer }
+enum TlsRetryAction { RetryNoOffer, RetryWaitRead, RetryWaitWrite, RetryExpired, RetryUnavailable, RetryOffer(UnsignedWord) }
+enum TlsWriteResult { WriteNeedsRead, WriteNeedsWrite, WriteAcknowledged, WriteClosed, WriteFailed }
+record TlsWriteReport { kind: UInt8, accepted: UnsignedWord }
+enum TlsRetrySettlement { RetryRetained, RetryCommitted, RetryRetired, RetryInvalidReport }
+
+contract TlsWriteRetry {
+    function begin() -> TlsWriteRetryState
+        ensures result.phase == WRITE_IDLE and result.count == 0 and result.deadline == 0
+        terminates
+
+    function report(kind: TlsWriteResult, accepted: UnsignedWord) -> TlsWriteReport
+        ensures result.kind <= WRITE_REPORT_FAILED and result.accepted == accepted
+        terminates
+
+    // Reserve this prefix of stable caller-owned storage through settlement.
+    function prepare(state: &mutable TlsWriteRetryState, retained: &mutable Slice<UInt8>,
+        input: &Slice<UInt8>, deadline: UInt64) -> TlsRetryPreparation
+        effects { read(state), write(state), read(retained), write(retained), read(input) }
+        ensures match result {
+            RetryPrepared => old(state.phase) == WRITE_IDLE and state.phase == WRITE_INITIAL
+                and 0 < state.count and state.count == input.len and state.count <= 4096 and state.count <= retained.len
+                and state.deadline == deadline and same_bytes(retained, 0, input, 0, input.len)
+                and same_bytes(retained, input.len, old(retained), input.len, retained.len - input.len),
+            RetryOccupied => old(state.phase) != WRITE_IDLE and unchanged(state) and unchanged(retained),
+            RetryInvalidOffer => old(state.phase) == WRITE_IDLE and unchanged(state) and unchanged(retained),
+        }
+        terminates
+
+    // Attempt one write with exactly the retained prefix. A later attempt
+    // must use the same allocation, offset and plaintext as the initial one.
+    function attempt(state: &mutable TlsWriteRetryState, capacity: UnsignedWord,
+        now: UInt64, readable: Bool, writable: Bool) -> TlsRetryAction effects { read(state), write(state) }
+        ensures state.deadline == old(state.deadline) and match result {
+            RetryOffer(count) => 0 < count and count == old(state.count) and count <= capacity and count <= 4096
+                and state.count == count and state.phase == WRITE_IN_FLIGHT and now < old(state.deadline)
+                and (old(state.phase) == WRITE_INITIAL or (old(state.phase) == WRITE_AWAIT_READ and readable)
+                    or (old(state.phase) == WRITE_AWAIT_WRITE and writable)),
+            RetryNoOffer => old(state.phase) == WRITE_IDLE and unchanged(state),
+            RetryWaitRead => old(state.phase) == WRITE_AWAIT_READ and readable == false and unchanged(state),
+            RetryWaitWrite => old(state.phase) == WRITE_AWAIT_WRITE and writable == false and unchanged(state),
+            RetryExpired => state.phase == WRITE_ENDED and state.count == 0 and now >= old(state.deadline),
+            RetryUnavailable => true,
+        }
+        terminates
+
+    // Settle the single in-flight offer. The backend uses full-write mode.
+    // Readiness reports carry zero accepted bytes. Settlement never writes
+    // the retained storage, so the next retry offers the original prefix.
+    function settle(state: &mutable TlsWriteRetryState, report: TlsWriteReport)
+        -> TlsRetrySettlement effects { read(state), write(state) }
+        ensures state.deadline == old(state.deadline) and match result {
+            RetryRetained => old(state.phase) == WRITE_IN_FLIGHT and report.accepted == 0 and state.count == old(state.count)
+                and ((report.kind == WRITE_REPORT_READ and state.phase == WRITE_AWAIT_READ)
+                    or (report.kind == WRITE_REPORT_WRITE and state.phase == WRITE_AWAIT_WRITE)),
+            RetryCommitted => old(state.phase) == WRITE_IN_FLIGHT and report.kind == WRITE_REPORT_ACKNOWLEDGED
+                and 0 < report.accepted and report.accepted <= 4096 and report.accepted == old(state.count)
+                and state.phase == WRITE_IDLE and state.count == 0,
+            RetryRetired => old(state.phase) == WRITE_IN_FLIGHT and report.accepted == 0
+                and (report.kind == WRITE_REPORT_CLOSED or report.kind == WRITE_REPORT_FAILED)
+                and state.phase == WRITE_ENDED and state.count == 0,
+            RetryInvalidReport => true,
+        }
+        terminates
+}

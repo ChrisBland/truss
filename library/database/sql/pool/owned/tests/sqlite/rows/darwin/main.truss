@@ -1,0 +1,118 @@
+function integer(row: &P.Row, index: UInt32, expected: Int64) -> Bool imports P = SqlOwnedPool
+    effects { read(row) } requires P.row_ready(row)
+{
+    match P.column(row, index) {
+        PoolColumnInteger(value) => value == expected,
+        PoolColumnMissing => false, PoolColumnNull => false, PoolColumnText(_) => false, PoolColumnBlob(_) => false,
+    }
+}
+
+function extent(row: &P.Row, index: UInt32, expected: UnsignedWord, text: Bool) -> Bool imports P = SqlOwnedPool
+    effects { read(row) } requires P.row_ready(row)
+{
+    match P.column(row, index) {
+        PoolColumnText(count) => text and count == expected,
+        PoolColumnBlob(count) => text == false and count == expected,
+        PoolColumnMissing => false, PoolColumnNull => false, PoolColumnInteger(_) => false,
+    }
+}
+
+function null_or_missing(row: &P.Row, index: UInt32, missing: Bool) -> Bool imports P = SqlOwnedPool
+    effects { read(row) } requires P.row_ready(row)
+{
+    match P.column(row, index) {
+        PoolColumnMissing => missing, PoolColumnNull => missing == false,
+        PoolColumnInteger(_) => false, PoolColumnText(_) => false, PoolColumnBlob(_) => false,
+    }
+}
+
+function byte(row: &P.Row, index: UInt32, offset: UnsignedWord, expected: Int16) -> Bool imports P = SqlOwnedPool
+    effects { read(row) } requires P.row_ready(row)
+{
+    match P.column_byte(row, index, offset) {
+        Some(value) => Int16(value) == expected,
+        None => expected == -1,
+    }
+}
+
+function values(row: &P.Row, first: Bool) -> Bool imports P = SqlOwnedPool
+    effects { read(row) } requires P.row_ready(row)
+{
+    if null_or_missing(row, 3, false) == false or null_or_missing(row, 4, true) == false { return false }
+    if first {
+        return integer(row, 0, -9223372036854775808) and extent(row, 1, 3, true) and extent(row, 2, 3, false)
+            and byte(row, 1, 0, 65) and byte(row, 1, 1, 0) and byte(row, 1, 2, 90) and byte(row, 1, 3, -1)
+            and byte(row, 2, 0, 66) and byte(row, 2, 1, 0) and byte(row, 2, 2, 67) and byte(row, 2, 3, -1)
+            and byte(row, 3, 0, -1) and byte(row, 4, 0, -1)
+    }
+    integer(row, 0, 42) and extent(row, 1, 0, true) and extent(row, 2, 2, false)
+        and byte(row, 1, 0, -1) and byte(row, 2, 0, 0) and byte(row, 2, 1, 66) and byte(row, 2, 2, -1)
+}
+
+function inspect(rows: P.Rows, first: Bool) -> Result<P.Rows, UInt8> imports P = SqlOwnedPool effects { host_io } {
+    match P.next_row(rows, false) {
+        PoolRowReady(row) => {
+            if values(&row, first) { Success(P.resume(row)) }
+            else { P.retire_rows(P.resume(row)); Error(9) }
+        },
+        PoolRowsDone(lease) => { P.retire_dirty(lease); Error(10) },
+        PoolRowsCancelled(cursor) => { P.retire_rows(cursor); Error(11) },
+        PoolRowsFailed => Error(12),
+    }
+}
+
+function after_two(rows: P.Rows) -> Result<P.DirtyLease, UInt8> imports P = SqlOwnedPool effects { host_io } {
+    match P.next_row(rows, false) {
+        PoolRowsDone(owner) => Success(owner),
+        PoolRowReady(row) => { P.retire_rows(P.resume(row)); Error(13) },
+        PoolRowsCancelled(cursor) => { P.retire_rows(cursor); Error(14) },
+        PoolRowsFailed => Error(15),
+    }
+}
+
+function cancel_before_read(rows: P.Rows) -> Result<P.Rows, UInt8> imports P = SqlOwnedPool effects { host_io } {
+    match P.next_row(rows, true) {
+        PoolRowsCancelled(owner) => Success(owner),
+        PoolRowReady(row) => { P.retire_rows(P.resume(row)); Error(5) },
+        PoolRowsDone(lease) => { P.retire_dirty(lease); Error(6) },
+        PoolRowsFailed => Error(7),
+    }
+}
+
+function begin_rows(lease: P.DirtyLease) -> Result<P.Rows, UInt8> imports P = SqlOwnedPool effects { host_io } {
+    let sql = "SELECT -9223372036854775808, 'A' || char(0) || 'Z', x'420043', NULL UNION ALL SELECT 42, '', x'0042', NULL"
+    match P.prepare(lease, &sql) {
+        PoolPrepared(statement) => Success(P.rows(statement)),
+        PoolPrepareFailed => Error(3),
+    }
+}
+
+function scenario(lease: P.DirtyLease) -> Result<P.DirtyLease, UInt8> imports P = SqlOwnedPool effects { host_io } {
+    let rows = try begin_rows(lease)
+    let kept = try cancel_before_read(rows)
+    let first = try inspect(kept, true)
+    let second = try inspect(first, false)
+    let continued = try after_two(second)
+    let again = try begin_rows(continued)
+    let available = try inspect(again, true)
+    match P.finish_rows(available) {
+        PoolRowsReleased(owner) => Success(owner),
+        PoolRowsReleaseFailed => Error(16),
+    }
+}
+
+function main() -> UInt8 imports P = SqlOwnedPool effects { host_io } {
+    let parked = match P.open(&":memory:\0") {
+        PoolOpened(owner) => owner, PoolOpenInvalid => { return 1 }, PoolOpenFailed => { return 1 },
+    }
+    let lease = match P.begin(P.checkout(parked)) {
+        PoolStarted(owner) => owner, PoolBeginFailed => { return 2 },
+    }
+    let ready = match scenario(lease) {
+        Success(owner) => owner, Error(status) => { return status },
+    }
+    match P.rollback(ready) {
+        PoolResetClean(owner) => { P.close(owner); 0 },
+        PoolResetFailed => 17, PoolResetUnknown => 18,
+    }
+}

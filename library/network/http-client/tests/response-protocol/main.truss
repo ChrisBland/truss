@@ -1,0 +1,242 @@
+// The fixed input bytes and expected outcomes are independent of the decoder.
+// Each response is offered at every two-part cut and one byte at a time.
+
+enum HeadOutcome {
+    HeadMalformed, HeadUnsupported, HeadInformational, HeadNoBody, HeadFixedBody,
+    HeadChunkedBody, HeadCloseBody, HeadLimited, HeadTruncated,
+}
+enum BodyOutcome { BodyFinished, BodyMalformed, BodyTruncated, BodyLimited }
+
+record InformationalHead { status: UInt16, end: UInt64 }
+record HeadExpectation {
+    kind: HeadOutcome,
+    status: UInt16,
+    limit: UInt64,
+    head_request: Bool,
+    first: InformationalHead,
+    second: InformationalHead,
+}
+record BodyExpectation { status: BodyOutcome, consumed: UInt64, line: UInt64, body: UInt64, framing: UInt64 }
+
+function head(kind: HeadOutcome, status: UInt16) -> HeadExpectation {
+    let absent = InformationalHead { status: 0, end: 0 }
+    HeadExpectation { kind: kind, status: status, limit: 1024, head_request: false, first: absent, second: absent }
+}
+
+function body(status: BodyOutcome, consumed: UInt64) -> BodyExpectation {
+    BodyExpectation { status: status, consumed: consumed, line: 128, body: 1024, framing: 1024 }
+}
+
+function same_bytes_at(actual: &Slice<UInt8>, expected: &Slice<UInt8>, start: UInt64) -> Bool
+    effects { read(actual), read(expected) }
+{
+    if start > expected.len or actual.len > expected.len - start { return false }
+    let mutable at: UInt64 = 0
+    while at < actual.len {
+        if actual[at] != expected[start + at] { return false }
+        at = at + 1
+    }
+    true
+}
+
+function response_kind(kind: C.ClientResponseKind) -> HeadOutcome imports C = HttpClient {
+    match kind {
+        ClientMalformedHead => HeadMalformed,
+        ClientUnsupportedHead => HeadUnsupported,
+        ClientInformational => HeadInformational,
+        ClientNoBody => HeadNoBody,
+        ClientFixedBody => HeadFixedBody,
+        ClientChunkedBody => HeadChunkedBody,
+        ClientCloseBody => HeadCloseBody,
+    }
+}
+
+// A cut past the input length selects one-byte offers. A boundary mask
+// selects arbitrary cuts with an empty probe before each body step.
+record OfferSchedule { cut: UInt64, mask: UInt64, masked: Bool }
+
+function next_boundary(at: UInt64, size: UInt64, mask: UInt64) -> UInt64
+    requires at < size and size <= 16
+{
+    let mutable end = at + 1
+    while end < size {
+        if bitwise_and(mask, shift_left(1, end - 1)) != 0 { return end }
+        end = end + 1
+    }
+    size
+}
+
+function next_read(at: UInt64, size: UInt64, schedule: OfferSchedule) -> UInt64 {
+    if at >= size { return size }
+    if schedule.masked and size <= 16 { return next_boundary(at, size, schedule.mask) }
+    if schedule.cut > size { return at + 1 }
+    if at < schedule.cut { return schedule.cut }
+    size
+}
+
+function terminal_body(
+    cursor: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>, status: C.ClientBodyStatus, consumed: UInt64,
+    decoded: UInt64, payload_length: UInt64, expected: BodyExpectation,
+) -> Bool imports C = HttpClient effects { read(cursor), write(cursor), read(line), write(line) } {
+    if consumed != expected.consumed or decoded != payload_length { return false }
+    let matches = match status {
+        ClientBodyFinished => expected.status == BodyFinished,
+        ClientBodyMalformed => expected.status == BodyMalformed,
+        ClientBodyTruncated => expected.status == BodyTruncated,
+        ClientBodyLimit => expected.status == BodyLimited,
+        ClientBodyWaiting => false,
+        ClientBodyProgress => false,
+        ClientBodyData => false,
+    }
+    if matches == false { return false }
+    let later = C.step_body(cursor, line, &"later", false)
+    later.status == status and later.consumed == 0 and later.payload == 0
+}
+
+function check_body(
+    response: C.ClientResponse, input: &Slice<UInt8>, start: UInt64, schedule: OfferSchedule,
+    payload: &Slice<UInt8>, expected: BodyExpectation,
+) -> Bool imports C = HttpClient effects { read(input), read(payload) } {
+    let mutable line: [UInt8; 128] = [0; 128]
+    if expected.line > line.len { return false }
+    let mutable cursor = C.begin_body(response, expected.body, expected.framing)
+    let mutable at = start
+    let mutable decoded: UInt64 = 0
+    while true {
+        if schedule.masked {
+            let empty = C.step_body(&mutable cursor, &mutable line[0..expected.line], &"", false)
+            if empty.consumed != 0 or empty.payload != 0 { return false }
+            if empty.status != ClientBodyWaiting {
+                return terminal_body(&mutable cursor, &mutable line[0..expected.line], empty.status,
+                    at - start, decoded, payload.len, expected)
+            }
+        }
+        let available = next_read(at, input.len, schedule)
+        let step = C.step_body(&mutable cursor, &mutable line[0..expected.line], &input[at..available], at == input.len)
+        if step.consumed > available - at or step.payload > step.consumed { return false }
+        if step.payload > 0 {
+            if step.status != ClientBodyData or step.payload != step.consumed
+                or same_bytes_at(&input[at..at + step.payload], payload, decoded) == false { return false }
+            decoded = decoded + step.payload
+        }
+        at = at + step.consumed
+        if step.status != ClientBodyData and step.status != ClientBodyProgress {
+            return terminal_body(&mutable cursor, &mutable line[0..expected.line], step.status,
+                at - start, decoded, payload.len, expected)
+        }
+        if step.consumed == 0 { return false }
+    }
+    false
+}
+
+function check_split(
+    input: &Slice<UInt8>, head_end: UInt64, split: UInt64, heads: HeadExpectation,
+    payload: &Slice<UInt8>, expected: BodyExpectation,
+) -> Bool imports C = HttpClient effects { read(input), read(payload) } {
+    let mutable storage: [UInt8; 1024] = [0; 1024]
+    if heads.limit > storage.len { return false }
+    let method: C.ClientMethod = if heads.head_request { ClientHead } else { ClientGet }
+    let mutable cursor = C.begin_head()
+    let mutable at: UInt64 = 0
+    let mutable head_start: UInt64 = 0
+    let schedule = OfferSchedule { cut: split, mask: 0, masked: false }
+    let mutable first = heads.first
+    let mutable second = heads.second
+    while at < input.len {
+        let available = next_read(at, input.len, schedule)
+        let before = cursor.used
+        let step = C.append_head(&mutable storage[0..heads.limit], &mutable cursor, &input[at..available])
+        if step.consumed > available - at or step.consumed + before != cursor.used { return false }
+        at = at + step.consumed
+        if cursor.used > heads.limit or cursor.used != at - head_start
+            or same_bytes_at(&storage[0..cursor.used], input, head_start) == false { return false }
+        if step.status == ClientHeadLimit {
+            let later = C.append_head(&mutable storage[0..heads.limit], &mutable cursor, &"later")
+            return first.end == 0 and heads.kind == HeadLimited and at == head_start + heads.limit
+                and later.consumed == 0 and later.status == ClientHeadLimit
+        }
+        if step.status == ClientHeadReady {
+            let response = C.parse_response(&storage[0..cursor.used], method)
+            if response.kind == ClientInformational {
+                if first.end != at or first.status != response.status { return false }
+                first = second
+                second = InformationalHead { status: 0, end: 0 }
+                cursor = C.begin_head()
+                head_start = at
+            } else {
+                if first.end != 0 or response_kind(response.kind) != heads.kind
+                    or response.status != heads.status or at != head_end { return false }
+                if response.kind == ClientMalformedHead or response.kind == ClientUnsupportedHead { return true }
+                return check_body(response, input, at, schedule, payload, expected)
+            }
+        }
+        if step.consumed == 0 { return false }
+    }
+    first.end == 0 and heads.kind == HeadTruncated and at == input.len
+}
+
+function check_response(
+    head_wire: &Slice<UInt8>, body_wire: &Slice<UInt8>, heads: HeadExpectation,
+    payload: &Slice<UInt8>, expected: BodyExpectation,
+) -> Bool effects { read(head_wire), read(body_wire), read(payload) } {
+    let mutable input: [UInt8; 256] = [0; 256]
+    if head_wire.len > input.len or body_wire.len > input.len - head_wire.len { return false }
+    let mutable at: UInt64 = 0
+    while at < head_wire.len {
+        input[at] = head_wire[at]
+        at = at + 1
+    }
+    let mutable body_at: UInt64 = 0
+    while body_at < body_wire.len {
+        input[at] = body_wire[body_at]
+        at = at + 1
+        body_at = body_at + 1
+    }
+    let mutable split: UInt64 = 0
+    while split <= at + 1 {
+        if check_split(&input[0..at], head_wire.len, split, heads, payload, expected) == false { return false }
+        split = split + 1
+    }
+    true
+}
+
+function check_masks(input: &Slice<UInt8>, payload: &Slice<UInt8>, expected: BodyExpectation) -> Bool
+    imports C = HttpClient effects { read(input), read(payload) }
+{
+    let response = C.parse_response(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", ClientGet)
+    if response.kind != ClientChunkedBody or input.len > 16 { return false }
+    let gaps = if input.len == 0 { 0 } else { input.len - 1 }
+    let limit = shift_left(1, gaps)
+    let mutable mask: UInt64 = 0
+    while mask < limit {
+        let schedule = OfferSchedule { cut: 0, mask: mask, masked: true }
+        if check_body(response, input, 0, schedule, payload, expected) == false { return false }
+        mask = mask + 1
+    }
+    true
+}
+
+function check_complete_head(input: &Slice<UInt8>, head_request: Bool, kind: HeadOutcome, status: UInt16,
+    minor: UInt8, length: UInt64) -> Bool imports C = HttpClient effects { read(input) }
+{
+    let method: C.ClientMethod = if head_request { ClientHead } else { ClientGet }
+    let response = C.parse_response(input, method)
+    response_kind(response.kind) == kind and response.status == status and response.minor == minor
+        and response.length == length
+}
+
+function main() -> UInt8 {
+    let mutable result = check_status_lines()
+    if result != 0 { return result }
+    result = check_fixed_close_and_informational()
+    if result != 0 { return result }
+    result = check_chunked_responses_and_trailers()
+    if result != 0 { return result }
+    result = check_chunk_syntax_and_limits()
+    if result != 0 { return result }
+    result = check_head_framing()
+    if result != 0 { return result }
+    result = check_partition_corpus()
+    if result != 0 { return result }
+    check_complete_head_corpus()
+}

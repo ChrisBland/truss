@@ -1,0 +1,67 @@
+implementation InlineZlib of Zlib {
+    function inspect_header(input: &Slice<UInt8>) -> ZlibHeaderProbe imports E = ByteOrder {
+        if input.len < 2 { return ZlibHeaderPartial }
+        let method = input[0]
+        let flags = input[1]
+        let width = UnsignedWord(method / 16)
+        if method modulo 16 != 8 or width > 7 { return ZlibHeaderInvalid }
+        let header = UInt16(method) * 256 + UInt16(flags)
+        if header modulo 31 != 0 { return ZlibHeaderInvalid }
+        if flags / 32 modulo 2 != 0 {
+            if input.len < 6 { return ZlibHeaderPartial }
+            return ZlibHeaderUsesDictionary(E.read_big_32(&input[2..6]))
+        }
+        let window = shift_left(UInt16(256), width)
+        if window < 256 or window > 32768 { return ZlibHeaderInvalid }
+        ZlibHeaderReady(window)
+    }
+
+    function verify_trailer(input: &Slice<UInt8>, checksum: UInt32) -> ZlibTrailerCheck imports E = ByteOrder {
+        if input.len < 4 { return ZlibTrailerPartial }
+        if E.read_big_32(&input[0..4]) != checksum { return ZlibTrailerMismatch }
+        ZlibTrailerValid
+    }
+
+    function decode(input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> ZlibRead
+        imports D = Deflate, A = Adler32
+    {
+        let window = match inspect_header(input) {
+            ZlibHeaderReady(value) => value,
+            ZlibHeaderPartial => { return ZlibInputEnd(0) },
+            ZlibHeaderInvalid => { return ZlibMalformed(0) },
+            ZlibHeaderUsesDictionary(id) => { return ZlibDictionary(id) },
+        }
+        match D.inflate_window(&input[2..input.len], output, window) {
+            DeflateDecoded(extent) => {
+                let trailer = 2 + extent.consumed
+                if input.len - trailer < 4 { return ZlibInputEnd(extent.written) }
+                let actual = A.update(1, &output[0..extent.written])
+                match verify_trailer(&input[trailer..trailer + 4], actual) {
+                    ZlibTrailerValid => ZlibDecoded(ZlibExtent { consumed: trailer + 4, written: extent.written }),
+                    ZlibTrailerPartial => ZlibInputEnd(extent.written),
+                    ZlibTrailerMismatch => ZlibChecksumMismatch(extent.written),
+                }
+            },
+            DeflateInputEnd(written) => ZlibInputEnd(written),
+            DeflateMalformed(written) => ZlibMalformed(written),
+            DeflateOutputLimit(written) => ZlibOutputLimit(written),
+        }
+    }
+
+    function encode_stored(input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> ZlibStore
+        imports D = Deflate, A = Adler32, E = ByteOrder
+    {
+        if output.len < 6 { return ZlibNoSpace }
+        let body_end = output.len - 4
+        match D.encode_stored_window(input, output, 2, body_end) {
+            DeflateStored(count, blocks) => {
+                let trailer = 2 + count
+                E.write_big_32(&mutable output[trailer..trailer + 4], A.update(1, input))
+                output[0] = 120
+                output[1] = 1
+                ZlibStored(trailer + 4, blocks)
+            },
+            DeflateStoreNoSpace => ZlibNoSpace,
+        }
+    }
+}

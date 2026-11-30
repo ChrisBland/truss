@@ -1,0 +1,213 @@
+implementation InlineHttpTwoServerReceive of HttpTwoServerReceive {
+    private record WindowUpdate { pending: UInt32, count: UInt32 }
+
+    function begin() -> ServerReceiveConnection {
+        ServerReceiveConnection { last_stream: 0, pending: 0 }
+    }
+
+    function admit_fields(connection: &mutable ServerReceiveConnection, stream: UInt32) -> ServerFieldAdmission
+    {
+        if stream == 0 or stream > 2147483647 or stream modulo 2 == 0 { return ReceiveFieldInvalid }
+        if stream <= connection.last_stream { return ReceiveFieldKnown }
+        connection.last_stream = stream
+        ReceiveFieldFresh
+    }
+
+    function empty_stream() -> ServerReceiveStream {
+        ServerReceiveStream { pending: 0, remaining: 0, phase: RECEIVE_UNDECLARED }
+    }
+
+    function ended(stream: &ServerReceiveStream) -> Bool {
+        stream.phase >= RECEIVE_ENDED_UNDECLARED
+    }
+
+    private function body_phase(declared: Bool, end_stream: Bool) -> UInt8
+        ensures if declared {
+            if end_stream { result == RECEIVE_ENDED_DECLARED } else { result == RECEIVE_DECLARED }
+        } else {
+            if end_stream { result == RECEIVE_ENDED_UNDECLARED } else { result == RECEIVE_UNDECLARED }
+        }
+        terminates
+    {
+        if declared {
+            if end_stream { RECEIVE_ENDED_DECLARED } else { RECEIVE_DECLARED }
+        } else {
+            if end_stream { RECEIVE_ENDED_UNDECLARED } else { RECEIVE_UNDECLARED }
+        }
+    }
+
+    function open_body(declared: Bool, remaining: UInt64, end_stream: Bool) -> ServerBodyTurn
+        imports B = HttpTwoServerRequestBody
+    {
+        let prior = B.RequestBodyState { declared: declared, remaining: remaining, ended: false }
+        match B.data(&prior, 0, end_stream) {
+            BodyAccepted(next) => ReceiveBodyReady(ServerReceiveStream { pending: 0,
+                remaining: next.remaining, phase: body_phase(next.declared, next.ended) }),
+            BodyLengthMismatch => ReceiveBodyError(1),
+            BodyQuotaExceeded => ReceiveBodyError(1),
+            BodyAlreadyEnded => ReceiveBodyError(1),
+        }
+    }
+
+    function trailers(stream: &ServerReceiveStream, valid: Bool, end_stream: Bool) -> ServerBodyTurn
+        imports B = HttpTwoServerRequestBody
+    {
+        if ended(stream) { return ReceiveBodyError(5) }
+        if valid == false or end_stream == false { return ReceiveBodyError(1) }
+        let prior = B.RequestBodyState { declared: stream.phase == RECEIVE_DECLARED, remaining: stream.remaining, ended: false }
+        match B.data(&prior, 0, true) {
+            BodyAccepted(next) => ReceiveBodyReady(ServerReceiveStream { pending: stream.pending,
+                remaining: next.remaining, phase: body_phase(next.declared, next.ended) }),
+            BodyLengthMismatch => ReceiveBodyError(1),
+            BodyQuotaExceeded => ReceiveBodyError(1),
+            BodyAlreadyEnded => ReceiveBodyError(5),
+        }
+    }
+
+    private function update(window: &F.ReceiveWindow) -> Option<WindowUpdate> imports F = HttpTwoReceiveFlow
+        effects { read(window) }
+        ensures match result { Some(next) => next.pending <= 65535 and next.count <= 65535, None => true }
+        terminates
+    {
+        if window.buffered != 0 or window.available > 65535 or window.pending > 65535 - window.available { return None }
+        match F.ready(window, 8192) {
+            None => Some(WindowUpdate { pending: window.pending, count: 0 }),
+            Some(count) => match F.advertise(window, count) {
+                CreditAdvertised(next) => Some(WindowUpdate { pending: next.pending, count: count }),
+                InvalidAdvertisement => None,
+            },
+        }
+    }
+
+    private function discard(connection: &mutable ServerReceiveConnection, charge: UInt32, ended: Bool) -> ServerDataTurn
+        imports F = HttpTwoReceiveFlow effects { read(connection), write(connection) }
+        requires connection.pending <= 65535 and charge <= 16777215
+        ensures connection.last_stream == old(connection.last_stream) and match result {
+            ReceiveDataDiscarded(amount) => amount <= 65535 and connection.pending <= 65535,
+            ReceiveDataReset(reset) => reset.connection_update <= 65535 and connection.pending <= 65535,
+            ReceiveDataError(_) => connection.pending == old(connection.pending),
+            ReceiveBadState => true,
+            ReceiveDataReady(_) => false,
+        }
+        terminates
+    {
+        let window = F.ReceiveWindow { available: 65535 - connection.pending, buffered: 0, pending: connection.pending }
+        match F.discard(&window, charge) {
+            DataDiscarded(next) => match update(&next) {
+                Some(advertisement) => {
+                    connection.pending = advertisement.pending
+                    if ended { ReceiveDataReset(ServerDataReset { error: 5, connection_update: advertisement.count }) }
+                    else { ReceiveDataDiscarded(advertisement.count) }
+                },
+                None => ReceiveBadState,
+            },
+            DiscardConnectionExceeded => ReceiveDataError(3),
+        }
+    }
+
+    function data(connection: &mutable ServerReceiveConnection, stream: Option<ServerReceiveStream>, stream_id: UInt32,
+        declared: UInt32, padded: Bool, end_stream: Bool, payload: &Slice<UInt8>) -> ServerDataTurn
+        imports F = HttpTwoReceiveFlow
+    {
+        let span = match F.read_data(stream_id, declared, padded, payload) {
+            DataPayloadReady(content) => content,
+            DataFrameSizeError => { return ReceiveDataError(6) },
+            DataConnectionProtocolError => { return ReceiveDataError(1) },
+        }
+        if stream_id > connection.last_stream or stream_id modulo 2 == 0 { return ReceiveDataError(1) }
+        if connection.pending > 65535 { return ReceiveBadState }
+        let prior = match stream {
+            None => { return discard(connection, span.charge, false) },
+            Some(active) => active,
+        }
+        if ended(&prior) { return discard(connection, span.charge, true) }
+        if prior.pending > 65535 { return ReceiveBadState }
+        accept_data(connection, &prior, &span, end_stream)
+    }
+
+    private function accept_data(connection: &mutable ServerReceiveConnection, prior: &ServerReceiveStream,
+        span: &F.DataPayloadSpan, end_stream: Bool) -> ServerDataTurn
+        imports F = HttpTwoReceiveFlow
+        effects { read(connection), write(connection), read(prior), read(span) }
+        requires connection.pending <= 65535 and prior.pending <= 65535 and prior.phase < RECEIVE_ENDED_UNDECLARED
+            and span.start <= span.end and span.end <= span.charge and span.charge <= 16777215
+        ensures connection.last_stream == old(connection.last_stream)
+            and match result {
+                ReceiveDataReady(body) => body.start == span.start and body.end == span.end
+                    and body.connection_update <= 65535 and body.stream_update <= 65535
+                    and connection.pending <= 65535 and body.stream.pending <= 65535
+                    and (if end_stream { body.stream_update == 0
+                        and (body.stream.phase == RECEIVE_ENDED_DECLARED or body.stream.phase == RECEIVE_ENDED_UNDECLARED) }
+                        else { body.stream.phase == RECEIVE_DECLARED or body.stream.phase == RECEIVE_UNDECLARED }),
+                ReceiveDataDiscarded(_) => false,
+                ReceiveDataReset(reset) => reset.connection_update <= 65535 and connection.pending <= 65535,
+                ReceiveDataError(_) => connection.pending == old(connection.pending),
+                ReceiveBadState => true,
+            }
+        terminates
+    {
+        let shared = F.ReceiveWindow { available: 65535 - connection.pending, buffered: 0, pending: connection.pending }
+        let window = F.ReceiveWindow { available: 65535 - prior.pending, buffered: 0, pending: prior.pending }
+        let next = match F.receive(&shared, &window, span.charge, 0) {
+            DataReceived(windows) => windows,
+            ReceiveConnectionExceeded => { return ReceiveDataError(3) },
+            ReceiveStreamExceeded(discarded) => match update(&discarded) {
+                Some(advertisement) => {
+                    connection.pending = advertisement.pending
+                    return ReceiveDataReset(ServerDataReset { error: 3, connection_update: advertisement.count })
+                },
+                None => { return ReceiveBadState },
+            },
+        }
+        let connection_window = next.connection
+        let offered = match update(&connection_window) {
+            Some(advertisement) => advertisement,
+            None => { return ReceiveBadState },
+        }
+        connection.pending = offered.pending
+        let stream_window = next.stream
+        finish_data(prior, span, end_stream, offered.count, &stream_window)
+    }
+
+    private function finish_data(prior: &ServerReceiveStream, span: &F.DataPayloadSpan,
+        end_stream: Bool, connection_update: UInt32, window: &F.ReceiveWindow) -> ServerDataTurn
+        imports F = HttpTwoReceiveFlow, B = HttpTwoServerRequestBody
+        effects { read(prior), read(span), read(window) }
+        requires prior.pending <= 65535 and prior.phase < RECEIVE_ENDED_UNDECLARED
+            and span.start <= span.end and connection_update <= 65535
+        ensures match result {
+            ReceiveDataReady(body) => body.start == span.start and body.end == span.end
+                and body.connection_update == connection_update and body.stream_update <= 65535
+                and body.stream.pending <= 65535
+                and (if end_stream { body.stream_update == 0
+                    and (body.stream.phase == RECEIVE_ENDED_DECLARED or body.stream.phase == RECEIVE_ENDED_UNDECLARED) }
+                    else { body.stream.phase == RECEIVE_DECLARED or body.stream.phase == RECEIVE_UNDECLARED }),
+            ReceiveDataReset(reset) => reset.connection_update == connection_update,
+            ReceiveDataError(_) => false,
+            ReceiveDataDiscarded(_) => false,
+            ReceiveBadState => true,
+        }
+        terminates
+    {
+        let body = B.RequestBodyState { declared: prior.phase == RECEIVE_DECLARED, remaining: prior.remaining, ended: false }
+        match B.data(&body, UInt64(span.end - span.start), end_stream) {
+            BodyAccepted(accepted) => {
+                let mutable stream_offer = WindowUpdate { pending: prior.pending, count: 0 }
+                if accepted.ended == false {
+                    match update(window) {
+                        Some(advertisement) => { stream_offer = advertisement },
+                        None => { return ReceiveBadState },
+                    }
+                }
+                ReceiveDataReady(ServerDataContent {
+                    stream: ServerReceiveStream { pending: stream_offer.pending, remaining: accepted.remaining,
+                        phase: body_phase(accepted.declared, accepted.ended) },
+                    start: span.start, end: span.end, connection_update: connection_update, stream_update: stream_offer.count,
+                })
+            },
+            BodyLengthMismatch => ReceiveDataReset(ServerDataReset { error: 1, connection_update: connection_update }),
+            BodyQuotaExceeded => ReceiveDataReset(ServerDataReset { error: 8, connection_update: connection_update }),
+            BodyAlreadyEnded => ReceiveDataReset(ServerDataReset { error: 5, connection_update: connection_update }),
+        }
+    }
+}

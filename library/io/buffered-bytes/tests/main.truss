@@ -1,0 +1,165 @@
+function argument(index: UnsignedWord, output: &mutable Slice<UInt8>) -> UnsignedWord
+    imports P = Process effects { host_io, write(output) }
+{
+    match P.copy_argument(index, output) {
+        Present(count) => if count <= output.len { count } else { 0 },
+        Missing => 0,
+        Truncated => 0,
+    }
+}
+
+function emit(input: &Slice<UInt8>) -> () effects { read(input), write_stdout } {
+    let mutable at: UnsignedWord = 0
+    while at < input.len {
+        write_byte(input[at])
+        at = at + 1
+    }
+}
+
+function dispose_file(file: F.File) -> () imports F = Files effects { host_io } { F.close(file); }
+
+function pipe_case() -> UInt8 imports F = Files, B = BufferedBytes effects { host_io, read_stdin, write_stdout } {
+    let mutable path: [UInt8; 512] = [0; 512]
+    let count = argument(1, &mutable path)
+    if count == 0 { return 30 }
+    let input = F.open_read(&path[0..count])
+    defer dispose_file(input)
+    if F.open_error(&input) != 0 { return 31 }
+    let mutable window = B.filled(1)
+    let mutable data: [UInt8; 4] = ['x'; 4]
+    let at = B.input_offset(&window, data.len)
+    if at != 1 { return 32 }
+    if F.write_all_output(&"R") == false { return 32 }
+    if read_byte() != 'Y' { return 32 }
+    let waiting = F.buffered_read(&input, &mutable data[at..4], false)
+    if waiting.status != FileBufferWouldBlock or waiting.count != 0 or data[0] != 'x'
+        or window.first != 0 or window.last != 1 { return 33 }
+    if F.write_all_output(&"W") == false { return 34 }
+    if read_byte() != 'Y' { return 34 }
+    let step = F.buffered_read(&input, &mutable data[at..4], false)
+    if step.status != FileBufferProgress or step.count != 2 { return 35 }
+    if B.commit_input(&mutable window, data.len, step.count) == false { return 36 }
+    if window.first != 0 or window.last != 3 { return 37 }
+    emit(&data[0..window.last])
+    0
+}
+
+function dispose_stream(stream: N.Stream) -> () imports N = Tcp effects { host_io } { N.close_stream(stream); }
+
+function deadline() -> UnsignedWord imports Time = Clock effects { host_io } {
+    match Time.monotonic_nanoseconds() {
+        ClockUnavailable => 0,
+        Reading(at) => if at <= 18446744069709551615 { at + 4000000000 } else { 0 },
+    }
+}
+
+function port_number(input: &Slice<UInt8>) -> UInt16 effects { read(input) } {
+    let mutable value: UInt32 = 0
+    let mutable at: UnsignedWord = 0
+    while at < input.len {
+        if input[at] < '0' or input[at] > '9' { return 0 }
+        value = value * 10 + UInt32(input[at] - '0')
+        if value > 65535 { return 0 }
+        at = at + 1
+    }
+    UInt16(value)
+}
+
+function tcp_write(stream: &mutable N.Stream, input: &Slice<UInt8>, until: UnsignedWord) -> Bool
+    imports N = Tcp, B = BufferedBytes effects { host_io, read(stream), write(stream), read(input) }
+{
+    let mutating = N.buffered_send_until(stream, input, until, true)
+    if mutating.status != TcpBufferCancelled or mutating.count != 0 { return false }
+    let mutable window = B.filled(input.len)
+    while window.first < window.last {
+        let end = if window.last - window.first <= 3 { window.last } else { window.first + 3 }
+        let step = N.buffered_send_until(stream, &input[window.first..end], until, false)
+        if step.status != TcpBufferProgress or step.count == 0 or step.count > end - window.first { return false }
+        B.discard(&mutable window, step.count)
+    }
+    true
+}
+
+function tcp_refill(
+    stream: &mutable N.Stream, until: UnsignedWord, window: &mutable B.BufferWindow, data: &mutable Slice<UInt8>,
+) -> UInt8 imports N = Tcp, B = BufferedBytes
+    effects { host_io, read(stream), write(stream), read(window), write(window), write(data) }
+{
+    if window.first != window.last or window.last > data.len { return 46 }
+    let step = N.buffered_receive_until(stream, data, until, false)
+    if step.status == TcpBufferEnded and step.count == 0 { return 0 }
+    if step.status != TcpBufferProgress { return 44 }
+    if B.commit_input(window, data.len, step.count) { 1 } else { 45 }
+}
+
+function tcp_drain(
+    stream: &mutable N.Stream, until: UnsignedWord, window: &mutable B.BufferWindow, data: &mutable Slice<UInt8>,
+) -> UInt8 imports N = Tcp, B = BufferedBytes
+    effects { host_io, read(stream), write(stream), read(window), write(window), read(data), write(data), write_stdout }
+{
+    while true {
+        let status = tcp_refill(stream, until, window, data)
+        if status != 1 { return status }
+        if window.first > window.last or window.last > data.len { return 45 }
+        emit(&data[window.first..window.last])
+        B.discard(window, window.last - window.first)
+    }
+    46
+}
+
+function tcp_read(stream: &mutable N.Stream, until: UnsignedWord) -> UInt8
+    imports N = Tcp, B = BufferedBytes effects { host_io, read(stream), write(stream), write_stdout }
+{
+    let mutable data: [UInt8; 4] = [165; 4]
+    let first = N.buffered_receive_until(stream, &mutable data[0..1], until, false)
+    if first.status != TcpBufferProgress or first.count != 1 { return 40 }
+    let mutable window = B.filled(first.count)
+    let stalled = tcp_stalls(stream, &mutable data[1..4], until)
+    if stalled != 0 { return stalled }
+    if window.first != 0 or window.last != 1 or data[0] != 'a' { return 43 }
+    let resumed = N.buffered_receive_until(stream, &mutable data[1..4], until, false)
+    if resumed.status != TcpBufferProgress or resumed.count == 0 or resumed.count > 3 or data[0] != 'a' { return 44 }
+    proof { assert window.first <= window.last and window.last <= data.len }
+    if B.commit_input(&mutable window, data.len, resumed.count) == false { return 45 }
+    if window.first > window.last or window.last > data.len { return 45 }
+    emit(&data[window.first..window.last])
+    B.discard(&mutable window, window.last - window.first)
+    tcp_drain(stream, until, &mutable window, &mutable data)
+}
+
+function tcp_stalls(stream: &mutable N.Stream, tail: &mutable Slice<UInt8>, until: UnsignedWord) -> UInt8
+    imports N = Tcp effects { host_io, read(stream), write(stream), write(tail) }
+{
+    let timed = N.buffered_receive_until(stream, tail, 0, false)
+    if timed.status != TcpBufferTimedOut or timed.count != 0 { return 42 }
+    let cancelled = N.buffered_receive_until(stream, tail, until, true)
+    if cancelled.status != TcpBufferCancelled or cancelled.count != 0 { return 43 }
+    0
+}
+
+function tcp_case() -> UInt8 imports N = Tcp effects { host_io, write_stdout } {
+    let mutable text: [UInt8; 8] = [0; 8]
+    let count = argument(1, &mutable text)
+    if count <= 1 { return 47 }
+    let port = port_number(&text[0..count - 1])
+    let until = deadline()
+    if port == 0 or until == 0 { return 48 }
+    let address = N.ipv4(127, 0, 0, 1)
+    let mutable stream = N.connect_ipv4(address, port, until)
+    defer dispose_stream(stream)
+    match N.connect_status(&stream) {
+        ConnectionOpened => {},
+        ConnectTimedOut => { return 49 },
+        ConnectFailed(_) => { return 49 },
+    };
+    if tcp_write(&mutable stream, &"a\r\nbcdefghi", until) == false { return 50 }
+    if N.shutdown_write(&mutable stream) == false { return 51 }
+    tcp_read(&mutable stream, until)
+}
+
+function main() -> UInt8 effects { host_io, read_stdin, write_stdout } {
+    let mode = read_byte()
+    if mode == 'p' { return pipe_case() }
+    if mode == 't' { return tcp_case() }
+    1
+}

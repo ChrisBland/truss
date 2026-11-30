@@ -1,0 +1,115 @@
+const FRAME_SIZE: UnsignedWord = 4096
+const WORKER_POLL_LIMIT: UnsignedWord = 1000000
+const FIRST_FRAME_SEED: UInt8 = 11
+const SECOND_FRAME_SEED: UInt8 = 73
+const BACKPRESSURE_FRAME_SEED: UInt8 = 141
+const CANCELLATION_FRAME_SEED: UInt8 = 197
+
+record WorkerInput {
+    input: Receiver<ByteRegion>,
+    output: Sender<ByteRegion>,
+}
+
+enum WorkerStatus {
+    Finished,
+    Cancelled,
+    OutputFull,
+    OutputClosed,
+    InputClosed,
+    PollLimit,
+}
+
+record WorkerExit {
+    input: Receiver<ByteRegion>,
+    pending: Option<ByteRegion>,
+    forwarded: UInt8,
+    status: WorkerStatus,
+}
+
+function frame_byte(at: UnsignedWord, seed: UInt8) -> UInt8
+    ensures result <= 255
+    terminates
+{
+    UInt8((at modulo 256 + UnsignedWord(seed)) modulo 256)
+}
+
+function fill_frame(frame: &mutable Slice<UInt8>, seed: UInt8) -> ()
+    effects { write(frame) }
+    terminates
+{
+    let mutable at: UnsignedWord = 0
+    while at < frame.len invariant at <= frame.len decreases frame.len - at {
+        frame[at] = frame_byte(at, seed)
+        at = at + 1
+    }
+}
+
+function transform(frame: &mutable Slice<UInt8>) -> ()
+    effects { read(frame), write(frame) }
+    terminates
+{
+    let mutable at: UnsignedWord = 0
+    while at < frame.len invariant at <= frame.len decreases frame.len - at {
+        frame[at] = wrapping_add(frame[at], UInt8(17))
+        at = at + 1
+    }
+}
+
+function matches_frame(frame: &Slice<UInt8>, seed: UInt8, transformed: Bool) -> Bool
+    effects { read(frame) }
+    terminates
+{
+    if frame.len != FRAME_SIZE { return false }
+    let adjusted = UnsignedWord(seed) + (if transformed { 17 } else { 0 })
+    let mutable at: UnsignedWord = 0
+    while at < frame.len invariant at <= frame.len decreases frame.len - at {
+        let reference = UInt8((at + adjusted) modulo 256)
+        if frame[at] != reference { return false }
+        at = at + 1
+    }
+    true
+}
+
+function process_frames(work: WorkerInput, token: &Cancellation) -> WorkerExit
+    effects { read(token) }
+    terminates
+{
+    let input = work.input
+    let output = work.output
+    defer close_sender(output)
+    let mutable remaining: UInt8 = 2
+    let mutable polls = WORKER_POLL_LIMIT
+    while polls > 0 invariant remaining <= 2 decreases polls {
+        if remaining == 0 {
+            return WorkerExit { input: input, pending: None, forwarded: 2, status: WorkerStatus.Finished }
+        }
+        polls = polls - 1
+        match try_receive(input) {
+            Received(region) => {
+                if cancellation_requested(token) {
+                    return WorkerExit { input: input, pending: Some(region), forwarded: 2 - remaining,
+                        status: WorkerStatus.Cancelled }
+                }
+                let mutable frame = region
+                transform(&mutable frame)
+                match try_send(output, frame) {
+                    Sent => { remaining = remaining - 1 },
+                    SendFull(returned) => {
+                        return WorkerExit { input: input, pending: Some(returned), forwarded: 2 - remaining,
+                            status: WorkerStatus.OutputFull }
+                    },
+                    SendClosed(returned) => {
+                        return WorkerExit { input: input, pending: Some(returned), forwarded: 2 - remaining,
+                            status: WorkerStatus.OutputClosed }
+                    },
+                };
+            },
+            Empty => {},
+            Closed => {
+                return WorkerExit { input: input, pending: None, forwarded: 2 - remaining,
+                    status: WorkerStatus.InputClosed }
+            },
+        };
+    }
+    WorkerExit { input: input, pending: None, forwarded: 2 - remaining, status: WorkerStatus.PollLimit }
+}

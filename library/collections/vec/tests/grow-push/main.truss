@@ -1,0 +1,211 @@
+function push_in_place(vector: Storage<UInt16>, value: UInt16) -> Storage<UInt16>
+    imports V = Vec effects { host_io }
+    requires vector.len < vector.capacity
+    ensures result.len == old(vector.len) + 1 and result.capacity == old(vector.capacity)
+        and same_allocation(result, old(vector))
+        and same_elements_range(result, old(vector), 0, old(vector.len))
+        and stored_element(result, old(vector.len), old(value))
+{
+    let capacity = vector.capacity
+    match V.push<UInt16>(vector, value, capacity) {
+        Success(ready) => ready,
+        Error(failure) => {
+            proof { assert false }
+            failure.original
+        },
+    }
+}
+
+function push_scalar(vector: Storage<UInt16>, value: UInt16, limit: UInt64, capacity: UInt64)
+    -> Result<Storage<UInt16>, UInt8> imports V = Vec effects { host_io }
+    ensures match result {
+        Success(ready) => ready.len == old(vector.len) + 1 and ready.capacity == capacity,
+        Error(_) => true,
+    }
+{
+    match V.push<UInt16>(vector, value, limit) {
+        Success(ready) => {
+            if ready.capacity == capacity and ready.len > 0 and ready[ready.len - 1] == value {
+                return Success(ready)
+            }
+            release_storage(ready)
+            Error(1)
+        },
+        Error(failure) => { release_storage(failure.original); Error(2) },
+    }
+}
+
+function reject_full(vector: Storage<UInt16>, value: UInt16) -> Storage<UInt16>
+    imports V = Vec effects { host_io }
+    requires vector.len == vector.capacity
+    ensures result.len == old(vector.len) and result.capacity == old(vector.capacity)
+        and same_elements(result, old(vector)) and same_allocation(result, old(vector))
+{
+    let limit = vector.capacity
+    match V.push<UInt16>(vector, value, limit) {
+        Success(ready) => {
+            proof { assert false }
+            ready
+        },
+        Error(failure) => failure.original,
+    }
+}
+
+function scalar_positions() -> Result<(), UInt8> imports V = Vec effects { host_io } {
+    let empty = match V.with_capacity<UInt16>(0) {
+        Success(vector) => vector,
+        Error(_) => { return Error(3) },
+    }
+    let first = try push_scalar(empty, 712, 8, 1)
+    let second = try push_scalar(first, 41, 8, 2)
+    let third = try push_scalar(second, 82, 3, 3)
+    let unchanged = reject_full(third, 19)
+    let returned = match V.push<UInt16>(unchanged, 19, 2) {
+        Success(ready) => { release_storage(ready); return Error(4) },
+        Error(failure) => {
+            let original = failure.original
+            if failure.reason != SizeOverflow or failure.incoming != 19 or original.len != 3 or original.capacity != 3 {
+                release_storage(original)
+                return Error(5)
+            }
+            original
+        },
+    }
+    let contents_preserved = returned.len == 3 and returned[0] == 712 and returned[1] == 41 and returned[2] == 82
+    release_storage(returned)
+    if contents_preserved { Success(()) } else { Error(6) }
+}
+
+record Item { bytes: ByteRegion, marker: UInt8 }
+
+function push_item(vector: Storage<Item>, value: Item, limit: UInt64)
+    -> Result<Storage<Item>, V.PushFailure<Item>> imports V = Vec effects { host_io }
+    ensures match result {
+        Success(ready) => ready.len == old(vector.len) + 1
+            and same_elements_range(ready, old(vector), 0, old(vector.len))
+            and stored_element(ready, old(vector.len), old(value)),
+        Error(failure) => same_elements(failure.original, old(vector))
+            and same_allocation(failure.original, old(vector))
+            and same_element_value(failure.incoming, old(value)),
+    }
+{
+    V.push<Item>(vector, value, limit)
+}
+
+external function map(capacity: UInt64) -> ByteRegion effects { host_io } = "memory_map"
+external function unmap(bytes: ByteRegion) -> () effects { host_io } = "memory_unmap"
+
+function fill(bytes: &mutable Slice<UInt8>, value: UInt8) -> () effects { write(bytes) } {
+    if bytes.len == 1 { bytes[0] = value }
+}
+
+function inspect(bytes: &Slice<UInt8>) -> UInt8 effects { read(bytes) } {
+    if bytes.len == 1 { bytes[0] } else { 0 }
+}
+
+function release_items(input: Storage<Item>) -> () effects { host_io } {
+    let mutable items = input
+    while items.len > 0 {
+        match pop_initialized(items) { Some(item) => unmap(item.bytes), None => {}, }
+    }
+    match release_empty_storage(items) {
+        None => {},
+        Some(retained) => release_items(retained),
+    }
+}
+
+function check_owned_item(item: Item, marker: UInt8, content: UInt8) -> Bool effects { host_io } {
+    let bytes = item.bytes
+    let observed = inspect(&bytes)
+    let matches = observed == content and item.marker == marker
+    unmap(bytes)
+    matches
+}
+
+function owned_growth() -> Result<(), UInt8> imports V = Vec effects { host_io } {
+    let outer = match V.with_capacity<Item>(1) {
+        Success(storage) => storage,
+        Error(_) => { return Error(7) },
+    }
+    let mutable first = map(1)
+    fill(&mutable first, 93)
+    let taken = match push_item(outer, Item { bytes: first, marker: 17 }, 1) {
+        Success(storage) => storage,
+        Error(failure) => {
+            unmap(failure.incoming.bytes)
+            release_items(failure.original)
+            return Error(8)
+        },
+    }
+    let mutable second = map(1)
+    fill(&mutable second, 54)
+    let mutable grown = match push_item(taken, Item { bytes: second, marker: 29 }, 1) {
+        Success(storage) => { release_items(storage); return Error(9) },
+        Error(rejected) => {
+            let previous = rejected.original
+            let incoming = rejected.incoming
+            let bytes = incoming.bytes
+            let marker = incoming.marker
+            if rejected.reason != SizeOverflow or previous.len != 1 or previous.capacity != 1
+                or marker != 29 or inspect(&bytes) != 54 {
+                unmap(bytes)
+                release_items(previous)
+                return Error(10)
+            }
+            match push_item(previous, Item { bytes: bytes, marker: marker }, 2) {
+                Success(storage) => storage,
+                Error(failure) => {
+                    unmap(failure.incoming.bytes)
+                    release_items(failure.original)
+                    return Error(11)
+                },
+            }
+        },
+    }
+    let extent = grown.len == 2 and grown.capacity == 2
+    let newest = match pop_initialized(grown) {
+        Some(item) => check_owned_item(item, 29, 54),
+        None => false,
+    }
+    let previous = match pop_initialized(grown) {
+        Some(item) => check_owned_item(item, 17, 93),
+        None => false,
+    }
+    release_items(grown)
+    if extent and newest and previous { Success(()) } else { Error(12) }
+}
+
+record Flagged { number: Int16, flag: Bool }
+
+function record_push() -> Bool imports V = Vec effects { host_io } {
+    let flagged = Flagged { number: -7, flag: true }
+    let vector = match V.with_capacity<Flagged>(0) {
+        Success(owner) => owner,
+        Error(_) => { return false },
+    }
+    let mutable ready = match V.push<Flagged>(vector, flagged, 1) {
+        Success(owner) => owner,
+        Error(failure) => { release_storage(failure.original); return false },
+    }
+    proof { assert stored_element(ready, 0, flagged) }
+    let result = match pop_initialized(ready) {
+        Some(seen) => seen.flag and seen.number == -7,
+        None => false,
+    }
+    release_storage(ready)
+    result
+}
+
+function main() -> UInt8 imports V = Vec effects { host_io } {
+    let spare = match V.with_capacity<UInt16>(4) {
+        Success(vector) => vector,
+        Error(_) => { return 13 },
+    }
+    let ready = push_in_place(spare, 71)
+    let value = ready[0]
+    release_storage(ready)
+    if value != 71 { return 14 }
+    match scalar_positions() { Success(_) => {}, Error(code) => { return code }, }
+    if record_push() == false { return 15 }
+    match owned_growth() { Success(_) => 0, Error(code) => code, }
+}

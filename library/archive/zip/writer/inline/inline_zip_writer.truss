@@ -1,0 +1,333 @@
+implementation InlineZipWriter of ZipWriter {
+    private function valid_name(name: &Slice<UInt8>) -> Bool
+        imports A = ArchivePath, U = Utf8 effects { read(name) }
+        ensures if result { 0 < name.len and name.len <= 4096 } else { true }
+        terminates
+    {
+        if name.len == 0 or name.len > 4096 { return false }
+        if U.validate(name).valid == false { return false }
+        match A.next(name, false, 65535, 0) {
+            ArchiveComponentReady(_) => true,
+            ArchivePathEnd => false, ArchivePathRejected => false, ArchivePathTooLong => false,
+            ArchivePathTooDeep => false, ArchiveCursorInvalid => false,
+        }
+    }
+
+    private function path_prefix(first: &Slice<UInt8>, second: &Slice<UInt8>) -> Bool
+        imports B = Bytes effects { read(first), read(second) }
+        ensures if result {
+            first.len <= second.len and same_bytes(second, 0, first, 0, first.len)
+                and (if first.len < second.len { second[first.len] == '/' } else { true })
+        } else { true }
+        terminates
+    {
+        if first.len > second.len { return false }
+        if first.len < second.len and second[first.len] != '/' { return false }
+        B.starts_with(second, 0, first)
+    }
+
+    private function name_conflict(prior: &Slice<ZipFile>, before: UnsignedWord, names: &Slice<UInt8>, name: &Slice<UInt8>) -> Bool
+        effects { read(prior), read(names), read(name) }
+        requires before <= prior.len
+        terminates
+    {
+        let mutable rank: UnsignedWord = 0
+        while rank < before invariant rank <= before decreases before - rank {
+            let existing = prior[rank]
+            if existing.name_start >= existing.name_end or existing.name_end > names.len { return true }
+            if path_prefix(&names[existing.name_start..existing.name_end], name)
+                or path_prefix(name, &names[existing.name_start..existing.name_end]) { return true }
+            rank = rank + 1
+        }
+        false
+    }
+
+    private function clear(bytes: &mutable Slice<UInt8>) -> () effects { write(bytes) } terminates {
+        let mutable at: UnsignedWord = 0
+        while at < bytes.len invariant at <= bytes.len decreases bytes.len - at {
+            bytes[at] = 0
+            at = at + 1
+        }
+    }
+
+    const FIXED_BYTES: UnsignedWord = 36866
+
+    private function fixed_body(contents: &Slice<UInt8>, output: &mutable Slice<UInt8>)
+        -> Result<UnsignedWord, ZipArchiveError>
+        imports D = DeflateFixed effects { read(contents), write(output) }
+        requires 0 < contents.len and contents.len <= ZIP_WRITER_FIXED_INPUT
+        ensures match result {
+            Success(count) => 2 <= count and count <= FIXED_BYTES and count <= output.len,
+            Error(_) => true,
+        }
+        terminates
+    {
+        let mutable scratch: [UInt8; FIXED_BYTES] = [0; FIXED_BYTES]
+        match D.encode(contents, &mutable scratch, &mutable output) {
+            DeflateFixedEncoded(count) => Success(count),
+            DeflateFixedScratchLimit => Error(ZipArchiveScratchLimit),
+            DeflateFixedNoSpace => Error(ZipArchiveScratchLimit),
+            DeflateFixedBadWindow => Error(ZipArchiveScratchLimit),
+        }
+    }
+
+    private function compressed_size(contents: &Slice<UInt8>, method: UInt16)
+        -> Result<UnsignedWord, ZipArchiveError> effects { read(contents) }
+        ensures match result {
+            Success(count) => (if method == ZIP_WRITER_STORED { count == contents.len } else {
+                method == ZIP_WRITER_FIXED and count <= FIXED_BYTES
+            }),
+            Error(_) => true,
+        }
+        terminates
+    {
+        if method == ZIP_WRITER_STORED { return Success(contents.len) }
+        if method != ZIP_WRITER_FIXED { return Error(ZipArchiveUnsupportedMethod) }
+        if contents.len == 0 { return Success(0) }
+        if contents.len > ZIP_WRITER_FIXED_INPUT { return Error(ZipArchiveLimit) }
+        let mutable compressed: [UInt8; FIXED_BYTES] = [0; FIXED_BYTES]
+        fixed_body(contents, &mutable compressed)
+    }
+
+    private function local_header(name: &Slice<UInt8>, contents: &Slice<UInt8>, compressed: UnsignedWord,
+        method: UInt16, output: &mutable Slice<UInt8>) -> ()
+        imports B = Bytes, E = ByteOrder, C = Crc32 effects { read(name), read(contents), write(output) }
+        requires name.len <= 4096 and contents.len <= ZIP_WRITER_CLASSIC_LIMIT and compressed <= ZIP_WRITER_CLASSIC_LIMIT
+            and to_natural(output.len) == 30 + to_natural(name.len)
+        terminates
+    {
+        clear(&mutable output[0..30]);
+        let version_needed: UInt16 = if method == ZIP_WRITER_STORED { 10 } else { 20 }
+        E.write_little_32(&mutable output[0..4], 67324752);
+        E.write_little_16(&mutable output[4..6], version_needed);
+        E.write_little_16(&mutable output[6..8], 2048); // Language encoding flag.
+        E.write_little_16(&mutable output[8..10], method);
+        E.write_little_16(&mutable output[12..14], 33); // 1980-01-01.
+        let crc = C.update(0, contents, Crc32Ieee)
+        E.write_little_32(&mutable output[14..18], crc);
+        E.write_little_32(&mutable output[18..22], UInt32(compressed));
+        E.write_little_32(&mutable output[22..26], UInt32(contents.len));
+        E.write_little_16(&mutable output[26..28], UInt16(name.len));
+        B.copy(&mutable output[30..output.len], 0, name, 0, name.len);
+    }
+
+    private function local(name: &Slice<UInt8>, contents: &Slice<UInt8>, method: UInt16, output: &mutable Slice<UInt8>)
+        -> Result<UnsignedWord, ZipArchiveError>
+        imports B = Bytes effects { read(name), read(contents), write(output) }
+        requires name.len <= 4096 and output.len <= ZIP_WRITER_CLASSIC_LIMIT
+        ensures match result { Success(count) => count <= output.len, Error(_) => true }
+        terminates
+    {
+        let head = 30 + name.len
+        if head > output.len { return Error(ZipArchiveScratchLimit) }
+        if contents.len > ZIP_WRITER_CLASSIC_LIMIT { return Error(ZipArchiveLimit) }
+        let actual = if contents.len == 0 and method == ZIP_WRITER_FIXED { ZIP_WRITER_STORED } else { method }
+        let size = if actual == ZIP_WRITER_STORED {
+            if contents.len > output.len - head { return Error(ZipArchiveScratchLimit) }
+            B.copy(&mutable output[head..head + contents.len], 0, contents, 0, contents.len);
+            contents.len
+        } else {
+            if actual != ZIP_WRITER_FIXED { return Error(ZipArchiveUnsupportedMethod) }
+            if contents.len == 0 { return Error(ZipArchiveUnsupportedMethod) }
+            if contents.len > ZIP_WRITER_FIXED_INPUT { return Error(ZipArchiveLimit) }
+            match fixed_body(contents, &mutable output[head..output.len]) {
+                Success(count) => count,
+                Error(reason) => { return Error(reason) },
+            }
+        }
+        if size > output.len - head { return Error(ZipArchiveScratchLimit) }
+        local_header(name, contents, size, actual, &mutable output[0..head]);
+        Success(head + size)
+    }
+
+    private function copy_forward(bytes: &mutable Slice<UInt8>, source: UnsignedWord,
+        destination: UnsignedWord, count: UnsignedWord) -> ()
+        effects { read(bytes), write(bytes) }
+        requires to_natural(source) + to_natural(count) <= destination
+            and to_natural(destination) + to_natural(count) <= bytes.len
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        while at < count invariant at <= count decreases count - at {
+            bytes[destination + at] = bytes[source + at]
+            at = at + 1
+        }
+    }
+
+    private function central(bytes: &mutable Slice<UInt8>, cursor: UnsignedWord, offset: UnsignedWord,
+        filename: UnsignedWord) -> ()
+        imports E = ByteOrder effects { read(bytes), write(bytes) }
+        requires filename <= 4096 and offset <= ZIP_WRITER_CLASSIC_LIMIT
+            and to_natural(offset) + 30 + to_natural(filename) <= cursor
+            and to_natural(cursor) + 46 + to_natural(filename) <= bytes.len
+        terminates
+    {
+        clear(&mutable bytes[cursor..cursor + 46]);
+        E.write_little_32(&mutable bytes[cursor..cursor + 4], 33639248);
+        E.write_little_16(&mutable bytes[cursor + 4..cursor + 6], 788); // ZIP 2.0, Unix.
+        copy_forward(&mutable bytes, offset + 4, cursor + 6, 22);
+        E.write_little_16(&mutable bytes[cursor + 28..cursor + 30], UInt16(filename));
+        E.write_little_32(&mutable bytes[cursor + 38..cursor + 42], 2175008768); // Regular, 0644.
+        E.write_little_32(&mutable bytes[cursor + 42..cursor + 46], UInt32(offset));
+        copy_forward(&mutable bytes, offset + 30, cursor + 46, filename);
+    }
+
+    private function directory(bytes: &mutable Slice<UInt8>, first: UnsignedWord, count: UnsignedWord)
+        -> Result<UnsignedWord, ZipArchiveError>
+        imports E = ByteOrder effects { read(bytes), write(bytes) }
+        requires first <= bytes.len and first <= ZIP_WRITER_CLASSIC_LIMIT
+        ensures match result {
+            Success(end) => first <= end and end <= bytes.len and end <= ZIP_WRITER_CLASSIC_LIMIT,
+            Error(_) => true,
+        }
+        terminates
+    {
+        let mutable rank: UnsignedWord = 0
+        let mutable offset: UnsignedWord = 0
+        let mutable cursor = first
+        while rank < count
+            invariant rank <= count and offset <= first and first <= cursor
+                and cursor <= bytes.len and cursor <= ZIP_WRITER_CLASSIC_LIMIT
+            decreases count - rank
+        {
+            if first - offset < 30 { return Error(ZipArchiveInvalidSpan) }
+            let compressed = UnsignedWord(E.read_little_32(&bytes[offset + 18..offset + 22]))
+            let filename = UnsignedWord(E.read_little_16(&bytes[offset + 26..offset + 28]))
+            let name_at = offset + 30
+            if filename == 0 or filename > 4096 or filename > first - name_at { return Error(ZipArchiveInvalidSpan) }
+            let body = name_at + filename
+            if compressed > first - body { return Error(ZipArchiveInvalidSpan) }
+            let span = 46 + filename
+            if span > ZIP_WRITER_CLASSIC_LIMIT - cursor { return Error(ZipArchiveLimit) }
+            if span > bytes.len - cursor { return Error(ZipArchiveScratchLimit) }
+            central(&mutable bytes, cursor, offset, filename);
+            cursor = cursor + span
+            offset = body + compressed
+            rank = rank + 1
+        }
+        if offset != first { return Error(ZipArchiveInvalidSpan) }
+        Success(cursor)
+    }
+
+    private function footer(offset: UnsignedWord, size: UnsignedWord, count: UnsignedWord,
+        output: &mutable Slice<UInt8>) -> ()
+        imports E = ByteOrder effects { write(output) }
+        requires output.len == 22 and count <= ZIP_WRITER_MAX_FILES
+            and offset <= ZIP_WRITER_CLASSIC_LIMIT and size <= ZIP_WRITER_CLASSIC_LIMIT
+        terminates
+    {
+        clear(output)
+        E.write_little_32(&mutable output[0..4], 101010256);
+        E.write_little_16(&mutable output[8..10], UInt16(count));
+        E.write_little_16(&mutable output[10..12], UInt16(count));
+        E.write_little_32(&mutable output[12..16], UInt32(size));
+        E.write_little_32(&mutable output[16..20], UInt32(offset));
+    }
+
+    private function finish(first: UnsignedWord, count: UnsignedWord, staging: &mutable Slice<UInt8>)
+        -> Result<ZipArchiveLayout, ZipArchiveError> effects { read(staging), write(staging) }
+        requires count <= ZIP_WRITER_MAX_FILES and first <= staging.len and first <= ZIP_WRITER_CLASSIC_LIMIT
+        ensures match result {
+            Success(value) => value.bytes <= staging.len and value.bytes <= ZIP_WRITER_CLASSIC_LIMIT
+                and to_natural(value.bytes) == to_natural(value.directory_start) + to_natural(value.directory_bytes) + 22,
+            Error(_) => true,
+        }
+        terminates
+    {
+        let end = match directory(&mutable staging, first, count) {
+            Success(value) => value, Error(reason) => { return Error(reason) },
+        }
+        let size = end - first
+        if ZIP_WRITER_CLASSIC_LIMIT - end < 22 { return Error(ZipArchiveLimit) }
+        if staging.len - end < 22 { return Error(ZipArchiveScratchLimit) }
+        let total = end + 22
+        footer(first, size, count, &mutable staging[end..total]);
+        Success(ZipArchiveLayout { bytes: total, directory_start: first, directory_bytes: size })
+    }
+
+    private function plan(files: &Slice<ZipFile>, names: &Slice<UInt8>, contents: &Slice<UInt8>)
+        -> Result<ZipArchiveLayout, ZipArchiveError> effects { read(files), read(names), read(contents) }
+        requires files.len <= ZIP_WRITER_MAX_FILES
+        ensures match result {
+            Success(value) => value.bytes <= ZIP_WRITER_CLASSIC_LIMIT
+                and to_natural(value.bytes) == to_natural(value.directory_start) + to_natural(value.directory_bytes) + 22,
+            Error(_) => true,
+        }
+        terminates
+    {
+        let mutable rank: UnsignedWord = 0
+        let mutable directory: UnsignedWord = 0
+        let mutable local_end: UnsignedWord = 0
+        while rank < files.len
+            invariant rank <= files.len and to_natural(directory) + to_natural(local_end) + 22 <= ZIP_WRITER_CLASSIC_LIMIT
+            decreases files.len - rank
+        {
+            let file = files[rank]
+            if file.name_start > file.name_end or file.name_end > names.len or file.data_start > file.data_end
+                or file.data_end > contents.len { return Error(ZipArchiveInvalidSpan) }
+            if valid_name(&names[file.name_start..file.name_end]) == false { return Error(ZipArchiveInvalidName) }
+            let name_count = file.name_end - file.name_start
+            if name_conflict(files, rank, names, &names[file.name_start..file.name_end]) { return Error(ZipArchiveNameConflict) }
+            let fixed = 76 + 2 * name_count
+            let data_count = match compressed_size(&contents[file.data_start..file.data_end], file.method) {
+                Success(count) => count, Error(reason) => { return Error(reason) },
+            }
+            let left = ZIP_WRITER_CLASSIC_LIMIT - 22 - directory - local_end
+            if fixed > left or data_count > left - fixed { return Error(ZipArchiveLimit) }
+            directory = directory + 46 + name_count
+            local_end = local_end + 30 + name_count + data_count
+            rank = rank + 1
+        }
+        Success(ZipArchiveLayout { bytes: local_end + directory + 22, directory_start: local_end, directory_bytes: directory })
+    }
+
+    function write(files: &Slice<ZipFile>, names: &Slice<UInt8>, contents: &Slice<UInt8>,
+        staging: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>) -> ZipArchiveWrite
+    {
+        if files.len > ZIP_WRITER_MAX_FILES { return ZipArchiveRejected(ZipArchiveLimit) }
+        let planned = match plan(files, names, contents) {
+            Success(value) => value, Error(reason) => { return ZipArchiveRejected(reason) },
+        }
+        let count = planned.bytes
+        let local_end = planned.directory_start
+        if count > staging.len { return ZipArchiveRejected(ZipArchiveScratchLimit) }
+        if local_end > count or local_end > ZIP_WRITER_CLASSIC_LIMIT { return ZipArchiveRejected(ZipArchiveLimit) }
+        if count > output.len { return ZipArchiveRejected(ZipArchiveShortOutput) }
+        proof { assert same_bytes(output, count, old(output), count, output.len - count) }
+        let mutable rank: UnsignedWord = 0
+        let mutable cursor: UnsignedWord = 0
+        while rank < files.len
+            invariant rank <= files.len and cursor <= local_end
+                and same_bytes(output, 0, old(output), 0, output.len)
+                and same_bytes(output, count, old(output), count, output.len - count)
+            decreases files.len - rank
+        {
+            let file = files[rank]
+            if file.name_start > file.name_end or file.name_end > names.len or file.data_start > file.data_end
+                or file.data_end > contents.len { return ZipArchiveRejected(ZipArchiveInvalidSpan) }
+            let name_count = file.name_end - file.name_start
+            if name_count > 4096 { return ZipArchiveRejected(ZipArchiveInvalidName) }
+            let amount = match local(&names[file.name_start..file.name_end], &contents[file.data_start..file.data_end],
+                file.method, &mutable staging[cursor..local_end]) {
+                Success(value) => value, Error(reason) => { return ZipArchiveRejected(reason) },
+            }
+            cursor = cursor + amount
+            rank = rank + 1
+        }
+        let value = match finish(cursor, files.len, &mutable staging) {
+            Success(built) => built, Error(reason) => { return ZipArchiveRejected(reason) },
+        }
+        if value.bytes != count or value.directory_start != planned.directory_start
+            or value.directory_bytes != planned.directory_bytes { return ZipArchiveRejected(ZipArchiveInvalidSpan) }
+        let mutable at: UnsignedWord = 0
+        while at < count
+            invariant at <= count and same_bytes(output, 0, staging, 0, at)
+                and same_bytes(output, count, old(output), count, output.len - count)
+            decreases count - at
+        {
+            output[at] = staging[at]
+            at = at + 1
+        }
+        ZipArchiveWritten(value)
+    }
+}

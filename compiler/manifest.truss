@@ -1,0 +1,363 @@
+// Copyright Bret Taylor
+
+// Manifest words: binding count, package-name offset and length, variant
+// count, three target-indexed variant path spans, then sorted
+// twelve-word rows. Each row contains offset/length pairs for the contract name,
+// required package and version, and selected provider package and version.
+// An omitted provider pair declares a contract implemented by this package.
+// The last two words mark workspace paths in place of package coordinates.
+const MANIFEST_HEADER_WORDS: UnsignedWord = 10
+const MANIFEST_BINDING_WORDS: UnsignedWord = 12
+const MANIFEST_VARIANT_COUNT: UnsignedWord = 3
+
+record ManifestSpan {
+    start: UnsignedWord,
+    length: UnsignedWord,
+}
+
+function manifest_binding_row(index: UnsignedWord) -> UnsignedWord {
+    MANIFEST_HEADER_WORDS + index * MANIFEST_BINDING_WORDS
+}
+
+function manifest_variant_row(target: PackageTargetTriple) -> UnsignedWord {
+    if target == Arm64DarwinTarget { return 4 }
+    if target == Arm64LinuxTarget { return 6 }
+    8
+}
+
+// Count actual required-contract tokens, rather than reserving metadata
+// from file bytes: a large comment or quoted path needs no extra rows.
+function manifest_metadata_words(input: &Slice<UInt8>, length: UnsignedWord) -> UnsignedWord
+    effects { host_io, read(input) }
+{
+    let count = lex_count(input, length)
+    if count == 0 or count > WORKSPACE_MAX_WORDS / 3 { return 0 }
+    let mutable tokens = match workspace_words(count * 3) {
+        Success(words) => words,
+        Error(_) => { return 0 },
+    }
+    defer release_storage(tokens)
+    if lex(input, length, &mutable tokens) != count { return 0 }
+    let mutable required: UnsignedWord = 0
+    let mutable at: UnsignedWord = 0
+    while at < count {
+        if token_is(input, &tokens, at, &"requires") { required = required + 1 }
+        at = at + 1
+    }
+    if required > (WORKSPACE_MAX_WORDS - MANIFEST_HEADER_WORDS) / MANIFEST_BINDING_WORDS { return 0 }
+    MANIFEST_HEADER_WORDS + required * MANIFEST_BINDING_WORDS
+}
+
+function manifest_alphanumeric(byte: UInt8) -> Bool {
+    byte >= 'a' and byte <= 'z' or byte >= 'A' and byte <= 'Z' or decimal_digit(byte)
+}
+
+function manifest_coordinate(
+    input: &Slice<UInt8>, span: ManifestSpan, allow_path: Bool, is_version: Bool,
+) -> Bool effects { read(input) } {
+    let mutable i: UnsignedWord = 0
+    let mutable component_start = true
+    while i < span.length {
+        let byte = input[span.start + i]
+        if component_start {
+            if manifest_alphanumeric(byte) == false { return false }
+            component_start = false
+        } else if allow_path and byte == '/' {
+            component_start = true
+        } else if (manifest_alphanumeric(byte) or byte == '.' or byte == '-' or byte == '_'
+                or is_version and byte == '+') == false
+        {
+            return false
+        };
+        i = i + 1
+    }
+    component_start == false
+}
+
+function manifest_quoted_span(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    allow_path: Bool, is_version: Bool,
+) -> ManifestSpan effects { read(input), read(tokens), read(state), write(state) } {
+    let span = manifest_string_span(tokens, state)
+    if manifest_coordinate(input, span, allow_path, is_version) { span }
+    else { ManifestSpan { start: 0, length: 0 } }
+}
+
+function manifest_string_span(tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> ManifestSpan effects { read(tokens), read(state), write(state) }
+{
+    let at = state[0]
+    if accept(tokens, state, 3) == false { return ManifestSpan { start: 0, length: 0 } }
+    let start = tokens[3 * at + 1] + 1
+    ManifestSpan { start: start, length: tokens[3 * at + 2] - 1 - start }
+}
+
+function manifest_word(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    word: &Slice<UInt8>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state), read(word) } {
+    if token_is(input, tokens, state[0], word) == false { return false }
+    state[0] = state[0] + 1
+    true
+}
+
+// Compare spans from the same input. Return 0 for equal, 1 for left before
+// right, and 2 for right before left.
+function manifest_span_order(input: &Slice<UInt8>, left: ManifestSpan, right: ManifestSpan)
+    -> UnsignedWord effects { read(input) }
+{
+    let mutable i: UnsignedWord = 0
+    while i < left.length and i < right.length {
+        let a = input[left.start + i]
+        let b = input[right.start + i]
+        if a < b { return 1 }
+        if a > b { return 2 }
+        i = i + 1
+    }
+    if left.length < right.length { return 1 }
+    if left.length > right.length { return 2 }
+    0
+}
+
+// Parse into append-only rows with a temporary hash index. Sorting happens
+// once after validation, preserving the canonical public metadata order.
+function manifest_name_hash(input: &Slice<UInt8>, name: ManifestSpan) -> UnsignedWord
+    effects { read(input) }
+{
+    let mutable hash: UnsignedWord = 14695981039346656037
+    let mutable at: UnsignedWord = 0
+    while at < name.length {
+        hash = wrapping_multiply(bitwise_xor(hash, UnsignedWord(input[name.start + at])), UnsignedWord(1099511628211))
+        at = at + 1
+    }
+    hash
+}
+
+function manifest_find_binding(
+    input: &Slice<UInt8>, contract_name: ManifestSpan, output: &mutable Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(output), write(output), read(state), write(state) } {
+    let capacity = state[2]
+    let mutable bucket = manifest_name_hash(input, contract_name) modulo capacity
+    let mutable probed: UnsignedWord = 0
+    while probed < capacity {
+        let existing = state[3 + bucket]
+        if existing == 0 {
+            let row = manifest_binding_row(output[0])
+            if row > output.len or MANIFEST_BINDING_WORDS > output.len - row { return 0 }
+            output[row] = contract_name.start
+            output[row + 1] = contract_name.length
+            let mutable field = row + 2
+            while field < row + MANIFEST_BINDING_WORDS { output[field] = 0; field = field + 1 }
+            output[0] = output[0] + 1
+            state[3 + bucket] = row
+            return row
+        }
+        let found = ManifestSpan { start: output[existing], length: output[existing + 1] }
+        if manifest_span_order(input, contract_name, found) == 0 { return existing }
+        bucket = if bucket + 1 == capacity { 0 } else { bucket + 1 }
+        probed = probed + 1
+    }
+    0
+}
+
+function manifest_binding_before(
+    input: &Slice<UInt8>, output: &Slice<UnsignedWord>, left: UnsignedWord, right: UnsignedWord,
+) -> Bool effects { read(input), read(output) } {
+    let a = manifest_binding_row(left)
+    let b = manifest_binding_row(right)
+    let left_name = ManifestSpan { start: output[a], length: output[a + 1] }
+    let right_name = ManifestSpan { start: output[b], length: output[b + 1] }
+    manifest_span_order(input, left_name, right_name) == 1
+}
+
+function manifest_swap_binding(output: &mutable Slice<UnsignedWord>, left: UnsignedWord, right: UnsignedWord)
+    -> () effects { read(output), write(output) }
+{
+    let a = manifest_binding_row(left)
+    let b = manifest_binding_row(right)
+    let mutable at: UnsignedWord = 0
+    while at < MANIFEST_BINDING_WORDS {
+        let saved = output[a + at]
+        output[a + at] = output[b + at]
+        output[b + at] = saved
+        at = at + 1
+    }
+}
+
+function manifest_sift_bindings(
+    input: &Slice<UInt8>, output: &mutable Slice<UnsignedWord>, first: UnsignedWord, count: UnsignedWord,
+) -> () effects { read(input), read(output), write(output) } {
+    let mutable parent = first
+    while parent < count / 2 {
+        let mutable child = parent * 2 + 1
+        if child + 1 < count and manifest_binding_before(input, &output, child, child + 1) { child = child + 1 }
+        if manifest_binding_before(input, &output, parent, child) == false { return }
+        manifest_swap_binding(output, parent, child)
+        parent = child
+    }
+}
+
+function manifest_sort_bindings(input: &Slice<UInt8>, output: &mutable Slice<UnsignedWord>) -> ()
+    effects { read(input), read(output), write(output) }
+{
+    let count = output[0]
+    let mutable parent = count / 2
+    while parent > 0 { parent = parent - 1; manifest_sift_bindings(input, output, parent, count) }
+    let mutable remaining = count
+    while remaining > 1 {
+        remaining = remaining - 1
+        manifest_swap_binding(output, 0, remaining)
+        manifest_sift_bindings(input, output, 0, remaining)
+    }
+}
+
+function parse_manifest_binding(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    output: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state), read(output), write(output) } {
+    let required = manifest_word(input, tokens, state, &"requires")
+    if required == false and manifest_word(input, tokens, state, &"bind") == false {
+        return false
+    }
+    let at = state[0]
+    if identifier_token(input, tokens, at) == false or accept(tokens, state, 1) == false {
+        return false
+    }
+    let start = tokens[3 * at + 1]
+    let name = ManifestSpan { start: start, length: tokens[3 * at + 2] - start }
+    if required {
+        if manifest_word(input, tokens, state, &"from") == false { return false }
+    } else {
+        if manifest_word(input, tokens, state, &"to") == false
+            or manifest_word(input, tokens, state, &"provider") == false
+        { return false }
+    };
+    let local = manifest_word(input, tokens, state, &"path")
+    let package_id = if local { manifest_string_span(tokens, state) }
+        else { manifest_quoted_span(input, tokens, state, true, false) }
+    if package_id.length == 0 { return false }
+    let release = if local { ManifestSpan { start: 0, length: 0 } } else {
+        if manifest_word(input, tokens, state, &"version") == false { return false }
+        manifest_quoted_span(input, tokens, state, false, true)
+    }
+    if local == false and release.length == 0 { return false }
+    accept(tokens, state, ';');
+    let row = manifest_find_binding(input, name, output, state)
+    if row == 0 { return false }
+    let slot = row + (if required { 2 } else { 6 })
+    if output[slot + 1] != 0 { return false }
+    output[slot] = package_id.start
+    output[slot + 1] = package_id.length
+    output[slot + 2] = release.start
+    output[slot + 3] = release.length
+    output[row + (if required { 10 } else { 11 })] = if local { 1 } else { 0 }
+    true
+}
+
+function manifest_source_binding(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(input), read(tokens), read(state), write(state) }
+{
+    let package_id = manifest_quoted_span(input, tokens, state, true, false)
+    if package_id.length == 0 or manifest_word(input, tokens, state, &"git") == false { return false }
+    let git = manifest_string_span(tokens, state)
+    if git.length == 0 or manifest_word(input, tokens, state, &"subdir") == false { return false }
+    let directory = manifest_string_span(tokens, state)
+    if directory.start == 0 { return false }
+    accept(tokens, state, ';');
+    true
+}
+
+function manifest_variant(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    output: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(input), read(tokens), read(state), write(state), read(output), write(output) } {
+    let name = manifest_string_span(tokens, state)
+    let target = match package_parse_target(&input[name.start..name.start + name.length], name.length) {
+        Some(value) => value,
+        None => { return false },
+    }
+    if manifest_word(input, tokens, state, &"path") == false { return false }
+    let path = manifest_string_span(tokens, state)
+    if manifest_coordinate(input, path, false, false) == false
+        or source_path_matches(input, path.start, path.length, &"build")
+        or source_path_matches(input, path.start, path.length, &"packages") { return false }
+    let row = manifest_variant_row(target)
+    if output[row + 1] != 0 { return false }
+    output[row] = path.start
+    output[row + 1] = path.length
+    output[MANIFEST_VARIANT_COUNT] = output[MANIFEST_VARIANT_COUNT] + 1
+    accept(tokens, state, ';');
+    true
+}
+
+function manifest_lists_variant(input: &Slice<UInt8>, metadata: &Slice<UnsignedWord>, name: &Slice<UInt8>)
+    -> Bool effects { read(input), read(metadata), read(name) } {
+    let mutable row = MANIFEST_VARIANT_COUNT + 1
+    while row < MANIFEST_HEADER_WORDS {
+        if source_path_matches(input, metadata[row], metadata[row + 1], name) { return true }
+        row = row + 2
+    }
+    false
+}
+
+// The caller owns the input bytes for as long as it uses the manifest spans.
+function parse_package_manifest(
+    input: &Slice<UInt8>, length: UnsignedWord,
+    output: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(input), read(output), write(output) } {
+    if output.len < MANIFEST_HEADER_WORDS { return false }
+    let count = lex_count(input, length)
+    if count == 0 or count > WORKSPACE_MAX_WORDS / 3 { return false }
+    let mutable tokens = match workspace_words(count * 3) {
+        Success(words) => words,
+        Error(_) => { return false },
+    }
+    defer release_storage(tokens)
+    if lex(input, length, &mutable tokens) != count { return false }
+    let mutable keywords: UnsignedWord = 0
+    let mutable token: UnsignedWord = 0
+    while token < count {
+        if token_is(input, &tokens, token, &"requires") or token_is(input, &tokens, token, &"bind") {
+            keywords = keywords + 1
+        }
+        token = token + 1
+    }
+    if keywords > (WORKSPACE_MAX_WORDS - 5) / 2 { return false }
+    let capacity = if keywords == 0 { 2 } else { 2 * keywords }
+    let mutable state = match workspace_words(3 + capacity) {
+        Success(words) => words,
+        Error(_) => { return false },
+    }
+    defer release_storage(state)
+    state[1] = count
+    state[2] = capacity
+    if manifest_word(input, &tokens, &mutable state, &"package") == false { return false }
+    let name = manifest_quoted_span(input, &tokens, &mutable state, true, false)
+    if name.length == 0 or accept(&tokens, &mutable state, '{') == false { return false }
+    output[0] = 0
+    output[1] = name.start
+    output[2] = name.length
+    let mutable field = MANIFEST_VARIANT_COUNT
+    while field < MANIFEST_HEADER_WORDS { output[field] = 0; field = field + 1 }
+    let mutable has_bindings = false
+    while accept(&tokens, &mutable state, '}') == false {
+        if manifest_word(input, &tokens, &mutable state, &"variant") {
+            if has_bindings or manifest_variant(input, &tokens, &mutable state, output) == false { return false }
+        } else {
+            if output[MANIFEST_VARIANT_COUNT] != 0 { return false }
+            has_bindings = true
+            if manifest_word(input, &tokens, &mutable state, &"source") {
+                if manifest_source_binding(input, &tokens, &mutable state) == false { return false }
+            } else if parse_manifest_binding(input, &tokens, &mutable state, output) == false { return false }
+        };
+    }
+    if current_token(&tokens, &state) != 0 { return false }
+    let mutable i: UnsignedWord = 0
+    while i < output[0] {
+        let row = manifest_binding_row(i)
+        if output[row + 3] == 0 { return false }
+        i = i + 1
+    }
+    manifest_sort_bindings(input, output)
+    true
+}

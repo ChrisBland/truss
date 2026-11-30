@@ -1,0 +1,344 @@
+// Copyright Bret Taylor
+
+// Storage owners carry a private mapped base, an initialized element count,
+// and the reserved element count. The intrinsic only lends the initialized
+// prefix and shares the audited map/unmap binding with ByteRegion.
+const STORAGE_TYPE_BASE: UnsignedWord = 5 * TYPE_TAG_SPAN
+const STORAGE_RECORD_BASE: UnsignedWord = STORAGE_TYPE_BASE + 256
+const STORAGE_TYPE_END: UnsignedWord = STORAGE_TYPE_BASE + TYPE_TAG_SPAN
+const ALLOCATION_ERROR_LAYOUT: UnsignedWord = 4
+const PROOF_STORAGE_INSTRUCTION: UnsignedWord = 106
+const TRACK_STORED_BYTE: UnsignedWord = 1
+const PROOF_STORAGE_ALLOCATE: UnsignedWord = 1
+const PROOF_STORAGE_RELEASE: UnsignedWord = 2
+
+// A typed intrinsic still emits its ordinary native implementation. Only the
+// portable planner consumes the exact intrinsic range as a single operation.
+function seal_storage_intrinsic(words: &mutable Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    marker: UnsignedWord, kind: UnsignedWord) -> () effects { read(state), write(words) } {
+    if marker < words.len and words.len - marker >= 4 and state[13] == 0 {
+        words[marker + 3] = state[2] - (marker + 4) + kind
+    }
+}
+
+function storage_type(ty: UnsignedWord) -> Bool { ty >= STORAGE_TYPE_BASE and ty < STORAGE_TYPE_END }
+
+function storage_code(element: UnsignedWord) -> UnsignedWord {
+    if aggregate_type(element) { STORAGE_RECORD_BASE + element - AGGREGATE_TYPE_BASE }
+    else { STORAGE_TYPE_BASE + element }
+}
+
+function storage_element(ty: UnsignedWord) -> UnsignedWord {
+    if ty >= STORAGE_RECORD_BASE { AGGREGATE_TYPE_BASE + (ty - STORAGE_RECORD_BASE) }
+    else { ty - STORAGE_TYPE_BASE }
+}
+
+function storage_stride(ty: UnsignedWord) -> UnsignedWord {
+    let element = storage_element(ty)
+    if aggregate_type(element) or element == BYTE_REGION_TYPE { 8 * value_words(element) }
+    else { integer_bits(element) / 8 }
+}
+
+function heap_owned_element(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    ty == BYTE_REGION_TYPE or (aggregate_type(ty) and value_words(ty) <= 7 and release_required_type(state, ty))
+}
+
+function valid_storage_type(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    if storage_type(ty) == false { return false }
+    let element = storage_element(ty)
+    heap_element(state, element)
+}
+
+function heap_element(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    integer_type(ty) or record_sequence_element(state, ty) or heap_owned_element(state, ty)
+}
+
+function parse_storage_type(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '<') == false { return parse_error(state, 35) }
+    let element = parse_type(input, tokens, state)
+    if heap_element(&state, element) == false
+        or accept(tokens, state, '>') == false { return parse_error(state, 35) }
+    storage_code(element)
+}
+
+function emit_allocation_error(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, reason: UnsignedWord,
+    slot: UnsignedWord, stride: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    instruction(words, state, 3, 1, 0, 0)
+    let request = slot * PROOF_ALLOCATION_REQUEST_SLOT_SCALE + stride
+    instruction(words, state, 3, reason, 0, request)
+    instruction(words, state, 3, 0, 0, 0)
+    instruction(words, state, 3, 0, 0, 0)
+}
+
+function emit_storage_allocate(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, slot: UnsignedWord, ty: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    let marker = state[2]
+    instruction(words, state, PROOF_STORAGE_INSTRUCTION, slot, ty, 0)
+    let stride = storage_stride(ty)
+    let overflow = label_id(state)
+    let unavailable = label_id(state)
+    let done = label_id(state)
+    store_value(words, state, slot, 64)
+    load_value(words, state, slot, 64)
+    instruction(words, state, 3, STORAGE_MAP_LIMIT / stride, 0, 0)
+    instruction(words, state, 33, 64, 0, 0)
+    instruction(words, state, 9, overflow, 0, 0)
+    load_value(words, state, slot, 64)
+    instruction(words, state, 3, stride, 0, 0)
+    instruction(words, state, 22, 64, 0, 0)
+    store_value(words, state, slot + 1, 64)
+    load_value(words, state, slot + 1, 64)
+    instruction(words, state, 37, HOST_MEMORY_MAP, 1, 2)
+    store_value(words, state, slot + 2, BYTE_REGION_TYPE)
+    load_value(words, state, slot + 1, 64)
+    load_value(words, state, slot + 3, 64)
+    instruction(words, state, 30, 64, 0, 0)
+    instruction(words, state, 9, unavailable, 0, 0)
+    instruction(words, state, 3, 0, 0, 0)
+    load_value(words, state, slot + 2, 64)
+    instruction(words, state, 3, 0, 0, 0)
+    load_value(words, state, slot, 64)
+    instruction(words, state, 8, done, 0, 0)
+    instruction(words, state, 7, unavailable, 0, 0)
+    emit_allocation_error(words, state, ALLOCATION_OUT_OF_MEMORY, slot, stride)
+    instruction(words, state, 8, done, 0, 0)
+    instruction(words, state, 7, overflow, 0, 0)
+    emit_allocation_error(words, state, ALLOCATION_SIZE_OVERFLOW, slot, stride)
+    instruction(words, state, 7, done, 0, 0)
+    seal_storage_intrinsic(words, &state, marker, PROOF_STORAGE_ALLOCATE)
+}
+
+function parse_storage_allocate(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_STORAGE_ALLOCATE
+    pm_run(input, tokens, words, state)
+}
+
+function emit_storage_release(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, slot: UnsignedWord, ty: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    let marker = state[2]
+    instruction(words, state, PROOF_STORAGE_INSTRUCTION, slot, ty, 0)
+    load_value(words, state, slot, 64)
+    load_value(words, state, slot + 2, 64)
+    instruction(words, state, 3, storage_stride(ty), 0, 0)
+    instruction(words, state, 22, 64, 0, 0)
+    instruction(words, state, 37, HOST_MEMORY_UNMAP, 2, 0)
+    seal_storage_intrinsic(words, &state, marker, PROOF_STORAGE_RELEASE)
+}
+
+function parse_storage_release(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_STORAGE_RELEASE
+    pm_run(input, tokens, words, state)
+}
+
+function emit_zero_words(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, count: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    let mutable remaining = count
+    while remaining != 0 {
+        instruction(words, state, 3, 0, 0, 0)
+        remaining = remaining - 1
+    }
+}
+
+function emit_storage_release_empty(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, slot: UnsignedWord, ty: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    let empty = label_id(state)
+    let done = label_id(state)
+    load_value(words, state, slot + 1, 64)
+    instruction(words, state, 9, empty, 0, 0)
+    instruction(words, state, 3, 1, 0, 0)
+    load_value(words, state, slot, ty)
+    instruction(words, state, 8, done, 0, 0)
+    instruction(words, state, 7, empty, 0, 0)
+    emit_storage_release(words, state, slot, ty)
+    emit_zero_words(words, state, 1 + value_words(ty))
+    instruction(words, state, 7, done, 0, 0)
+}
+
+function emit_storage_index(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, element: UnsignedWord, storing: Bool,
+) -> () effects { write(words), read(state), write(state) } {
+    if heap_owned_element(&state, element) {
+        let operation = if storing { HEAP_OWNER_INDEX_STORE } else { HEAP_OWNER_INDEX_LOAD }
+        instruction(words, state, operation, element, value_words(element), 0)
+    } else if aggregate_type(element) {
+        let operation = if storing { RECORD_INDEX_STORE } else { RECORD_INDEX_LOAD }
+        instruction(words, state, operation, element, 0, 0)
+    } else {
+        let operation = if storing { 18 } else { 17 }
+        let tracked = if storing and element == 8 { TRACK_STORED_BYTE } else { 0 }
+        instruction(words, state, operation, element, 0, tracked)
+    };
+}
+
+function emit_storage_initialize(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    slot: UnsignedWord, scratch: UnsignedWord, element: UnsignedWord, checked: Bool,
+) -> () effects { write(words), read(state), write(state) } {
+    let full = label_id(state)
+    let done = label_id(state)
+    load_value(words, state, slot + 1, 64)
+    load_value(words, state, slot + 2, 64)
+    instruction(words, state, 32, 64, 0, 0)
+    instruction(words, state, 9, full, 0, 0)
+    load_value(words, state, slot, 64)
+    load_value(words, state, slot + 2, 64)
+    load_value(words, state, slot + 1, 64)
+    if integer_type(element) { instruction(words, state, INDEXED_STORE_GUARD, 0, 0, 0) }
+    load_value(words, state, scratch, element)
+    emit_storage_index(words, state, element, true)
+    load_value(words, state, slot + 1, 64)
+    instruction(words, state, 3, 1, 0, 0)
+    instruction(words, state, 20, 64, 0, 0)
+    store_value(words, state, slot + 1, 64)
+    if checked { emit_zero_words(words, state, 1 + value_words(element)) }
+    else { instruction(words, state, 3, 1, 0, 0) };
+    instruction(words, state, 8, done, 0, 0)
+    instruction(words, state, 7, full, 0, 0)
+    if checked {
+        instruction(words, state, 3, 1, 0, 0)
+        load_value(words, state, scratch, element)
+    } else { instruction(words, state, 3, 0, 0, 0) };
+    instruction(words, state, 7, done, 0, 0)
+}
+
+record MutableStorage {
+    local: UnsignedWord,
+    ty: UnsignedWord,
+    slot: UnsignedWord,
+}
+
+function parse_mutable_storage(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> MutableStorage effects { read(input), read(tokens), read(state), write(state) } {
+    let at = state[0]
+    let invalid = MutableStorage { local: 0, ty: 0, slot: 0 }
+    let local = find_local(input, tokens, &state, at)
+    if local == 0 or accept(tokens, state, 1) == false {
+        parse_error_at(state, 35, at);
+        return invalid
+    }
+    let row = local_record(&state, local - 1)
+    let ty = state[row + 1]
+    if storage_type(ty) == false or state[row + 3] == 0 {
+        parse_error_at(state, 35, at);
+        return invalid
+    }
+    if state[state[PARSER_CAPTURE_OFFSET] + local - 1] != 0 {
+        parse_error_at(state, SOURCE_LOAN_CONFLICT, at);
+        return invalid
+    }
+    MutableStorage { local: local, ty: ty, slot: state[row + 2] }
+}
+
+function parse_storage_initialize(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_STORAGE_INITIALIZE
+    pm_run(input, tokens, words, state)
+}
+
+function emit_storage_pop(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    slot: UnsignedWord, scratch: UnsignedWord, element: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    let empty = label_id(state)
+    let done = label_id(state)
+    load_value(words, state, slot + 1, 64)
+    instruction(words, state, 9, empty, 0, 0)
+    load_value(words, state, slot + 1, 64)
+    instruction(words, state, 3, 1, 0, 0)
+    instruction(words, state, 21, 64, 0, 0)
+    store_value(words, state, scratch, 64)
+    instruction(words, state, 3, 1, 0, 0)
+    load_value(words, state, slot, 64)
+    load_value(words, state, slot + 1, 64)
+    load_value(words, state, scratch, 64)
+    emit_storage_index(words, state, element, false)
+    load_value(words, state, scratch, 64)
+    store_value(words, state, slot + 1, 64)
+    instruction(words, state, 8, done, 0, 0)
+    instruction(words, state, 7, empty, 0, 0)
+    emit_zero_words(words, state, 1 + value_words(element))
+    instruction(words, state, 7, done, 0, 0)
+}
+
+function parse_storage_pop(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let at = state[0]
+    let place = parse_mutable_storage(input, tokens, state)
+    accept(tokens, state, ',');
+    if place.local == 0 or accept(tokens, state, ')') == false { return parse_error_at(state, 35, at) }
+    let element = storage_element(place.ty)
+    let scratch = temporary_slots(state, 1)
+    if scratch == 0 { return parse_error_at(state, 10, at) }
+    owned_instruction(words, state, OWNED_USE_INSTRUCTION, place.ty, place.slot, at)
+    emit_storage_pop(words, state, place.slot, scratch - 1, element)
+    anonymous_layout(state, 1, element, 0)
+}
+
+function emit_storage_transfer(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    source: UnsignedWord, dest: UnsignedWord, stride: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    let unavailable = label_id(state)
+    let done = label_id(state)
+    load_value(words, state, source + 1, 64)
+    load_value(words, state, dest + 2, 64)
+    load_value(words, state, dest + 1, 64)
+    instruction(words, state, 21, 64, 0, 0)
+    instruction(words, state, 33, 64, 0, 0)
+    instruction(words, state, 9, unavailable, 0, 0)
+    instruction(words, state, HEAP_TRANSFER, source, dest, stride)
+    load_value(words, state, dest + 1, 64)
+    load_value(words, state, source + 1, 64)
+    instruction(words, state, 20, 64, 0, 0)
+    store_value(words, state, dest + 1, 64)
+    instruction(words, state, 3, 0, 0, 0)
+    store_value(words, state, source + 1, 64)
+    instruction(words, state, 3, 1, 0, 0)
+    instruction(words, state, 8, done, 0, 0)
+    instruction(words, state, 7, unavailable, 0, 0)
+    instruction(words, state, 3, 0, 0, 0)
+    instruction(words, state, 7, done, 0, 0)
+}
+
+function parse_storage_transfer(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let at = state[0]
+    let source = parse_mutable_storage(input, tokens, state)
+    if source.local == 0 or accept(tokens, state, ',') == false { return parse_error_at(state, 35, at) }
+    let dest = parse_mutable_storage(input, tokens, state)
+    accept(tokens, state, ',');
+    if dest.local == 0 or dest.local == source.local or dest.ty != source.ty or accept(tokens, state, ')') == false {
+        return parse_error_at(state, 35, at)
+    }
+    owned_instruction(words, state, OWNED_USE_INSTRUCTION, source.ty, source.slot, at)
+    owned_instruction(words, state, OWNED_USE_INSTRUCTION, dest.ty, dest.slot, at)
+    emit_storage_transfer(words, state, source.slot, dest.slot, storage_stride(source.ty))
+    2
+}

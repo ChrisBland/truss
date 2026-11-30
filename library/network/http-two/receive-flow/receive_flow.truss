@@ -1,0 +1,127 @@
+const RECEIVE_MAX_WINDOW: UInt32 = 2147483647
+const RECEIVE_MAX_FRAME: UInt32 = 16777215
+
+record ReceiveWindow { available: UInt32, buffered: UInt32, pending: UInt32 }
+record ReceivePair { connection: ReceiveWindow, stream: ReceiveWindow }
+record DataPayloadSpan { start: UInt32, end: UInt32, charge: UInt32 }
+
+enum DataPayload { DataPayloadReady(DataPayloadSpan), DataFrameSizeError, DataConnectionProtocolError }
+enum ReceiveData { DataReceived(ReceivePair), ReceiveConnectionExceeded, ReceiveStreamExceeded(ReceiveWindow) }
+enum DiscardData { DataDiscarded(ReceiveWindow), DiscardConnectionExceeded }
+enum ConsumeData { DataConsumed(ReceivePair), ConsumeExceedsBuffered }
+enum ReceiveAdvertisement { CreditAdvertised(ReceiveWindow), InvalidAdvertisement }
+
+contract HttpTwoReceiveFlow {
+    function open_window(initial: UInt32) -> ReceiveWindow
+        requires initial <= RECEIVE_MAX_WINDOW
+        ensures result.available == initial and result.buffered == 0 and result.pending == 0
+            and to_natural(result.available) + to_natural(result.buffered) + to_natural(result.pending) <= RECEIVE_MAX_WINDOW
+        terminates
+
+    // The caller supplies the extracted 31-bit stream ID and the PADDED flag.
+    // The entire payload, including the length byte, consumes flow credit.
+    function read_data(stream_id: UInt32, declared: UInt32, padded: Bool, payload: &Slice<UInt8>)
+        -> DataPayload effects { read(payload) }
+        ensures match result {
+            DataPayloadReady(span) => stream_id > 0 and stream_id <= RECEIVE_MAX_WINDOW
+                and declared <= RECEIVE_MAX_FRAME and to_natural(declared) == to_natural(payload.len)
+                and span.start <= span.end and span.end <= span.charge and span.charge == declared
+                and (if padded {
+                    span.start == 1 and to_natural(span.end) + to_natural(payload[0]) == to_natural(declared)
+                } else { span.start == 0 and span.end == declared }),
+            DataFrameSizeError => stream_id > 0 and stream_id <= RECEIVE_MAX_WINDOW
+                and (declared > RECEIVE_MAX_FRAME or to_natural(declared) != to_natural(payload.len)),
+            DataConnectionProtocolError => stream_id == 0 or stream_id > RECEIVE_MAX_WINDOW
+                or (padded and (payload.len == 0 or to_natural(payload[0]) >= to_natural(declared))),
+        }
+        terminates
+
+    // Use the latest shared connection and the selected receiving stream.
+    // A failed stream still charges the connection for the discarded payload.
+    function receive(connection: &ReceiveWindow, stream: &ReceiveWindow, charge: UInt32, data: UInt32)
+        -> ReceiveData effects { read(connection), read(stream) }
+        requires to_natural(connection.available) + to_natural(connection.buffered)
+            + to_natural(connection.pending) <= RECEIVE_MAX_WINDOW
+        requires to_natural(stream.available) + to_natural(stream.buffered) + to_natural(stream.pending) <= RECEIVE_MAX_WINDOW
+        requires stream.buffered <= connection.buffered
+        requires data <= charge and charge <= RECEIVE_MAX_FRAME
+        ensures match result {
+            DataReceived(next) => charge <= connection.available and charge <= stream.available
+                and to_natural(next.connection.available) + to_natural(next.connection.buffered)
+                    + to_natural(next.connection.pending) <= RECEIVE_MAX_WINDOW
+                and to_natural(next.stream.available) + to_natural(next.stream.buffered)
+                    + to_natural(next.stream.pending) <= RECEIVE_MAX_WINDOW
+                and next.stream.buffered <= next.connection.buffered
+                and next.connection.available == connection.available - charge
+                and next.stream.available == stream.available - charge
+                and next.connection.buffered == connection.buffered + data
+                and next.stream.buffered == stream.buffered + data
+                and next.connection.pending == connection.pending + charge - data
+                and next.stream.pending == stream.pending + charge - data,
+            ReceiveConnectionExceeded => charge > connection.available,
+            ReceiveStreamExceeded(next) => charge <= connection.available and charge > stream.available
+                and to_natural(next.available) + to_natural(next.buffered) + to_natural(next.pending) <= RECEIVE_MAX_WINDOW
+                and next.available == connection.available - charge
+                and next.buffered == connection.buffered and next.pending == connection.pending + charge,
+        }
+        terminates
+
+    // Discard DATA for a stream rejected by the session, including a reset
+    // whose peer may still have in-flight frames. Charge the connection only.
+    function discard(connection: &ReceiveWindow, charge: UInt32) -> DiscardData effects { read(connection) }
+        requires to_natural(connection.available) + to_natural(connection.buffered)
+            + to_natural(connection.pending) <= RECEIVE_MAX_WINDOW
+        requires charge <= RECEIVE_MAX_FRAME
+        ensures match result {
+            DataDiscarded(next) => charge <= connection.available
+                and to_natural(next.available) + to_natural(next.buffered) + to_natural(next.pending) <= RECEIVE_MAX_WINDOW
+                and next.available == connection.available - charge and next.pending == connection.pending + charge
+                and next.buffered == connection.buffered,
+            DiscardConnectionExceeded => charge > connection.available,
+        }
+        terminates
+
+    // Release application bytes after reading or explicitly discarding them.
+    function consume_data(connection: &ReceiveWindow, stream: &ReceiveWindow, bytes: UInt32)
+        -> ConsumeData effects { read(connection), read(stream) }
+        requires to_natural(connection.available) + to_natural(connection.buffered)
+            + to_natural(connection.pending) <= RECEIVE_MAX_WINDOW
+        requires to_natural(stream.available) + to_natural(stream.buffered) + to_natural(stream.pending) <= RECEIVE_MAX_WINDOW
+        requires stream.buffered <= connection.buffered
+        ensures match result {
+            DataConsumed(next) => bytes <= stream.buffered
+                and to_natural(next.connection.available) + to_natural(next.connection.buffered)
+                    + to_natural(next.connection.pending) <= RECEIVE_MAX_WINDOW
+                and to_natural(next.stream.available) + to_natural(next.stream.buffered)
+                    + to_natural(next.stream.pending) <= RECEIVE_MAX_WINDOW
+                and next.stream.buffered <= next.connection.buffered
+                and next.connection.available == connection.available and next.stream.available == stream.available
+                and next.connection.buffered == connection.buffered - bytes
+                and next.stream.buffered == stream.buffered - bytes
+                and next.connection.pending == connection.pending + bytes and next.stream.pending == stream.pending + bytes,
+            ConsumeExceedsBuffered => bytes > stream.buffered,
+        }
+        terminates
+
+    // A depleted window immediately offers any released credit.
+    function ready(window: &ReceiveWindow, threshold: UInt32) -> Option<UInt32> effects { read(window) }
+        requires to_natural(window.available) + to_natural(window.buffered) + to_natural(window.pending) <= RECEIVE_MAX_WINDOW
+        ensures match result {
+            Some(count) => count == window.pending and count > 0 and count <= RECEIVE_MAX_WINDOW
+                and (count >= threshold or window.available == 0),
+            None => window.pending == 0 or (window.pending < threshold and window.available > 0),
+        }
+        terminates
+
+    // Commit a positive increment when the WINDOW_UPDATE enters the output sequence.
+    function advertise(window: &ReceiveWindow, count: UInt32) -> ReceiveAdvertisement effects { read(window) }
+        requires to_natural(window.available) + to_natural(window.buffered) + to_natural(window.pending) <= RECEIVE_MAX_WINDOW
+        ensures match result {
+            CreditAdvertised(next) => count > 0 and count <= window.pending
+                and to_natural(next.available) + to_natural(next.buffered) + to_natural(next.pending) <= RECEIVE_MAX_WINDOW
+                and next.available == window.available + count and next.pending == window.pending - count
+                and next.buffered == window.buffered,
+            InvalidAdvertisement => count == 0 or count > window.pending,
+        }
+        terminates
+}

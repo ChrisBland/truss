@@ -1,0 +1,559 @@
+// Copyright Bret Taylor
+
+// One compiler-local frame per published provider. Each resolved binding
+// refers to its provider's frame. Zero marks an ordinary source binding.
+const PACKAGE_PROOF_FRAME_HEADER: UnsignedWord = 80
+const RESOLUTION_INTERFACE_ADMITTED: UnsignedWord = 2
+
+record PackageProofImports { bytes: ByteRegion, length: UnsignedWord }
+
+function package_proof_has_binding_pin(state: &Slice<UnsignedWord>, data: &Slice<UInt8>, binding: UnsignedWord)
+    -> Bool effects { read(state), read(data) } {
+    let declaration = resolution_implemented_binding(state, data, binding)
+    if declaration == 0 { return false }
+    let owner = state[resolution_binding_row(declaration - 1, state)]
+    owner != 0 and state[resolution_package_row(owner) + RESOLUTION_PACKAGE_PROOF_PRESENT] != 0
+}
+
+function package_has_unpublished_providers(state: &Slice<UnsignedWord>, data: &Slice<UInt8>)
+    -> Bool effects { read(state), read(data) } {
+    let mutable binding: UnsignedWord = 0
+    while binding < state[1] {
+        let row = resolution_binding_row(binding, state)
+        if state[row + 4] != 0 and package_proof_has_binding_pin(state, data, binding) == false { return true }
+        binding = binding + 1
+    }
+    false
+}
+
+function package_has_dependency_evidence(state: &Slice<UnsignedWord>) -> Bool effects { read(state) } {
+    let mutable scope: UnsignedWord = 1
+    while scope < state[0] {
+        if state[resolution_package_row(scope) + RESOLUTION_PACKAGE_PROOF_PRESENT] != 0 { return true }
+        scope = scope + 1
+    }
+    false
+}
+
+function package_proof_read_import(root: &Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+    scope: UnsignedWord) -> Result<ByteRegion, UInt8> imports Storage = Memory
+    effects { host_io, read(root), read(state), read(data), write_stderr } {
+    let name = "package.proof"
+    let mutable directory: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if resolution_release_path(root, state, data, scope, &mutable directory) == false
+        or filesystem_join(&mutable path, &directory, &name, 0, name.len) == false {
+        return Error(package_path_error())
+    }
+    if state[resolution_package_row(scope) + RESOLUTION_PACKAGE_PROOF_PRESENT] == 0 {
+        compiler_error_text(&"truss: missing required dependency package.proof\n")
+        return Error(UInt8(1))
+    }
+    let evidence = match package_read_bytes(&path) {
+        Success(bytes) => bytes,
+        Error(_) => { return Error(package_proof_error(PACKAGE_PROOF_INVALID)) },
+    }
+    let mutable digest: [UInt8; 32] = [0; 32]
+    let expected = scope * RESOLUTION_PACKAGE_DIGEST_BYTES + RESOLUTION_PACKAGE_PROOF_DIGEST
+    if expected > data.len or data.len - expected < 32
+        or sha256(&evidence, 0, evidence.len, &mutable digest, 0) == false
+        or source_path_matches(data, expected, 32, &digest) == false {
+        Storage.release(evidence)
+        compiler_error_text(&"truss: dependency package.proof pin mismatch\n")
+        return Error(UInt8(1))
+    }
+    defer Storage.release(evidence)
+    match package_proof_text_decode(&evidence) {
+        Success(wire) => Success(wire),
+        Error(at) => Error(package_proof_text_error(&evidence, at)),
+    }
+}
+
+function package_proof_compile_declarations(source: &mutable Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    metadata: &Slice<UnsignedWord>, packed_evidence: &Slice<UInt8>, identities: &Slice<UInt8>,
+    replay: Bool) -> Result<CompiledProgram, UInt8>
+    imports Storage = Memory
+    effects { host_io, read(source), write(source), read(tokens), read(metadata), read(packed_evidence), read(identities), write_stderr } {
+    if replay {
+        let counts = package_proof_counts(packed_evidence)
+        if counts.valid == false { return Error(package_proof_error(PACKAGE_PROOF_INVALID)) }
+    }
+    let size = package_size_add(PACKAGE_PROOF_IO_HEADER, packed_evidence.len)
+    if size == FILE_FAILURE { return Error(package_proof_error(PACKAGE_PROOF_INVALID)) }
+    let mutable admission = Storage.reserve(size)
+    defer Storage.release(admission)
+    if admission.len != size { return Error(package_proof_error(PACKAGE_PROOF_INVALID)) }
+    admission[0] = if replay { PACKAGE_PROOF_MODE_REPLAY } else { PACKAGE_PROOF_MODE_DECLARATIONS }
+    proof_cache_write_word(&mutable admission, 1, 8, packed_evidence.len)
+    proof_cache_copy_bytes(&mutable admission, PACKAGE_PROOF_IO_HEADER, packed_evidence, packed_evidence.len)
+    compile_growing_mode(source, tokens, metadata, &"", identities, &mutable admission, COMPILE_PROOF_PACKAGE)
+}
+
+function package_proof_root_has_contract(source: &Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+    package_cache: &mutable Slice<UnsignedWord>) -> Bool
+    effects { host_io, read(source), read(state), read(data), read(package_cache), write(package_cache), write_stderr } {
+    let files = state[2]
+    let mutable ends = match workspace_words(files) {
+        Success(values) => values, Error(_) => { return false },
+    }
+    defer release_storage(ends)
+    let mutable file: UnsignedWord = 0
+    while file < files {
+        ends[file] = state[resolution_file_row(file, state)]
+        file = file + 1
+    }
+    let tokens = match package_tokens(source, &ends, state, data, package_cache) {
+        Success(values) => values, Error(_) => { return false },
+    }
+    defer release_storage(tokens)
+    package_interface_capacity(source, &tokens, tokens.len / 3) != 0
+}
+
+function package_proof_check_editable_interface(root: &Slice<UInt8>, source: &mutable Slice<UInt8>,
+    tokens: &Slice<UnsignedWord>, metadata: &Slice<UnsignedWord>, identities: &Slice<UInt8>,
+    strict: Bool) -> Result<CompiledProgram, UInt8>
+    imports Storage = Memory
+    effects { host_io, read(root), read(source), write(source), read(tokens), read(metadata), read(identities), write_stderr } {
+    let name = "package.proof"
+    let found = filesystem_find_entry(root, &name, true)
+    if found.ok == false or found.present and found.regular_file == false {
+        return Error(package_proof_error(PACKAGE_PROOF_INVALID))
+    }
+    if found.present == false {
+        if strict {
+            compiler_error_text(&"truss: missing package.proof\n")
+            return Error(UInt8(1))
+        }
+        return package_proof_compile_declarations(source, tokens, metadata, &"", identities, false)
+    }
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if filesystem_join(&mutable path, root, &name, 0, name.len) == false { return Error(package_path_error()) }
+    let evidence = match package_read_bytes(&path) {
+        Success(bytes) => bytes, Error(_) => { return Error(package_proof_error(PACKAGE_PROOF_INVALID)) },
+    }
+    defer Storage.release(evidence)
+    let wire = match package_proof_text_decode(&evidence) {
+        Success(bytes) => bytes, Error(at) => { return Error(package_proof_text_error(&evidence, at)) },
+    }
+    defer Storage.release(wire)
+    package_proof_compile_declarations(source, tokens, metadata, &wire, identities, true)
+}
+
+// Validate the complete interface package snapshot. A caller may bind only
+// one of several contracts in the directory, so the graph's selected
+// signatures alone do not give its full declaration inventory.
+function package_proof_check_interface(source: &mutable Slice<UInt8>, state: &Slice<UnsignedWord>,
+    first: UnsignedWord, last: UnsignedWord, evidence: &Slice<UInt8>, identities: &Slice<UInt8>) -> UInt8
+    effects { host_io, read(source), write(source), read(state), read(evidence), read(identities), write_stderr } {
+    let base = if first == 0 { 0 } else { state[resolution_file_row(first - 1, state)] }
+    let size = state[resolution_file_row(last - 1, state)] - base
+    let files = last - first
+    let mutable work = match workspace_words(files + 3) {
+        Success(values) => values, Error(_) => { return package_proof_error(PACKAGE_PROOF_INVALID) },
+    }
+    defer release_storage(work)
+    let mutable file: UnsignedWord = 0
+    while file < files {
+        work[3 + file] = state[resolution_file_row(first + file, state)] - base
+        file = file + 1
+    }
+    let tokens = match package_tokens_uncached(&source[base..base + size], &work[3..files + 3], size) {
+        Success(values) => values, Error(_) => { return package_proof_error(PACKAGE_PROOF_INVALID) },
+    }
+    defer release_storage(tokens)
+    file = 0
+    while file < files {
+        work[3 + file] = 0
+        file = file + 1
+    }
+    work[0] = tokens.len / 3
+    work[1] = files
+    let result = match package_proof_compile_declarations(&mutable source[base..base + size], &tokens, &work,
+        evidence, identities, true) {
+        Success(compiled) => compiled, Error(status) => { return status },
+    }
+    let words = result.words
+    defer release_storage(words)
+    if result.status == 0 { return 0 }
+    let status = words[0]
+    if status >= PACKAGE_PROOF_UNSUPPORTED and status <= PACKAGE_PROOF_WRONG_RESULT {
+        return package_proof_error(status)
+    }
+    package_proof_error(PACKAGE_PROOF_UNSUPPORTED)
+}
+
+// Only this compiler process can populate the directory. Resolution still
+// reads the files and checks the current pins before consulting it.
+function package_contract_session_row(session: &Slice<UnsignedWord>, identity: &Slice<UInt8>,
+    key: &mutable Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(session), read(identity), write(key), read(key) } {
+    if session.len != PACKAGE_TOKEN_WORKSPACE or key.len != 4 { return 0 }
+    let mutable digest: [UInt8; 32] = [0; 32]
+    if sha256(identity, 0, identity.len, &mutable digest, 0) == false { return 0 }
+    let mutable word: UnsignedWord = 0
+    while word < key.len {
+        key[word] = proof_cache_read_word(&digest, word * 8, 8)
+        word = word + 1
+    }
+    PACKAGE_CONTRACT_SESSION_DIRECTORY + 5 * (key[0] modulo PACKAGE_CONTRACT_SESSION_SLOTS)
+}
+
+function package_proof_check_imported_interfaces(root: &Slice<UInt8>, source: &mutable Slice<UInt8>,
+    state: &mutable Slice<UnsignedWord>, data: &Slice<UInt8>, session: &mutable Slice<UnsignedWord>)
+    -> UInt8 imports Storage = Memory effects { host_io, read(root), read(source), write(source), read(state), write(state),
+        read(data), read(session), write(session), write_stderr } {
+    if state[1] == 0 { return 0 }
+    let mutable tracked = match workspace_words(state[0]) {
+        Success(values) => values, Error(_) => { return package_proof_error(PACKAGE_PROOF_INVALID) },
+    }
+    defer release_storage(tracked)
+    let mutable binding: UnsignedWord = 0
+    let mutable remaining: UnsignedWord = 0
+    while binding < state[1] {
+        let scope = state[resolution_binding_row(binding, &state) + 3]
+        let row = resolution_package_row(scope)
+        if tracked[scope] == 0 and state[row + RESOLUTION_PACKAGE_PROOF_PRESENT] != 0 {
+            if state[row + 6] == 0 {
+                tracked[scope] = 1
+                remaining = remaining + 1
+            };
+        }
+        binding = binding + 1
+    }
+    let mutable first: UnsignedWord = 0
+    let files = state[2]
+    while remaining != 0 and first < files {
+        let scope = state[resolution_file_row(first, &state) + 1]
+        let mutable last = first + 1
+        while last < files and state[resolution_file_row(last, &state) + 1] == scope { last = last + 1 }
+        if tracked[scope] != 0 {
+            let evidence = match package_proof_read_import(root, &state, data, scope) {
+                Success(bytes) => bytes, Error(status) => { return status },
+            }
+            defer Storage.release(evidence)
+            let start = scope * RESOLUTION_PACKAGE_DIGEST_BYTES
+            if start > data.len or RESOLUTION_PACKAGE_DIGEST_BYTES > data.len - start {
+                return package_proof_error(PACKAGE_PROOF_INVALID)
+            }
+            let end = start + RESOLUTION_PACKAGE_DIGEST_BYTES
+            let mutable key: [UnsignedWord; 4] = [0; 4]
+            let slot = package_contract_session_row(&session, &data[start..end], &mutable key)
+            if slot != 0 and session[slot] == 1 and package_token_keys_equal(&session[slot + 1..slot + 5], &key) {
+                session[PACKAGE_CONTRACT_SESSION_REUSED] = session[PACKAGE_CONTRACT_SESSION_REUSED] + 1
+            } else {
+                let mutable identities: [UInt8; 64] = [0; 64]
+                proof_cache_copy_bytes(&mutable identities, 32, &data[start + 32..start + 64], 32)
+                let checked = package_proof_check_interface(source, &state, first, last, &evidence, &identities)
+                if checked != 0 { return checked }
+                if slot != 0 {
+                    session[slot] = 1
+                    proof_copy_flow(&mutable session[slot + 1..slot + 5], &key)
+                    session[PACKAGE_CONTRACT_SESSION_REPLAYED] = session[PACKAGE_CONTRACT_SESSION_REPLAYED] + 1
+                };
+            };
+            state[resolution_package_row(scope) + RESOLUTION_PACKAGE_PROOF_PRESENT] = RESOLUTION_INTERFACE_ADMITTED
+            tracked[scope] = 0
+            remaining = remaining - 1
+        };
+        first = last
+    }
+    if remaining == 0 { 0 } else { package_proof_error(PACKAGE_PROOF_INVALID) }
+}
+
+function package_proof_import_frame(root: &Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>, require_all: Bool)
+    -> Result<PackageProofImports, UInt8> imports Storage = Memory
+    effects { host_io, read(root), read(state), read(data), write_stderr } {
+    let bindings = state[1]
+    if bindings >= STORAGE_MAP_LIMIT / 16 { return Error(UInt8(1)) }
+    let prefix = 8 + 16 * bindings
+    let mutable frame = Storage.reserve(prefix)
+    if frame.len != prefix { Storage.release(frame); return Error(UInt8(1)) }
+    proof_cache_write_word(&mutable frame, 0, 8, bindings)
+    let mutable used = prefix
+    let mutable binding: UnsignedWord = 0
+    while binding < bindings {
+        let row = resolution_binding_row(binding, state)
+        let owner = state[row]
+        if owner != 0 and owner == state[row + 4] {
+            let evidence = match package_proof_read_import(root, state, data, owner) {
+                Success(bytes) => bytes,
+                Error(status) => { Storage.release(frame); return Error(status) },
+            }
+            defer Storage.release(evidence)
+            let end = package_size_add(package_size_add(used, PACKAGE_PROOF_FRAME_HEADER), evidence.len)
+            if end == FILE_FAILURE { Storage.release(frame); return Error(UInt8(1)) }
+            if end > frame.len {
+                let doubled = package_grow_size(frame.len)
+                let capacity = if doubled >= end { doubled } else { end }
+                frame = Storage.grow(frame, used, capacity)
+            }
+            if frame.len < end { Storage.release(frame); return Error(UInt8(1)) }
+            let identities_at = used + 8
+            let proof_at = used + PACKAGE_PROOF_FRAME_HEADER
+            if package_proof_provider_identities(&mutable frame[identities_at..identities_at + 64], state, data, binding) == false
+                or filesystem_append(&mutable frame, proof_at, &evidence, 0, evidence.len) != end {
+                Storage.release(frame)
+                return Error(UInt8(1))
+            }
+            proof_cache_write_word(&mutable frame, used, 8, binding)
+            proof_cache_write_word(&mutable frame, used + 72, 8, evidence.len)
+            proof_cache_write_word(&mutable frame, 8 * (binding + 1), 8, used)
+            used = end
+        } else { proof_cache_write_word(&mutable frame, 8 * (binding + 1), 8, 0) };
+        binding = binding + 1
+    }
+    binding = 0
+    while binding < bindings {
+        let declared = resolution_implemented_binding(state, data, binding)
+        let frame_at = if declared == 0 { 0 } else { proof_cache_read_word(&frame, 8 * declared, 8) }
+        if require_all and frame_at == 0 and state[resolution_binding_row(binding, state) + 4] != 0 {
+            Storage.release(frame)
+            compiler_error_text(&"truss: missing required dependency package.proof\n")
+            return Error(UInt8(1))
+        }
+        proof_cache_write_word(&mutable frame, 8 * (binding + 1), 8, frame_at)
+        binding = binding + 1
+    }
+    package_proof_attach_interfaces(root, state, data, frame, used)
+}
+
+// Build a linked list of typed operations per binding. Interface signatures
+// have no bodies. Proof lemmas require their own evidence.
+function package_proof_index_operations(state: &Slice<UnsignedWord>,
+    heads: &mutable Slice<UnsignedWord>, next: &mutable Slice<UnsignedWord>, frame: &Slice<UInt8>) -> Bool
+    effects { read(state), read(heads), write(heads), write(next), read(frame) } {
+    let bindings = heads.len
+    let functions = state[PARSER_FUNCTION_COUNT]
+    let mutable id: UnsignedWord = 0
+    while id < functions {
+        let signature = function_record(id)
+        let context = state[signature + 7]
+        if context != 0 {
+            let binding = scope_binding(context)
+            if binding == 0 or binding > bindings and scope_replays_root_interface(state, context) == false { return false }
+            if binding <= bindings and proof_cache_read_word(frame, 8 * binding, 8) != 0 {
+                if id >= state[PARSER_LEMMA_FIRST_FUNCTION] {
+                    if scope_provider_lemma(state, id) {
+                        next[id] = heads[binding - 1]
+                        heads[binding - 1] = id + 1
+                    } else if scope_model_body_published(state, id) == false
+                        and (context modulo 2 == 0 or package_proof_interface_at(frame, bindings, binding - 1) == 0) {
+                        return false
+                    }
+                } else if context modulo 2 == 0 {
+                    let instance = state[generic_instance_row(state, id)]
+                    let host_binding = state[signature + 6]
+                    if host_binding != 0 {
+                        if package_proof_host_adapter(host_binding) == false { return false }
+                    } else if instance == 0 {
+                        next[id] = heads[binding - 1]
+                        heads[binding - 1] = id + 1
+                    } else {
+                        // The template is independently checked below, even
+                        // when this graph asks for several materializations.
+                        if instance > state[PARSER_GENERIC_TEMPLATE_COUNT]
+                            or state[generic_function_row(state, instance - 1) + 1] != context { return false }
+                    };
+                }
+            }
+        };
+        id = id + 1
+    }
+    let mutable template: UnsignedWord = 0
+    while template < state[PARSER_GENERIC_TEMPLATE_COUNT] {
+        let context = state[generic_function_row(state, template) + 1]
+        if context != 0 and context modulo 2 == 0 {
+            let binding = scope_binding(context)
+            if binding == 0 or binding > bindings { return false }
+            if proof_cache_read_word(frame, 8 * binding, 8) != 0 {
+                let at = functions + template
+                next[at] = heads[binding - 1]
+                heads[binding - 1] = at + 1
+            }
+        };
+        template = template + 1
+    }
+    true
+}
+
+record PackageProofImportCheck {
+    operation: UnsignedWord, replay: Bool,
+}
+
+function package_proof_import_claims(state: &mutable Slice<UnsignedWord>, words: &Slice<UnsignedWord>, input: &Slice<UInt8>,
+    tokens: &Slice<UnsignedWord>, identities: &Slice<UInt8>, artifact: &Slice<UInt8>,
+    check: &PackageProofImportCheck, next: &Slice<UnsignedWord>)
+    -> UnsignedWord imports Storage = Memory
+    effects { host_io, read(state), write(state), read(words), read(input), read(tokens), read(identities), read(artifact), read(check), read(next) } {
+    let counts = package_proof_counts(artifact)
+    if counts.valid == false or counts.entries == 0 { return PACKAGE_PROOF_INVALID }
+    let mutable entries = match workspace_words(counts.entries) {
+        Success(values) => values, Error(_) => { return PACKAGE_PROOF_INVALID },
+    }
+    defer release_storage(entries)
+    let block_count = if check.replay { counts.blocks } else { 0 }
+    let mutable blocks = match workspace_words(block_count) {
+        Success(values) => values, Error(_) => { return PACKAGE_PROOF_INVALID },
+    }
+    defer release_storage(blocks)
+    if check.replay {
+        let mutable used = Storage.reserve(block_count)
+        defer Storage.release(used)
+        if used.len != block_count or package_proof_wire(artifact, &mutable entries, &mutable blocks, &mutable used) == false {
+            return PACKAGE_PROOF_INVALID
+        }
+    } else {
+        // The original alias already checked the complete frame.
+        let mutable at = PACKAGE_PROOF_HEADER
+        let mutable index: UnsignedWord = 0
+        while index < counts.entries {
+            let entry = match package_proof_entry(artifact, at) {
+                Some(found) => found, None => { return PACKAGE_PROOF_INVALID },
+            }
+            entries[index] = at
+            at = entry.end
+            index = index + 1
+        }
+    };
+    let choices = artifact[entries[counts.entries - 1]] == PACKAGE_PROOF_LOWERING
+    let mutable count: UnsignedWord = 0
+    let mutable operation = check.operation
+    while operation != 0 {
+        let id = operation - 1
+        let functions = state[PARSER_FUNCTION_COUNT]
+        let row = if id < functions { function_record(id) } else { generic_function_row(&state, id - functions) }
+        let token = state[row] * 3
+        let support = if id < functions { state[state[PARSER_PRIVATE_OFFSET] + id] != 0 }
+            else { state[row + GENERIC_FUNCTION_PRIVATE] != 0 }
+        let lemma = scope_provider_lemma(&state, id)
+        let kind = if lemma { PACKAGE_PROOF_PUBLIC_LEMMA }
+            else if support { PACKAGE_PROOF_SUPPORT } else { PACKAGE_PROOF_PROVIDER_OPERATION }
+        let entry = match package_proof_find_operation(artifact, &entries, kind, &input[tokens[token + 1]..tokens[token + 2]]) {
+            Some(found) => found, None => { return PACKAGE_PROOF_STALE },
+        }
+        let pair = PackageProofPair { function_id: id, entry: entry, replay: check.replay }
+        let checked = package_proof_verify_claim(&state, words, input, tokens, identities, artifact, &pair, &blocks)
+        if checked != 0 { return checked }
+        count = count + 1
+        if choices and id < state[PARSER_LEMMA_FIRST_FUNCTION] {
+            match package_proof_find_operation(artifact, &entries, PACKAGE_PROOF_LOWERING, &input[tokens[token + 1]..tokens[token + 2]]) {
+                Some(choice) => {
+                    let lowering = PackageProofPair { function_id: PACKAGE_PROOF_LOWERING_BASE + id, entry: choice, replay: true }
+                    let verified = package_proof_verify_claim(&state, words, input, tokens, identities, artifact, &lowering, &blocks)
+                    if verified != 0 { return verified }
+                    state[proof_function_row(&state, id) + PROOF_PACKAGE_MASK_WIDTH] = choice.argument
+                    count = count + 1
+                },
+                None => {},
+            }
+        };
+        operation = next[id]
+    }
+    if count == counts.entries { 0 } else { PACKAGE_PROOF_STALE }
+}
+
+function package_proof_find_operation(artifact: &Slice<UInt8>, entries: &Slice<UnsignedWord>, kind: UInt8, name: &Slice<UInt8>)
+    -> Option<PackageProofEntry> effects { read(artifact), read(entries), read(name) } {
+    let mutable first: UnsignedWord = 0
+    let mutable last = entries.len
+    while first < last {
+        let middle = first + (last - first) / 2
+        let entry = match package_proof_entry(artifact, entries[middle]) {
+            Some(found) => found, None => { return None },
+        }
+        let order = if entry.kind < kind { 1 } else if entry.kind > kind { 2 }
+            else { package_proof_byte_order(&artifact[entry.member..entry.member + entry.member_length], name) }
+        if order == 0 { return Some(entry) }
+        if order == 1 { first = middle + 1 } else { last = middle };
+    }
+    None
+}
+
+function package_proof_import_replay(state: &mutable Slice<UnsignedWord>, words: &Slice<UnsignedWord>, input: &Slice<UInt8>,
+    tokens: &Slice<UnsignedWord>, frame: &Slice<UInt8>) -> UnsignedWord
+    effects { host_io, read(state), write(state), read(words), read(input), read(tokens), read(frame) } {
+    if frame.len < 8 { return PACKAGE_PROOF_INVALID }
+    let bindings = proof_cache_read_word(frame, 0, 8)
+    if bindings > (frame.len - 8) / 16 or bindings > state[SCOPE_BINDING_COUNT] { return PACKAGE_PROOF_INVALID }
+    let mutable added = bindings
+    while added < state[SCOPE_BINDING_COUNT] {
+        if scope_replays_root_interface(&state, scope_interface(added + 1)) == false { return PACKAGE_PROOF_INVALID }
+        added = added + 1
+    }
+    if package_proof_provider_dag(&state, words, frame, input, tokens) == false { return PACKAGE_PROOF_UNSUPPORTED }
+    let mutable heads = match workspace_words(bindings) {
+        Success(values) => values, Error(_) => { return PACKAGE_PROOF_INVALID },
+    }
+    defer release_storage(heads)
+    let count = package_size_add(state[PARSER_FUNCTION_COUNT], state[PARSER_GENERIC_TEMPLATE_COUNT])
+    if count > WORKSPACE_MAX_WORDS { return PACKAGE_PROOF_INVALID }
+    let mutable next = match workspace_words(count) {
+        Success(values) => values, Error(_) => { return PACKAGE_PROOF_INVALID },
+    }
+    defer release_storage(next)
+    let mutable accepted = match workspace_words(bindings) {
+        Success(values) => values, Error(_) => { return PACKAGE_PROOF_INVALID },
+    }
+    defer release_storage(accepted)
+    let mutable ordered = match workspace_words(bindings * 2) {
+        Success(values) => values, Error(_) => { return PACKAGE_PROOF_INVALID },
+    }
+    defer release_storage(ordered)
+    let scopes = package_proof_import_order(&state, frame, &mutable ordered)
+    if scopes == FILE_FAILURE { return PACKAGE_PROOF_INVALID }
+    if package_proof_index_operations(&state, &mutable heads, &mutable next, frame) == false {
+        return PACKAGE_PROOF_UNSUPPORTED
+    }
+    let mutable computed_checked = false
+    let mutable index: UnsignedWord = 0
+    while index < scopes {
+        let event = ordered[index]
+        let binding = event modulo bindings
+        if event >= bindings {
+            if computed_checked == false {
+                if proof_check_computed_references(words, state) == false { return PACKAGE_PROOF_UNSUPPORTED }
+                computed_checked = true
+            };
+            let at = package_proof_interface_at(frame, bindings, binding)
+            let checked = package_proof_replay_linked_interface(state, words, input, tokens, frame, at, binding + 1)
+            if checked != 0 { return checked }
+            state[scope_binding_row(&state, binding + 1) + SCOPE_PUBLISHED_INTERFACE] = 1
+        } else {
+            let at = proof_cache_read_word(frame, 8 * (binding + 1), 8)
+            if at == 0 { return PACKAGE_PROOF_INVALID }
+            if at > frame.len or frame.len - at < PACKAGE_PROOF_FRAME_HEADER { return PACKAGE_PROOF_INVALID }
+            let declared = proof_cache_read_word(frame, at, 8)
+            let length = proof_cache_read_word(frame, at + 72, 8)
+            let start = at + PACKAGE_PROOF_FRAME_HEADER
+            if declared >= accepted.len or length > frame.len - start { return PACKAGE_PROOF_INVALID }
+            let prior = accepted[declared]
+            let equivalent = prior != 0 and proof_cache_read_word(frame, 8 * prior, 8) == at
+                and package_proof_alias_equivalent(&state, words, &heads, &next, prior, binding + 1)
+            if equivalent == false {
+                let check = PackageProofImportCheck { operation: heads[binding], replay: prior == 0 }
+                let checked = package_proof_import_claims(state, words, input, tokens,
+                    &frame[at + 8..at + 72], &frame[start..start + length], &check, &next)
+                if checked != 0 { return checked }
+                if prior == 0 { accepted[declared] = binding + 1 };
+            } else {
+                package_proof_reuse_lowering(state, &next, heads[prior - 1], heads[binding])
+            };
+            state[scope_binding_row(&state, binding + 1) + SCOPE_PUBLISHED_PROVIDER] = 1
+        };
+        index = index + 1
+    }
+    0
+}
+
+// This only runs after checking equivalence of both complete, ordered bodies.
+function package_proof_reuse_lowering(state: &mutable Slice<UnsignedWord>, next: &Slice<UnsignedWord>,
+    first: UnsignedWord, second: UnsignedWord) -> () effects { read(state), write(state), read(next) } {
+    let mutable source = first
+    let mutable target = second
+    while source != 0 and target != 0 {
+        let chosen = state[proof_function_row(&state, source - 1) + PROOF_PACKAGE_MASK_WIDTH]
+        state[proof_function_row(&state, target - 1) + PROOF_PACKAGE_MASK_WIDTH] = chosen
+        source = next[source - 1]
+        target = next[target - 1]
+    }
+}

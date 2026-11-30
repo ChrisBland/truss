@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 2 ]; then
+    echo "usage: $0 TRUSS_BOOTSTRAP TRUSS_SELF_HOSTED" >&2
+    exit 2
+fi
+
+bootstrap=$1
+self_hosted=$2
+package=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -z "${TRUSS_LIBRARY_ROOT:-}" ]; then
+    TRUSS_LIBRARY_ROOT=$(CDPATH= cd -- "$package/../../.." && pwd)
+    export TRUSS_LIBRARY_ROOT
+fi
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/truss-crc32-proof.XXXXXX")
+trap 'rm -rf -- "$scratch"' 0
+trap 'exit 1' 1 2 15
+mkdir "$scratch/bootstrap"
+fixture="$scratch/bootstrap"
+cp "$package/tests/partition/"*.truss "$package/tests/partition/package.lock" "$fixture/"
+"$bootstrap" fetch --locked --offline "$fixture"
+
+# Unwrap the exact methods selected by the fixture lock. Keep their bodies
+# and contracts verbatim so the ordinary source checker sees the shipping fold.
+provider="$fixture/packages/truss/hash/crc32/inline/1.0.0/inline_crc32.truss"
+awk '
+    /^    private function (fold_step|fold_window|complement)[(]/ {
+        if (copying) exit 1
+        copying = 1
+        sub(/^    private /, "")
+        print
+        next
+    }
+    copying {
+        closing = ($0 == "    }")
+        sub(/^    /, "")
+        print
+        if (closing) {
+            copying = 0
+            complete++
+            print ""
+        }
+    }
+    END { if (copying || complete != 3) exit 1 }
+' "$provider" > "$fixture/fold.truss"
+
+cp -R "$fixture" "$scratch/self-hosted"
+"$bootstrap" build --locked --offline "$fixture"
+"$fixture/build/aarch64-apple-darwin/crc32-partition-tests"
+"$bootstrap" check --locked --offline --replay-only "$fixture"
+"$self_hosted" build --locked --offline "$scratch/self-hosted"
+"$scratch/self-hosted/build/aarch64-apple-darwin/crc32-partition-tests"
+"$self_hosted" check --locked --offline --replay-only "$scratch/self-hosted"

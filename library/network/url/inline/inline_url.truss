@@ -1,0 +1,181 @@
+implementation InlineUrl of Url {
+    private function ascii_hex(byte: UInt8) -> Bool
+        ensures if result { is_hex(byte) } else { is_hex(byte) == false }
+        terminates
+    {
+        (byte >= '0' and byte <= '9') or (byte >= 'A' and byte <= 'F') or (byte >= 'a' and byte <= 'f')
+    }
+
+    private function nibble(byte: UInt8) -> UInt8
+        requires is_hex(byte)
+        ensures result <= 15 and hex_value(byte, result)
+        terminates
+    {
+        if byte <= '9' { return byte - '0' }
+        if byte <= 'F' { return byte - 55 }
+        byte - 87
+    }
+
+    private function escaped_octet(first: UInt8, second: UInt8) -> UInt8
+        requires is_hex(first) and is_hex(second)
+        ensures escaped_value(first, second, result)
+        terminates
+    {
+        let high = nibble(first)
+        let low = nibble(second)
+        high * 16 + low
+    }
+
+    function decode_hex_pair(first: UInt8, second: UInt8) -> Option<UInt8> {
+        if ascii_hex(first) == false or ascii_hex(second) == false { return None }
+        Some(escaped_octet(first, second))
+    }
+
+    function decode_unit(input: &Slice<UInt8>, start: UnsignedWord, form: Bool) -> DecodedUnit {
+        if start == input.len { return DecodedUnit { decoded: false, malformed: false, next: start, value: 0 } }
+        let byte = input[start]
+        if byte != '%' {
+            let value: UInt8 = if form and byte == '+' { 32 } else { byte }
+            return DecodedUnit { decoded: true, malformed: false, next: start + 1, value: value }
+        }
+        if input.len - start < 3 { return DecodedUnit { decoded: false, malformed: true, next: start, value: 0 } }
+        let first = input[start + 1]
+        let second = input[start + 2]
+        match decode_hex_pair(first, second) {
+            Some(value) => DecodedUnit { decoded: true, malformed: false, next: start + 3, value: value },
+            None => DecodedUnit { decoded: false, malformed: true, next: start, value: 0 },
+        }
+    }
+
+    private function scan_until(
+        input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord, first: UInt8, second: UInt8,
+    ) -> UnsignedWord
+        requires start <= end and end <= input.len
+        effects { read(input) }
+        ensures start <= result and result <= end
+            and (if result < end { input[result] == first or input[result] == second } else { true })
+        terminates
+    {
+        let mutable index = start
+        while index < end
+            invariant start <= index and index <= end
+            decreases end - index
+        {
+            let byte = input[index]
+            if byte == first or byte == second { return index }
+            index = index + 1
+        }
+        index
+    }
+
+    function next_query(input: &Slice<UInt8>, start: UnsignedWord) -> QueryField {
+        if start == input.len {
+            return QueryField { present: false, next: start, key_end: start, value_start: start, end: start }
+        }
+        let end = scan_until(input, start, input.len, '&', '&')
+        let key_end = scan_until(input, start, end, '=', '=')
+        let next = if end < input.len { end + 1 } else { end }
+        let value_start = if key_end < end { key_end + 1 } else { end }
+        QueryField { present: true, next: next, key_end: key_end, value_start: value_start, end: end }
+    }
+
+    private function ascii_letter(byte: UInt8) -> Bool terminates {
+        (byte >= 'A' and byte <= 'Z') or (byte >= 'a' and byte <= 'z')
+    }
+
+    private function ascii_digit(byte: UInt8) -> Bool terminates {
+        byte >= '0' and byte <= '9'
+    }
+
+    private function allowed_byte(byte: UInt8) -> Bool terminates {
+        if ascii_letter(byte) or ascii_digit(byte) { return true }
+        if byte == '-' or byte == '.' or byte == '_' or byte == '~' { return true }
+        if byte == ':' or byte == '/' or byte == '?' or byte == '#' or byte == '[' or byte == ']'
+            or byte == '@' { return true }
+        byte == '!' or byte == '$' or byte == '&' or byte == 39 or byte == '(' or byte == ')'
+            or byte == '*' or byte == '+' or byte == ',' or byte == ';' or byte == '='
+    }
+
+    private function check_spelling(input: &Slice<UInt8>) -> UnsignedWord
+        effects { read(input) }
+        ensures result <= input.len
+        terminates
+    {
+        let mutable index: UnsignedWord = 0
+        let mutable fragment = false
+        while index < input.len
+            invariant index <= input.len
+            decreases input.len - index
+        {
+            let byte = input[index]
+            if byte == '%' {
+                let unit = decode_unit(input, index, false)
+                if unit.decoded == false { return index }
+                index = unit.next
+            } else {
+                if allowed_byte(byte) == false { return index }
+                if byte == '#' {
+                    if fragment { return index }
+                    fragment = true
+                }
+                index = index + 1
+            }
+        }
+        index
+    }
+
+    private function check_scheme(input: &Slice<UInt8>, end: UnsignedWord) -> UnsignedWord
+        requires end <= input.len
+        effects { read(input) }
+        ensures result <= end
+        terminates
+    {
+        if end == 0 or ascii_letter(input[0]) == false { return 0 }
+        let mutable index: UnsignedWord = 1
+        while index < end
+            invariant index <= end
+            decreases end - index
+        {
+            let byte = input[index]
+            if ascii_letter(byte) == false and ascii_digit(byte) == false and byte != '+' and byte != '-'
+                and byte != '.' { return index }
+            index = index + 1
+        }
+        index
+    }
+
+    private function invalid(stop: UnsignedWord) -> UrlReference
+        ensures result.valid == false and result.stop == stop
+        terminates
+    {
+        UrlReference { valid: false, stop: stop, scheme_end: 0, has_authority: false,
+            authority_start: 0, authority_end: 0, path_start: 0, path_end: 0, query_start: 0,
+            query_end: 0, fragment_start: 0 }
+    }
+
+    function split_reference(input: &Slice<UInt8>) -> UrlReference {
+        let bad_at = check_spelling(input)
+        if bad_at < input.len { return invalid(bad_at) }
+        let fragment = scan_until(input, 0, input.len, '#', '#')
+        let path_end = scan_until(input, 0, fragment, '?', '?')
+        let prefix_end = scan_until(input, 0, path_end, ':', '/')
+        let mutable scheme_end: UnsignedWord = 0
+        let mutable after_scheme: UnsignedWord = 0
+        if prefix_end < path_end and input[prefix_end] == ':' {
+            let bad_scheme = check_scheme(input, prefix_end)
+            if prefix_end == 0 or bad_scheme < prefix_end { return invalid(bad_scheme) }
+            scheme_end = prefix_end
+            after_scheme = prefix_end + 1
+        }
+        let has_authority = path_end - after_scheme >= 2 and input[after_scheme] == '/'
+            and input[after_scheme + 1] == '/'
+        let authority_start = if has_authority { after_scheme + 2 } else { after_scheme }
+        let authority_end = if has_authority { scan_until(input, authority_start, path_end, '/', '/') }
+            else { authority_start }
+        let query_start = if path_end < fragment { path_end + 1 } else { path_end }
+        let fragment_start = if fragment < input.len { fragment + 1 } else { fragment }
+        UrlReference { valid: true, stop: input.len, scheme_end: scheme_end, has_authority: has_authority,
+            authority_start: authority_start, authority_end: authority_end, path_start: authority_end,
+            path_end: path_end, query_start: query_start, query_end: fragment, fragment_start: fragment_start }
+    }
+}

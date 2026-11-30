@@ -1,0 +1,549 @@
+implementation LinuxSqlite of Sql {
+    const IDLE: UInt8 = 0
+    const BINDING: UInt8 = 1
+    const ROWS: UInt8 = 2
+    const COMPLETE: UInt8 = 3
+    const RETIRED: UInt8 = 4
+    const AUTOCOMMIT: UInt8 = 0
+    const ACTIVE: UInt8 = 1
+    const UNKNOWN: UInt8 = 2
+    const ENGINE_ROW: UInt32 = 100
+    const ENGINE_DONE: UInt32 = 101
+    const COLUMN_LIMIT: UInt64 = 16
+    const PARAMETER_LIMIT: UInt32 = 64
+    const VALUE_BYTES: UInt64 = 4095
+    const LENGTH_RADIX: UInt64 = VALUE_BYTES + 1
+    const CACHED_COLUMN_WORDS: UInt64 = 1 + (VALUE_BYTES + 7) / 8
+    const CACHED_ROW_WORDS: UInt64 = 2 + CACHED_COLUMN_WORDS * COLUMN_LIMIT
+
+    private record Session {
+        database: UInt64, statement: UInt64, bound: UInt64, parameters: UInt32,
+        phase: UInt8, transaction: UInt8,
+    }
+    // The first words hold the database before typed session initialization and
+    // the column count. Each column starts with a kind and length word followed by packed payload.
+    representation Connection { session: Storage<Session>, row: Storage<UInt64> }
+
+    model predicate idle(connection: &Connection) {
+        connection.session.len == 0 or connection.session[0].phase == 0
+    }
+    model predicate binding(connection: &Connection) {
+        connection.session.len > 0 and connection.session[0].phase == 1
+    }
+    model predicate row_ready(connection: &Connection) {
+        connection.session.len > 0 and connection.session[0].phase == 2
+    }
+    model predicate complete(connection: &Connection) {
+        connection.session.len > 0 and connection.session[0].phase == 3
+    }
+    model predicate retired(connection: &Connection) {
+        connection.session.len > 0 and connection.session[0].phase == 4
+    }
+    model predicate autocommit(connection: &Connection) {
+        connection.session.len == 0 or connection.session[0].transaction == 0
+    }
+    model predicate transaction_active(connection: &Connection) {
+        connection.session.len > 0 and connection.session[0].transaction == 1
+    }
+    model predicate transaction_unknown(connection: &Connection) {
+        connection.session.len > 0 and connection.session[0].transaction == 2
+    }
+
+    external function open_file(path: &Slice<UInt8>) -> UInt64
+        effects { host_io, read(path) } = "sqlite_open_file";
+    external function open_memory() -> UInt64 effects { host_io } = "sqlite_open_memory";
+    external function native_close(database: UInt64) -> UInt32 effects { host_io } = "sqlite_close";
+    external function native_prepare(database: UInt64, sql: &Slice<UInt8>) -> UInt64
+        effects { host_io, read(sql) } = "sqlite_prepare_one";
+    external function native_finalize(statement: UInt64) -> UInt32 effects { host_io } = "sqlite_finalize";
+    external function native_step(statement: UInt64) -> UInt32 effects { host_io } = "sqlite_step";
+    external function native_autocommit(database: UInt64) -> UInt32
+        effects { host_io } = "sqlite_autocommit";
+    external function native_parameters(statement: UInt64) -> UInt32
+        effects { host_io } = "sqlite_parameter_count";
+    external function native_bind_null(statement: UInt64, index: UInt32) -> UInt32
+        effects { host_io } = "sqlite_bind_null";
+    external function native_bind_integer(statement: UInt64, index: UInt32, value: Int64) -> UInt32
+        effects { host_io } = "sqlite_bind_integer";
+    external function native_bind_text(statement: UInt64, index: UInt32, input: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(input) } = "sqlite_bind_text";
+    external function native_bind_blob(statement: UInt64, index: UInt32, input: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(input) } = "sqlite_bind_blob";
+    external function native_column_count(statement: UInt64) -> UInt32
+        effects { host_io } = "sqlite_column_count";
+    external function native_column_type(statement: UInt64, index: UInt32) -> UInt32
+        effects { host_io } = "sqlite_column_type";
+    external function native_column_integer(statement: UInt64, index: UInt32) -> Int64
+        effects { host_io } = "sqlite_column_integer";
+    external function native_column_length(statement: UInt64, index: UInt32, text: Bool) -> UInt32
+        effects { host_io } = "sqlite_column_length";
+    external function native_column_byte(statement: UInt64, index: UInt32, text: Bool, offset: UInt32)
+        -> UInt32 effects { host_io } = "sqlite_column_byte";
+
+    function open(target: &Slice<UInt8>) -> Result<Connection, SqlOpenError> imports B = Bytes {
+        let memory = target.len == 8 and B.starts_with(target, 0, &":memory:")
+        if memory == false {
+            if target.len < 2 { return Error(SqlInvalidTarget) }
+            match B.find_byte(target, 0) {
+                Some(at) => { if at != target.len - 1 { return Error(SqlInvalidTarget) } },
+                None => { return Error(SqlInvalidTarget) },
+            }
+        }
+        let database = if memory { open_memory() } else { open_file(target) }
+        if database == 0 { return Error(SqlOpenFailed) }
+        let row = match new_cache(database) {
+            Success(storage) => storage,
+            Error(_) => { native_close(database); return Error(SqlOpenFailed) },
+        }
+        let session = match allocate<Session>(1) {
+            Success(storage) => storage,
+            Error(_) => {
+                native_close(database)
+                release_storage(row)
+                return Error(SqlOpenFailed)
+            },
+        }
+        Success(Connection { session: session, row: row })
+    }
+
+    private function append_word(input: Storage<UInt64>, value: UInt64) -> Storage<UInt64>
+        requires input.len < input.capacity
+        ensures result.len == old(input.len) + 1 and result.capacity == old(input.capacity)
+            and same_elements_range(result, old(input), 0, old(input.len))
+            and result[old(input.len)] == value
+        terminates
+    {
+        let mutable output = input
+        let stored = initialize_next(output, value)
+        proof { assert stored }
+        output
+    }
+
+    private function append_zero(input: Storage<UInt64>) -> Storage<UInt64>
+        requires input.len < input.capacity
+        ensures result.len == old(input.len) + 1 and result.capacity == old(input.capacity)
+            and same_elements_range(result, old(input), 0, old(input.len))
+            and result[old(input.len)] == 0
+        terminates
+    {
+        let mutable output = input
+        let stored = initialize_next(output, UInt64(0))
+        proof { assert stored }
+        output
+    }
+
+    private function new_cache(database: UInt64) -> Result<Storage<UInt64>, AllocationError>
+        effects { host_io }
+        ensures match result {
+            Success(cache) => cache.len == CACHED_ROW_WORDS,
+            Error(_) => true,
+        }
+    {
+        let empty = try allocate<UInt64>(CACHED_ROW_WORDS)
+        let mutable cache = append_word(empty, database)
+        while cache.len < CACHED_ROW_WORDS
+            invariant cache.len <= CACHED_ROW_WORDS and cache.capacity == CACHED_ROW_WORDS
+            decreases CACHED_ROW_WORDS - cache.len
+        {
+            cache = append_zero(cache)
+        }
+        Success(cache)
+    }
+
+    function close(connection: Connection) -> () {
+        let session = connection.session
+        let row = connection.row
+        if session.len != 0 {
+            let current = session[0]
+            if current.statement != 0 { native_finalize(current.statement); }
+            if current.database != 0 { native_close(current.database); }
+        } else if row.len > 0 and row[0] != 0 {
+            native_close(row[0]);
+        };
+        release_storage(session)
+        release_storage(row)
+    }
+
+    function prepare(connection: Connection, sql: &Slice<UInt8>) -> SqlChange {
+        let mutable session = connection.session
+        let row = connection.row
+        if session.len > 0 and session[0].phase != IDLE {
+            return SqlInvalidState(Connection { session: session, row: row })
+        }
+        if session.capacity == 0 { return SqlLimit(Connection { session: session, row: row }) }
+        let opening = session.len == 0
+        let database = if opening { if row.len > 0 { row[0] } else { UInt64(0) } } else { session[0].database }
+        if database == 0 { return SqlRejected(Connection { session: session, row: row }) }
+        let statement = native_prepare(database, sql)
+        if statement == 0 {
+            return SqlRejected(Connection { session: session, row: row })
+        }
+        let parameters = native_parameters(statement)
+        if parameters > PARAMETER_LIMIT {
+            native_finalize(statement)
+            return SqlLimit(Connection { session: session, row: row })
+        }
+        if session.len == 0 {
+            let initial = Session { database: database, statement: statement, bound: 0,
+                parameters: parameters, phase: BINDING, transaction: AUTOCOMMIT }
+            let added = initialize_next(session, initial)
+            proof { assert added and session.len == 1 and session[0].phase == 1 }
+        } else {
+            let mutable current = session[0]
+            current.statement = statement
+            current.parameters = parameters
+            current.bound = 0
+            current.phase = BINDING
+            session[0] = current
+            proof { assert session[0].phase == 1 }
+        };
+        SqlApplied(Connection { session: session, row: row })
+    }
+
+    function parameter_count(connection: &Connection) -> UInt32 {
+        parameters_of(&connection.session)
+    }
+
+    private function parameters_of(session: &Slice<Session>) -> UInt32
+        effects { read(session) } terminates
+    {
+        if session.len == 0 { 0 } else { session[0].parameters }
+    }
+
+    function bind_scalar(connection: Connection, index: UInt32, value: SqlScalar) -> SqlChange {
+        let mutable session = connection.session
+        let row = connection.row
+        if session.len == 0 { return SqlInvalidState(Connection { session: session, row: row }) }
+        let mutable current = session[0]
+        if current.phase != BINDING { return SqlInvalidState(Connection { session: session, row: row }) }
+        if index >= current.parameters or index >= PARAMETER_LIMIT {
+            return SqlInvalidParameter(Connection { session: session, row: row })
+        }
+        let slot = index + 1
+        let code = match value {
+            SqlNull => native_bind_null(current.statement, slot),
+            SqlInteger(integer) => native_bind_integer(current.statement, slot, integer),
+        }
+        let bit = shift_left(UInt64(1), UInt64(index))
+        if code != 0 {
+            current.bound = bitwise_and(current.bound, bitwise_not(bit))
+            session[0] = current
+            return SqlRejected(Connection { session: session, row: row })
+        }
+        current.bound = bitwise_or(current.bound, bit)
+        session[0] = current
+        proof { assert session[0].phase == 1 }
+        SqlApplied(Connection { session: session, row: row })
+    }
+
+    private function accepts_text(input: &Slice<UInt8>) -> Bool
+        imports B = Bytes, U = Utf8 effects { read(input) } terminates
+    {
+        let checked = U.validate(input)
+        if checked.valid == false { return false }
+        match B.find_byte(input, 0) { Some(_) => false, None => true }
+    }
+
+    function bind_bytes(connection: Connection, index: UInt32, kind: SqlBytes,
+        input: &Slice<UInt8>) -> SqlChange
+    {
+        let mutable session = connection.session
+        let row = connection.row
+        if session.len == 0 { return SqlInvalidState(Connection { session: session, row: row }) }
+        let mutable current = session[0]
+        if current.phase != BINDING { return SqlInvalidState(Connection { session: session, row: row }) }
+        if index >= current.parameters or index >= PARAMETER_LIMIT {
+            return SqlInvalidParameter(Connection { session: session, row: row })
+        }
+        let slot = index + 1
+        let code = match kind {
+            SqlText => {
+                if accepts_text(input) == false {
+                    return SqlRejected(Connection { session: session, row: row })
+                }
+                native_bind_text(current.statement, slot, input)
+            },
+            SqlBlob => native_bind_blob(current.statement, slot, input),
+        }
+        let bit = shift_left(UInt64(1), UInt64(index))
+        if code != 0 {
+            current.bound = bitwise_and(current.bound, bitwise_not(bit))
+            session[0] = current
+            return SqlRejected(Connection { session: session, row: row })
+        }
+        current.bound = bitwise_or(current.bound, bit)
+        session[0] = current
+        proof { assert session[0].phase == 1 }
+        SqlApplied(Connection { session: session, row: row })
+    }
+
+    private function all_bound(parameters: UInt32, bound: UInt64) -> Bool terminates {
+        if parameters == 0 { return bound == 0 }
+        if parameters > PARAMETER_LIMIT { return false }
+        bound == shift_right(UInt64(18446744073709551615), UInt64(PARAMETER_LIMIT - parameters))
+    }
+
+    private function capture_column(statement: UInt64, index: UInt32, destination: &mutable Slice<UInt64>)
+        -> Bool effects { host_io, write(destination) }
+    {
+        if destination.len < CACHED_COLUMN_WORDS { return false }
+        let kind = native_column_type(statement, index)
+        if kind == 1 {
+            destination[0] = LENGTH_RADIX
+            destination[1] = reinterpret_bits<UInt64>(native_column_integer(statement, index))
+            return true
+        }
+        if kind == 5 { destination[0] = 5 * LENGTH_RADIX; return true }
+        if kind != 3 and kind != 4 { return false }
+        let text = kind == 3
+        let length = UInt64(native_column_length(statement, index, text))
+        if length > VALUE_BYTES { return false }
+
+        let mutable offset: UInt64 = 0
+        let mutable packed: UInt64 = 0
+        while offset < length
+            invariant offset <= length and length <= VALUE_BYTES
+            invariant destination.len >= CACHED_COLUMN_WORDS
+            decreases length - offset
+        {
+            let byte = native_column_byte(statement, index, text, UInt32(offset))
+            if byte >= 256 { return false }
+            let lane = offset modulo 8
+            packed = bitwise_or(packed, shift_left(UInt64(byte), lane * 8))
+            if lane == 7 or offset + 1 == length {
+                let slot = 1 + offset / 8
+                if slot >= destination.len { return false }
+                destination[slot] = packed
+                packed = 0
+            };
+            offset = offset + 1
+        }
+        destination[0] = UInt64(kind) * LENGTH_RADIX + length
+        true
+    }
+
+    private function capture_row(statement: UInt64, destination: &mutable Slice<UInt64>) -> Bool
+        effects { host_io, write(destination) }
+    {
+        let count = UInt64(native_column_count(statement))
+        if count > COLUMN_LIMIT or destination.len < CACHED_ROW_WORDS { return false }
+        let mutable index: UInt64 = 0
+        while index < count
+            invariant index <= count and count <= COLUMN_LIMIT
+            invariant destination.len >= CACHED_ROW_WORDS
+            decreases count - index
+        {
+            let start = 2 + index * CACHED_COLUMN_WORDS
+            if capture_column(statement, UInt32(index), &mutable destination[start..start + CACHED_COLUMN_WORDS]) == false {
+                return false
+            }
+            index = index + 1
+        }
+        destination[1] = count
+        true
+    }
+
+    function step(connection: Connection, cancelled: Bool) -> SqlAdvance {
+        let mutable session = connection.session
+        let mutable row = connection.row
+        if session.len == 0 { return SqlStepInvalidState(Connection { session: session, row: row }) }
+        let mutable current = session[0]
+        if current.phase != BINDING and current.phase != ROWS {
+            return SqlStepInvalidState(Connection { session: session, row: row })
+        }
+        if cancelled { return SqlStepCancelled(Connection { session: session, row: row }) }
+        if current.phase == BINDING and all_bound(current.parameters, current.bound) == false {
+            return SqlStepNeedParameter(Connection { session: session, row: row })
+        }
+        let code = native_step(current.statement)
+        current.transaction = if native_autocommit(current.database) == 0 { ACTIVE } else { AUTOCOMMIT }
+
+        if code == ENGINE_ROW and capture_row(current.statement, &mutable row) {
+            current.phase = ROWS
+            session[0] = current
+            proof { assert session[0].phase == 2 }
+            return SqlStepRow(Connection { session: session, row: row })
+        }
+        current.phase = COMPLETE
+        session[0] = current
+        proof { assert session[0].phase == 3 }
+        if code == ENGINE_DONE { return SqlStepDone(Connection { session: session, row: row }) }
+        SqlStepRejected(Connection { session: session, row: row })
+    }
+
+    function column(connection: &Connection, index: UInt32) -> SqlColumn {
+        read_cached(&connection.row, index)
+    }
+
+    private function read_cached(row: &Slice<UInt64>, index: UInt32) -> SqlColumn
+        effects { read(row) } terminates
+    {
+        let start = 2 + UInt64(index) * CACHED_COLUMN_WORDS
+        if start + CACHED_COLUMN_WORDS > row.len or UInt64(index) >= row[1] { return SqlColumnMissing }
+        let header = row[start]
+        let kind = header / LENGTH_RADIX
+        let length = header modulo LENGTH_RADIX
+        if kind == 1 { return SqlColumnInteger(reinterpret_bits<Int64>(row[start + 1])) }
+        if kind == 3 { return SqlColumnText(length) }
+        if kind == 4 { return SqlColumnBlob(length) }
+        if kind == 5 { return SqlColumnNull }
+        SqlColumnMissing
+    }
+
+    function column_byte(connection: &Connection, index: UInt32, offset: UnsignedWord) -> Option<UInt8> {
+        read_cached_byte(&connection.row, index, offset)
+    }
+
+    private function read_cached_byte(row: &Slice<UInt64>, index: UInt32, offset: UnsignedWord)
+        -> Option<UInt8> effects { read(row) } terminates
+    {
+        let start = 2 + UInt64(index) * CACHED_COLUMN_WORDS
+        if start + CACHED_COLUMN_WORDS > row.len or UInt64(index) >= row[1] { return None }
+        let header = row[start]
+        let kind = header / LENGTH_RADIX
+        if kind != 3 and kind != 4 { return None }
+        if offset >= header modulo LENGTH_RADIX or offset >= VALUE_BYTES { return None }
+        let slot = start + 1 + offset / 8
+        if slot >= row.len { return None }
+        Some(UInt8(shift_right(row[slot], (offset modulo 8) * 8) modulo 256))
+    }
+
+    function finish(connection: Connection) -> SqlChange {
+        let mutable session = connection.session
+        let row = connection.row
+        if session.len == 0 { return SqlInvalidState(Connection { session: session, row: row }) }
+        let mutable current = session[0]
+        if current.phase == IDLE or current.phase == RETIRED {
+            return SqlInvalidState(Connection { session: session, row: row })
+        }
+        let code = native_finalize(current.statement)
+        current.statement = 0
+        current.parameters = 0
+        current.bound = 0
+        current.phase = IDLE
+        session[0] = current
+        proof { assert session[0].phase == 0 }
+        if code != 0 { return SqlRejected(Connection { session: session, row: row }) }
+        SqlApplied(Connection { session: session, row: row })
+    }
+
+    function begin(connection: Connection) -> SqlChange {
+        let mutable session = connection.session
+        let row = connection.row
+        if session.len > 0 and (session[0].phase != IDLE or session[0].transaction != AUTOCOMMIT) {
+            return SqlInvalidState(Connection { session: session, row: row })
+        }
+        if session.capacity == 0 { return SqlLimit(Connection { session: session, row: row }) }
+        let opening = session.len == 0
+        let database = if opening { if row.len > 0 { row[0] } else { UInt64(0) } } else { session[0].database }
+        if database == 0 { return SqlRejected(Connection { session: session, row: row }) }
+        let control = native_prepare(database, &"BEGIN")
+        let applied = if control == 0 { false } else {
+            let code = native_step(control)
+            let finished = native_finalize(control)
+            code == ENGINE_DONE and finished == 0
+        }
+        let active = native_autocommit(database) == 0
+        if applied == false or active == false {
+            if active {
+                if session.len == 0 {
+                    let initial = Session { database: database, statement: 0, bound: 0,
+                        parameters: 0, phase: RETIRED, transaction: UNKNOWN }
+                    let added = initialize_next(session, initial)
+                    proof { assert added and session.len == 1 and session[0].phase == 4 and session[0].transaction == 2 }
+                } else {
+                    let mutable current = session[0]
+                    current.phase = RETIRED
+                    current.transaction = UNKNOWN
+                    session[0] = current
+                    proof { assert session[0].phase == 4 and session[0].transaction == 2 }
+                };
+                return SqlOutcomeUnknown(Connection { session: session, row: row })
+            };
+            return SqlRejected(Connection { session: session, row: row })
+        }
+        if session.len == 0 {
+            let initial = Session { database: database, statement: 0, bound: 0,
+                parameters: 0, phase: IDLE, transaction: ACTIVE }
+            let added = initialize_next(session, initial)
+            proof { assert added and session.len == 1 and session[0].phase == 0 and session[0].transaction == 1 }
+        } else {
+            let mutable current = session[0]
+            current.transaction = ACTIVE
+            session[0] = current
+            proof { assert session[0].phase == 0 and session[0].transaction == 1 }
+        };
+        SqlApplied(Connection { session: session, row: row })
+    }
+
+    function commit(connection: Connection) -> SqlChange {
+        let mutable session = connection.session
+        let row = connection.row
+        if session.len == 0 { return SqlInvalidState(Connection { session: session, row: row }) }
+        let mutable current = session[0]
+        if current.phase != IDLE or current.transaction != ACTIVE {
+            return SqlInvalidState(Connection { session: session, row: row })
+        }
+        let control = native_prepare(current.database, &"COMMIT")
+        let applied = if control == 0 { false } else {
+            let code = native_step(control)
+            let finished = native_finalize(control)
+            code == ENGINE_DONE and finished == 0
+        }
+        let active = native_autocommit(current.database) == 0
+        if applied and active == false {
+            current.transaction = AUTOCOMMIT
+            session[0] = current
+            proof { assert session[0].phase == 0 and session[0].transaction == 0 }
+            return SqlApplied(Connection { session: session, row: row })
+        }
+        if applied == false and active {
+            return SqlRejected(Connection { session: session, row: row })
+        }
+        current.phase = RETIRED
+        current.transaction = UNKNOWN
+        session[0] = current
+        proof { assert session[0].phase == 4 and session[0].transaction == 2 }
+        SqlOutcomeUnknown(Connection { session: session, row: row })
+    }
+
+    function rollback(connection: Connection) -> SqlChange {
+        let mutable session = connection.session
+        let row = connection.row
+        if session.len == 0 { return SqlInvalidState(Connection { session: session, row: row }) }
+        let mutable current = session[0]
+        if current.phase != IDLE or current.transaction != ACTIVE {
+            return SqlInvalidState(Connection { session: session, row: row })
+        }
+        let control = native_prepare(current.database, &"ROLLBACK")
+        let applied = if control == 0 { false } else {
+            let code = native_step(control)
+            let finished = native_finalize(control)
+            code == ENGINE_DONE and finished == 0
+        }
+        let active = native_autocommit(current.database) == 0
+        if applied and active == false {
+            current.transaction = AUTOCOMMIT
+            session[0] = current
+            proof { assert session[0].phase == 0 and session[0].transaction == 0 }
+            return SqlApplied(Connection { session: session, row: row })
+        }
+        if applied == false and active {
+            return SqlRejected(Connection { session: session, row: row })
+        }
+        current.phase = RETIRED
+        current.transaction = UNKNOWN
+        session[0] = current
+        proof { assert session[0].phase == 4 and session[0].transaction == 2 }
+        SqlOutcomeUnknown(Connection { session: session, row: row })
+    }
+
+
+    function copy_cancel_token(connection: &Connection, output: &mutable Slice<UInt8>) -> UnsignedWord {
+        0
+    }
+
+    function request_cancel(target: &Slice<UInt8>, token: &Slice<UInt8>) -> SqlCancelDispatch {
+        SqlCancelUnavailable
+    }
+}

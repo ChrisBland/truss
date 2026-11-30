@@ -1,0 +1,173 @@
+function has_field(head: &Slice<UInt8>, name: &Slice<UInt8>, value: &Slice<UInt8>, compare_value: Bool) -> Bool
+    imports H = Http, B = Bytes effects { read(head), read(name), read(value) }
+{
+    let mutable at: UnsignedWord = 0
+    while at < head.len invariant at <= head.len {
+        let field = H.next_header(head, at)
+        if field.kind != HeaderField or field.next <= at { return false }
+        if field.name_end - field.name_start == name.len and B.starts_with(head, field.name_start, name) {
+            return compare_value == false or (field.value_end - field.value_start == value.len
+                and B.starts_with(head, field.value_start, value))
+        }
+        at = field.next
+    }
+    false
+}
+
+function has_length(head: &Slice<UInt8>, expected_length: UnsignedWord) -> Bool
+    imports H = Http, B = Bytes, N = Numbers effects { read(head) }
+{
+    let mutable at: UnsignedWord = 0
+    while at < head.len invariant at <= head.len {
+        let field = H.next_header(head, at)
+        if field.kind != HeaderField or field.next <= at { return false }
+        if field.name_end - field.name_start == 14 and B.starts_with(head, field.name_start, &"Content-Length") {
+            return match N.parse_decimal(&head[field.value_start..field.value_end]) {
+                NumberParsed(count) => count == expected_length,
+                NumberEmpty => false, NumberInvalidByte(_) => false, NumberOverflow(_) => false,
+            }
+        }
+        at = field.next
+    }
+    false
+}
+
+function status_is(head: &Slice<UInt8>, expected: UInt16) -> Bool
+    imports B = Bytes, N = Numbers effects { read(head) }
+{
+    if head.len < 13 or B.starts_with(head, 0, &"HTTP/1.1 ") == false { return false }
+    match N.parse_decimal(&head[9..12]) {
+        NumberParsed(value) => value == UnsignedWord(expected),
+        NumberEmpty => false, NumberInvalidByte(_) => false, NumberOverflow(_) => false,
+    }
+}
+
+function expected(head: &Slice<UInt8>, status: UInt16, first: UnsignedWord, end: UnsignedWord, body: Bool,
+    range: &Slice<UInt8>) -> Bool
+    imports S = HttpStaticResponse effects { read(head), read(range) }
+{
+    let mutable output: [UInt8; 512] = [255; 512]
+    match S.choose(head, 256, 10, &"\"a,b\"") {
+        StaticSelected(reply) => {
+            if reply.status != status or reply.start != first or reply.end != end or reply.send_body != body { return false }
+            let written = S.write_head(&reply, &"\"a,b\"", &"application/octet-stream", &mutable output)
+            if written == 0 or written >= output.len or output[written] != 255 { return false }
+            if status_is(&output[0..written], status) == false { return false }
+            if has_field(&output[0..written], &"ETag", &"\"a,b\"", true) == false { return false }
+            if range.len == 0 {
+                if has_field(&output[0..written], &"Content-Range", &"", false) { return false }
+            } else if has_field(&output[0..written], &"Content-Range", range, true) == false { return false }
+            if status == 304 { return has_field(&output[0..written], &"Content-Length", &"", false) == false }
+            has_length(&output[0..written], reply.end - reply.start)
+        },
+        StaticRequestError(_) => false,
+        StaticMetadataInvalid => false,
+    }
+}
+
+function ranges() -> UInt8 effects {} {
+    if expected(&"GET /x HTTP/1.1\r\nHost: x\r\nRange: bytes=2-4\r\n\r\n", 206, 2, 5, true, &"bytes 2-4/10") == false { return 1 }
+    if expected(&"GET /x HTTP/1.1\r\nHost: x\r\nRange: bytes=-3\r\n\r\n", 206, 7, 10, true, &"bytes 7-9/10") == false { return 2 }
+    if expected(&"GET /x HTTP/1.1\r\nHost: x\r\nRange: bytes=7-\r\n\r\n", 206, 7, 10, true, &"bytes 7-9/10") == false { return 3 }
+    if expected(&"GET /x HTTP/1.1\r\nHost: x\r\nRange: bytes=7-999\r\n\r\n", 206, 7, 10, true, &"bytes 7-9/10") == false { return 4 }
+    if expected(&"GET /x HTTP/1.1\r\nHost: x\r\nRange: bytes=11-12\r\n\r\n", 416, 0, 0, false, &"bytes */10") == false { return 5 }
+    0
+}
+
+function conditional() -> UInt8 effects {} {
+    if expected(&"GET /x HTTP/1.1\r\nHost: x\r\nIf-None-Match: \"other\", W/\"a,b\"\r\nRange: bytes=1-4\r\n\r\n",
+        304, 0, 0, false, &"") == false { return 6 }
+    if expected(&"HEAD /x HTTP/1.1\r\nHost: x\r\nIf-None-Match: *\r\n\r\n", 304, 0, 0, false, &"") == false { return 7 }
+    if expected(&"GET /x HTTP/1.1\r\nHost: x\r\nIf-Match: W/\"a,b\"\r\nIf-None-Match: *\r\n\r\n",
+        412, 0, 0, false, &"") == false { return 8 }
+    if expected(&"GET /x HTTP/1.1\r\nHost: x\r\nRange: bytes=8-\r\nIf-Range: \"a,b\"\r\n\r\n",
+        206, 8, 10, true, &"bytes 8-9/10") == false { return 9 }
+    if expected(&"GET /x HTTP/1.1\r\nHost: x\r\nRange: bytes=8-\r\nIf-Range: W/\"a,b\"\r\n\r\n",
+        200, 0, 10, true, &"") == false { return 10 }
+    0
+}
+
+function fallbacks() -> UInt8 effects {} {
+    if expected(&"HEAD /x HTTP/1.1\r\nHost: x\r\nRange: bytes=2-4\r\n\r\n", 200, 0, 10, false, &"") == false { return 11 }
+    if expected(&"GET /x HTTP/1.1\r\nHost: x\r\nRange: bytes=1-2,4-5\r\n\r\n", 200, 0, 10, true, &"") == false { return 12 }
+    if expected(&"GET /x HTTP/1.1\r\nHost: x\r\nRange: bytes=18446744073709551616-\r\n\r\n",
+        200, 0, 10, true, &"") == false { return 13 }
+    if expected(&"GET /x HTTP/1.1\r\nHost: x\r\nIf-None-Match: \"other\"\r\nIF-nONE-MATCH: W/\"a,b\"\r\n\r\n",
+        304, 0, 0, false, &"") == false { return 14 }
+    0
+}
+
+function rejected(head: &Slice<UInt8>, tag: &Slice<UInt8>, maximum: UnsignedWord, capacity: UnsignedWord) -> UInt16
+    imports S = HttpStaticResponse effects { read(head), read(tag) }
+    requires capacity <= 256
+{
+    let mutable output: [UInt8; 256] = [255; 256]
+    let status: UInt16 = match S.choose(head, maximum, 10, tag) {
+        StaticSelected(plan) => if S.write_head(&plan, tag, &"", &mutable output[0..capacity]) == 0 { 2 } else { 0 },
+        StaticRequestError(code) => code,
+        StaticMetadataInvalid => 1,
+    }
+    if output[0] != 255 { return 0 }
+    status
+}
+
+function invalid() -> UInt8 effects {} {
+    let plain = "GET /x HTTP/1.1\r\nHost: x\r\n\r\n"
+    if rejected(&plain, &"\"a,b\"", 8, 256) != 431 { return 15 }
+    if rejected(&plain, &"\"a\r\nb\"", 256, 256) != 1 { return 16 }
+    if rejected(&plain, &"\"a,b\"", 256, 8) != 2 { return 17 }
+    if rejected(&"POST /x HTTP/1.1\r\nHost: x\r\n\r\n", &"\"a,b\"", 256, 256) != 405 { return 18 }
+    if rejected(&"GET /x HTTP/1.1\r\nHost: x\r\nIf-None-Match: *, \"a,b\"\r\n\r\n", &"\"a,b\"", 256, 256) != 400 { return 19 }
+    0
+}
+
+function large_range() -> Bool imports S = HttpStaticResponse effects {} {
+    let request = "GET /x HTTP/1.1\r\nHost: x\r\nRange: bytes=18446744073709551614-18446744073709551615\r\n\r\n"
+    match S.choose(&request, 256, 18446744073709551615, &"\"x\"") {
+        StaticSelected(plan) => {
+            if plan.status != 206 or plan.start != 18446744073709551614 or plan.end != 18446744073709551615 {
+                return false
+            }
+            let mutable output: [UInt8; 256] = [0; 256]
+            let written = S.write_head(&plan, &"\"x\"", &"", &mutable output)
+            has_field(&output[0..written], &"Content-Range", &"bytes 18446744073709551614-18446744073709551614/18446744073709551615", true)
+                and has_length(&output[0..written], 1)
+        },
+        StaticRequestError(_) => false, StaticMetadataInvalid => false,
+    }
+}
+
+function empty_range() -> Bool imports S = HttpStaticResponse effects {} {
+    let request = "GET /x HTTP/1.1\r\nHost: x\r\nRange: bytes=0-1\r\n\r\n"
+    match S.choose(&request, 256, 0, &"\"x\"") {
+        StaticSelected(plan) => {
+            if plan.status != 416 or plan.send_body { return false }
+            let mutable output: [UInt8; 256] = [0; 256]
+            let written = S.write_head(&plan, &"\"x\"", &"", &mutable output)
+            has_field(&output[0..written], &"Content-Range", &"bytes */0", true)
+                and has_length(&output[0..written], 0)
+        },
+        StaticRequestError(_) => false, StaticMetadataInvalid => false,
+    }
+}
+
+function forged() -> Bool imports S = HttpStaticResponse effects {} {
+    let fake = S.StaticFilePlan { minor: 1, status: 206, size: 4, start: 3, end: 5, send_body: true }
+    let mutable output: [UInt8; 256] = [91; 256]
+    S.write_head(&fake, &"\"x\"", &"", &mutable output) == 0 and output[0] == 91
+}
+
+function main() -> UInt8 effects {} {
+    let ranged = ranges()
+    if ranged != 0 { return ranged }
+    let tagged = conditional()
+    if tagged != 0 { return tagged }
+    let ignored = fallbacks()
+    if ignored != 0 { return ignored }
+    let bad = invalid()
+    if bad != 0 { return bad }
+    if large_range() == false { return 20 }
+    if empty_range() == false { return 21 }
+    if forged() == false { return 22 }
+    0
+}

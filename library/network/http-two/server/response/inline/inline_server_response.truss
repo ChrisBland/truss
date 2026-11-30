@@ -1,0 +1,85 @@
+implementation InlineHttpTwoServerResponse of HttpTwoServerResponse {
+    const MAX_FLOW: UInt32 = 2147483647
+    const MAX_STREAM: Int64 = 2147483647
+    const MIN_FLOW: Int64 = -2147483647
+    const MAX_PAYLOAD: UInt32 = 16777215
+
+    private function permits(prior: &ServerResponseProgress, headers: Bool, end_stream: Bool)
+        -> Bool imports S = HttpTwoStreamState effects { read(prior) }
+        requires prior.opened
+        terminates
+    {
+        let stream = S.StreamState { opened: prior.opened, local_closed: prior.local_closed, remote_closed: prior.remote_closed }
+        let step = if headers { S.headers(&stream, false, true, end_stream) } else { S.data(&stream, false, end_stream) }
+        match step {
+            StreamApplied(next) => next.local_closed == end_stream,
+            StreamDiscarded => false, StreamClosedError => false, StreamProtocolError => false, StreamLocalError => false,
+        }
+    }
+
+    private function amount(remaining: UnsignedWord, credit: &ServerResponseCredit) -> UInt32
+        effects { read(credit) }
+        requires remaining > 0 and credit.connection > 0 and credit.stream > 0 and credit.stream <= MAX_STREAM
+            and credit.max_payload > 0 and credit.max_payload <= MAX_PAYLOAD
+        ensures result > 0 and result <= remaining and result <= credit.max_payload
+            and result <= credit.connection and result <= credit.stream
+            and (result == remaining or result == credit.max_payload or result == credit.connection or result == credit.stream)
+        terminates
+    {
+        let connection = if credit.connection < credit.max_payload { credit.connection } else { credit.max_payload }
+        let both = if Int64(connection) < credit.stream { connection } else { UInt32(credit.stream) }
+        if remaining < UnsignedWord(both) { UInt32(remaining) } else { both }
+    }
+
+    private function payload(prior: &ServerResponseProgress, length: UnsignedWord, credit: &ServerResponseCredit)
+        -> ServerResponseStep imports F = HttpTwoFlowControl effects { read(prior), read(credit) }
+        requires prior.opened and prior.sent < length and credit.connection > 0 and credit.stream > 0
+            and credit.connection <= MAX_FLOW and credit.stream <= MAX_STREAM
+            and credit.max_payload > 0 and credit.max_payload <= MAX_PAYLOAD
+        ensures match result {
+            ServerResponsePayload(data) => data.start == prior.sent and data.start < data.end and data.end <= length
+                and (if data.end == length { data.end_stream } else { data.end_stream == false })
+                and data.end - data.start <= credit.max_payload and data.end - data.start <= credit.connection
+                and data.end - data.start <= credit.stream
+                and (data.end == length or data.end - data.start == credit.max_payload
+                    or data.end - data.start == credit.connection or data.end - data.start == credit.stream)
+                and data.connection == credit.connection - (data.end - data.start)
+                and data.stream == credit.stream - (data.end - data.start),
+            ServerResponseHeaders(_) => false, ServerResponseFinished => false,
+            ServerResponseWaitRequest => false, ServerResponseWaitCredit => false, ServerResponseInvalid => true,
+        }
+        terminates
+    {
+        let count = amount(length - prior.sent, credit)
+        let end = prior.sent + UnsignedWord(count)
+        let last = end == length
+        if permits(prior, false, last) == false { return ServerResponseInvalid }
+        match F.reserve_data(credit.connection, credit.stream, count, last) {
+            DataGranted(next) => ServerResponsePayload(ServerResponseData { start: prior.sent, end: end,
+                end_stream: last, connection: next.connection, stream: next.stream }),
+            DataBlocked => ServerResponseInvalid,
+            DataInvalid => ServerResponseInvalid,
+        }
+    }
+
+    function offer(prior: &ServerResponseProgress, lengths: &ServerResponseLengths, credit: &ServerResponseCredit)
+        -> ServerResponseStep
+    {
+        if prior.opened == false { return ServerResponseInvalid }
+        if prior.local_closed { return ServerResponseFinished }
+        if prior.remote_closed == false { return ServerResponseWaitRequest }
+        if credit.connection > MAX_FLOW or credit.stream > MAX_STREAM or credit.stream < MIN_FLOW
+            or credit.max_payload == 0 or credit.max_payload > MAX_PAYLOAD { return ServerResponseInvalid }
+        let ended = lengths.suppress_body or lengths.body == 0
+        if prior.headers_sent == false {
+            if prior.sent != 0 or lengths.fields == 0 or lengths.fields > UnsignedWord(credit.max_payload) {
+                return ServerResponseInvalid
+            }
+            if permits(prior, true, ended) == false { return ServerResponseInvalid }
+            return ServerResponseHeaders(ended)
+        }
+        if ended or prior.sent >= lengths.body { return ServerResponseInvalid }
+        if credit.connection == 0 or credit.stream <= 0 { return ServerResponseWaitCredit }
+        payload(prior, lengths.body, credit)
+    }
+}

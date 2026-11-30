@@ -1,0 +1,90 @@
+const HEAD_LIMIT: UnsignedWord = 384
+const BODY_LIMIT: UnsignedWord = 64
+const INPUT_CAPACITY: UnsignedWord = 512
+const OUTPUT_CAPACITY: UnsignedWord = 192
+
+record Reply { wire_length: UnsignedWord, keep_alive: Bool, body: StaticSpan }
+
+function reply(output: &mutable Slice<UInt8>, status: UInt16, keep_alive: Bool, body: &Slice<UInt8>, head_only: Bool)
+    -> Reply imports D = HttpDispatch effects { write(output), read(body) } {
+    let response = D.DispatchReply { minor: 1, status: status, keep_alive: keep_alive, head_only: head_only }
+    let written = D.write(&response, body, &"", output)
+    Reply { wire_length: written, keep_alive: keep_alive, body: no_static_body() }
+}
+
+function target_is(path: &Slice<UInt8>, pattern: &Slice<UInt8>) -> Bool
+    imports B = Bytes effects { read(path), read(pattern) } {
+    path.len == pattern.len and B.starts_with(path, 0, pattern)
+}
+
+const HANDLER_ALPHA: UInt8 = 1
+const HANDLER_BETA: UInt8 = 2
+const HANDLER_FRAGMENT: UInt8 = 3
+const HANDLER_STATIC: UInt8 = 4
+const HANDLER_STATIC_LARGE: UInt8 = 5
+const HANDLER_ECHO: UInt8 = 6
+const HANDLER_INGEST: UInt8 = 7
+
+record ReactorRoute { handler: UInt8, status: UInt16, head: Bool }
+
+function reactor_route(method: UInt8, path: &Slice<UInt8>) -> ReactorRoute
+    imports R = HttpRouter effects { read(path) }
+{
+    let table: [R.HttpRouteEntry; 7] = [
+        R.HttpRouteEntry { start: 0, end: 6, method: 1, handler: HANDLER_ALPHA },
+        R.HttpRouteEntry { start: 6, end: 11, method: 1, handler: HANDLER_BETA },
+        R.HttpRouteEntry { start: 11, end: 20, method: 1, handler: HANDLER_FRAGMENT },
+        R.HttpRouteEntry { start: 20, end: 27, method: 1, handler: HANDLER_STATIC },
+        R.HttpRouteEntry { start: 27, end: 40, method: 1, handler: HANDLER_STATIC_LARGE },
+        R.HttpRouteEntry { start: 40, end: 45, method: 2, handler: HANDLER_ECHO },
+        R.HttpRouteEntry { start: 45, end: 52, method: 2, handler: HANDLER_INGEST },
+    ]
+    match R.lookup(method, path, &"/alpha/beta/fragment/static/static/large/echo/ingest", &table) {
+        RouteMatched(found) => ReactorRoute { handler: table[found.index].handler, status: 200, head: found.head },
+        RouteMissing => ReactorRoute { handler: 0, status: if method == 2 { 405 } else { 404 }, head: method == 3 },
+        RouteMethodDenied => ReactorRoute { handler: 0, status: 405, head: false },
+        RouteInvalid => ReactorRoute { handler: 0, status: 400, head: false },
+    }
+}
+
+function plan_reply(plan: &D.DispatchRequest, input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> Reply
+    imports D = HttpDispatch effects { read(plan), read(input), write(output) }
+{
+    if plan.minor != 1 { return reply(output, 505, false, &"", false) }
+    if plan.method != 1 and plan.method != 2 and plan.method != 3 { return reply(output, 405, false, &"", false) }
+    if plan.asterisk or plan.path_start > plan.path_end or plan.path_end > plan.head_end
+        or plan.head_end > plan.body_end or plan.body_end > input.len
+    {
+        return reply(output, 400, false, &"", false)
+    }
+    if plan.method != 2 and plan.head_end != plan.body_end { return reply(output, 413, false, &"", false) }
+    let route = if plan.implicit_root { reactor_route(plan.method, &"/") } else {
+        reactor_route(plan.method, &input[plan.path_start..plan.path_end])
+    }
+    if route.status != 200 {
+        return reply(output, route.status, route.status == 404 and plan.keep_alive, &"", route.head)
+    }
+    if route.handler == HANDLER_ECHO {
+        return reply(output, 200, plan.keep_alive, &input[plan.head_end..plan.body_end], false)
+    }
+    if route.handler == HANDLER_STATIC {
+        return serve_static(&input[0..plan.head_end], STATIC_LENGTH, &"\"fixture-v1\"", output)
+    }
+    if route.handler == HANDLER_STATIC_LARGE {
+        return serve_static(&input[0..plan.head_end], BINARY_LENGTH, &"\"fixture-binary-v1\"", output)
+    }
+    if route.handler == HANDLER_ALPHA { return reply(output, 200, plan.keep_alive, &"A", route.head) }
+    if route.handler == HANDLER_BETA { return reply(output, 200, plan.keep_alive, &"B", route.head) }
+    if route.handler == HANDLER_FRAGMENT { return reply(output, 200, plan.keep_alive, &"F", route.head) }
+    reply(output, 404, plan.keep_alive, &"", route.head)
+}
+
+function retain_suffix(input: &mutable Slice<UInt8>, head: UnsignedWord, count: UnsignedWord) -> Bool
+    imports B = Bytes effects { read(input), write(input) } {
+    if head > count or count > input.len { return false }
+    let left = count - head
+    if left == 0 { return true }
+    let mutable tail: [UInt8; INPUT_CAPACITY] = [0; INPUT_CAPACITY]
+    if B.copy(&mutable tail, 0, &input, head, left).ok == false { return false }
+    B.copy(input, 0, &tail, 0, left).ok
+}

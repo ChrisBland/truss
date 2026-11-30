@@ -1,0 +1,111 @@
+function shutdown(reactor: &mutable T.Reactor, stop: UInt64, other: &Peer, input: &Slice<UInt8>) -> UInt8
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor), read(other), read(input) }
+{
+    if incomplete_frame(other, input) == false or T.request_wake(reactor) == false { return 6 }
+    let observed = T.wait(reactor, clock(), stop, true)
+    let latched = T.wait(reactor, clock(), stop, true)
+    if observed.status != 2 or observed.listener_ready or latched.status != 2 { return 7 }
+    if status(&"cancelled\n") { 0 } else { 8 }
+}
+
+function run_h2(reactor: &mutable T.Reactor, stop: UInt64, source: &D.File, source_extent: Option<UnsignedWord>) -> UInt8
+    imports T = TlsReactor, S = HttpTwoSettings, O = HttpTwoServerSend, R = HttpTwoServerReceive, D = RootedDirectories
+    effects { host_io, read(reactor), write(reactor), read(source) }
+{
+    let mutable first = new_peer(0, 0)
+    let mutable second = new_peer(1, 0)
+    let mutable first_in: [UInt8; INPUT_BYTES] = [0; INPUT_BYTES]
+    let mutable second_in: [UInt8; INPUT_BYTES] = [0; INPUT_BYTES]
+    let mutable first_out: [UInt8; OUTPUT_BYTES] = [0; OUTPUT_BYTES]
+    let mutable second_out: [UInt8; OUTPUT_BYTES] = [0; OUTPUT_BYTES]
+    let mutable first_table: [UInt8; TABLE_BYTES] = [0; TABLE_BYTES]
+    let mutable second_table: [UInt8; TABLE_BYTES] = [0; TABLE_BYTES]
+    let mutable first_fields: [UInt8; BLOCK_BYTES] = [0; BLOCK_BYTES]
+    let mutable second_fields: [UInt8; BLOCK_BYTES] = [0; BLOCK_BYTES]
+    let mutable first_settings = S.initial(false)
+    let mutable second_settings = S.initial(false)
+    let slot = empty_slot()
+    let mutable first_slots: [ReactorSlot<O.ServerSendState, R.ServerReceiveStream>; STREAM_SLOTS] = [slot; STREAM_SLOTS]
+    let mutable second_slots: [ReactorSlot<O.ServerSendState, R.ServerReceiveStream>; STREAM_SLOTS] = [slot; STREAM_SLOTS]
+    let mutable first_request = new_request()
+    let mutable second_request = new_request()
+
+    while clock() < stop {
+        let first_write = push_output(reactor, &mutable first, &mutable first_slots, &mutable first_out, source, source_extent)
+        if apply_turn(reactor, &mutable first, first_write) { return 5 }
+        let second_write = push_output(reactor, &mutable second, &mutable second_slots, &mutable second_out, source, source_extent)
+        if apply_turn(reactor, &mutable second, second_write) { return 5 }
+        let room = first.generation == 0 or second.generation == 0
+        let now = clock()
+        let deadline = if immediate(&first) or immediate(&second) { now } else { stop }
+        let batch = T.wait(reactor, now, deadline, room)
+        if batch.status == 2 or batch.status >= 4 { return 4 }
+        if batch.listener_ready {
+            if first.generation == 0 {
+                first = new_peer(0, T.accept(reactor, 0, stop))
+                first_settings = S.initial(false)
+                first_request = new_request()
+                first_slots[0] = slot
+                first_slots[1] = slot
+            } else if second.generation == 0 {
+                second = new_peer(1, T.accept(reactor, 1, stop))
+                second_settings = S.initial(false)
+                second_request = new_request()
+                second_slots[0] = slot
+                second_slots[1] = slot
+            }
+        }
+        if first.generation != 0 and T.ready(reactor, batch, 0, clock()) {
+            let first_action = match ready_input(reactor, &mutable first, &mutable first_slots,
+                &mutable first_in, &mutable first_out) {
+                InputWaiting => ContinuePeer,
+                InputFailed => RetirePeer,
+                InputFrame(extent) => {
+                    if extent > INPUT_BYTES {
+                        RetirePeer
+                    } else {
+                        process_frame(&mutable first, &mutable first_settings, &mutable first_request,
+                            &mutable first_table, &mutable first_fields, &mutable first_slots,
+                            &first_in[0..extent], &mutable first_out)
+                    }
+                },
+            }
+            if apply_turn(reactor, &mutable first, first_action) { return shutdown(reactor, stop, &second, &second_in) }
+        }
+        if second.generation != 0 and T.ready(reactor, batch, 1, clock()) {
+            let second_action = match ready_input(reactor, &mutable second, &mutable second_slots,
+                &mutable second_in, &mutable second_out) {
+                InputWaiting => ContinuePeer,
+                InputFailed => RetirePeer,
+                InputFrame(extent) => {
+                    if extent > INPUT_BYTES {
+                        RetirePeer
+                    } else {
+                        process_frame(&mutable second, &mutable second_settings, &mutable second_request,
+                            &mutable second_table, &mutable second_fields, &mutable second_slots,
+                            &second_in[0..extent], &mutable second_out)
+                    }
+                },
+            }
+            if apply_turn(reactor, &mutable second, second_action) { return shutdown(reactor, stop, &first, &first_in) }
+        }
+    }
+    3
+}
+
+function serve(endpoint: &Slice<UInt8>, certificate: &Slice<UInt8>, private_key: &Slice<UInt8>,
+    source: &D.File, source_extent: Option<UnsignedWord>) -> UInt8
+    imports T = TlsReactor, D = RootedDirectories
+    effects { host_io, read(endpoint), read(certificate), read(private_key), read(source) }
+{
+    if equal_bytes(endpoint, &"127.0.0.1") == false and equal_bytes(endpoint, &"::1") == false { return 2 }
+    let start = clock()
+    if start > 18446744043709551615 { return 2 }
+    let mutable reactor = T.listen(endpoint, 0, certificate, private_key, TlsHttpTwo)
+    let port = T.local_port(&reactor)
+    let result: UInt8 = if port == 0 or announce(port) == false { 2 } else {
+        run_h2(&mutable reactor, start + 30000000000, source, source_extent)
+    }
+    T.close(reactor)
+    result
+}

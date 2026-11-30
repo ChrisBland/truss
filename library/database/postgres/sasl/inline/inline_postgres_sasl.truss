@@ -1,0 +1,138 @@
+implementation InlinePostgresSasl of PostgresSasl {
+    private function valid_mechanism(input: &Slice<UInt8>) -> Bool effects { read(input) }
+        ensures if result { input.len > 0 and input.len <= SASL_MAX_MECHANISM_BYTES } else { true }
+        terminates
+    {
+        if input.len == 0 or input.len > SASL_MAX_MECHANISM_BYTES { return false }
+        let mutable index: UnsignedWord = 0
+        while index < input.len
+            invariant index <= input.len
+            decreases input.len - index
+        {
+            let byte = input[index]
+            if (byte < 'A' or byte > 'Z') and (byte < '0' or byte > '9') and byte != '-' and byte != '_' {
+                return false
+            }
+            index = index + 1
+        }
+        true
+    }
+
+    function mechanism_at(list: &Slice<UInt8>, at: UnsignedWord) -> SaslMechanismStep imports B = Bytes {
+        if at >= list.len { return InvalidSaslMechanisms }
+        if list[at] == 0 {
+            if at + 1 == list.len { return SaslMechanismsEnd }
+            return InvalidSaslMechanisms
+        }
+        match B.find_byte(&list[at..list.len], 0) {
+            None => InvalidSaslMechanisms,
+            Some(length) => {
+                let end = at + length
+                let next = end + 1
+                if next >= list.len or valid_mechanism(&list[at..end]) == false { return InvalidSaslMechanisms }
+                SaslMechanism(SaslMechanismSpan { start: at, end: end, next: next })
+            },
+        }
+    }
+
+    private function valid_mechanisms(list: &Slice<UInt8>) -> Bool effects { read(list) } terminates {
+        let mutable at: UnsignedWord = 0
+        while at < list.len
+            invariant at <= list.len
+            decreases list.len - at
+        {
+            match mechanism_at(list, at) {
+                SaslMechanism(span) => { at = span.next },
+                SaslMechanismsEnd => { return at > 0 },
+                InvalidSaslMechanisms => { return false },
+            }
+        }
+        false
+    }
+
+    function authentication(payload: &Slice<UInt8>, max_payload: UnsignedWord) -> Authentication {
+        if payload.len < 4 or payload.len > max_payload { return InvalidAuthentication }
+        let code = UInt32(payload[0]) * 16777216 + UInt32(payload[1]) * 65536
+            + UInt32(payload[2]) * 256 + UInt32(payload[3])
+        if code == 0 {
+            if payload.len == 4 { return AuthenticationOk }
+            return InvalidAuthentication
+        }
+        if code == 10 {
+            if payload.len < 7 or valid_mechanisms(&payload[4..payload.len]) == false { return InvalidAuthentication }
+            return AuthenticationSasl(SaslSpan { start: 4, end: payload.len })
+        }
+        if code == 11 { return AuthenticationContinue(SaslSpan { start: 4, end: payload.len }) }
+        if code == 12 { return AuthenticationFinal(SaslSpan { start: 4, end: payload.len }) }
+        UnsupportedAuthentication(code)
+    }
+
+    private function write_length(output: &mutable Slice<UInt8>, size: UnsignedWord) -> ()
+        effects { write(output) }
+        requires output.len == 4 and size < SASL_MAX_FRAME_BYTES
+        ensures to_natural(size) == 16777216 * to_natural(output[0]) + 65536 * to_natural(output[1])
+            + 256 * to_natural(output[2]) + to_natural(output[3])
+        terminates
+    {
+        let upper = size / 256
+        let middle = upper / 256
+        let high = middle / 256
+        output[0] = UInt8(high)
+        output[1] = UInt8(middle - high * 256)
+        output[2] = UInt8(upper - middle * 256)
+        output[3] = UInt8(size - upper * 256)
+    }
+
+    private function write_prefix(output: &mutable Slice<UInt8>, size: UnsignedWord) -> ()
+        effects { write(output) }
+        requires output.len == SASL_RESPONSE_OVERHEAD and size < SASL_MAX_FRAME_BYTES
+        ensures output[0] == 'p' and to_natural(size) == 16777216 * to_natural(output[1])
+            + 65536 * to_natural(output[2]) + 256 * to_natural(output[3]) + to_natural(output[4])
+        terminates
+    {
+        write_length(&mutable output[1..SASL_RESPONSE_OVERHEAD], size);
+        output[0] = 'p'
+    }
+
+    private function write_initial_frame(output: &mutable Slice<UInt8>, mechanism: &Slice<UInt8>,
+        initial: &Slice<UInt8>) -> () imports B = Bytes effects { write(output), read(mechanism), read(initial) }
+        requires to_natural(output.len) == SASL_INITIAL_OVERHEAD + to_natural(mechanism.len) + to_natural(initial.len)
+            and output.len <= SASL_MAX_FRAME_BYTES
+        ensures same_bytes(output, SASL_RESPONSE_OVERHEAD, old(mechanism), 0, mechanism.len)
+            and same_bytes(output, SASL_INITIAL_OVERHEAD + mechanism.len, old(initial), 0, initial.len)
+        terminates
+    {
+        write_prefix(&mutable output[0..SASL_RESPONSE_OVERHEAD], output.len - 1);
+        let name_end = SASL_RESPONSE_OVERHEAD + mechanism.len
+        let initial_start = SASL_INITIAL_OVERHEAD + mechanism.len
+        output[name_end] = 0
+        write_length(&mutable output[name_end + 1..initial_start], initial.len);
+        B.copy(&mutable output[SASL_RESPONSE_OVERHEAD..name_end], 0, mechanism, 0, mechanism.len);
+        B.copy(&mutable output[initial_start..output.len], 0, initial, 0, initial.len);
+    }
+
+    function write_initial(output: &mutable Slice<UInt8>, mechanism: &Slice<UInt8>, initial: &Slice<UInt8>,
+        max_frame: UnsignedWord) -> UnsignedWord
+    {
+        if valid_mechanism(mechanism) == false { return 0 }
+        let overhead = SASL_INITIAL_OVERHEAD + mechanism.len
+        if initial.len > SASL_MAX_FRAME_BYTES - overhead { return 0 }
+        let total = overhead + initial.len
+        if total > output.len or total > max_frame { return 0 }
+        proof { assert same_bytes(output, total, old(output), total, output.len - total) }
+        write_initial_frame(&mutable output[0..total], mechanism, initial);
+        total
+    }
+
+    function write_response(output: &mutable Slice<UInt8>, message: &Slice<UInt8>, max_frame: UnsignedWord)
+        -> UnsignedWord imports B = Bytes
+    {
+        if message.len > SASL_MAX_FRAME_BYTES - SASL_RESPONSE_OVERHEAD { return 0 }
+        let total = SASL_RESPONSE_OVERHEAD + message.len
+        if total > output.len or total > max_frame { return 0 }
+        proof { assert same_bytes(output, total, old(output), total, output.len - total) }
+        write_prefix(&mutable output[0..SASL_RESPONSE_OVERHEAD], total - 1);
+        B.copy(&mutable output[SASL_RESPONSE_OVERHEAD..total], 0, message, 0, message.len);
+        total
+    }
+}

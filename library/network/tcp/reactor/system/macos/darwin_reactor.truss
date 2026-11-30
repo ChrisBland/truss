@@ -1,0 +1,336 @@
+implementation DarwinTcpReactor of TcpReactor {
+    const INVALID: UInt32 = 4294967295
+    const INT_LIMIT: UInt32 = 2147483648
+    const WORD_LIMIT: UnsignedWord = 9223372036854775808
+    const WORD_MAX: UnsignedWord = 18446744073709551615
+    const EINTR: UInt32 = 4
+    const EAGAIN: UInt32 = 35
+    const EINVAL: UInt32 = 22
+    const EPIPE: UInt32 = 32
+    const FD_LANE: UnsignedWord = 4294967296
+
+    representation Reactor {
+        listener: UInt32, port: UInt16, error: UInt32,
+        first_fd: UInt32, first_generation: UnsignedWord, first_interest: UInt16,
+        second_fd: UInt32, second_generation: UnsignedWord, second_interest: UInt16,
+    }
+    representation Wake { reader: UInt32, writer: UInt32, error: UInt32, latched: Bool }
+
+    external function host_pipe() -> UnsignedWord effects { host_io } = "pipe_create";
+    external function host_read_wake(fd: UInt32, output: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { host_io, write(output) } = "read";
+    external function host_write_wake(fd: UInt32, input: &Slice<UInt8>) -> UnsignedWord
+        effects { host_io, read(input) } = "write";
+    external function host_pipe_no_signal(fd: UInt32) -> UInt32 effects { host_io } = "pipe_no_signal";
+
+    external function host_socket(domain: UInt32, kind: UInt32, protocol: UInt32) -> UInt32
+        effects { host_io } = "socket";
+    external function host_bind(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "bind_ipv4";
+    external function host_reuse(fd: UInt32) -> UInt32 effects { host_io } = "set_socket_reuse";
+    external function host_listen(fd: UInt32, backlog: UInt32) -> UInt32 effects { host_io } = "listen";
+    external function host_name(fd: UInt32, address: &mutable Slice<UInt8>) -> UInt32
+        effects { host_io, write(address) } = "getsockname_ipv4";
+    external function host_accept(fd: UInt32) -> UInt32 effects { host_io } = "accept";
+    external function host_receive(fd: UInt32, output: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { host_io, write(output) } = "recv";
+    external function host_send(fd: UInt32, input: &Slice<UInt8>) -> UnsignedWord
+        effects { host_io, read(input) } = "send_no_signal";
+    external function host_wait(rows: &mutable Slice<UInt8>, milliseconds: UInt32) -> UInt32
+        effects { host_io, read(rows), write(rows) } = "darwin_poll_batch";
+    external function host_close(fd: UInt32) -> UInt32 effects { host_io } = "close";
+    external function host_close_on_exec(fd: UInt32) -> UInt32 effects { host_io } = "set_close_on_exec";
+    external function host_nonblocking(fd: UInt32) -> UInt32 effects { host_io } = "set_socket_nonblocking";
+    external function host_errno() -> UInt32 effects { host_io } = "host_errno";
+
+    function listen_ipv4(address: ReactorAddress, port: UInt16) -> Reactor {
+        let fd = host_socket(2, 1, 0)
+        if fd >= INT_LIMIT { return owner(INVALID, 0, errno_int(fd)) }
+        let mutable native_address: [UInt8; 16] = [
+            16, 2, UInt8(port / 256), UInt8(port modulo 256),
+            address.first, address.second, address.third, address.fourth, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        if host_close_on_exec(fd) != 0 or host_nonblocking(fd) != 0 {
+            let error = current_error()
+            host_close(fd);
+            return owner(INVALID, 0, error)
+        }
+        let reused = host_reuse(fd)
+        let bound = if reused == 0 { host_bind(fd, &native_address) } else { reused }
+        let listening = if bound == 0 { host_listen(fd, 8) } else { bound }
+        let named = if listening == 0 { host_name(fd, &mutable native_address) } else { listening }
+        if named != 0 {
+            let error = errno_int(named)
+            host_close(fd);
+            return owner(INVALID, 0, error)
+        }
+        let actual_port = UInt16(native_address[2]) * 256 + UInt16(native_address[3])
+        if native_address[0] != 16 or native_address[1] != 2 or actual_port == 0 or (port != 0 and port != actual_port)
+            or native_address[4] != address.first or native_address[5] != address.second
+            or native_address[6] != address.third or native_address[7] != address.fourth
+        {
+            host_close(fd);
+            return owner(INVALID, 0, INVALID)
+        }
+        owner(fd, actual_port, 0)
+    }
+
+    private function owner(fd: UInt32, port: UInt16, error: UInt32) -> Reactor {
+        Reactor { listener: fd, port: port, error: error, first_fd: INVALID, first_generation: 0, first_interest: 0,
+            second_fd: INVALID, second_generation: 0, second_interest: 0 }
+    }
+
+    function listener_error(reactor: &Reactor) -> UInt32 { reactor.error }
+    function local_port(reactor: &Reactor) -> UInt16 { reactor.port }
+
+    function accept(reactor: &mutable Reactor) -> AcceptStep imports P = PollSlots {
+        if reactor.error != 0 { return AcceptFailed(reactor.error) }
+        let first_available = reactor.first_fd == INVALID and reactor.first_generation < WORD_MAX
+        let second_available = reactor.second_fd == INVALID and reactor.second_generation < WORD_MAX
+        if first_available == false and second_available == false { return AcceptFull }
+        let index: UInt32 = if first_available { 1 } else { 2 }
+        let generation = if first_available { reactor.first_generation } else { reactor.second_generation }
+        let mutable slot = P.PollSlot { index: index, generation: generation, active: false }
+        let updated = P.register(&mutable slot)
+        if updated.accepted == false { return AcceptFull }
+        let fd = host_accept(reactor.listener)
+        if fd >= INT_LIMIT {
+            let error = errno_int(fd)
+            if error == EINTR { return AcceptInterrupted }
+            if error == EAGAIN { return AcceptWouldBlock }
+            return AcceptFailed(error)
+        }
+        if host_close_on_exec(fd) != 0 or host_nonblocking(fd) != 0 {
+            let error = current_error()
+            host_close(fd);
+            return AcceptFailed(error)
+        }
+        if first_available {
+            reactor.first_fd = fd
+            reactor.first_generation = updated.token.generation
+            reactor.first_interest = 1
+        } else {
+            reactor.second_fd = fd
+            reactor.second_generation = updated.token.generation
+            reactor.second_interest = 1
+        }
+        Accepted(UInt8(index), updated.token.generation)
+    }
+
+    private function token_fd(reactor: &Reactor, token: ReactorToken) -> UInt32
+        imports P = PollSlots effects { read(reactor) } {
+        if token.slot != 1 and token.slot != 2 { return INVALID }
+        let fd = if token.slot == 1 { reactor.first_fd } else { reactor.second_fd }
+        let generation = if token.slot == 1 { reactor.first_generation } else { reactor.second_generation }
+        let slot = P.PollSlot { index: UInt32(token.slot), generation: generation, active: fd != INVALID }
+        let key = P.PollToken { index: UInt32(token.slot), generation: token.generation }
+        if P.accepts(&slot, key) { fd } else { INVALID }
+    }
+
+    function interest(reactor: &mutable Reactor, token: ReactorToken, readable: Bool, writable: Bool) -> Bool {
+        if token_fd(&reactor, token) == INVALID { return false }
+        let read_events: UInt16 = if readable { 1 } else { 0 }
+        let write_events: UInt16 = if writable { 4 } else { 0 }
+        let events = read_events + write_events
+        if token.slot == 1 { reactor.first_interest = events } else { reactor.second_interest = events }
+        true
+    }
+
+    private function row(bytes: &mutable Slice<UInt8>, fd: UInt32, events: UInt16) -> ()
+        imports B = ByteOrder effects { write(bytes) }
+        requires bytes.len == 8
+    {
+        B.write_little_32(&mutable bytes[0..4], if events == 0 { INVALID } else { fd })
+        B.write_little_16(&mutable bytes[4..6], events)
+        B.write_little_16(&mutable bytes[6..8], 0)
+    }
+
+    private function flags(native_events: UInt8) -> UInt8 {
+        let readable: UInt8 = if bitwise_and(native_events, 1) != 0 { 1 } else { 0 }
+        let writable: UInt8 = if bitwise_and(native_events, 4) != 0 { 2 } else { 0 }
+        let hung_up: UInt8 = if bitwise_and(native_events, 16) != 0 { 4 } else { 0 }
+        let errored: UInt8 = if bitwise_and(native_events, 40) != 0 { 8 } else { 0 }
+        readable + writable + hung_up + errored
+    }
+
+    private function empty_batch(state: WaitState, error: UInt32) -> ReadyBatch {
+        ReadyBatch { state: state, error: error, listener: false, first: 0, first_generation: 0,
+            second: 0, second_generation: 0 }
+    }
+
+    function wait(reactor: &Reactor, milliseconds: UInt32, cancelled: Bool) -> ReadyBatch {
+        if cancelled { return empty_batch(WaitCancelled, 0) }
+        wait_rows(reactor, milliseconds, INVALID)
+    }
+
+    function open_wake() -> Wake {
+        let packed = host_pipe()
+        if packed == WORD_MAX {
+            return Wake { reader: INVALID, writer: INVALID, error: current_error(), latched: false }
+        }
+        let reader = UInt32(packed modulo FD_LANE)
+        let writer = UInt32(packed / FD_LANE)
+        if host_close_on_exec(reader) != 0 or host_close_on_exec(writer) != 0
+            or host_nonblocking(reader) != 0 or host_nonblocking(writer) != 0
+            or host_pipe_no_signal(writer) != 0
+        {
+            let error = current_error()
+            host_close(reader);
+            host_close(writer);
+            return Wake { reader: INVALID, writer: INVALID, error: error, latched: false }
+        }
+        Wake { reader: reader, writer: writer, error: 0, latched: false }
+    }
+
+    function wake_error(wake: &Wake) -> UInt32 { wake.error }
+
+    function request_wake(wake: &Wake) -> WakeRequest {
+        if wake.error != 0 { return WakeFailed(wake.error) }
+        if wake.writer == INVALID { return WakeFailed(EPIPE) }
+        let written = host_write_wake(wake.writer, &"w")
+        if written == 1 { return WakeRequested }
+        if written < WORD_LIMIT { return WakeFailed(INVALID) }
+        let error = current_error()
+        if error == EAGAIN { return WakeRequested }
+        if error == EINTR { return WakeInterrupted }
+        WakeFailed(error)
+    }
+
+    function close_wake_reader(wake: &mutable Wake) -> Bool {
+        let fd = wake.reader
+        wake.reader = INVALID
+        close_if_open(fd)
+    }
+
+    function close_wake_writer(wake: &mutable Wake) -> Bool {
+        let fd = wake.writer
+        wake.writer = INVALID
+        close_if_open(fd)
+    }
+
+    function close_wake(wake: Wake) -> Bool {
+        let reader = close_if_open(wake.reader)
+        let writer = close_if_open(wake.writer)
+        consume(wake)
+        reader and writer
+    }
+
+    function wait_woken(reactor: &Reactor, wake: &mutable Wake, milliseconds: UInt32) -> InterruptibleWait {
+        if wake.error != 0 { return SocketWait(empty_batch(WaitFailed, wake.error)) }
+        if wake.reader == INVALID { return SocketWait(empty_batch(WaitFailed, EPIPE)) }
+        if wake.latched { return WakeObserved }
+        let batch = wait_rows(reactor, milliseconds, wake.reader)
+        if batch.state != WaitCancelled { return SocketWait(batch) }
+        observe_wake(wake)
+    }
+
+    private function observe_wake(wake: &mutable Wake) -> InterruptibleWait
+        effects { host_io, read(wake), write(wake) }
+    {
+        // A poll read event can also mean EOF. Commit the latch only after the
+        // kernel has delivered a byte to this unique reader.
+        let mutable byte: [UInt8; 1] = [0]
+        let count = host_read_wake(wake.reader, &mutable byte)
+        if count == 1 { wake.latched = true; return WakeObserved }
+        if count == 0 { return SocketWait(empty_batch(WaitFailed, EPIPE)) }
+        if count < WORD_LIMIT { return SocketWait(empty_batch(WaitFailed, INVALID)) }
+        let error = current_error()
+        if error == EINTR { return SocketWait(empty_batch(WaitInterrupted, error)) }
+        if error == EAGAIN { return SocketWait(empty_batch(WaitIdle, 0)) }
+        SocketWait(empty_batch(WaitFailed, error))
+    }
+
+    private function wait_rows(reactor: &Reactor, milliseconds: UInt32, reader: UInt32) -> ReadyBatch
+        effects { host_io, read(reactor) }
+    {
+        if reactor.error != 0 { return empty_batch(WaitFailed, reactor.error) }
+        if milliseconds > 50 { return empty_batch(WaitFailed, EINVAL) }
+        let available = (reactor.first_fd == INVALID and reactor.first_generation < WORD_MAX)
+            or (reactor.second_fd == INVALID and reactor.second_generation < WORD_MAX)
+        let mutable rows: [UInt8; 32] = [0; 32]
+        row(&mutable rows[0..8], reactor.listener, if available { 1 } else { 0 })
+        row(&mutable rows[8..16], reactor.first_fd, reactor.first_interest)
+        row(&mutable rows[16..24], reactor.second_fd, reactor.second_interest)
+        row(&mutable rows[24..32], reader, if reader == INVALID { 0 } else { 1 })
+        let ready = host_wait(&mutable rows, milliseconds)
+        if ready == 0 { return empty_batch(WaitIdle, 0) }
+        if ready > 4 {
+            let error = errno_int(ready)
+            if error == EINTR { return empty_batch(WaitInterrupted, error) }
+            return empty_batch(WaitFailed, error)
+        }
+        if rows[30] != 0 { return empty_batch(WaitCancelled, 0) }
+        let first = flags(rows[14])
+        let second = flags(rows[22])
+        ReadyBatch { state: WaitReady, error: 0, listener: flags(rows[6]) != 0,
+            first: first, first_generation: if first == 0 { 0 } else { reactor.first_generation },
+            second: second, second_generation: if second == 0 { 0 } else { reactor.second_generation } }
+    }
+
+    function receive(reactor: &Reactor, token: ReactorToken, output: &mutable Slice<UInt8>) -> ReactorTransfer {
+        let fd = token_fd(reactor, token)
+        if fd == INVALID { return StaleToken }
+        if output.len == 0 { return Idle }
+        let count = host_receive(fd, &mutable output)
+        if count == 0 { return End }
+        transfer(count, output.len)
+    }
+
+    function send(reactor: &Reactor, token: ReactorToken, input: &Slice<UInt8>) -> ReactorTransfer {
+        let fd = token_fd(reactor, token)
+        if fd == INVALID { return StaleToken }
+        if input.len == 0 { return Idle }
+        transfer(host_send(fd, input), input.len)
+    }
+
+    private function transfer(count: UnsignedWord, length: UnsignedWord) -> ReactorTransfer effects { host_io }
+        ensures match result {
+            Progress(actual) => actual > 0 and actual <= length,
+            Idle => false, End => false, StaleToken => false,
+            WouldBlock => true, Interrupted => true, TransferFailed(_) => true,
+        }
+    {
+        if count >= WORD_LIMIT {
+            let error = current_error()
+            if error == EINTR { return Interrupted }
+            if error == EAGAIN { return WouldBlock }
+            return TransferFailed(error)
+        }
+        if count == 0 or count > length { return TransferFailed(INVALID) }
+        Progress(count)
+    }
+
+    function retire(reactor: &mutable Reactor, token: ReactorToken) -> Bool {
+        let fd = token_fd(&reactor, token)
+        if fd == INVALID { return false }
+        if token.slot == 1 {
+            reactor.first_fd = INVALID
+            reactor.first_interest = 0
+        } else {
+            reactor.second_fd = INVALID
+            reactor.second_interest = 0
+        }
+        host_close(fd) == 0
+    }
+
+    function close(reactor: Reactor) -> Bool {
+        let first = close_if_open(reactor.first_fd)
+        let second = close_if_open(reactor.second_fd)
+        let listener = close_if_open(reactor.listener)
+        consume(reactor);
+        first and second and listener
+    }
+
+    private function close_if_open(fd: UInt32) -> Bool effects { host_io } {
+        fd == INVALID or host_close(fd) == 0
+    }
+
+    private function errno_int(status: UInt32) -> UInt32 effects { host_io } {
+        if status < INT_LIMIT { INVALID } else { current_error() }
+    }
+
+    private function current_error() -> UInt32 effects { host_io } {
+        let error = host_errno()
+        if error == 0 { INVALID } else { error }
+    }
+}

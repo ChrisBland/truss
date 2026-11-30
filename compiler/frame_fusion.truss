@@ -1,0 +1,387 @@
+// Copyright Bret Taylor
+
+// A framed comparison can consume two adjacent local or literal operands
+// without changing the operand stack beneath them.
+function a64_frame_scalar_operand(operation: UnsignedWord) -> Bool { operation == 3 or operation == 4 }
+
+function a64_frame_scalar(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    operation: UnsignedWord, value: UnsignedWord, register: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    if operation == 3 { a64_move_immediate(code, state, register, value) }
+    else { a64_load_local(code, state, value, register) }
+}
+
+// A promoted local can feed the operation without a temporary move.
+function a64_frame_operand_register(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    operation: UnsignedWord, value: UnsignedWord, temporary: UnsignedWord,
+) -> UnsignedWord effects { write(code), read(state), write(state) } {
+    if operation == 4 {
+        let cached = a64_frame_register(&state.frame_registers, value)
+        if cached != 0 { return cached }
+    }
+    a64_frame_scalar(code, state, operation, value, temporary)
+    temporary
+}
+
+function a64_compare_continue(branch: UnsignedWord, inverted: UnsignedWord) -> UnsignedWord {
+    if branch == 9 { bitwise_xor(inverted, UnsignedWord(1)) } else { inverted }
+}
+
+function a64_compare_branch(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    branch: UnsignedWord, label: UnsignedWord, inverted: UnsignedWord, skip: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_write(code, state, A64_CONDITIONAL + 32 * (2 + skip) + a64_compare_continue(branch, inverted))
+    a64_write(code, state, A64_BRANCH + label + 1)
+}
+
+function a64_frame_comparison(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), write(code), read(state), write(state) } {
+    if words.len - cursor < 12 or a64_frame_scalar_operand(words[cursor + 4]) == false { return cursor }
+    let operation = words[cursor + 8]
+    if operation < 30 or operation > 35 or signed_integer_type(words[cursor + 9]) { return cursor }
+
+    let left = a64_frame_operand_register(code, state, words[cursor], words[cursor + 1], 9)
+    let right = a64_frame_operand_register(code, state, words[cursor + 4], words[cursor + 5], 0)
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, left, right))
+    let inverted = a64_inverse_compare(operation)
+    let end = cursor + 12
+    if end < words.len {
+        let branch = words[end]
+        if branch == 9 or branch == 14 {
+            a64_compare_branch(code, state, branch, words[end + 1], inverted, 0)
+            return end + 4
+        }
+    }
+    if words.len - end >= 12 and words[end] == 15 and words[end + 8] == 6 {
+        let branch = words[end + 4]
+        if branch == 9 or branch == 14 {
+            // Continue directly to the right operand. Only the shortcut
+            // needs to deliver a Boolean to the original join.
+            let next: UnsignedWord = if branch == 9 { 3 } else { 4 }
+            a64_write(code, state, A64_CONDITIONAL + 32 * next + a64_compare_continue(branch, inverted))
+            if branch == 9 { a64_push(code, state, 31) }
+            else {
+                a64_move_immediate(code, state, 0, 1)
+                a64_push(code, state, 0)
+            };
+            a64_write(code, state, A64_BRANCH + words[end + 5] + 1)
+            return end + 12
+        }
+    }
+    if words.len - end >= 8 and words[end] == 7 {
+        let branch = words[end + 4]
+        if (branch == 9 or branch == 14) and words[end + 5] != words[end + 1] {
+            // This predecessor has flags instead of a stacked Boolean.
+            // Keep the label and its consumer for the other predecessors.
+            a64_compare_branch(code, state, branch, words[end + 5], inverted, A64_STACK_BRANCH_WORDS)
+            return end
+        }
+    }
+    a64_write(code, state, A64_CSET + 4096 * inverted)
+    a64_push(code, state, 0)
+    end
+}
+
+function a64_frame_scalar_store(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), write(code), read(state), write(state) } {
+    if words.len - cursor < 8 { return cursor }
+    if words[cursor + 4] == 5 {
+        let source: UnsignedWord = if words[cursor] == 3 and words[cursor + 1] == 0 { 31 }
+            else { a64_frame_operand_register(code, state, words[cursor], words[cursor + 1], 0) }
+        a64_store_local(code, state, words[cursor + 5], source)
+        return cursor + 8
+    }
+    if words.len - cursor < 16 or a64_frame_scalar_operand(words[cursor + 4]) == false
+        or words[cursor + 12] != 5 { return cursor }
+    let modulo_width = a64_literal_modulo_width(words, cursor + 4, cursor + 12)
+    if modulo_width != 0 {
+        a64_frame_scalar(code, state, words[cursor], words[cursor + 1], 9)
+        a64_write_modulo_mask(code, state, 0, 9, modulo_width)
+        a64_store_local(code, state, words[cursor + 13], 0)
+        return cursor + 16
+    }
+    let operation = words[cursor + 8]
+    let width = words[cursor + 9]
+    if operation < 20 or operation > 24 or native_width(width) == false { return cursor }
+
+    a64_frame_scalar(code, state, words[cursor], words[cursor + 1], 9)
+    a64_frame_scalar(code, state, words[cursor + 4], words[cursor + 5], 0)
+    let left_bound = a64_frame_operand_maximum(&state.frame_loop, words[cursor], words[cursor + 1])
+    let right_bound = a64_frame_operand_maximum(&state.frame_loop, words[cursor + 4], words[cursor + 5])
+    if a64_checked_word_fits(operation, width, left_bound, right_bound) {
+        let opcode = if operation == 20 { A64_ADD } else { A64_MUL }
+        a64_write(code, state, a64_three_registers(opcode, 0, 9, 0))
+    } else {
+        a64_unsigned_arithmetic(code, state, operation, width, 0, 9, 0)
+    };
+    a64_store_local(code, state, words[cursor + 13], 0)
+    cursor + 16
+}
+
+// The straight-line result is in X0. A condition may consume it directly
+// as a Boolean or as the left operand of an equality comparison with zero.
+record A64CallBranch { after: UnsignedWord, label: UnsignedWord, when_zero: Bool }
+
+function a64_no_call_branch() -> A64CallBranch {
+    A64CallBranch { after: 0, label: 0, when_zero: false }
+}
+
+function a64_frame_call_branch_plan(words: &Slice<UnsignedWord>, cursor: UnsignedWord)
+    -> A64CallBranch effects { read(words) } {
+    if cursor >= words.len { return a64_no_call_branch() }
+    let compares_zero = words.len - cursor >= 12 and words[cursor] == 3
+        and words[cursor + 1] == 0
+        and (words[cursor + 8] == 9 or words[cursor + 8] == 14)
+        and (words[cursor + 4] == 30 or words[cursor + 4] == 31)
+    let branch = if compares_zero { cursor + 8 } else { cursor }
+    let operation = words[branch]
+    if operation != 9 and operation != 14 { return a64_no_call_branch() }
+    let inverted = compares_zero and words[cursor + 4] == 30
+    let when_zero = if inverted { operation == 14 } else { operation == 9 }
+    A64CallBranch { after: branch + 4, label: words[branch + 1], when_zero: when_zero }
+}
+
+function a64_frame_call_branch(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), write(code), read(state), write(state) } {
+    let plan = a64_frame_call_branch_plan(words, cursor)
+    if plan.after == 0 { return cursor }
+    a64_branch_on_register(code, state, 0, plan.label, plan.when_zero)
+    plan.after
+}
+
+// After a direct scalar return, X0 is the current top operand. A binary
+// operation consumes it and the next older operand without a spill.
+function a64_frame_call_result(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, rotates: &Slice<UnsignedWord>,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), read(rotates), write(code), read(state), write(state) } {
+    let mutable at = cursor
+    while at < words.len and (at - cursor) / 4 < A64_EXPRESSION_RECORDS
+        and a64_word_binary_supported(words[at], words[at + 1], words[at + 2])
+    {
+        a64_pop(code, state, 9)
+        a64_word_binary_registers(code, state, words[at], words[at + 1], words[at + 2], 0, 9, 0)
+        at = at + 4
+    }
+    if at < words.len and words[at] == 5 {
+        a64_store_local(code, state, words[at + 1], 0)
+        return at + 4
+    }
+    let branch = a64_frame_call_branch(words, at, code, state)
+    if branch != at { return branch }
+    let end = a64_word_expression_end(words, at, 1, 5, rotates)
+    if end != at {
+        a64_register_move(code, state, A64_EXPRESSION_FIRST, 0)
+        a64_word_expression(words, at, end, 1, rotates, code, state)
+        return end
+    }
+    a64_push(code, state, 0)
+    at
+}
+
+// Adjacent loads and literals supply the entire register-only argument list.
+function a64_frame_call(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, rotates: &Slice<UnsignedWord>,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), read(rotates), write(code), read(state), write(state) } {
+    let mutable call = cursor
+    while call < words.len and (call - cursor) / 4 < REGISTER_ABI_WORDS
+        and a64_frame_scalar_operand(words[call])
+    {
+        call = call + 4
+    }
+    let arguments = (call - cursor) / 4
+    if call >= words.len or words[call] != 10 or words[call + 2] != arguments
+        or words[call + 3] > REGISTER_ABI_WORDS { return cursor }
+
+    let symbol = words[call + 1]
+    if arguments == 3 and words[call + 3] == 1
+        and words[cursor] == 4 and words[cursor + 4] == 4 and words[cursor + 8] == 4
+        and a64_probe_catalog_contains(symbol, rotates) {
+        let base = a64_frame_register(&state.frame_registers, words[cursor + 1])
+        let length = a64_frame_register(&state.frame_registers, words[cursor + 5])
+        let key = a64_frame_register(&state.frame_registers, words[cursor + 9])
+        if base >= 19 and length >= 19 and key >= 19 {
+            let branch = a64_frame_call_branch_plan(words, call + 4)
+            a64_record_probe(code, state, base, length, key, symbol + 1, branch)
+            if branch.after != 0 { return branch.after }
+            return a64_frame_call_result(words, call + 4, rotates, code, state)
+        }
+    }
+    let rotate_width = if state.frame_registers.count != 0 or a64_frame_uses_call_free_registers(&state.frame_registers) {
+        a64_rotate_call_width(words, call, rotates)
+    } else { 0 }
+    if rotate_width != 0 {
+        a64_frame_scalar(code, state, words[cursor], words[cursor + 1], 0)
+        a64_write_rotate(code, state, rotate_width, words[cursor + 5], 0, 0)
+    } else {
+        if a64_frame_uses_call_free_registers(&state.frame_registers) {
+            state.exhausted = true
+            return words.len
+        }
+        let mutable parameter: UnsignedWord = 0
+        while parameter < arguments {
+            let at = cursor + 4 * parameter
+            a64_frame_scalar(code, state, words[at], words[at + 1], parameter)
+            parameter = parameter + 1
+        }
+        a64_write(code, state, A64_CALL + symbol + 1)
+    }
+    if words[call + 3] == 1 { return a64_frame_call_result(words, call + 4, rotates, code, state) }
+    a64_push_results(code, state, words[call + 3])
+    call + 4
+}
+
+// Read both fields under the original slice guard before overwriting any
+// local slots. The two stores keep the order of the typed stack records.
+function a64_frame_record_load(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), write(code), read(state), write(state) } {
+    if words.len - cursor < 24 or words[cursor + 4] != 4 or words[cursor + 8] != 4
+        or words[cursor + 12] != RECORD_INDEX_LOAD or record_storage_width(words[cursor + 13]) != 2
+        or words[cursor + 16] != 5 or words[cursor + 20] != 5 { return cursor }
+
+    a64_load_local(code, state, words[cursor + 1], 2)
+    a64_load_local(code, state, words[cursor + 5], 1)
+    a64_load_local(code, state, words[cursor + 9], 3)
+    a64_index_check(code, state)
+    a64_write(code, state, a64_three_registers(A64_ADD, 2, 2, 3) + 4096) // index LSL #4
+    a64_write(code, state, a64_immediate(A64_LOAD, 11, 2, 0))
+    a64_write(code, state, a64_immediate(A64_LOAD, 12, 2, 1))
+    a64_store_local(code, state, words[cursor + 17], 12)
+    a64_store_local(code, state, words[cursor + 21], 11)
+    cursor + 24
+}
+
+function a64_frame_record_field_end(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, rotates: &Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(words), read(rotates) } {
+    if words.len - cursor >= 8 and a64_frame_scalar_operand(words[cursor]) and words[cursor + 4] == 5 {
+        return cursor + 8
+    }
+    a64_word_expression_end(words, cursor, 0, 5, rotates)
+}
+
+// The early guard precedes any field evaluation. Keep its descriptor in
+// X2/X1/X3 while the field expressions use X10–X15 and their frame slots.
+// All fields are ready before either record word is written.
+function a64_frame_record_store(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, rotates: &Slice<UnsignedWord>,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), read(rotates), write(code), read(state), write(state) } {
+    if words.len - cursor < 28 or words[cursor + 4] != 4 or words[cursor + 8] != 4
+        or words[cursor + 12] != INDEXED_STORE_GUARD { return cursor }
+    let fields = cursor + 16
+    let first = a64_frame_record_field_end(words, fields, rotates)
+    let second = if first == fields { fields } else { a64_frame_record_field_end(words, first, rotates) }
+    if words.len - second < 12 or words[second] != 4 or words[second + 4] != 4
+        or words[second + 8] != RECORD_INDEX_STORE or record_storage_width(words[second + 9]) != 2 {
+        return cursor
+    }
+
+    a64_load_local(code, state, words[cursor + 1], 2)
+    a64_load_local(code, state, words[cursor + 5], 1)
+    a64_load_local(code, state, words[cursor + 9], 3)
+    a64_index_check(code, state)
+    if first != fields { a64_word_expression(words, fields, first, 0, rotates, code, state) }
+    if second != first { a64_word_expression(words, first, second, 0, rotates, code, state) }
+    a64_load_local(code, state, words[second + 1], 11)
+    a64_load_local(code, state, words[second + 5], 12)
+    a64_write(code, state, a64_three_registers(A64_ADD, 2, 2, 3) + 4096) // index LSL #4
+    a64_write(code, state, a64_immediate(A64_STORE, 12, 2, 1))
+    a64_write(code, state, a64_immediate(A64_STORE, 11, 2, 0))
+    second + 12
+}
+
+record A64StoreGuard {
+    base: UnsignedWord,
+    length: UnsignedWord,
+    index_kind: UnsignedWord,
+    index_value: UnsignedWord,
+    width: UnsignedWord,
+    base_register: UnsignedWord,
+    index_register: UnsignedWord,
+}
+
+function a64_no_store_guard() -> A64StoreGuard {
+    A64StoreGuard {
+        base: 0, length: 0, index_kind: 0, index_value: 0, width: 0, base_register: 0, index_register: 0,
+    }
+}
+
+function a64_guarded_store_load(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, end: UnsignedWord,
+    guard: &A64StoreGuard, destination: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), read(guard), write(code), read(state), write(state) } {
+    if guard.index_kind == 0 or end - cursor < 16
+        or words[cursor + 1] != guard.base
+        or words[cursor + 4] != 4 or words[cursor + 5] != guard.length
+        or words[cursor + 8] != guard.index_kind or words[cursor + 9] != guard.index_value {
+        return cursor
+    }
+    let mutable access = cursor + 12
+    if words[access] == 3 {
+        if end - cursor < 24 or words[access + 2] != 0 or words[access + 1] >= 4096
+            or words[access + 4] != 21 or words[access + 5] != 64 { return cursor }
+        access = access + 8
+    }
+    if words[access] != 17 or words[access + 1] != guard.width { return cursor }
+
+    let mutable index = guard.index_register
+    if access != cursor + 12 {
+        // Once subtraction succeeds, its smaller index is also in bounds
+        // under the original destination guard.
+        let amount = words[cursor + 13]
+        if amount <= a64_frame_register_minimum(&state, index) {
+            a64_write(code, state, a64_immediate(A64_SUB_IMMEDIATE, destination, index, amount))
+        } else {
+            a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE, destination, index, amount))
+            a64_check(code, state, 2)
+        };
+        index = destination
+    }
+    let opcode = A64_LOAD_INDEXED + 1073741824 * a64_element_shift(guard.width)
+    a64_write(code, state, a64_three_registers(opcode, destination, guard.base_register, index))
+    access + 4
+}
+
+// Keep the guard and its descriptor before the entire right-hand side.
+// The expression uses X10–X15, leaving the guarded operands intact in
+// their incoming, promoted or temporary registers.
+function a64_frame_index_store(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, rotates: &Slice<UnsignedWord>,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), read(rotates), write(code), read(state), write(state) } {
+    if words.len - cursor < 24 or words[cursor + 4] != 4 or a64_frame_scalar_operand(words[cursor + 8]) == false
+        or words[cursor + 12] != INDEXED_STORE_GUARD { return cursor }
+    let value = cursor + 16
+    let end = a64_word_expression_end(words, value, 0, 18, rotates)
+    if end == value { return cursor }
+
+    let base = a64_frame_operand_register(code, state, 4, words[cursor + 1], 2)
+    let length = a64_frame_operand_register(code, state, 4, words[cursor + 5], 1)
+    let index = a64_frame_operand_register(code, state, words[cursor + 8], words[cursor + 9], 3)
+    a64_register_index_guard(code, state, index, length)
+    let store = end - 4
+    let guard = A64StoreGuard {
+        base: words[cursor + 1], length: words[cursor + 5],
+        index_kind: words[cursor + 8], index_value: words[cursor + 9], width: words[store + 1],
+        base_register: base, index_register: index,
+    }
+    let expression = A64WordExpression { start: value, end: store, depth: 0, destination: A64_EXPRESSION_FIRST }
+    a64_word_expression_value(words, &expression, rotates, &guard, code, state)
+    let opcode = A64_STORE_INDEXED + 1073741824 * a64_element_shift(words[store + 1])
+    a64_write(code, state, a64_three_registers(opcode, A64_EXPRESSION_FIRST, base, index))
+    end
+}

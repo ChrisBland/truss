@@ -1,0 +1,156 @@
+// Copyright Bret Taylor
+
+// Mutex handles own one reference to a pinned target allocation. The type
+// records the protected value, while the allocation remembers the invariant.
+const MUTEX_TYPE_BASE: UnsignedWord = 8 * TYPE_TAG_SPAN
+const MUTEX_ERROR_LAYOUT: UnsignedWord = 5
+const MUTEX_UPDATE_LAYOUT: UnsignedWord = 6
+
+function mutex_type(ty: UnsignedWord) -> Bool {
+    ty > MUTEX_TYPE_BASE and ty < MUTEX_TYPE_BASE + TYPE_TAG_SPAN
+}
+
+function mutex_code(record_type: UnsignedWord) -> UnsignedWord {
+    MUTEX_TYPE_BASE + (record_type - AGGREGATE_TYPE_BASE)
+}
+
+function mutex_record(ty: UnsignedWord) -> UnsignedWord {
+    AGGREGATE_TYPE_BASE + (ty - MUTEX_TYPE_BASE)
+}
+
+function mutex_state_type(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    if aggregate_type(ty) == false { return false }
+    let id = aggregate_id(ty)
+    if id >= state[21] or transparent_record(state, ty) == false or owned_type(state, ty) { return false }
+    let row = aggregate_layout(state, id)
+    let width = value_words(ty)
+    width > 0 and width <= 7 and state[row + 3] == width and state[row + 4] == 2 and state[row + 5] != 0
+}
+
+function parse_mutex_type(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '<') == false { return parse_error(state, 39) }
+    let ty = parse_type(input, tokens, state)
+    if mutex_state_type(&state, ty) == false or accept(tokens, state, '>') == false {
+        return parse_error(state, 39)
+    }
+    mutex_code(ty)
+}
+
+function mutex_callback_type(state: &Slice<UnsignedWord>, target: UnsignedWord, update: Bool) -> UnsignedWord
+    effects { read(state) }
+{
+    if target == 0 or target > state[3] or target == state[11] { return 0 }
+    let row = function_record(target - 1)
+    let obligation = proof_function_row(state, target - 1)
+    let expected = if update { 1 } else { 2 }
+    let parameter = state[row + 8]
+    if state[row + 1] != 1 or state[row + 2] != expected or state[row + 5] != 0
+        or state[row + 6] != 0 or state[row + 7] modulo 2 != 0
+        or state[obligation] != 0 or state[obligation + 2] == 0 or record_reference(parameter) == false
+        or mutable_borrow(parameter) != update { return 0 }
+    let ty = referent_type(parameter)
+    if mutex_state_type(state, ty) { ty } else { 0 }
+}
+
+function parse_mutex_create(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_MUTEX_CREATE
+    pm_run(input, tokens, words, state)
+}
+
+function parse_mutex_borrow(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let name = state[10]
+    let operation = if token_is(input, tokens, name, &"try_update_mutex") { NATIVE_MUTEX_UPDATE }
+        else if token_is(input, tokens, name, &"share_mutex") { NATIVE_MUTEX_SHARE }
+        else { NATIVE_MUTEX_SNAPSHOT }
+    let at = state[0]
+    let place = argument_place(input, tokens, &state)
+    let span = ungroup_call_argument(tokens, state[1], at, place.after)
+    if place.local == 0 or mutex_type(place.ty) == false or span.end != span.start + 1 {
+        return parse_error_at(state, 39, at)
+    }
+    state[0] = place.after
+    let record_type = mutex_record(place.ty)
+    let mutable target: UnsignedWord = 0
+    let outcome = if operation == NATIVE_MUTEX_UPDATE {
+        if accept(tokens, state, ',') == false { return parse_error_at(state, 39, at) }
+        target = find_function(input, tokens, &state, state[0])
+        if mutex_callback_type(&state, target, true) != record_type or accept(tokens, state, 1) == false {
+            return parse_error_at(state, 39, at)
+        }
+        intrinsic_enum_layout(state, MUTEX_UPDATE_LAYOUT, 3)
+    } else if operation == NATIVE_MUTEX_SHARE {
+        anonymous_layout(state, 1, place.ty, 0)
+    } else {
+        anonymous_layout(state, 1, record_type, 0)
+    }
+    accept(tokens, state, ',');
+    if outcome == 0 or accept(tokens, state, ')') == false { return parse_error_at(state, 39, at) }
+    let slot = state[local_record(&state, place.local - 1) + 2]
+    owned_instruction(words, state, OWNED_USE_INSTRUCTION, place.ty, slot, at)
+    load_value(words, state, slot, place.ty)
+    instruction(words, state, operation, target, record_type, outcome)
+    outcome
+}
+
+function parse_mutex_release(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_MUTEX_RELEASE
+    pm_run(input, tokens, words, state)
+}
+
+function mutex_core_output(state: &Slice<UnsignedWord>, operation: UnsignedWord, ty: UnsignedWord, outcome: UnsignedWord)
+    -> Bool effects { read(state) } {
+    if operation == NATIVE_MUTEX_RELEASE { return outcome == 0 }
+    if enum_type(state, outcome) == false { return false }
+    let row = aggregate_layout(state, aggregate_id(outcome))
+    let kind = state[row + 7]
+    if operation == NATIVE_MUTEX_CREATE {
+        if kind != RESULT_LAYOUT or state[variant_layout(row, 0) + 2] != mutex_code(ty) { return false }
+        let error = state[variant_layout(row, 1) + 2]
+        return enum_type(state, error) and state[aggregate_layout(state, aggregate_id(error)) + 7] == MUTEX_ERROR_LAYOUT
+    }
+    if operation == NATIVE_MUTEX_UPDATE { return kind == MUTEX_UPDATE_LAYOUT }
+    if kind != 1 { return false }
+    let element = if operation == NATIVE_MUTEX_SHARE { mutex_code(ty) } else { ty }
+    state[variant_layout(row, 1) + 2] == element
+}
+
+function proof_mutex_step(
+    item: &ProofInstruction, parser: &Slice<UnsignedWord>,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(item), read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let create = item.operation == NATIVE_MUTEX_CREATE
+    let release = item.operation == NATIVE_MUTEX_RELEASE
+    if flow[10] != 0 and (create or release) { return false }
+    let arguments = if create { value_words(item.second) } else { 1 }
+    if flow[2] < arguments { return false }
+    flow[2] = flow[2] - arguments
+    if release { return true }
+    let width = value_words(item.third)
+    let saved = flow[11]
+    let slot = proof_record_allocate(flow, width)
+    if slot == 0 or proof_seed_record_words(item.third, slot - 1, parser, flow, engine) == false {
+        return false
+    }
+    if item.operation == NATIVE_MUTEX_SNAPSHOT
+        and proof_seed_record_words(item.second, slot, parser, flow, engine) == false { return false }
+    let mutable word: UnsignedWord = 0
+    while word < width {
+        if proof_push(flow, flow[PROOF_LOCAL_BASE + slot - 1 + word]) == false { return false }
+        word = word + 1
+    }
+    flow[11] = saved
+    true
+}

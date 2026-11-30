@@ -1,0 +1,188 @@
+// Copyright Bret Taylor
+
+const FUNCTION_HASH_MODULUS: UnsignedWord = 4294967296
+
+function function_name_hash(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, name: UnsignedWord, context: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens) } {
+    if name >= tokens.len / 3 { return 0 }
+    let mutable position = tokens[3 * name + 1]
+    let end = tokens[3 * name + 2]
+    if end < position or end > input.len { return 0 }
+    let mutable hash = context modulo FUNCTION_HASH_MODULUS
+    while position < end {
+        hash = (31 * hash + UnsignedWord(input[position])) modulo FUNCTION_HASH_MODULUS
+        position = position + 1
+    }
+    hash
+}
+
+// Named declarations share a collision-resolving table layout. Context and
+// visibility remain part of the comparison, never an unchecked hash premise.
+record NameIndexQuery {
+    offset: UnsignedWord,
+    capacity: UnsignedWord,
+    name: UnsignedWord,
+    context: UnsignedWord,
+    kind: UnsignedWord,
+}
+
+function name_index_matches(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    query: &NameIndexQuery, candidate: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), read(query) } {
+    let id = candidate - 1
+    if query.kind == 0 {
+        if id >= state[3] or state[generic_instance_row(state, id)] != 0 { return false }
+        let row = function_record(id)
+        return state[row + 7] == query.context and same_name(input, tokens, state[row], query.name)
+    }
+    if query.kind == 1 {
+        if id >= state[17] { return false }
+        let context = state[state[PARSER_LAYOUT_SCOPE_OFFSET] + id]
+        return scope_binding(context) == query.context
+            and (state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id] != SCOPE_PRIVATE_LAYOUT
+                    or state[SCOPE_CONTEXT] == context)
+            and same_name(input, tokens, state[aggregate_layout(state, id)], query.name)
+    }
+    if query.kind == 2 {
+        if id >= state[22] { return false }
+        let row = constant_row(state, id)
+        return state[row + 6] == query.context and same_name(input, tokens, state[row], query.name)
+    }
+    false
+}
+
+function name_index_lookup(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>, query: &NameIndexQuery,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), read(query) } {
+    let capacity = query.capacity
+    let base = query.offset
+    if capacity == 0 or base > state.len or capacity > (state.len - base) / 2 { return 0 }
+    let hash = function_name_hash(input, tokens, query.name, query.context)
+    let mutable bucket = hash modulo capacity
+    let mutable remaining = capacity
+    while remaining != 0 {
+        let at = base + 2 * bucket
+        let candidate = state[at + 1]
+        if candidate == 0 { return 0 }
+        if state[at] == hash and name_index_matches(input, tokens, state, query, candidate) {
+            return candidate
+        }
+        bucket = (bucket + 1) modulo capacity
+        remaining = remaining - 1
+    }
+    0
+}
+
+function name_index_insert(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    query: &NameIndexQuery, id: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state), read(query) } {
+    let capacity = query.capacity
+    let base = query.offset
+    if capacity == 0 or base > state.len or capacity > (state.len - base) / 2 { return false }
+    let hash = function_name_hash(input, tokens, query.name, query.context)
+    let mutable bucket = hash modulo capacity
+    let mutable remaining = capacity
+    while remaining != 0 {
+        let at = base + 2 * bucket
+        if state[at + 1] == 0 {
+            state[at] = hash
+            state[at + 1] = id + 1
+            return true
+        }
+        bucket = (bucket + 1) modulo capacity
+        remaining = remaining - 1
+    }
+    false
+}
+
+function function_index_candidate(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    name: UnsignedWord, context: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let query = NameIndexQuery {
+        offset: state[PARSER_FUNCTION_INDEX_OFFSET], capacity: state[PARSER_FUNCTION_INDEX_CAPACITY],
+        name: name, context: context, kind: 0,
+    }
+    name_index_lookup(input, tokens, state, &query)
+}
+
+function index_function(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, id: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let row = function_record(id)
+    let query = NameIndexQuery {
+        offset: state[PARSER_FUNCTION_INDEX_OFFSET], capacity: state[PARSER_FUNCTION_INDEX_CAPACITY],
+        name: state[row], context: state[row + 7], kind: 0,
+    }
+    if name_index_insert(input, tokens, state, &query, id) { return true }
+    parser_capacity_error(state, 1);
+    false
+}
+
+function layout_index_candidate(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>, name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let query = NameIndexQuery {
+        offset: state[PARSER_LAYOUT_INDEX_OFFSET], capacity: state[PARSER_LAYOUT_INDEX_CAPACITY],
+        name: name, context: scope_binding(state[SCOPE_CONTEXT]), kind: 1,
+    }
+    name_index_lookup(input, tokens, state, &query)
+}
+
+function index_layout(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, id: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let query = NameIndexQuery {
+        offset: state[PARSER_LAYOUT_INDEX_OFFSET], capacity: state[PARSER_LAYOUT_INDEX_CAPACITY],
+        name: state[aggregate_layout(&state, id)],
+        context: scope_binding(state[state[PARSER_LAYOUT_SCOPE_OFFSET] + id]), kind: 1,
+    }
+    if name_index_insert(input, tokens, state, &query, id) { return true }
+    parser_capacity_error(state, 3);
+    false
+}
+
+function constant_index_candidate(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    name: UnsignedWord, context: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let query = NameIndexQuery {
+        offset: state[PARSER_CONSTANT_INDEX_OFFSET], capacity: state[PARSER_CONSTANT_INDEX_CAPACITY],
+        name: name, context: context, kind: 2,
+    }
+    name_index_lookup(input, tokens, state, &query)
+}
+
+function index_constant(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, id: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let row = constant_row(&state, id)
+    let query = NameIndexQuery {
+        offset: state[PARSER_CONSTANT_INDEX_OFFSET], capacity: state[PARSER_CONSTANT_INDEX_CAPACITY],
+        name: state[row], context: state[row + 6], kind: 2,
+    }
+    if name_index_insert(input, tokens, state, &query, id) { return true }
+    parser_capacity_error(state, 4);
+    false
+}
+
+// Locals use bucket chains, with one link per declaration. Removing a
+// lexical scope restores the previous heads before local IDs are reused.
+function local_name_hash(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, name: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(tokens) } {
+    function_name_hash(input, tokens, name, 0)
+}
+
+function pop_locals(state: &mutable Slice<UnsignedWord>, remaining: UnsignedWord)
+    -> () effects { read(state), write(state) } {
+    while state[5] > remaining {
+        let id = state[5] - 1
+        let link = state[PARSER_LOCAL_LINK_OFFSET] + 2 * id
+        let bucket = state[link + 1]
+        state[state[PARSER_LOCAL_INDEX_OFFSET] + bucket] = state[link]
+        state[5] = id
+    }
+}

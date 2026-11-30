@@ -1,0 +1,161 @@
+// The selected occurrence is created at its offer in the classified trace.
+// Copying leaves it queued. Head publication moves that occurrence to received.
+record PrefixCounts { published: UInt64, received: UInt64 }
+
+function prior_counts(events: &Slice<UInt8>, stop: UInt64) -> Result<PrefixCounts, UInt8>
+    effects { read(events) }
+    requires stop <= events.len
+    ensures match result {
+        Success(state) => state.received <= state.published and state.published <= stop,
+        Error(_) => true,
+    }
+    terminates
+{
+    let mutable published: UInt64 = 0
+    let mutable received: UInt64 = 0
+    let mutable cursor: UInt64 = 0
+    while cursor < stop
+        invariant cursor <= stop and published <= cursor
+        invariant received <= published
+        decreases stop - cursor
+    {
+        let event = events[cursor]
+        if event == 2 {
+            published = published + 1
+        } else if event == 5 {
+            if received == published { return Error(1) }
+            received = received + 1
+        };
+        cursor = cursor + 1
+    }
+    Success(PrefixCounts { published: published, received: received })
+}
+
+record SelectedOccurrence {
+    producer: UInt64,
+    queued: UInt64,
+    rejected: UInt64,
+    received: UInt64,
+    delivered_at: UInt64,
+    publication_rank: UInt64,
+}
+
+function follow_selection(events: &Slice<UInt8>, published: UInt64, received: UInt64)
+    -> Result<SelectedOccurrence, UInt8> effects { read(events) }
+    requires received <= published and published < 18446744073709551615
+    ensures match result {
+        Success(owner) => to_natural(owner.producer) + to_natural(owner.queued)
+            + to_natural(owner.rejected) + to_natural(owner.received) == 1
+            and (if owner.received == 1 { owner.publication_rank == published and owner.delivered_at == published + 1 } else { true }),
+        Error(_) => true,
+    }
+    terminates
+{
+    let mutable enqueued = false
+    let mutable remaining = published - received
+    let mutable accepted = received
+    let mutable cursor: UInt64 = 0
+    while cursor < events.len
+        invariant cursor <= events.len
+        invariant to_natural(remaining) + to_natural(accepted) == published
+        decreases events.len - cursor
+    {
+        let event = events[cursor]
+        if event == 2 {
+            proof { assert events[cursor] == 2 }
+            enqueued = true
+        } else if event == 3 and enqueued == false {
+            return Success(SelectedOccurrence { producer: 0, queued: 0, rejected: 1, received: 0, delivered_at: 0, publication_rank: published })
+        } else if event == 5 {
+            if remaining == 0 {
+                if enqueued == false { return Error(1) }
+                proof { assert events[cursor] == 5 }
+                return Success(SelectedOccurrence { producer: 0, queued: 0, rejected: 0, received: 1, delivered_at: accepted + 1, publication_rank: published })
+            }
+            remaining = remaining - 1
+            accepted = accepted + 1
+        };
+        cursor = cursor + 1
+    }
+    if enqueued {
+        Success(SelectedOccurrence { producer: 0, queued: 1, rejected: 0, received: 0, delivered_at: 0, publication_rank: published })
+    } else {
+        Success(SelectedOccurrence { producer: 1, queued: 0, rejected: 0, received: 0, delivered_at: 0, publication_rank: published })
+    }
+}
+
+function selected_occurrence(events: &Slice<UInt8>, selected: UInt64) -> Result<SelectedOccurrence, UInt8>
+    effects { read(events) }
+    requires selected < events.len
+    requires events[selected] == 0 or events[selected] == 6
+    ensures match result {
+        Success(owner) => to_natural(owner.producer) + to_natural(owner.queued)
+            + to_natural(owner.rejected) + to_natural(owner.received) == 1
+            and (if owner.received == 1 { owner.publication_rank <= selected and owner.delivered_at == owner.publication_rank + 1 } else { true }),
+        Error(_) => true,
+    }
+    terminates
+{
+    if events[selected] == 6 {
+        return Success(SelectedOccurrence { producer: 0, queued: 0, rejected: 1, received: 0, delivered_at: 0, publication_rank: 0 })
+    }
+    let prior = match prior_counts(events, selected) {
+        Success(state) => state,
+        Error(reason) => { return Error(reason) },
+    }
+    match follow_selection(&events[selected + 1..events.len], prior.published, prior.received) {
+        Success(owner) => Success(owner),
+        Error(reason) => Error(reason),
+    }
+}
+
+function selected_from_observations(events: &Slice<OwnerEvent>, selected: UInt64, slots: UInt64)
+    -> Result<SelectedOccurrence, UInt8> effects { host_io, read(events) }
+    requires selected < events.len and 0 < slots
+    ensures match result {
+        Success(owner) => to_natural(owner.producer) + to_natural(owner.queued)
+            + to_natural(owner.rejected) + to_natural(owner.received) == 1
+            and (if owner.received == 1 { owner.publication_rank <= selected and owner.delivered_at == owner.publication_rank + 1 } else { true }),
+        Error(_) => true,
+    }
+{
+    let storage = match allocate_classification(events.len) { Success(owner) => owner, Error(_) => { return Error(8) } }
+    let steps = match classify_observed_events(storage, events, slots) {
+        Success(classified) => classified,
+        Error(partial) => { release_storage(partial); return Error(9) },
+    }
+    match staged_inventory(&steps, slots) {
+        Success(_) => {},
+        Error(reason) => { release_storage(steps); return Error(reason) },
+    }
+    if steps[selected] != 0 and steps[selected] != 6 { release_storage(steps); return Error(10) }
+    let result = selected_occurrence(&steps, selected)
+    release_storage(steps)
+    match result {
+        Success(owner) => Success(owner),
+        Error(reason) => Error(reason),
+    }
+}
+
+function selected_case(events: &Slice<OwnerEvent>, selected: UInt64, wanted: SelectedOccurrence) -> Bool
+    effects { host_io, read(events) }
+{
+    if selected >= events.len { return false }
+    match selected_from_observations(events, selected, 2) {
+        Success(owner) => owner.producer == wanted.producer and owner.queued == wanted.queued
+            and owner.rejected == wanted.rejected and owner.received == wanted.received
+            and owner.delivered_at == wanted.delivered_at and owner.publication_rank == wanted.publication_rank,
+        Error(_) => false,
+    }
+}
+
+function selected_cases(events: &Slice<OwnerEvent>) -> Bool effects { host_io, read(events) } {
+    if events.len < 11 { return false }
+    let waiting = SelectedOccurrence { producer: 1, queued: 0, rejected: 0, received: 0, delivered_at: 0, publication_rank: 0 }
+    let copied = SelectedOccurrence { producer: 0, queued: 1, rejected: 0, received: 0, delivered_at: 0, publication_rank: 0 }
+    let delivered = SelectedOccurrence { producer: 0, queued: 0, rejected: 0, received: 1, delivered_at: 1, publication_rank: 0 }
+    let full = SelectedOccurrence { producer: 0, queued: 0, rejected: 1, received: 0, delivered_at: 0, publication_rank: 1 }
+    let closed = SelectedOccurrence { producer: 0, queued: 0, rejected: 1, received: 0, delivered_at: 0, publication_rank: 0 }
+    selected_case(&events[0..3], 1, waiting) and selected_case(&events[0..10], 1, copied)
+        and selected_case(events, 1, delivered) and selected_case(events, 4, full) and selected_case(events, 7, closed)
+}

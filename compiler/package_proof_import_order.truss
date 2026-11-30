@@ -1,0 +1,117 @@
+// Copyright Bret Taylor
+
+record PackageProofImportOrder {
+    owners: UnsignedWord, providers: UnsignedWord, status: UnsignedWord, stack: UnsignedWord,
+    owner_next: UnsignedWord, provider_next: UnsignedWord, scopes: UnsignedWord, bindings: UnsignedWord,
+}
+
+function package_proof_release_postorder(state: &Slice<UnsignedWord>, work: &mutable Slice<UnsignedWord>,
+    positions: &PackageProofImportOrder, root: UnsignedWord, output: &mutable Slice<UnsignedWord>,
+    first: UnsignedWord) -> UnsignedWord
+    effects { read(state), read(work), write(work), read(positions), write(output) } {
+    let mutable used = first
+    work[positions.status + root] = 1
+    work[positions.stack] = root
+    work[positions.stack + 1] = work[positions.owners + root]
+    let mutable depth: UnsignedWord = 1
+    while depth != 0 {
+        let current = positions.stack + 2 * (depth - 1)
+        let scope = work[current]
+        let edge = work[current + 1]
+        if edge == 0 {
+            let mutable binding = work[positions.providers + scope]
+            while binding != 0 {
+                if used >= output.len { return FILE_FAILURE }
+                output[used] = binding - 1
+                used = used + 1
+                binding = work[positions.provider_next + binding - 1]
+            }
+            work[positions.status + scope] = 2
+            depth = depth - 1
+        } else {
+            work[current + 1] = work[positions.owner_next + edge - 1]
+            let interface = edge > positions.bindings
+            let binding = if interface { edge - positions.bindings } else { edge }
+            let dependency = state[scope_binding_row(state, binding) + (if interface { 3 } else { 4 })]
+            if dependency >= positions.scopes { return FILE_FAILURE }
+            if work[positions.providers + dependency] != 0 {
+                let status = work[positions.status + dependency]
+                if status == 1 { return FILE_FAILURE }
+                if status == 0 {
+                    if depth >= positions.scopes { return FILE_FAILURE }
+                    work[positions.status + dependency] = 1
+                    work[positions.stack + 2 * depth] = dependency
+                    work[positions.stack + 2 * depth + 1] = work[positions.owners + dependency]
+                    depth = depth + 1
+                }
+            }
+        };
+    }
+    used
+}
+
+// Order the selected release graph from the already resolved manifest
+// bindings. Several binding contexts can share one release and artifact.
+function package_proof_import_order(state: &Slice<UnsignedWord>, frame: &Slice<UInt8>,
+    output: &mutable Slice<UnsignedWord>) -> UnsignedWord
+    effects { host_io, read(state), read(frame), write(output) } {
+    if output.len modulo 2 != 0 { return FILE_FAILURE }
+    let bindings = output.len / 2
+    if bindings >= WORKSPACE_MAX_WORDS / 4 { return FILE_FAILURE }
+    let mutable largest: UnsignedWord = 0
+    let mutable binding: UnsignedWord = 0
+    while binding < bindings {
+        let row = scope_binding_row(state, binding + 1)
+        let owner = state[row]
+        let provider_scope = state[row + 4]
+        let contract_scope = state[row + 3]
+        if owner > largest { largest = owner }
+        if contract_scope > largest { largest = contract_scope }
+        if provider_scope != SCOPE_UNBOUND_INTERFACE and provider_scope > largest { largest = provider_scope }
+        binding = binding + 1
+    }
+    if largest >= (WORKSPACE_MAX_WORDS - 4 * bindings) / 5 { return FILE_FAILURE }
+    let scopes = largest + 1
+    let positions = PackageProofImportOrder { owners: 0, providers: scopes, status: 2 * scopes, stack: 3 * scopes,
+        owner_next: 5 * scopes, provider_next: 5 * scopes + 2 * bindings, scopes: scopes, bindings: bindings }
+    let mutable work = match workspace_words(5 * scopes + 4 * bindings) {
+        Success(values) => values, Error(_) => { return FILE_FAILURE },
+    }
+    defer release_storage(work)
+    binding = 0
+    while binding < bindings {
+        let row = scope_binding_row(state, binding + 1)
+        let owner = state[row]
+        let provider_scope = state[row + 4]
+        if provider_scope != SCOPE_UNBOUND_INTERFACE and owner != provider_scope {
+            work[positions.owner_next + binding] = work[positions.owners + owner]
+            work[positions.owners + owner] = binding + 1
+        };
+        let contract_scope = state[row + 3]
+        let interface = bindings + binding
+        if provider_scope != SCOPE_UNBOUND_INTERFACE and provider_scope != contract_scope {
+            work[positions.owner_next + interface] = work[positions.owners + provider_scope]
+            work[positions.owners + provider_scope] = interface + 1
+        };
+        if package_proof_interface_at(frame, bindings, binding) != 0 {
+            work[positions.provider_next + interface] = work[positions.providers + contract_scope]
+            work[positions.providers + contract_scope] = interface + 1
+        };
+        if proof_cache_read_word(frame, 8 * (binding + 1), 8) != 0 {
+            if provider_scope == SCOPE_UNBOUND_INTERFACE { return FILE_FAILURE }
+            work[positions.provider_next + binding] = work[positions.providers + provider_scope]
+            work[positions.providers + provider_scope] = binding + 1
+        };
+        binding = binding + 1
+    }
+    let mutable used: UnsignedWord = 0
+    let mutable scope: UnsignedWord = 0
+    while scope < scopes {
+        if work[positions.providers + scope] != 0 and work[positions.status + scope] == 0 {
+            used = package_proof_release_postorder(state, &mutable work, &positions, scope, output, used)
+            if used == FILE_FAILURE { return FILE_FAILURE }
+        };
+        scope = scope + 1
+    }
+    used
+}

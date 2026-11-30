@@ -1,0 +1,504 @@
+implementation TcpTlsStream of TlsStream {
+    const WINDOW: UnsignedWord = 4096
+    const PEM_LIMIT: UnsignedWord = 65536
+    const CONFIG_LIMIT: UnsignedWord = 131084
+    const ACTIVE: UInt64 = 1
+    const PLAINTEXT: UInt64 = 2
+    const TERMINAL: UInt64 = 4
+    const ALPN_SCALE: UInt64 = 8
+    const FLAGS_MASK: UInt64 = 31
+    const OFFER_SCALE: UInt64 = 32
+    const ACCEPT_SCALE: UInt64 = 262144
+    const COUNT_MASK: UInt64 = 8191
+    const CLEAR_READ_FLAGS: UInt64 = 18446744073709551609
+    const STEP_PROGRESS: UInt32 = 11
+    const STEP_READ: UInt32 = 12
+    const STEP_WRITE: UInt32 = 13
+    const STEP_AUTHENTICATED: UInt32 = 14
+    const STEP_AUTHENTICATED_WITH_PLAINTEXT: UInt32 = 15
+
+    representation Listener { socket: TcpTurn.Listener, template: TlsBackend.Session, alpn: TlsAlpn }
+    representation Handshake {
+        socket: TcpTurn.Stream, engine: TlsBackend.Session,
+        deadline: UInt64, alpn: TlsAlpn, accepted: TlsAcceptStatus, status: UInt32,
+    }
+    // Flags and ALPN use the low five bits, followed by two 13-bit transfer counts.
+    // Keep the session small enough to embed in callers' owned result layouts.
+    representation ChannelSession { socket: TcpTurn.Stream, engine: TlsBackend.Session, control: UInt64 }
+
+    private function alpn_word(alpn: TlsAlpn) -> UInt64 ensures result <= 3 terminates {
+        match alpn {
+            TlsNoAlpn => 0, TlsHttpOne => 1, TlsHttpTwo => 2, TlsPostgresql => 3,
+        }
+    }
+
+    private function offered(control: UInt64) -> UnsignedWord terminates {
+        bitwise_and(control / OFFER_SCALE, COUNT_MASK)
+    }
+
+    private function admitted(control: UInt64) -> UnsignedWord terminates {
+        bitwise_and(control / ACCEPT_SCALE, COUNT_MASK)
+    }
+
+    private function endpoint_address(endpoint: &Slice<UInt8>) -> N.TcpTurnAddress
+        imports N = TcpTurn, Ip = IpAddress, B = Bytes effects { read(endpoint) }
+    {
+        let invalid = N.TcpTurnAddress { family: 0, high: 0, low: 0, scope: 0 }
+        if endpoint.len == 0 or endpoint.len > 45 { return invalid }
+        match B.find_byte(endpoint, '%') { Some(_) => { return invalid }, None => {} }
+        let address = Ip.parse(endpoint)
+        if address.kind == Ipv4Literal { return N.TcpTurnAddress { family: 4, high: 0, low: address.low, scope: 0 } }
+        if address.kind != Ipv6Literal or (address.high == 0 and address.low / 4294967296 == 65535) { return invalid }
+        N.TcpTurnAddress { family: 6, high: address.high, low: address.low, scope: 0 }
+    }
+
+    private function protocol(alpn: TlsAlpn) -> C.TlsEngineAlpn imports C = TlsEngineConfiguration terminates {
+        match alpn {
+            TlsNoAlpn => EngineNoAlpn, TlsHttpOne => EngineHttpOne,
+            TlsHttpTwo => EngineHttpTwo, TlsPostgresql => EnginePostgresql,
+        }
+    }
+
+    private function read_pem(path: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> UnsignedWord
+        imports K = TlsCredentials effects { host_io, read(path), write(output) }
+        ensures result <= output.len
+    {
+        match K.load(path, output) {
+            CredentialLoaded(count) => count, CredentialInvalidPath => 0,
+            CredentialEmpty => 0, CredentialTooLarge => 0, CredentialUnavailable => 0,
+        }
+    }
+
+    private function server_configuration(certificate: &Slice<UInt8>, key: &Slice<UInt8>, alpn: TlsAlpn,
+        output: &mutable Slice<UInt8>) -> UnsignedWord imports C = TlsEngineConfiguration
+        effects { host_io, read(certificate), read(key), write(output) }
+        ensures result <= output.len
+    {
+        let mutable chain: [UInt8; PEM_LIMIT] = [0; PEM_LIMIT]
+        let mutable private_key: [UInt8; PEM_LIMIT] = [0; PEM_LIMIT]
+        let chain_length = read_pem(certificate, &mutable chain)
+        let key_length = read_pem(key, &mutable private_key)
+        C.encode(EngineServer13, protocol(alpn), &chain[0..chain_length], &private_key[0..key_length], output)
+    }
+
+    function listen(endpoint: &Slice<UInt8>, port: UInt16, certificate: &Slice<UInt8>, private_key: &Slice<UInt8>,
+        policy: TlsPolicy, alpn: TlsAlpn) -> Listener imports N = TcpTurn, E = TlsBackend
+    {
+        let address = endpoint_address(endpoint)
+        let mutable configuration: [UInt8; CONFIG_LIMIT] = [0; CONFIG_LIMIT]
+        let length = if address.family != 0 {
+            server_configuration(certificate, private_key, alpn, &mutable configuration)
+        } else { 0 }
+        let template = E.open(&configuration[0..length])
+        let bind_address = if E.configured(&template) { address } else {
+            N.TcpTurnAddress { family: 0, high: 0, low: 0, scope: 0 }
+        }
+        Listener { socket: N.listen(bind_address, port), template: template, alpn: alpn }
+    }
+
+    function listener_port(listener: &Listener) -> UInt16 imports N = TcpTurn { N.local_port(&listener.socket) }
+
+    function close_listener(listener: Listener) -> () imports N = TcpTurn, E = TlsBackend {
+        let mutable owner = listener
+        N.close_listener(owner.socket);
+        E.close(owner.template)
+    }
+
+    function accept(listener: &mutable Listener, deadline: UInt64) -> Handshake
+        imports E = TlsBackend, N = TcpTurn
+    {
+        let mutable socket = N.accept(&mutable listener.socket)
+        let accepted: TlsAcceptStatus = match N.state(&socket) {
+            TurnConnected => AcceptStarted, TurnAcceptWouldBlock => AcceptPending, TurnAcceptInterrupted => AcceptPending,
+            TurnIdle => AcceptFailed, TurnConnecting => AcceptFailed, TurnFailed(_) => AcceptFailed,
+        }
+        let engine = if accepted == AcceptStarted { E.start_server(&mutable listener.template) } else { E.open(&"") }
+        let status: UInt32 = if E.configured(&engine) { 0 } else { 3 }
+        let admitted = if accepted == AcceptStarted and status != 0 {
+            N.abort_stream(&mutable socket);
+            AcceptFailed
+        } else { accepted }
+        Handshake { socket: socket, engine: engine, deadline: deadline, alpn: listener.alpn, accepted: admitted, status: status }
+    }
+
+    function accept_status(handshake: &Handshake) -> TlsAcceptStatus { handshake.accepted }
+
+    private function explicit_client(identity: &Slice<UInt8>, anchors: &Slice<UInt8>, alpn: TlsAlpn) -> E.Session
+        imports E = TlsBackend, C = TlsEngineConfiguration, Ip = IpAddress
+        effects { host_io, read(identity), read(anchors) }
+    {
+        if identity.len == 0 or identity.len > 253 { return E.open(&"") }
+        if Ip.parse(identity).kind != InvalidIp { return E.open(&"") }
+        let mutable roots: [UInt8; PEM_LIMIT] = [0; PEM_LIMIT]
+        let mutable configuration: [UInt8; CONFIG_LIMIT] = [0; CONFIG_LIMIT]
+        let root_length = read_pem(anchors, &mutable roots)
+        let length = C.encode(EngineClient13, protocol(alpn), identity, &roots[0..root_length], &mutable configuration)
+        E.open(&configuration[0..length])
+    }
+
+    function start_client(endpoint: &Slice<UInt8>, port: UInt16, identity: &Slice<UInt8>, local_anchors: &Slice<UInt8>,
+        policy: TlsPolicy, alpn: TlsAlpn, deadline: UInt64) -> Handshake imports E = TlsBackend, N = TcpTurn
+    {
+        let address = endpoint_address(endpoint)
+        let engine = if address.family == 0 or port == 0 {
+            E.open(&"")
+        } else {
+            explicit_client(identity, local_anchors, alpn)
+        }
+        let valid = E.configured(&engine)
+        let socket = if valid { N.start(address, port) } else { N.idle() }
+        Handshake { socket: socket, engine: engine, deadline: deadline, alpn: alpn,
+            accepted: AcceptFailed, status: if valid { 0 } else { 2 } }
+    }
+
+    private function state_bits(engine: &mutable E.Session) -> E.TlsBackendReport
+        imports E = TlsBackend effects { host_io, read(engine), write(engine) }
+    {
+        let mutable empty: [UInt8; 1] = [0; 1]
+        E.call(engine, 5, &mutable empty[0..0])
+    }
+
+    private function emit(engine: &mutable E.Session, socket: &mutable N.Stream) -> UInt32
+        imports E = TlsBackend, N = TcpTurn effects { host_io, read(engine), write(engine), read(socket), write(socket) }
+    {
+        let mutable output: [UInt8; WINDOW] = [0; WINDOW]
+        let report = E.call(engine, 8, &mutable output)
+        if report.status != 0 { return report.status }
+        let length = UnsignedWord(report.value)
+        if length == 0 or length > WINDOW { return 3 }
+        match N.send(socket, &output[0..length]) {
+            TurnProgress(count) => {
+                if count == 0 or count > length { return 3 }
+                let ack = E.call(engine, 9, &mutable output[0..count])
+                if ack.status != 0 { return ack.status }
+                if count == length { STEP_PROGRESS } else { STEP_WRITE }
+            },
+            TurnWouldBlock => STEP_WRITE, TurnInterrupted => STEP_WRITE,
+            TurnTransferIdle => 3, TurnEnd => 9, TurnTransferFailed(_) => 3,
+        }
+    }
+
+    private function feed(engine: &mutable E.Session, socket: &mutable N.Stream) -> UInt32
+        imports E = TlsBackend, N = TcpTurn effects { host_io, read(engine), write(engine), read(socket), write(socket) }
+    {
+        let mutable input: [UInt8; WINDOW] = [0; WINDOW]
+        match N.receive(socket, &mutable input) {
+            TurnProgress(count) => {
+                if count == 0 or count > WINDOW { return 3 }
+                let report = E.call(engine, 1, &mutable input[0..count])
+                if report.status == 0 and UnsignedWord(report.value) == count { STEP_PROGRESS } else {
+                    if report.status == 0 { 3 } else { report.status }
+                }
+            },
+            TurnEnd => {
+                let report = E.call(engine, 6, &mutable input[0..0])
+                if report.status == 0 { STEP_PROGRESS } else { report.status }
+            },
+            TurnWouldBlock => STEP_READ, TurnInterrupted => STEP_READ,
+            TurnTransferIdle => 3, TurnTransferFailed(_) => 3,
+        }
+    }
+
+    private function handshake_step(engine: &mutable E.Session, socket: &mutable N.Stream) -> UInt32
+        imports E = TlsBackend, N = TcpTurn effects { host_io, read(engine), write(engine), read(socket), write(socket) }
+    {
+        let mutable steps: UInt8 = 0
+        while steps < 16 {
+            let state = state_bits(engine)
+            if state.status != 0 { return state.status }
+            let next = if state.value / 2 modulo 2 == 1 {
+                emit(engine, socket)
+            } else {
+                if state.value / 16 modulo 2 == 1 { return 8 }
+                if state.value / 32 modulo 2 == 1 { return 9 }
+                if state.value / 4 modulo 2 == 1 { return ready_status(state.value) }
+                if state.value modulo 2 == 0 { return 3 }
+                feed(engine, socket)
+            }
+            if next != STEP_PROGRESS { return next }
+            steps = steps + 1
+        }
+        let state = state_bits(engine)
+        if state.status != 0 { return state.status }
+        if state.value / 2 modulo 2 == 1 { return STEP_WRITE }
+        if state.value / 16 modulo 2 == 1 { return 8 }
+        if state.value / 32 modulo 2 == 1 { return 9 }
+        if state.value / 4 modulo 2 == 1 { return ready_status(state.value) }
+        STEP_READ
+    }
+
+    private function ready_status(state: UInt32) -> UInt32 terminates {
+        if state / 8 modulo 2 == 1 { STEP_AUTHENTICATED_WITH_PLAINTEXT } else { STEP_AUTHENTICATED }
+    }
+
+    private function handshake_state(status: UInt32) -> TlsHandshakeState
+        ensures match result {
+            TlsPending(_) => true, TlsAuthenticated => true, TlsVersionRejected => true,
+            TlsIdentityRejected => true, TlsTrustRejected => true, TlsAlpnRejected => true,
+            TlsInvalidConfiguration => true, TlsHandshakeFailed => true, TlsHandshakeTimedOut => false,
+            TlsHandshakeClosed => true,
+        }
+        terminates
+    {
+        if status == STEP_READ { return TlsPending(TlsRead) }
+        if status == STEP_WRITE { return TlsPending(TlsWrite) }
+        if status == STEP_AUTHENTICATED or status == STEP_AUTHENTICATED_WITH_PLAINTEXT { return TlsAuthenticated }
+        if status == 2 { return TlsInvalidConfiguration }
+        if status == 4 { return TlsIdentityRejected }
+        if status == 5 { return TlsTrustRejected }
+        if status == 6 { return TlsVersionRejected }
+        if status == 7 { return TlsAlpnRejected }
+        if status == 8 { return TlsHandshakeClosed }
+        TlsHandshakeFailed
+    }
+
+    private function retire_handshake(handshake: &mutable Handshake, status: UInt32) -> ()
+        imports N = TcpTurn, E = TlsBackend effects { host_io, read(handshake), write(handshake) }
+    {
+        handshake.status = status
+        N.abort_stream(&mutable handshake.socket);
+        E.abort(&mutable handshake.engine)
+    }
+
+    function advance(handshake: &mutable Handshake, now: UInt64, deadline: UInt64) -> TlsHandshakeState imports N = TcpTurn {
+        if now >= deadline { retire_handshake(handshake, 3); return TlsHandshakeTimedOut }
+        if handshake.deadline != deadline { retire_handshake(handshake, 3); return TlsHandshakeFailed }
+        if handshake.status != 0 { return handshake_state(handshake.status) }
+        let established = match N.advance(&mutable handshake.socket) {
+            TurnConnecting => { return TlsPending(TlsWrite) },
+            TurnConnected => true,
+            TurnIdle => false, TurnAcceptWouldBlock => false, TurnAcceptInterrupted => false, TurnFailed(_) => false,
+        }
+        if established == false { retire_handshake(handshake, 3); return TlsHandshakeFailed }
+        let status = handshake_step(&mutable handshake.engine, &mutable handshake.socket)
+        if status == STEP_AUTHENTICATED or status == STEP_AUTHENTICATED_WITH_PLAINTEXT {
+            handshake.status = status
+        } else {
+            if status != STEP_READ and status != STEP_WRITE { retire_handshake(handshake, status); }
+        }
+        handshake_state(status)
+    }
+
+    private function wait_socket(socket: &N.Stream, read: Bool, write: Bool, milliseconds: UInt32) -> TlsReadiness
+        imports N = TcpTurn effects { host_io, read(socket) }
+        ensures match result {
+            TlsReady(events) => (events.socket_read or events.socket_write or events.terminal) and events.plaintext == false
+                and (read or events.socket_read == false) and (write or events.socket_write == false),
+            TlsWaitTimeout => true, TlsWaitInterrupted => true, TlsWaitFailed => true,
+        }
+    {
+        if milliseconds > 50 or (read == false and write == false) { return TlsWaitFailed }
+        let interest = N.TcpTurnInterest { readable: read, writable: write }
+        match N.wait_stream(socket, interest, milliseconds) {
+            TurnReady(events) => TlsReady(TlsEvents { socket_read: events.readable, socket_write: events.writable,
+                plaintext: false, terminal: events.terminal }),
+            TurnWaitTimeout => TlsWaitTimeout, TurnWaitInterrupted => TlsWaitInterrupted, TurnWaitFailed(_) => TlsWaitFailed,
+        }
+    }
+
+    function wait_handshake(handshake: &Handshake, direction: TlsDirection, milliseconds: UInt32) -> TlsReadiness {
+        if handshake.status != 0 { return TlsWaitFailed }
+        wait_socket(&handshake.socket, direction == TlsRead, direction == TlsWrite, milliseconds)
+    }
+
+    function finish(handshake: Handshake) -> ChannelSession imports E = TlsBackend, N = TcpTurn {
+        let mutable owner = handshake
+        let ready = owner.status == STEP_AUTHENTICATED or owner.status == STEP_AUTHENTICATED_WITH_PLAINTEXT
+        let plain = owner.status == STEP_AUTHENTICATED_WITH_PLAINTEXT
+        let protocol = owner.alpn
+        if ready {
+            let control = bitwise_or(bitwise_or(ACTIVE, alpn_word(protocol) * ALPN_SCALE), if plain { PLAINTEXT } else { 0 })
+            return ChannelSession { socket: owner.socket, engine: owner.engine, control: control }
+        }
+        E.close(owner.engine);
+        N.close_stream(owner.socket);
+        ChannelSession { socket: N.idle(), engine: E.open(&""), control: 0 }
+    }
+
+    function channel_state(channel: &ChannelSession) -> TlsChannelState {
+        if bitwise_and(channel.control, ACTIVE) != 0 { TlsChannelAuthenticated } else { TlsChannelClosed }
+    }
+
+    function application_protocol(channel: &ChannelSession) -> TlsAlpn {
+        if bitwise_and(channel.control, ACTIVE) == 0 { return TlsNoAlpn }
+        let code = bitwise_and(channel.control / ALPN_SCALE, 3)
+        if code == 1 { return TlsHttpOne }
+        if code == 2 { return TlsHttpTwo }
+        if code == 3 { return TlsPostgresql }
+        TlsNoAlpn
+    }
+
+    function wait(channel: &ChannelSession, interest: TlsInterest, milliseconds: UInt32) -> TlsReadiness {
+        if bitwise_and(channel.control, ACTIVE) == 0 or milliseconds > 50 { return TlsWaitFailed }
+        if interest.plaintext == false and interest.socket_read == false and interest.socket_write == false {
+            return TlsWaitFailed
+        }
+        if bitwise_and(channel.control, TERMINAL) != 0 {
+            return TlsReady(TlsEvents { socket_read: false, socket_write: false, plaintext: false, terminal: true })
+        }
+        if interest.plaintext and bitwise_and(channel.control, PLAINTEXT) != 0 and offered(channel.control) == 0 {
+            return TlsReady(TlsEvents { socket_read: false, socket_write: false, plaintext: true, terminal: false })
+        }
+        if interest.plaintext and interest.socket_read == false and interest.socket_write == false { return TlsWaitTimeout }
+        wait_socket(&channel.socket, interest.socket_read, interest.socket_write, milliseconds)
+    }
+
+    private function flush(engine: &mutable E.Session, socket: &mutable N.Stream) -> UInt32
+        imports E = TlsBackend, N = TcpTurn effects { host_io, read(engine), write(engine), read(socket), write(socket) }
+    {
+        let mutable steps: UInt8 = 0
+        while steps < 4 {
+            let state = state_bits(engine)
+            if state.status != 0 { return state.status }
+            if state.value / 2 modulo 2 == 0 { return 0 }
+            let report = emit(engine, socket)
+            if report != STEP_PROGRESS { return report }
+            steps = steps + 1
+        }
+        let state = state_bits(engine)
+        if state.status != 0 { return state.status }
+        if state.value / 2 modulo 2 == 0 { return 0 }
+        STEP_WRITE
+    }
+
+    private function notify_close(engine: &mutable E.Session, socket: &mutable N.Stream) -> ()
+        imports E = TlsBackend, N = TcpTurn effects { host_io, read(engine), write(engine), read(socket), write(socket) }
+    {
+        let mutable empty: [UInt8; 1] = [0; 1]
+        let queued = E.call(engine, 7, &mutable empty[0..0])
+        if queued.status == 0 { flush(engine, socket); }
+    }
+
+    private function retire(channel: &mutable ChannelSession, status: UInt32) -> TlsTransfer
+        imports N = TcpTurn, E = TlsBackend effects { host_io, read(channel), write(channel) }
+        ensures match result {
+            TlsClosed => status == 8, TlsTruncated => status == 9, TlsTransferIo => status != 8 and status != 9,
+            TlsProgress(_) => false, TlsIdle => false, TlsWouldBlock(_) => false, TlsTransferTimedOut => false,
+        }
+    {
+        if status == 8 { notify_close(&mutable channel.engine, &mutable channel.socket); }
+        channel.control = 0
+        N.abort_stream(&mutable channel.socket);
+        E.abort(&mutable channel.engine);
+        if status == 8 { return TlsClosed }
+        if status == 9 { return TlsTruncated }
+        TlsTransferIo
+    }
+
+    function send(channel: &mutable ChannelSession, input: &Slice<UInt8>, now: UInt64, deadline: UInt64) -> TlsTransfer
+        imports E = TlsBackend, B = Bytes
+    {
+        if now >= deadline { return TlsTransferTimedOut }
+        if bitwise_and(channel.control, ACTIVE) == 0 { return TlsClosed }
+        if input.len == 0 { return TlsIdle }
+        let count = if input.len < WINDOW { input.len } else { WINDOW }
+        let mutable scratch: [UInt8; WINDOW] = [0; WINDOW]
+        B.copy(&mutable scratch, 0, input, 0, count);
+        if offered(channel.control) == 0 {
+            let remembered = E.call(&mutable channel.engine, 10, &mutable scratch[0..count])
+            if remembered.status != 0 { return retire(channel, remembered.status) }
+            channel.control = bitwise_or(bitwise_and(channel.control, FLAGS_MASK), count * OFFER_SCALE)
+        } else {
+            if offered(channel.control) != count { return retire(channel, 3) }
+            let matched = E.call(&mutable channel.engine, 11, &mutable scratch[0..count])
+            if matched.status != 0 { return retire(channel, matched.status) }
+        }
+        let initial = flush(&mutable channel.engine, &mutable channel.socket)
+        if initial == STEP_WRITE { return TlsWouldBlock(TlsWrite) }
+        if initial != 0 { return retire(channel, initial) }
+        let mutable accepted = admitted(channel.control)
+        if accepted == 0 {
+            let report = E.call(&mutable channel.engine, 3, &mutable scratch[0..count])
+            if report.status == 1 { return TlsWouldBlock(TlsWrite) }
+            if report.status != 0 { return retire(channel, report.status) }
+            accepted = UnsignedWord(report.value)
+            if accepted == 0 or accepted > count { return retire(channel, 3) }
+            channel.control = bitwise_or(channel.control, accepted * ACCEPT_SCALE)
+            let written = flush(&mutable channel.engine, &mutable channel.socket)
+            if written == STEP_WRITE { return TlsWouldBlock(TlsWrite) }
+            if written != 0 { return retire(channel, written) }
+        }
+        if accepted > count { return retire(channel, 3) }
+        let cleared = E.call(&mutable channel.engine, 12, &mutable scratch[0..0])
+        if cleared.status != 0 { return retire(channel, cleared.status) }
+        channel.control = bitwise_and(channel.control, FLAGS_MASK)
+        TlsProgress(accepted)
+    }
+
+    private function receive_staged(channel: &mutable ChannelSession, scratch: &mutable Slice<UInt8>) -> TlsTransfer
+        imports E = TlsBackend effects { host_io, read(channel), write(channel), read(scratch), write(scratch) }
+    {
+        let mutable steps: UInt8 = 0
+        while steps < 8 {
+            let report = E.call(&mutable channel.engine, 4, scratch)
+            if report.status == 0 {
+                let count = UnsignedWord(report.value)
+                if count == 0 or count > scratch.len { return retire(channel, 3) }
+                let state = state_bits(&mutable channel.engine)
+                let flags = if state.status != 0 { TERMINAL } else {
+                    if state.value / 8 modulo 2 == 1 { PLAINTEXT } else { 0 }
+                }
+                channel.control = bitwise_or(bitwise_and(channel.control, CLEAR_READ_FLAGS), flags)
+                return TlsProgress(count)
+            }
+            if report.status != 1 { return retire(channel, report.status) }
+            channel.control = bitwise_and(channel.control, CLEAR_READ_FLAGS)
+            let written = flush(&mutable channel.engine, &mutable channel.socket)
+            if written == STEP_WRITE { return TlsWouldBlock(TlsWrite) }
+            if written != 0 { return retire(channel, written) }
+            let fed = feed(&mutable channel.engine, &mutable channel.socket)
+            if fed == STEP_READ { return TlsWouldBlock(TlsRead) }
+            if fed != STEP_PROGRESS { return retire(channel, fed) }
+            steps = steps + 1
+        }
+        let state = state_bits(&mutable channel.engine)
+        if state.status != 0 { return retire(channel, state.status) }
+        channel.control = bitwise_or(bitwise_and(channel.control, CLEAR_READ_FLAGS),
+            if state.value / 8 modulo 2 == 1 { PLAINTEXT } else { 0 })
+        if state.value / 2 modulo 2 == 1 { return TlsWouldBlock(TlsWrite) }
+        TlsWouldBlock(TlsRead)
+    }
+
+    function receive(channel: &mutable ChannelSession, output: &mutable Slice<UInt8>, now: UInt64, deadline: UInt64)
+        -> TlsTransfer imports B = Bytes
+    {
+        if now >= deadline { return TlsTransferTimedOut }
+        if bitwise_and(channel.control, ACTIVE) == 0 { return TlsClosed }
+        if output.len == 0 { return TlsIdle }
+        if offered(channel.control) != 0 { return TlsWouldBlock(TlsWrite) }
+        let mutable scratch: [UInt8; WINDOW] = [0; WINDOW]
+        let limit = if output.len < WINDOW { output.len } else { WINDOW }
+        match receive_staged(channel, &mutable scratch[0..limit]) {
+            TlsProgress(count) => {
+                if count == 0 or count > limit { return retire(channel, 3) }
+                proof { assert same_bytes(output, count, old(output), count, output.len - count) }
+                B.copy(&mutable output[0..count], 0, &scratch, 0, count);
+                TlsProgress(count)
+            },
+            TlsWouldBlock(direction) => TlsWouldBlock(direction),
+            TlsIdle => retire(channel, 3),
+            TlsTransferTimedOut => retire(channel, 3),
+            TlsClosed => TlsClosed,
+            TlsTruncated => TlsTruncated,
+            TlsTransferIo => TlsTransferIo,
+        }
+    }
+
+    function close_handshake(handshake: Handshake) -> () imports E = TlsBackend, N = TcpTurn {
+        let mutable owner = handshake
+        if owner.status == STEP_AUTHENTICATED or owner.status == STEP_AUTHENTICATED_WITH_PLAINTEXT {
+            notify_close(&mutable owner.engine, &mutable owner.socket);
+        }
+        E.close(owner.engine);
+        N.close_stream(owner.socket);
+    }
+
+    function close(channel: ChannelSession) -> () imports E = TlsBackend, N = TcpTurn {
+        let mutable owner = channel
+        if bitwise_and(owner.control, ACTIVE) != 0 and offered(owner.control) == 0 {
+            notify_close(&mutable owner.engine, &mutable owner.socket);
+        }
+        E.close(owner.engine);
+        N.close_stream(owner.socket);
+    }
+}

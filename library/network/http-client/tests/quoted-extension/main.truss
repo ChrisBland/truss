@@ -1,0 +1,154 @@
+function no_escape(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord) -> Bool
+    effects { read(input) }
+    requires start < end and end <= input.len
+    ensures if result {
+        forall(index, end - start - 1, input[(start + 1) + index] != '\\')
+    } else { true }
+    terminates
+{
+    let mutable at = start + 1
+    while at < end
+        invariant start < at and at <= end
+        invariant forall(index, at - start - 1, input[(start + 1) + index] != '\\')
+        decreases to_natural(end) - to_natural(at)
+    {
+        if input[at] == '\\' { return false }
+        at = at + 1
+    }
+    true
+}
+
+function prove_unescaped_quote(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+    requires start < end and end <= input.len
+    requires forall(index, end - start - 1, input[(start + 1) + index] != '\\')
+    ensures if result == 0 {
+        forall(index, end - start - 1, input[(start + 1) + index] != '"')
+    } else {
+        to_natural(start) + 2 <= to_natural(result) and result <= end and input[result - 1] == '"'
+            and forall(index, result - start - 2, input[(start + 1) + index] != '"')
+            and same_bytes(input, result, old(input), result, input.len - result)
+    }
+    terminates
+{
+    let mutable at = start + 1
+    while at < end
+        invariant start < at and at <= end
+        invariant forall(index, at - start - 1, input[(start + 1) + index] != '"')
+        decreases to_natural(end) - to_natural(at)
+    {
+        if input[at] == '"' { return at + 1 }
+        proof { assert instantiate(index, end - start - 1, input[(start + 1) + index] != '\\', at - start - 1) }
+        if input[at] == '\\' {
+            if end - at < 2 { return 0 }
+            at = at + 2
+        } else {
+            at = at + 1
+        };
+    }
+    0
+}
+
+function observe(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord) -> UnsignedWord effects { read(input) } {
+    if start >= end or end > input.len { return 1 }
+    if no_escape(input, start, end) == false { return 1 }
+    prove_unescaped_quote(input, start, end)
+}
+
+function prove_leading_escape(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+    requires to_natural(start) + 2 <= to_natural(end) and end <= input.len
+    requires input[start + 1] == '\\'
+    ensures if to_natural(end) <= to_natural(start) + 3 { result == 0 }
+else { result == 0 or (to_natural(start) + 4 <= to_natural(result)
+        and result <= end and input[result - 1] == '"') }
+    terminates
+{
+    let mutable at = start + 1
+    while at < end
+        invariant start < at and at <= end
+        invariant at == start + 1 or start + 3 <= at
+        invariant if at == start + 1 { input[at] == '\\' } else { true }
+        decreases to_natural(end) - to_natural(at)
+    {
+        if input[at] == '"' { return at + 1 }
+        if input[at] == '\\' {
+            if end - at < 2 { return 0 }
+            at = at + 2
+        } else {
+            at = at + 1
+        };
+    }
+    0
+}
+
+function observe_escaped(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+{
+    if end < 2 or start > end - 2 or end > input.len { return 1 }
+    if input[start + 1] != '\\' { return 1 }
+    prove_leading_escape(input, start, end)
+}
+
+function read_head(input: &Slice<UInt8>) -> C.ClientResponse imports C = HttpClient effects { read(input) } {
+    let mutable head: [UInt8; 64] = [0; 64]
+    let mutable cursor = C.begin_head()
+    let received = C.append_head(&mutable head[0..64], &mutable cursor, input)
+    C.parse_response(&head[0..received.consumed], ClientGet)
+}
+
+const BODY_SIZE: UInt8 = 3
+const BODY_CHUNK: UInt8 = 4
+const BODY_INVALID: UInt8 = 9
+
+function check_offer(wire: &Slice<UInt8>, end: UnsignedWord, cut: UnsignedWord, valid: Bool) -> Bool
+    imports C = HttpClient effects { read(wire) }
+{
+    if cut > wire.len or end >= wire.len or end >= 64 { return false }
+    let response = read_head(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let mutable cursor = C.begin_body(response, 2, 64)
+    let mutable line: [UInt8; 64] = [165; 64]
+    let expected: C.ClientBodyStatus = if valid { ClientBodyProgress } else { ClientBodyMalformed }
+    let first = C.step_body(&mutable cursor, &mutable line[0..64], &wire[0..cut], false)
+    if first.payload != 0 or first.consumed > end { return false }
+    if cut < end {
+        if first.consumed != cut or cursor.phase != BODY_SIZE or cursor.line_used != cut { return false }
+        if cut == 0 {
+            if first.status != ClientBodyWaiting { return false }
+        } else if first.status != ClientBodyProgress { return false };
+        let second = C.step_body(&mutable cursor, &mutable line[0..64], &wire[cut..wire.len], false)
+        if second.payload != 0 or second.consumed != end - cut or second.status != expected { return false }
+    } else if first.consumed != end or first.status != expected { return false };
+    let phase = if valid { BODY_CHUNK } else { BODY_INVALID }
+    let remaining: UnsignedWord = if valid { 2 } else { 0 }
+    cursor.phase == phase and cursor.remaining == remaining and cursor.body_left == 2
+        and cursor.framing_left == 64 - end and cursor.line_used == 0 and cursor.line_match == 0
+        and wire[end] == 'n'
+}
+
+function check_cuts(wire: &Slice<UInt8>, valid: Bool) -> Bool effects { read(wire) } {
+    if wire.len < 5 or wire.len >= 64 { return false }
+    let end = wire.len - 4
+    let mutable cut: UnsignedWord = 0
+    while cut <= wire.len {
+        if check_offer(wire, end, cut, valid) == false { return false }
+        cut = cut + 1
+    }
+    true
+}
+
+function main() -> UInt8 {
+    if observe(&"x\"quoted\";name", 1, 14) != 9 { return 1 }
+    if observe(&"x\"unfinished", 1, 12) != 0 { return 2 }
+    if observe_escaped(&"x\"\\\"more\";tail", 1, 14) != 9 { return 3 }
+    if observe_escaped(&"x\"\\\"", 1, 4) != 0 { return 4 }
+    if observe_escaped(&"x\"\\", 1, 3) != 0 { return 5 }
+    if check_cuts(&"2;x=\"\\\";inside\";flag=yes\r\nnext", true) == false { return 6 }
+    if check_cuts(&"2;x=\"no escape;inside\";flag=yes\r\nnext", true) == false { return 7 }
+    if check_cuts(&"2;x=\"\"\r\nnext", true) == false { return 8 }
+    if check_cuts(&"2;x=\"dangling\\\r\nnext", false) == false { return 9 }
+    if check_cuts(&"2;x=\"\\\"\r\nnext", false) == false { return 10 }
+    if check_cuts(&"2;x=\"unfinished\r\nnext", false) == false { return 11 }
+    if check_cuts(&"2;x=\"done\"unseparated\r\nnext", false) == false { return 12 }
+    0
+}

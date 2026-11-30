@@ -1,0 +1,217 @@
+// Copyright Bret Taylor
+
+const NATIVE_SPAWN_TASK: UnsignedWord = 64
+const NATIVE_JOIN_TASK: UnsignedWord = 65
+const NATIVE_CANCELLATION_REQUESTED: UnsignedWord = 66
+const NATIVE_REQUEST_CANCELLATION: UnsignedWord = 67
+const CANCELLATION_TOKEN_TYPE: UnsignedWord = 15 * TYPE_TAG_SPAN
+const TASK_TYPE_BASE: UnsignedWord = 32 * TYPE_TAG_SPAN
+const TASK_TYPE_LIMIT: UnsignedWord = 64 * TYPE_TAG_SPAN
+
+// The mapping keeps the thread ID and cancellation word before eight input
+// and eight output registers. The child owns the input after creation.
+const TASK_INPUT_WORD: UnsignedWord = 2
+const TASK_OUTPUT_WORD: UnsignedWord = TASK_INPUT_WORD + 8
+const TASK_CONTEXT_BYTES: UnsignedWord = 8 * (TASK_OUTPUT_WORD + 8)
+const TASK_CANCELLATION_OFFSET: UnsignedWord = 8
+const TASK_CANCELLABLE: UnsignedWord = 16
+const A64_LDAR: UnsignedWord = 3370122240 // C8DFFC00 LDAR Xt, [Xn]
+const A64_STLR: UnsignedWord = 3365927936 // C89FFC00 STLR Xt, [Xn]
+const A64_SAVE_TASK_CONTEXT: UnsignedWord = 2847888371 // A9BF53F3 STP X19, X20, [SP, #-16]!
+const A64_RESTORE_TASK_CONTEXT: UnsignedWord = 2831242227 // A8C153F3 LDP X19, X20, [SP], #16
+
+function task_type(ty: UnsignedWord) -> Bool { ty > TASK_TYPE_BASE and ty < TASK_TYPE_LIMIT }
+function task_code(output: UnsignedWord) -> UnsignedWord { TASK_TYPE_BASE + output }
+function task_output(ty: UnsignedWord) -> UnsignedWord { ty - TASK_TYPE_BASE }
+
+function a64_scoped_spawn(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, relocations: &mutable Slice<UnsignedWord>,
+    worker: UnsignedWord, inputs: UnsignedWord, shape: UnsignedWord,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    let outputs = shape modulo TASK_CANCELLABLE
+    a64_move_immediate(code, state, 0, TASK_CONTEXT_BYTES)
+    a64_memory_call(code, state, relocations, HOST_MEMORY_MAP)
+    let map_failed = state.position
+    a64_write(code, state, 0)
+    let mutable word: UnsignedWord = 0
+    while word < inputs {
+        a64_write(code, state, a64_immediate(A64_LOAD, 8, 31, 2 * (inputs - word - 1)))
+        a64_write(code, state, a64_immediate(A64_STORE, 8, 0, TASK_INPUT_WORD + word))
+        word = word + 1
+    }
+    a64_push(code, state, 0)
+    a64_move_immediate(code, state, 1, 0)
+    let thunk_address = state.position
+    a64_write(code, state, 0)
+    a64_write(code, state, A64_MOV_REGISTER + 3)
+    a64_external_call(code, state, relocations, HOST_PTHREAD_CREATE)
+    a64_pop(code, state, 9)
+    let create_succeeded = state.position
+    a64_write(code, state, 0)
+    a64_write(code, state, A64_MOV_REGISTER + 65536 * 9)
+    a64_move_immediate(code, state, 1, TASK_CONTEXT_BYTES)
+    a64_memory_call(code, state, relocations, HOST_MEMORY_UNMAP)
+    a64_move_immediate(code, state, 0, 0)
+    a64_write(code, state, A64_CBZ + 64 + 31)
+    let ready = state.position
+    a64_write(code, state, A64_MOV_REGISTER + 65536 * 9)
+    let finish = state.position
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 31, 31, 16 * inputs))
+    a64_push(code, state, 0)
+    let skip_thunk = state.position
+    a64_write(code, state, 0)
+    let thunk = state.position
+    a64_write(code, state, A64_SAVE_FRAME)
+    a64_write(code, state, A64_SET_FRAME)
+    a64_write(code, state, A64_SAVE_TASK_CONTEXT)
+    a64_write(code, state, A64_MOV_REGISTER + 19)
+    word = 0
+    while word < inputs {
+        a64_write(code, state, a64_immediate(A64_LOAD, word, 19, TASK_INPUT_WORD + word))
+        word = word + 1
+    }
+    if shape >= TASK_CANCELLABLE {
+        a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, inputs, 19, TASK_CANCELLATION_OFFSET))
+    }
+    a64_write(code, state, A64_CALL + worker + 1)
+    word = 0
+    while word < outputs {
+        a64_write(code, state, a64_immediate(A64_STORE, word, 19, TASK_OUTPUT_WORD + word))
+        word = word + 1
+    }
+    a64_move_immediate(code, state, 0, 0)
+    a64_write(code, state, A64_RESTORE_TASK_CONTEXT)
+    a64_write(code, state, A64_RESTORE_FRAME)
+    a64_write(code, state, A64_RETURN)
+    if state.exhausted == false and state.counting == false {
+        code[map_failed] = A64_CBZ + 32 * (finish - map_failed)
+        code[thunk_address] = 268435456 + 32 * (thunk - thunk_address) + 2
+        code[create_succeeded] = A64_CBZ - 2147483648 + 32 * (ready - create_succeeded)
+        code[skip_thunk] = A64_CBZ + 32 * (state.position - skip_thunk) + 31
+    }
+}
+
+function a64_scoped_join(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, relocations: &mutable Slice<UnsignedWord>,
+    outputs: UnsignedWord,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    a64_pop(code, state, 9)
+    a64_push(code, state, 9)
+    a64_write(code, state, a64_registers(A64_LOAD, 0, 9))
+    a64_move_immediate(code, state, 1, 0)
+    a64_external_call(code, state, relocations, HOST_PTHREAD_JOIN)
+    a64_write(code, state, A64_CBZ - 2147483648 + 64)
+    a64_write(code, state, A64_BRANCH)
+    a64_pop(code, state, 9)
+    let mutable at: UnsignedWord = 0
+    while at < outputs {
+        a64_write(code, state, a64_immediate(A64_LOAD, 8, 9, TASK_OUTPUT_WORD + at))
+        a64_push(code, state, 8)
+        at = at + 1
+    }
+    a64_write(code, state, A64_MOV_REGISTER + 65536 * 9)
+    a64_move_immediate(code, state, 1, TASK_CONTEXT_BYTES)
+    a64_memory_call(code, state, relocations, HOST_MEMORY_UNMAP)
+}
+
+function emit_task_thunk_word(op: &Slice<UInt8>, word: UnsignedWord, offset: UnsignedWord)
+    -> () effects { read(op), write_stdout }
+{
+    emit_assembly_text(op)
+    emit_native_register(word)
+    emit_assembly_text(&", [x19, #")
+    emit_assembly_number(8 * offset)
+    emit_assembly_text(&"]\n")
+}
+
+function emit_scoped_spawn(worker: UnsignedWord, inputs: UnsignedWord, shape: UnsignedWord, entry: UnsignedWord)
+    -> () effects { write_stdout }
+{
+    let outputs = shape modulo TASK_CANCELLABLE
+    emit_native_immediate(0, TASK_CONTEXT_BYTES)
+    emit_native_external_import(HOST_MEMORY_MAP, false)
+    emit_assembly_text(&"    cbz x0, 6f\n")
+    let mutable word: UnsignedWord = 0
+    while word < inputs {
+        emit_record_memory(&"    ldr x8, ", 31, 16 * (inputs - word - 1))
+        emit_record_memory(&"    str x8, ", 0, 8 * (TASK_INPUT_WORD + word))
+        word = word + 1
+    }
+    emit_native_push(0)
+    emit_assembly_text(&"    movz x1, #0\n    adr x2, 8f\n    mov x3, x0\n    bl _pthread_create\n")
+    emit_native_pop(9)
+    emit_assembly_text(&"    cbz w0, 7f\n    mov x0, x9\n")
+    emit_native_immediate(1, TASK_CONTEXT_BYTES)
+    emit_native_external_import(HOST_MEMORY_UNMAP, false)
+    emit_assembly_text(&"    movz x0, #0\n    b 6f\n7:\n    mov x0, x9\n6:\n    add sp, sp, #")
+    emit_assembly_number(16 * inputs)
+    write_byte(10)
+    emit_native_push(0)
+    emit_assembly_text(&"    b 9f\n8:\n    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n")
+    emit_assembly_text(&"    stp x19, x20, [sp, #-16]!\n    mov x19, x0\n")
+    word = 0
+    while word < inputs {
+        emit_task_thunk_word(&"    ldr ", word, TASK_INPUT_WORD + word)
+        word = word + 1
+    }
+    if shape >= TASK_CANCELLABLE {
+        emit_assembly_text(&"    add ")
+        emit_native_register(inputs)
+        emit_assembly_text(&", x19, #")
+        emit_assembly_number(TASK_CANCELLATION_OFFSET)
+        write_byte(10)
+    }
+    emit_assembly_text(&"    bl ")
+    emit_native_function_name(worker, entry)
+    write_byte(10)
+    word = 0
+    while word < outputs {
+        emit_task_thunk_word(&"    str ", word, TASK_OUTPUT_WORD + word)
+        word = word + 1
+    }
+    emit_assembly_text(&"    movz x0, #0\n    ldp x19, x20, [sp], #16\n")
+    emit_assembly_text(&"    ldp x29, x30, [sp], #16\n    ret\n9:\n")
+}
+
+function emit_scoped_join(outputs: UnsignedWord) -> () effects { write_stdout } {
+    emit_native_pop(9)
+    emit_native_push(9)
+    emit_assembly_text(&"    ldr x0, [x9]\n    movz x1, #0\n    bl _pthread_join\n")
+    emit_assembly_text(&"    cbz w0, 1f\n    b Ltruss_compiled_trap\n1:\n")
+    emit_native_pop(9)
+    let mutable at: UnsignedWord = 0
+    while at < outputs {
+        emit_record_memory(&"    ldr x8, ", 9, 8 * (TASK_OUTPUT_WORD + at))
+        emit_native_push(8)
+        at = at + 1
+    }
+    emit_assembly_text(&"    mov x0, x9\n")
+    emit_native_immediate(1, TASK_CONTEXT_BYTES)
+    emit_native_external_import(HOST_MEMORY_UNMAP, false)
+}
+
+function a64_task_cancellation(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, operation: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_pop(code, state, 0)
+    if operation == NATIVE_CANCELLATION_REQUESTED {
+        a64_write(code, state, A64_LDAR)
+        a64_push(code, state, 0)
+    } else {
+        a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 9, 0, TASK_CANCELLATION_OFFSET))
+        a64_move_immediate(code, state, 0, 1)
+        a64_write(code, state, a64_registers(A64_STLR, 0, 9))
+    };
+}
+
+function emit_task_cancellation(operation: UnsignedWord) -> () effects { write_stdout } {
+    emit_native_pop(0)
+    if operation == NATIVE_CANCELLATION_REQUESTED {
+        emit_assembly_text(&"    ldar x0, [x0]\n")
+        emit_native_push(0)
+    } else {
+        emit_assembly_text(&"    add x9, x0, #")
+        emit_assembly_number(TASK_CANCELLATION_OFFSET)
+        emit_assembly_text(&"\n    movz x0, #1\n    stlr x0, [x9]\n")
+    };
+}

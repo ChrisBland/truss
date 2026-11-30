@@ -1,0 +1,450 @@
+// Copyright Bret Taylor
+
+const TEST_BASELINE_HEADER_BYTES: UnsignedWord = 56
+const TEST_INPUT_PRIOR: UnsignedWord = 0
+const TEST_INPUT_RESULT: UnsignedWord = 1
+const TEST_INPUT_PREVIEW: UnsignedWord = 2
+const TEST_INPUT_SAVED: UnsignedWord = 3
+const TEST_INPUT_CURRENT: UnsignedWord = 35
+const TEST_INPUT_LINE: UnsignedWord = 67
+const TEST_INPUT_FIXTURES: UnsignedWord = 99
+const TEST_PACKAGE_INPUT_BYTES: UnsignedWord = 131
+const TEST_INPUT_CHANGED: UInt8 = 1
+const TEST_INPUT_UNCHANGED: UInt8 = 2
+const TEST_COMPILE_NEEDED: UInt8 = 2
+
+record TestBaselineRow { name: UnsignedWord, digest: UnsignedWord, next: UnsignedWord }
+
+function test_package_fingerprint(
+    inputs: &mutable Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>, receipt: &Slice<UInt8>,
+    replay: Bool,
+) -> Bool effects { read(inputs), write(inputs), read(state), read(data), read(receipt) } {
+    let mutable key: [UInt8; 128] = [0; 128]
+    macho_copy(&mutable key, 0, &inputs, TEST_INPUT_LINE, 32)
+    if package_fill_identities(&mutable key[32..96], state, data) == false { return false }
+    if replay {
+        if sha256(receipt, 0, receipt.len, &mutable key, 96) == false { return false }
+    } else {
+        macho_copy(&mutable key, 96, &inputs, TEST_INPUT_FIXTURES, 32)
+    };
+    if sha256(&key, 0, key.len, inputs, TEST_INPUT_CURRENT) == false { return false }
+    let same = inputs[TEST_INPUT_PRIOR] != 0
+        and resolution_span_equal(&inputs, TEST_INPUT_SAVED, &inputs, TEST_INPUT_CURRENT, 32)
+    inputs[TEST_INPUT_RESULT] = if same { TEST_INPUT_UNCHANGED } else { TEST_INPUT_CHANGED }
+    true
+}
+
+// Successful comparison or preview returns zero before elaboration. A
+// changed input falls through to the original package action.
+function test_package_status(
+    inputs: &mutable Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>, receipt: &Slice<UInt8>,
+    replay: Bool,
+) -> UInt8 effects { read(inputs), write(inputs), read(state), read(data), read(receipt), write_stderr } {
+    if inputs.len != TEST_PACKAGE_INPUT_BYTES { return TEST_COMPILE_NEEDED }
+    if test_package_fingerprint(inputs, state, data, receipt, replay) == false {
+        compiler_error_text(&"truss: could not fingerprint test package inputs\n")
+        return 1
+    }
+    if inputs[TEST_INPUT_RESULT] == TEST_INPUT_UNCHANGED or inputs[TEST_INPUT_PREVIEW] != 0 { 0 }
+    else { TEST_COMPILE_NEEDED }
+}
+
+function test_fixture_ancestors(path: &mutable Slice<UInt8>, first: UnsignedWord)
+    -> Bool effects { host_io, read(path), write(path) } {
+    let length = filesystem_string_length(&path)
+    if length == FILE_FAILURE { return false }
+    let mutable at = first
+    while at < length {
+        if path[at] == '/' {
+            path[at] = 0
+            let directory = test_real_directory(&path)
+            path[at] = '/'
+            if directory == false { return false }
+        };
+        at = at + 1
+    }
+    true
+}
+
+function test_fixture_file_digest(
+    root: &Slice<UInt8>, paths: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord, digest: &mutable Slice<UInt8>,
+) -> Bool imports Storage = Memory effects { host_io, read(root), read(paths), write(digest) } {
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let root_end = filesystem_string_length(root)
+    if root_end == 0 or root_end == FILE_FAILURE
+        or filesystem_join(&mutable path, root, paths, start, end - start) == false
+        or test_fixture_ancestors(&mutable path, root_end + 1) == false
+    { return false }
+    let bytes = match package_read_bytes(&path) {
+        Success(contents) => contents,
+        Error(_) => { return false },
+    }
+    defer Storage.release(bytes)
+    sha256(&bytes, 0, bytes.len, digest, 0)
+}
+
+function test_fixture_digest(root: &Slice<UInt8>, paths: &Slice<UInt8>, digest: &mutable Slice<UInt8>)
+    -> Bool imports Hash = Sha256 effects { host_io, read(root), read(paths), write(digest) } {
+    let mutable workspace: [UInt8; 104] = [0; 104]
+    let mutable file_digest: [UInt8; 32] = [0; 32]
+    if Hash.begin(&mutable workspace) == false { return false }
+    let mutable start: UnsignedWord = 0
+    while start < paths.len {
+        let end = test_fixture_end(paths, start, paths.len)
+        if test_fixture_file_digest(root, paths, start, end, &mutable file_digest) == false
+            or Hash.update(&mutable workspace, &file_digest) == false
+        { return false }
+        start = end + 1
+    }
+    Hash.finish(&workspace, digest)
+}
+
+function test_baseline_header(output: &mutable Slice<UInt8>, uuid: &Slice<UInt8>)
+    -> () effects { write(output), read(uuid) } {
+    let prefix = "truss-test-baseline-v1 "
+    macho_copy(output, 0, &prefix, 0, prefix.len)
+    package_lock_digest(output, prefix.len, uuid);
+    output[TEST_BASELINE_HEADER_BYTES - 1] = '\n'
+}
+
+// Validate every row before offering any saved case to the scheduler.
+function test_baseline_row(input: &Slice<UInt8>, offset: UnsignedWord)
+    -> TestBaselineRow effects { read(input) } {
+    let invalid = TestBaselineRow { name: 0, digest: 0, next: 0 }
+    let end = test_name_end(input, offset, input.len)
+    if end == offset or end >= input.len or input[end] != ' ' { return invalid }
+    let digest = end + 1
+    if input.len - digest < 2 { return invalid }
+    if input[digest] == '-' and input[digest + 1] == '\n' {
+        return TestBaselineRow { name: end - offset, digest: 0, next: digest + 2 }
+    }
+    if input.len - digest < 65 or input[digest + 64] != '\n' { return invalid }
+    let mutable at = digest
+    while at < digest + 64 {
+        if test_baseline_nibble(input[at]) > 15 { return invalid }
+        at = at + 1
+    }
+    TestBaselineRow { name: end - offset, digest: digest, next: digest + 65 }
+}
+
+function test_baseline_nibble(byte: UInt8) -> UInt8 {
+    if byte >= '0' and byte <= '9' { return byte - '0' }
+    if byte >= 'a' and byte <= 'f' { return byte - 'a' + 10 }
+    16
+}
+
+function test_baseline_count(input: &Slice<UInt8>, header: &Slice<UInt8>) -> UnsignedWord
+    effects { read(input), read(header) } {
+    if input.len < TEST_BASELINE_HEADER_BYTES
+        or resolution_span_equal(input, 0, header, 0, TEST_BASELINE_HEADER_BYTES) == false
+    { return 0 }
+    let mutable count: UnsignedWord = 0
+    let mutable at = TEST_BASELINE_HEADER_BYTES
+    while at < input.len {
+        let row = test_baseline_row(input, at)
+        if row.next == 0 { return 0 }
+        count = count + 1
+        at = row.next
+    }
+    count
+}
+
+// First half of the index holds row offsets plus one. The second half records
+// the rows observed in the current suite, so removed cases can be listed.
+function test_baseline_index(input: &Slice<UInt8>, index: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(input), read(index), write(index) } {
+    if index.len == 0 { return false }
+    let half = index.len / 2
+    let mutable at = TEST_BASELINE_HEADER_BYTES
+    while at < input.len {
+        let row = test_baseline_row(input, at)
+        let slot = test_index_slot(input, &index[0..half], &input[at..at + row.name])
+        if index[slot] != 0 { return false }
+        index[slot] = at + 1
+        at = row.next
+    }
+    true
+}
+
+function test_baseline_saved(
+    baseline: &Slice<UInt8>, index: &mutable Slice<UnsignedWord>, name: &Slice<UInt8>, inputs: &mutable Slice<UInt8>,
+) -> Bool effects { read(baseline), read(index), write(index), read(name), write(inputs) } {
+    if index.len == 0 { return false }
+    let half = index.len / 2
+    let slot = test_index_slot(baseline, &index[0..half], name)
+    if index[slot] == 0 { return false }
+    let row = test_baseline_row(baseline, index[slot] - 1)
+    index[half + slot] = 1
+    if row.digest != 0 {
+        inputs[TEST_INPUT_PRIOR] = 1
+        let mutable at: UnsignedWord = 0
+        while at < 32 {
+            inputs[TEST_INPUT_SAVED + at] = 16 * test_baseline_nibble(baseline[row.digest + at * 2])
+                + test_baseline_nibble(baseline[row.digest + at * 2 + 1])
+            at = at + 1
+        }
+    }
+    true
+}
+
+function test_baseline_append(
+    output: &mutable Slice<UInt8>, start: UnsignedWord, name: &Slice<UInt8>, digest: &Slice<UInt8>,
+) -> UnsignedWord effects { write(output), read(name), read(digest) } {
+    let at = filesystem_append(output, start, name, 0, name.len)
+    if at == FILE_FAILURE or at >= output.len { return 0 }
+    output[at] = ' '
+    let end = if digest.len == 32 { package_lock_digest(output, at + 1, digest) }
+        else { filesystem_append(output, at + 1, &"-", 0, 1) }
+    if end == FILE_FAILURE or end >= output.len { return 0 }
+    output[end] = '\n'
+    end + 1
+}
+
+const TEST_REASON_NEW: UnsignedWord = 1
+const TEST_REASON_CHANGED: UnsignedWord = 2
+const TEST_REASON_UNCHANGED: UnsignedWord = 3
+const TEST_REASON_DYNAMIC: UnsignedWord = 4
+
+record TestRunSummary { selected: UnsignedWord, unchanged: UnsignedWord, removed: UnsignedWord, baseline_end: UnsignedWord, failed: Bool }
+
+function test_names_distinct(input: &Slice<UInt8>, count: UnsignedWord) -> Bool
+    effects { host_io, read(input) } {
+    if count > WORKSPACE_MAX_WORDS / 2 { return false }
+    let mutable index = match workspace_words(2 * count) {
+        Success(words) => words,
+        Error(_) => { return false },
+    }
+    defer release_storage(index)
+    let mutable offset: UnsignedWord = 0
+    while offset < input.len {
+        let entry = test_case(input, offset)
+        if entry.length != 0 {
+            let slot = test_index_slot(input, &index, &input[offset..offset + entry.length])
+            if index[slot] != 0 { return false }
+            index[slot] = offset + 1
+        };
+        offset = entry.next
+    }
+    true
+}
+
+function run_test_suite(
+    root: &Slice<UInt8>, input: &Slice<UInt8>, selectors: &Slice<UnsignedWord>, execution: &TestExecution,
+    package_cache: &mutable Slice<UnsignedWord>,
+) -> UInt8 imports Storage = Memory
+    effects { host_io, read(root), read(input), read(selectors), read(execution), read(package_cache), write(package_cache), write_stderr } {
+    let mutable uuid: [UInt8; 16] = [0; 16]
+    let has_identity = selectors.len == 0 and compiler_running_identity(&mutable uuid)
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let target = package_target_triple(execution.target)
+    let has_path = package_target_build_path(&mutable path, root, target, &"/.test-baseline")
+    let mutable header: [UInt8; TEST_BASELINE_HEADER_BYTES] = [0; TEST_BASELINE_HEADER_BYTES]
+    test_baseline_header(&mutable header, &uuid)
+    let baseline = if execution.affected and has_path and has_identity {
+        match package_read_bytes(&path) {
+            Success(contents) => contents,
+            Error(_) => Storage.reserve(0),
+        }
+    } else { Storage.reserve(0) }
+    defer Storage.release(baseline)
+    let old_count = test_baseline_count(&baseline, &header)
+    let index_len = if old_count <= WORKSPACE_MAX_WORDS / 4 { old_count * 4 } else { 0 }
+    let mutable index = match workspace_words(index_len) {
+        Success(words) => words,
+        Error(_) => {
+            match workspace_words(0) {
+                Success(words) => words,
+                Error(_) => { compiler_error_text(&"truss: could not allocate test baseline index\n"); return 1 },
+            }
+        },
+    }
+    defer release_storage(index)
+    let indexed = test_baseline_index(&baseline, &mutable index)
+    let use_index = if indexed { index.len } else { 0 }
+    if execution.affected and indexed == false {
+        if has_identity {
+            compiler_error_text(&"truss: no compatible test baseline; checking all cases\n")
+        } else {
+            compiler_error_text(&"truss: cannot identify the running compiler; checking all cases\n")
+        };
+    };
+    let publish = selectors.len == 0 and execution.affected == false and has_path and has_identity
+        and (execution.distinct or test_names_distinct(input, execution.count))
+    let capacity = if publish and execution.count <= STORAGE_MAP_LIMIT / 66 {
+        package_size_add(package_size_add(TEST_BASELINE_HEADER_BYTES, input.len), execution.count * 66)
+    } else { 0 }
+    let mutable next = Storage.reserve(if capacity == FILE_FAILURE { 0 } else { capacity })
+    defer Storage.release(next)
+    if next.len != 0 { macho_copy(&mutable next, 0, &header, 0, header.len) }
+    let summary = package_test_cases(root, input, selectors, execution, package_cache, &baseline, &mutable index[0..use_index], &mutable next)
+    if summary.failed { return 1 }
+    if summary.baseline_end != 0 and filesystem_publish_file(&path, &next, summary.baseline_end, false) == false {
+        compiler_error_text(&"truss: could not publish test baseline\n")
+    };
+    0
+}
+
+function test_reason(execution: &TestExecution, name: &Slice<UInt8>, kind: UnsignedWord, reason: UnsignedWord)
+    -> Bool effects { host_io, read(execution), read(name), write_stderr } {
+    if execution.list {
+        if filesystem_write_descriptor(1, name, name.len) == false { return false }
+        let wrote_kind = if kind == TEST_CHECK { filesystem_write_descriptor(1, &"\tcheck\t", 7) }
+            else if kind == TEST_REPLAY { filesystem_write_descriptor(1, &"\treplay\t", 8) }
+            else if kind == TEST_REJECT { filesystem_write_descriptor(1, &"\treject\t", 8) }
+            else { filesystem_write_descriptor(1, &"\trun\t", 5) }
+        if wrote_kind == false { return false }
+        if reason == TEST_REASON_DYNAMIC { return filesystem_write_descriptor(1, &"dynamic\n", 8) }
+        if reason == TEST_REASON_UNCHANGED { return filesystem_write_descriptor(1, &"unchanged\n", 10) }
+        if reason == TEST_REASON_CHANGED { return filesystem_write_descriptor(1, &"changed\n", 8) }
+        return filesystem_write_descriptor(1, &"new\n", 4)
+    }
+    compiler_error_text(&"test ")
+    compiler_error_text(name)
+    if reason == TEST_REASON_DYNAMIC { compiler_error_text(&" (dynamic inputs)\n") }
+    else if reason == TEST_REASON_UNCHANGED { compiler_error_text(&" unchanged\n") }
+    else if reason == TEST_REASON_CHANGED { compiler_error_text(&" (changed)\n") }
+    else { compiler_error_text(&" (new)\n") };
+    true
+}
+
+function test_report_removed(baseline: &Slice<UInt8>, index: &Slice<UnsignedWord>, list: Bool)
+    -> UnsignedWord effects { host_io, read(baseline), read(index), write_stderr } {
+    if index.len == 0 { return 0 }
+    let half = index.len / 2
+    let mutable removed: UnsignedWord = 0
+    let mutable at = TEST_BASELINE_HEADER_BYTES
+    while at < baseline.len {
+        let row = test_baseline_row(baseline, at)
+        let end = at + row.name
+        let slot = test_index_slot(baseline, &index[0..half], &baseline[at..end])
+        if index[half + slot] == 0 {
+            removed = removed + 1
+            if list {
+                if filesystem_write_descriptor(1, &baseline[at..end], row.name) == false
+                    or filesystem_write_descriptor(1, &"\t-\tremoved\n", 11) == false
+                { return FILE_FAILURE }
+            } else {
+                compiler_error_text(&"test ")
+                compiler_error_text(&baseline[at..end])
+                compiler_error_text(&" removed\n")
+            };
+        };
+        at = row.next
+    }
+    removed
+}
+
+function test_report_summary(summary: &TestRunSummary) -> ()
+    effects { read(summary), write_stderr } {
+    compiler_error_text(&"affected: ")
+    compiler_error_number(summary.selected)
+    compiler_error_text(&" selected, ")
+    compiler_error_number(summary.unchanged)
+    compiler_error_text(&" unchanged, ")
+    compiler_error_number(summary.removed)
+    compiler_error_text(&" removed\n")
+}
+
+function test_line_end(input: &Slice<UInt8>, next: UnsignedWord) -> UnsignedWord effects { read(input) } {
+    if next == 0 or input[next - 1] != '\n' { return next }
+    if next >= 2 and input[next - 2] == '\r' { next - 2 } else { next - 1 }
+}
+
+function test_prepare_fingerprint(
+    root: &Slice<UInt8>, line: &Slice<UInt8>, expected: &Slice<UInt8>, tracked: Bool, inputs: &mutable Slice<UInt8>,
+) -> Bool effects { host_io, read(root), read(line), read(expected), read(inputs), write(inputs), write_stderr } {
+    if sha256(line, 0, line.len, inputs, TEST_INPUT_LINE) == false { return false }
+    if tracked
+        and test_fixture_digest(root, expected, &mutable inputs[TEST_INPUT_FIXTURES..TEST_PACKAGE_INPUT_BYTES]) == false
+    {
+        compiler_error_text(&"truss: could not read tracked test fixture\n")
+        return false
+    }
+    true
+}
+
+function test_fixtures_unchanged(root: &Slice<UInt8>, expected: &Slice<UInt8>, inputs: &Slice<UInt8>)
+    -> Bool effects { host_io, read(root), read(expected), read(inputs), write_stderr }
+{
+    let mutable after: [UInt8; 32] = [0; 32]
+    if test_fixture_digest(root, expected, &mutable after) == false
+        or resolution_span_equal(inputs, TEST_INPUT_FIXTURES, &after, 0, 32) == false
+    {
+        compiler_error_text(&"truss: tracked test inputs changed during execution\n")
+        return false
+    }
+    true
+}
+
+function package_test_cases(
+    root: &Slice<UInt8>, input: &Slice<UInt8>, selectors: &Slice<UnsignedWord>, execution: &TestExecution,
+    package_cache: &mutable Slice<UnsignedWord>, baseline: &Slice<UInt8>, index: &mutable Slice<UnsignedWord>,
+    next_baseline: &mutable Slice<UInt8>,
+) -> TestRunSummary effects { host_io, read(root), read(input), read(selectors), read(execution), read(baseline),
+    read(index), write(index), read(package_cache), write(package_cache), read(next_baseline), write(next_baseline), write_stderr } {
+    let mutable summary = TestRunSummary {
+        selected: 0, unchanged: 0, removed: 0, failed: true,
+        baseline_end: if next_baseline.len == 0 { 0 } else { TEST_BASELINE_HEADER_BYTES },
+    }
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable overlay: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let destination: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    summary.failed = false
+    let mutable start: UnsignedWord = 0
+    while start < input.len {
+        let entry = test_case(input, start)
+        if entry.length != 0 and test_case_selected(input, selectors, start, entry.length) {
+            let end = start + entry.length
+            let dynamic = entry.kind == TEST_RUN and entry.tracked == false
+            let mutable stamp: [UInt8; TEST_PACKAGE_INPUT_BYTES] = [0; TEST_PACKAGE_INPUT_BYTES]
+            let known = test_baseline_saved(baseline, index, &input[start..end], &mutable stamp)
+            if dynamic { stamp[TEST_INPUT_PRIOR] = 0 }
+            if execution.list { stamp[TEST_INPUT_PREVIEW] = 1 }
+            let compute = entry.tracked or execution.list or dynamic == false
+                and (execution.affected or summary.baseline_end != 0)
+            let used = if compute { stamp.len } else { 0 }
+            if execution.affected == false {
+                compiler_error_text(&"test ")
+                compiler_error_text(&input[start..end])
+                compiler_error_text(&"\n")
+            };
+            let ready = test_case_directories(root, input, start, &entry, &mutable path, &mutable overlay)
+            let prepared = ready and (compute == false or test_prepare_fingerprint(&path,
+                &input[start..test_line_end(input, entry.next)], &input[entry.expected..entry.expected_end],
+                entry.tracked, &mutable stamp))
+            let overlay_end = if overlay[0] == 0 { 0 } else { overlay.len }
+            let result = prepared and package_test_case(&path, &destination, execution,
+                &entry, &input[entry.expected..entry.expected_end], package_cache, &mutable stamp[0..used], &overlay[0..overlay_end])
+            let skipped = stamp[TEST_INPUT_RESULT] == TEST_INPUT_UNCHANGED
+            let passed = result and (entry.tracked == false or execution.list or skipped
+                    or test_fixtures_unchanged(&path, &input[entry.expected..entry.expected_end], &stamp))
+            if execution.affected {
+                let reason = if dynamic { TEST_REASON_DYNAMIC } else if skipped { TEST_REASON_UNCHANGED }
+                    else if known { TEST_REASON_CHANGED } else { TEST_REASON_NEW }
+                if (execution.list == false or result)
+                    and test_reason(execution, &input[start..end], entry.kind, reason) == false
+                { summary.failed = true }
+                if skipped { summary.unchanged = summary.unchanged + 1 } else { summary.selected = summary.selected + 1 };
+            };
+            if passed == false {
+                compiler_error_text(&"test ")
+                compiler_error_text(&input[start..end])
+                compiler_error_text(&" failed")
+                if ready == false { compiler_error_text(&": package and source paths must be directories within the suite") }
+                compiler_error_text(&"\n")
+                summary.failed = true
+            } else if summary.baseline_end != 0 {
+                let digest_end = if dynamic { TEST_INPUT_CURRENT } else { TEST_INPUT_CURRENT + 32 }
+                summary.baseline_end = test_baseline_append(next_baseline, summary.baseline_end,
+                    &input[start..end], &stamp[TEST_INPUT_CURRENT..digest_end])
+            };
+        };
+        start = entry.next
+    }
+    if execution.affected {
+        summary.removed = test_report_removed(baseline, &index, execution.list)
+        if summary.removed == FILE_FAILURE { summary.failed = true; summary.removed = 0 }
+        test_report_summary(&summary)
+    };
+    summary
+}

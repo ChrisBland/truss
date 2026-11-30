@@ -1,0 +1,148 @@
+function serve_sinks(reactor: &mutable R.Reactor, wake: &mutable R.Wake, pool: &mutable W.Pool, deadline: UnsignedWord,
+    file: &O.File, first_pipe: &P.Endpoints, second_pipe: &P.Endpoints)
+    -> UInt8 imports R = TcpReactor, W = ProcessWorkers, O = RootedDirectories, P = Pipe
+    effects { host_io, read(reactor), write(reactor), read(wake), write(wake), read(pool), write(pool),
+        read(file), read(first_pipe), read(second_pipe) } {
+    let mutable first = peer_state(0, 0)
+    let mutable second = peer_state(0, 0)
+    let mutable first_in: [UInt8; INPUT_CAPACITY] = [0; INPUT_CAPACITY]
+    let mutable second_in: [UInt8; INPUT_CAPACITY] = [0; INPUT_CAPACITY]
+    let mutable first_out: [UInt8; OUTPUT_CAPACITY] = [0; OUTPUT_CAPACITY]
+    let mutable second_out: [UInt8; OUTPUT_CAPACITY] = [0; OUTPUT_CAPACITY]
+    let mutable first_chunks: [UInt8; CHUNK_STORAGE_CAPACITY] = [0; CHUNK_STORAGE_CAPACITY]
+    let mutable second_chunks: [UInt8; CHUNK_STORAGE_CAPACITY] = [0; CHUNK_STORAGE_CAPACITY]
+    let mutable first_ingest = empty_ingest()
+    let mutable second_ingest = empty_ingest()
+    while true {
+        let now = after(0)
+        if now == 0 or now >= deadline { return 5 }
+        match W.poll(pool) {
+            Running => {},
+            Exited(code) => { return if code == 0 { 6 } else { code } },
+            WaitFailed(_) => { return 7 },
+        };
+        if W.termination_requested() { return 8 }
+        if first.slot == 0 {
+            if reset_ingest(&mutable first_ingest, first_pipe) == false { return 58 }
+        } else if ingest_work(&first, &first_ingest) {
+            let action = ingest_turn(&mutable first, &mutable first_in, &mutable first_out, &mutable first_chunks,
+                &mutable first_ingest, first_pipe)
+            if action != HttpContinue {
+                if retire_peer(reactor, &mutable first) == false or reset_ingest(&mutable first_ingest, first_pipe) == false { return 58 }
+            } else if arm_peer(reactor, &first) == false { return 58 }
+        }
+        if second.slot == 0 {
+            if reset_ingest(&mutable second_ingest, second_pipe) == false { return 59 }
+        } else if ingest_work(&second, &second_ingest) {
+            let action = ingest_turn(&mutable second, &mutable second_in, &mutable second_out, &mutable second_chunks,
+                &mutable second_ingest, second_pipe)
+            if action != HttpContinue {
+                if retire_peer(reactor, &mutable second) == false or reset_ingest(&mutable second_ingest, second_pipe) == false { return 59 }
+            } else if arm_peer(reactor, &second) == false { return 59 }
+        }
+        let work_ready = (first.slot != 0 and ingest_work(&first, &first_ingest))
+            or (second.slot != 0 and ingest_work(&second, &second_ingest))
+        let batch = match R.wait_woken(&reactor, wake, if work_ready { 0 } else { 50 }) {
+            WakeObserved => { return 0 },
+            SocketWait(observed) => observed,
+        }
+        match batch.state {
+            WaitCancelled => { return 9 },
+            WaitIdle => {}, WaitInterrupted => {},
+            WaitFailed => { return 9 },
+            WaitReady => {
+                if batch.listener {
+                    match R.accept(reactor) {
+                        Accepted(slot, generation) => {
+                            if slot == 1 and first.slot == 0 { first = peer_state(slot, generation) }
+                            else if slot == 2 and second.slot == 0 { second = peer_state(slot, generation) }
+                            else { return 10 }
+                        },
+                        AcceptWouldBlock => {}, AcceptFull => {}, AcceptInterrupted => {},
+                        AcceptFailed(_) => { return 11 },
+                    };
+                }
+                if batch.first_generation == first.generation
+                    and service_peer(reactor, &mutable first, &mutable first_in, &mutable first_out, &mutable first_chunks,
+                        batch.first, file, ingest_work(&first, &first_ingest)) == false { return 12 }
+                if batch.second_generation == second.generation
+                    and service_peer(reactor, &mutable second, &mutable second_in, &mutable second_out, &mutable second_chunks,
+                        batch.second, file, ingest_work(&second, &second_ingest)) == false { return 13 }
+            },
+        };
+    }
+    9
+}
+
+function serve(reactor: &mutable R.Reactor, wake: &mutable R.Wake, pool: &mutable W.Pool, deadline: UnsignedWord,
+    file: &O.File) -> UInt8 imports R = TcpReactor, W = ProcessWorkers, O = RootedDirectories, P = Pipe
+    effects { host_io, read(reactor), write(reactor), read(wake), write(wake), read(pool), write(pool), read(file) }
+{
+    let first = P.open()
+    let second = P.open()
+    let status: UInt8 = if P.open_error(&first) == 0 and P.open_error(&second) == 0 {
+        serve_sinks(reactor, wake, pool, deadline, file, &first, &second)
+    } else { 58 }
+    let first_closed = P.close(first) == 0
+    let second_closed = P.close(second) == 0
+    if status == 0 and (first_closed == false or second_closed == false) { 58 } else { status }
+}
+
+function reap_client(pool: &mutable W.Pool, deadline: UnsignedWord) -> UInt8
+    imports W = ProcessWorkers effects { host_io, read(pool), write(pool) } {
+    while true {
+        let now = after(0)
+        if now == 0 or now >= deadline { return 14 }
+        match W.poll(pool) {
+            Running => { if W.pause(5) == false { return 14 } },
+            Exited(code) => { return code },
+            WaitFailed(_) => { return 14 },
+        };
+    }
+    14
+}
+
+function run_fixture(owned_reactor: R.Reactor, owned_wake: R.Wake, port: UInt16, file: &O.File) -> UInt8
+    imports R = TcpReactor, W = ProcessWorkers, O = RootedDirectories effects { host_io, read(file) } {
+    let mutable reactor = owned_reactor
+    let mutable wake = owned_wake
+    let deadline = after(8000000000)
+    let mutable pool = W.begin()
+    match W.start_worker(&mutable pool) {
+        Child => {
+            let reader_closed = R.close_wake_reader(&mutable wake)
+            let inherited_closed = R.close(reactor)
+            let status: UInt8 = if reader_closed and inherited_closed { client(port, &wake) } else { 17 }
+            let wake_closed = R.close_wake(wake)
+            let pool_closed = W.close(pool)
+            if status == 0 and (wake_closed == false or pool_closed == false) { 17 } else { status }
+        },
+        Started => {
+            let writer_closed = R.close_wake_writer(&mutable wake)
+            let served: UInt8 = if writer_closed { serve(&mutable reactor, &mutable wake, &mutable pool, deadline, file) }
+                else { 16 }
+            let listener_closed = R.close(reactor)
+            let wake_closed = R.close_wake(wake)
+            let reaped = if served == 0 and listener_closed and wake_closed { reap_client(&mutable pool, deadline) }
+                else if served == 0 { 16 } else { served }
+            let stopped = W.close(pool)
+            if reaped == 0 and stopped == false { 16 } else { reaped }
+        },
+        WorkerLimit => { R.close(reactor); R.close_wake(wake); W.close(pool); 3 },
+        SpawnFailed(_) => { R.close(reactor); R.close_wake(wake); W.close(pool); 4 },
+    }
+}
+
+function main() -> UInt8 imports R = TcpReactor, O = RootedDirectories effects { host_io } {
+    if check_wake_rules() == false { return 18 }
+    let reactor = open_loopback()
+    let port = R.local_port(&reactor)
+    if R.listener_error(&reactor) != 0 or port == 0 { R.close(reactor); return 1 }
+    let wake = R.open_wake()
+    if R.wake_error(&wake) != 0 { R.close_wake(wake); R.close(reactor); return 2 }
+    let file = load_static()
+    if O.file_error(&file) != 0 { O.close_file(file); R.close_wake(wake); R.close(reactor); return 40 }
+    let result = run_fixture(reactor, wake, port, &file)
+    let closed = O.close_file(file)
+    if result == 0 and closed != 0 { 40 } else { result }
+}

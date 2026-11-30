@@ -1,0 +1,249 @@
+const PATH_BYTES: UnsignedWord = 103
+const TMP_PREFIX_BYTES: UnsignedWord = 5
+
+function socket_path(path: &mutable Slice<UInt8>) -> Bool
+    imports R = Random, H = Hex effects { host_io, write(path) }
+    requires path.len == PATH_BYTES
+{
+    let mutable random: [UInt8; 46] = [0; 46]
+    match R.fill(&mutable random) {
+        EntropyFilled => {},
+        EntropyTooLarge => { return false },
+        EntropyUnavailable => { return false },
+    }
+    path[0] = '/'
+    path[1] = 't'
+    path[2] = 'm'
+    path[3] = 'p'
+    path[4] = '/'
+    path[5] = 't'
+    path[6] = 'r'
+    path[7] = 'u'
+    path[8] = 's'
+    path[9] = 's'
+    path[10] = '-'
+    match H.encode(&random, &mutable path[11..path.len]) {
+        HexWritten(count) => count == 92,
+        HexOddLength => false,
+        HexInvalidDigit(_) => false,
+        HexNoSpace => false,
+    }
+}
+
+function deadline(interval: UnsignedWord) -> UnsignedWord imports C = Clock effects { host_io } {
+    match C.monotonic_nanoseconds() {
+        Reading(now) => if interval <= 18446744073709551615 - now { now + interval } else { 0 },
+        ClockUnavailable => 0,
+    }
+}
+
+function opened(status: U.UnixOpen) -> Bool imports U = UnixSocket {
+    match status {
+        UnixOpened => true,
+        UnixInvalidPath => false,
+        UnixOpenTimedOut => false,
+        UnixOpenFailed(_) => false,
+    }
+}
+
+function timed_out(status: U.UnixOpen) -> Bool imports U = UnixSocket {
+    match status {
+        UnixOpened => false,
+        UnixInvalidPath => false,
+        UnixOpenTimedOut => true,
+        UnixOpenFailed(_) => false,
+    }
+}
+
+function invalid_path(path: &Slice<UInt8>) -> Bool imports U = UnixSocket effects { host_io, read(path) } {
+    let listener = U.listen(path)
+    let bad = match U.listener_status(&listener) {
+        UnixOpened => false,
+        UnixInvalidPath => true,
+        UnixOpenTimedOut => false,
+        UnixOpenFailed(_) => false,
+    }
+    U.close_listener(listener) and bad
+}
+
+function vacant_path(listener: &U.Listener) -> Bool imports U = UnixSocket effects { host_io, read(listener) } {
+    let stop = deadline(5000000)
+    if stop == 0 { return false }
+    let absent = U.accept_until(listener, stop)
+    let expired = timed_out(U.stream_status(&absent))
+    U.close_stream(absent) and expired
+}
+
+function bind_refused(path: &Slice<UInt8>) -> Bool imports U = UnixSocket effects { host_io, read(path) } {
+    let duplicate = U.listen(path)
+    let failed = match U.listener_status(&duplicate) {
+        UnixOpened => false,
+        UnixInvalidPath => false,
+        UnixOpenTimedOut => false,
+        UnixOpenFailed(error) => error != 0,
+    }
+    U.close_listener(duplicate) and failed
+}
+
+function sent(stream: &U.Stream, bytes: &Slice<UInt8>, stop: UnsignedWord) -> Bool
+    imports U = UnixSocket effects { host_io, read(stream), read(bytes) }
+{
+    match U.send_until(stream, bytes, stop) {
+        UnixTransferred(count) => count == bytes.len,
+        UnixIdle => bytes.len == 0,
+        UnixEnd => false,
+        UnixTimedOut => false,
+        UnixTransferFailed(_) => false,
+    }
+}
+
+function sent_after_shutdown(stream: &U.Stream, stop: UnsignedWord) -> Bool
+    imports U = UnixSocket effects { host_io, read(stream) }
+{
+    match U.send_until(stream, &"closed", stop) {
+        UnixTransferFailed(error) => error != 0,
+        UnixTransferred(_) => false,
+        UnixIdle => false,
+        UnixEnd => false,
+        UnixTimedOut => false,
+    }
+}
+
+function received(stream: &U.Stream, bytes: &mutable Slice<UInt8>, stop: UnsignedWord) -> UnsignedWord
+    imports U = UnixSocket effects { host_io, read(stream), write(bytes) }
+{
+    match U.receive_until(stream, bytes, stop) {
+        UnixTransferred(count) => count,
+        UnixIdle => 0,
+        UnixEnd => 0,
+        UnixTimedOut => 0,
+        UnixTransferFailed(_) => 0,
+    }
+}
+
+function no_bytes(stream: &U.Stream, stop: UnsignedWord, expected: UInt8) -> Bool
+    imports U = UnixSocket effects { host_io, read(stream) }
+{
+    let mutable bytes: [UInt8; 2] = [165, 244]
+    let status: UInt8 = match U.receive_until(stream, &mutable bytes, stop) {
+        UnixIdle => 0,
+        UnixTransferred(_) => 1,
+        UnixEnd => 2,
+        UnixTimedOut => 3,
+        UnixTransferFailed(_) => 4,
+    }
+    status == expected and bytes[0] == 165 and bytes[1] == 244
+}
+
+function empty_receive(stream: &U.Stream, stop: UnsignedWord) -> Bool
+    imports U = UnixSocket effects { host_io, read(stream) }
+{
+    let mutable bytes: [UInt8; 1] = [165]
+    match U.receive_until(stream, &mutable bytes[0..0], stop) {
+        UnixIdle => bytes[0] == 165,
+        UnixTransferred(_) => false,
+        UnixEnd => false,
+        UnixTimedOut => false,
+        UnixTransferFailed(_) => false,
+    }
+}
+
+function exchange(client: &U.Stream, server: &U.Stream, stop: UnsignedWord) -> UInt8
+    imports U = UnixSocket effects { host_io, read(client), read(server) }
+{
+    if opened(U.stream_status(client)) == false or opened(U.stream_status(server)) == false { return 1 }
+    let short_wait = deadline(5000000)
+    if short_wait == 0 or no_bytes(server, short_wait, 3) == false
+        or empty_receive(server, stop) == false or sent(client, &"", stop) == false { return 2 }
+    if sent(client, &[65, 0, 90], stop) == false or U.shutdown_write(client) == false { return 3 }
+    if sent_after_shutdown(client, stop) == false { return 4 }
+    let mutable bytes: [UInt8; 4] = [165; 4]
+    if received(server, &mutable bytes[0..2], stop) != 2 or bytes[0] != 65 or bytes[1] != 0 or bytes[2] != 165 {
+        return 5
+    }
+    if received(server, &mutable bytes, stop) != 1 or bytes[0] != 90 or bytes[1] != 0 or bytes[2] != 165 {
+        return 6
+    }
+    if no_bytes(server, stop, 2) == false { return 7 }
+    if sent(server, &[0, 200], stop) == false or U.shutdown_write(server) == false { return 8 }
+    if received(client, &mutable bytes, stop) != 2 or bytes[0] != 0 or bytes[1] != 200 or bytes[2] != 165 {
+        return 9
+    }
+    if no_bytes(client, stop, 2) == false { return 10 }
+    0
+}
+
+function live(listener: &U.Listener, path: &Slice<UInt8>) -> UInt8
+    imports U = UnixSocket effects { host_io, read(listener), read(path) }
+{
+    if vacant_path(listener) == false or bind_refused(path) == false { return 11 }
+    let expired = U.connect_until(path, 0)
+    let expired_ok = timed_out(U.stream_status(&expired)) and no_bytes(&expired, 0, 3)
+    let expired_closed = U.close_stream(expired)
+    if expired_ok == false or expired_closed == false { return 12 }
+    let stop = deadline(3000000000)
+    if stop == 0 { return 13 }
+    let client = U.connect_until(path, stop)
+    let server = U.accept_until(listener, stop)
+    let status = exchange(&client, &server, stop)
+    let client_closed = U.close_stream(client)
+    let server_closed = U.close_stream(server)
+    if client_closed == false or server_closed == false { return 14 }
+    status
+}
+
+function remove_path(path: &Slice<UInt8>) -> Bool imports R = RootedDirectories effects { host_io, read(path) }
+    requires path.len == PATH_BYTES
+{
+    let directory = R.open_root(&"/tmp\0")
+    if R.open_error(&directory) == 0 {
+        return remove_entry(directory, &path[TMP_PREFIX_BYTES..path.len])
+    }
+    R.close(directory);
+    // Darwin spells the physical directory /private/tmp.
+    let physical = R.open_root(&"/private/tmp\0")
+    remove_entry(physical, &path[TMP_PREFIX_BYTES..path.len])
+}
+
+function remove_entry(directory: R.Directory, name: &Slice<UInt8>) -> Bool
+    imports R = RootedDirectories effects { host_io, read(name) }
+{
+    let removed = R.open_error(&directory) == 0 and R.remove(&directory, name) == 0
+    let status = R.close(directory)
+    removed and status == 0
+}
+
+function absent_path(path: &Slice<UInt8>) -> Bool imports U = UnixSocket effects { host_io, read(path) } {
+    let stop = deadline(500000000)
+    let stream = U.connect_until(path, stop)
+    let failed = match U.stream_status(&stream) {
+        UnixOpened => false,
+        UnixInvalidPath => false,
+        UnixOpenTimedOut => false,
+        UnixOpenFailed(error) => error != 0,
+    }
+    let unchanged = no_bytes(&stream, stop, 4)
+    let closed = U.close_stream(stream)
+    failed and unchanged and closed
+}
+
+function main() -> UInt8 imports U = UnixSocket effects { host_io } {
+    if invalid_path(&"relative") == false or invalid_path(&"") == false or invalid_path(&[47, 65, 0, 90]) == false {
+        return 15
+    }
+    let mutable path: [UInt8; 104] = [65; 104]
+    if socket_path(&mutable path[0..PATH_BYTES]) == false { return 16 }
+    if invalid_path(&path) == false { return 17 }
+    let listener = U.listen(&path[0..PATH_BYTES])
+    if opened(U.listener_status(&listener)) == false {
+        U.close_listener(listener);
+        return 18
+    }
+    let result = live(&listener, &path[0..PATH_BYTES])
+    let closed = U.close_listener(listener)
+    // The client controls cleanup. Closing a listener leaves the pathname.
+    let still_bound = bind_refused(&path[0..PATH_BYTES])
+    let removed = remove_path(&path[0..PATH_BYTES])
+    if closed == false or still_bound == false or removed == false or absent_path(&path[0..PATH_BYTES]) == false { return 19 }
+    result
+}

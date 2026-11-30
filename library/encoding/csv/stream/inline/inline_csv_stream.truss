@@ -1,0 +1,131 @@
+implementation InlineCsvStream of CsvStream {
+    private record EncodedPart { next: UnsignedWord, written: UnsignedWord }
+
+    private function encode_payload(input: &Slice<UInt8>, cursor: UnsignedWord, scratch: &mutable Slice<UInt8>)
+        -> EncodedPart imports C = Csv
+        effects { read(input), write(scratch) }
+        requires cursor < input.len and scratch.len >= 3
+        ensures result.next > cursor and result.next <= input.len and result.written > 0
+            and result.written <= scratch.len
+        terminates
+    {
+        let part = C.write_payload(input, cursor, scratch)
+        EncodedPart { next: part.next, written: part.written }
+    }
+
+    const STATUS_PROGRESS: UInt8 = 0
+    const STATUS_END: UInt8 = 1
+
+    function empty() -> CsvReadWindow {
+        CsvReadWindow { first: 0, last: 0, after_comma: false, final_input: false }
+    }
+
+    function next(buffer: &Slice<UInt8>, window: &mutable CsvReadWindow) -> CsvReadResult
+        imports C = Csv
+    {
+        let first = window.first
+        let last = window.last
+        if first > last or last > buffer.len { return CsvWindowInvalid }
+        match C.field(&buffer[0..last], first, window.after_comma, window.final_input) {
+            CsvFieldReady(field) => {
+                window.first = field.next
+                window.after_comma = field.more_fields
+                CsvSpanReady(CsvReadSpan { start: field.start, end: field.end,
+                    quoted: field.quoted, more_fields: field.more_fields })
+            },
+            CsvIncomplete => if first == 0 and last == buffer.len { CsvWindowFull } else { CsvInputRequired },
+            CsvEnd => CsvInputEnd,
+            CsvSyntax(at) => CsvInputSyntax(at),
+        }
+    }
+
+    function relocate(source: &Slice<UInt8>, destination: &mutable Slice<UInt8>, window: &mutable CsvReadWindow)
+        -> Bool imports B = Bytes
+    {
+        let first = window.first
+        let last = window.last
+        if first > last or last > source.len { return false }
+        let pending = last - first
+        if pending > destination.len { return false }
+        proof { assert same_bytes(destination, pending, old(destination), pending, destination.len - pending) }
+        let copied = B.copy(&mutable destination[0..pending], 0, source, first, pending)
+        if copied.ok == false { return false }
+        window.first = 0
+        window.last = pending
+        true
+    }
+
+    function commit_input(window: &mutable CsvReadWindow, capacity: UnsignedWord, offered_end: UnsignedWord,
+        status: UInt8, count: UnsignedWord, error: UInt32) -> Bool imports S = Stream
+    {
+        let last = window.last
+        if window.final_input or window.first > last or last > offered_end or offered_end > capacity
+            or (status == STATUS_END and offered_end == last) { return false }
+        let advance = S.advance(last, offered_end, S.Transfer { status: status, count: count, error: error })
+        if advance.accepted == false { return false }
+        if status == STATUS_PROGRESS {
+            window.last = advance.next
+        }
+        window.final_input = status == STATUS_END
+        true
+    }
+
+    function begin_field(more_fields: Bool) -> CsvWriteWindow {
+        CsvWriteWindow { cursor: 0, first: 0, last: 0, opening: true, encoded: false, more_fields: more_fields }
+    }
+
+    function fill_output(input: &Slice<UInt8>, scratch: &mutable Slice<UInt8>, window: &mutable CsvWriteWindow)
+        -> CsvWriteTurn imports C = Csv
+    {
+        let first = window.first
+        let last = window.last
+        let cursor = window.cursor
+        let opening = window.opening
+        let encoded = window.encoded
+        if first > last or (first < last and last > scratch.len) or cursor > input.len
+            or (opening and (cursor != 0 or last != 0 or encoded)) or (encoded and cursor != input.len) {
+            return CsvOutputInvalid
+        }
+        if first < last { return CsvOutputPending }
+        if encoded { return CsvOutputComplete }
+        if scratch.len < 3 { return CsvOutputTooSmall }
+
+        if opening {
+            scratch[0] = 34
+            window.first = 0
+            window.last = 1
+            window.opening = false
+            return CsvOutputReady
+        }
+        if cursor < input.len {
+            let payload = encode_payload(input, cursor, scratch)
+            window.first = 0
+            window.last = payload.written
+            window.cursor = payload.next
+            return CsvOutputReady
+        }
+        match C.write_end(scratch, window.more_fields) {
+            CsvWritten(count) => {
+                window.first = 0
+                window.last = count
+                window.encoded = true
+                CsvOutputReady
+            },
+            CsvNoSpace => CsvOutputTooSmall,
+        }
+    }
+
+    function commit_output(window: &mutable CsvWriteWindow, capacity: UnsignedWord, offered_end: UnsignedWord,
+        status: UInt8, count: UnsignedWord, error: UInt32) -> Bool imports S = Stream
+    {
+        let first = window.first
+        let last = window.last
+        if offered_end > last or last > capacity or status == STATUS_END { return false }
+        let advance = S.advance(first, offered_end, S.Transfer { status: status, count: count, error: error })
+        if advance.accepted == false { return false }
+        if status == STATUS_PROGRESS {
+            window.first = advance.next
+        }
+        true
+    }
+}

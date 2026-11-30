@@ -1,0 +1,169 @@
+const OK: UInt8 = 0
+const DUPLICATE: UInt8 = 1
+const UNKNOWN: UInt8 = 2
+const MISSING: UInt8 = 3
+const WRONG_TYPE: UInt8 = 4
+const BAD_SYNTAX: UInt8 = 5
+const BAD_RANGE: UInt8 = 6
+const BAD_TRANSFER: UInt8 = 7
+const READY_KEY: UnsignedWord = 3
+
+record SampleState { phase: UInt8, member: UnsignedWord, id: Int64, enabled: Bool, string_size: UnsignedWord }
+record SampleRecord { status: UInt8, id: Int64, enabled: Bool, string_size: UnsignedWord, tag_exact: Bool }
+
+function failure(status: UInt8) -> SampleRecord {
+    SampleRecord { status: status, id: 0, enabled: false, string_size: 0, tag_exact: false }
+}
+
+function sample_key(token: &Slice<UInt8>, fields: &Slice<C.JsonFieldSpec>, seen: &mutable Slice<UInt8>,
+    state: &mutable SampleState) -> UInt8 imports C = JsonCodec
+    effects { read(token), read(fields), read(seen), write(seen), read(state), write(state) }
+{
+    if state.member != READY_KEY { return WRONG_TYPE }
+    match C.claim_key(token, &"idoktag", fields, seen) {
+        JsonFieldClaimed(slot) => {
+            state.member = slot
+            OK
+        },
+        JsonFieldDuplicate(_) => DUPLICATE,
+        JsonFieldUnknown => UNKNOWN,
+        JsonFieldInvalidKey(_) => BAD_SYNTAX,
+        JsonFieldKeyLimit => WRONG_TYPE,
+        JsonFieldInvalidSchema => WRONG_TYPE,
+    }
+}
+
+function sample_value(kind: R.JsonTokenKind, bytes: &Slice<UInt8>, state: &mutable SampleState,
+    tag: &mutable Slice<UInt8>) -> UInt8 imports R = JsonStream, C = JsonCodec
+    effects { read(bytes), read(state), write(state), write(tag) }
+{
+    if state.member == 0 {
+        if kind != JsonNumberToken { return WRONG_TYPE }
+        match C.read_i64(bytes) {
+            JsonInteger(value) => { state.id = value },
+            JsonIntegerInvalid => { return WRONG_TYPE },
+            JsonIntegerOutOfRange => { return BAD_RANGE },
+        };
+    } else if state.member == 1 {
+        if kind != JsonBooleanToken { return WRONG_TYPE }
+        match C.read_bool(bytes) {
+            JsonBooleanValue(value) => { state.enabled = value },
+            JsonBooleanInvalid => { return WRONG_TYPE },
+        };
+    } else if state.member == 2 {
+        if kind != JsonStringToken { return WRONG_TYPE }
+        match C.decode_string(bytes, tag) {
+            JsonStringDecoded(size) => { state.string_size = size },
+            JsonStringTooSmall(_) => { return WRONG_TYPE },
+            JsonStringInvalid(_) => { return BAD_SYNTAX },
+            JsonStringLimit => { return WRONG_TYPE },
+        };
+    } else {
+        return WRONG_TYPE
+    }
+    state.member = READY_KEY
+    OK
+}
+
+function accept_token(token: R.JsonReadToken, buffer: &Slice<UInt8>, fields: &Slice<C.JsonFieldSpec>,
+    seen: &mutable Slice<UInt8>, state: &mutable SampleState, tag: &mutable Slice<UInt8>) -> UInt8
+    imports R = JsonStream, C = JsonCodec
+    effects { read(buffer), read(fields), read(seen), write(seen), read(state), write(state), write(tag) }
+{
+    if token.start >= token.end or token.end > buffer.len { return BAD_SYNTAX }
+    if token.kind == JsonObjectToken {
+        if state.phase == 0 and token.closing == false {
+            state.phase = 1
+            return OK
+        }
+        if state.phase == 1 and token.closing and state.member == READY_KEY {
+            state.phase = 2
+            return OK
+        }
+        return WRONG_TYPE
+    }
+    if state.phase != 1 or token.closing { return WRONG_TYPE }
+    if token.kind == JsonKeyToken {
+        sample_key(&buffer[token.start..token.end], fields, seen, state)
+    } else {
+        sample_value(token.kind, &buffer[token.start..token.end], state, tag)
+    }
+}
+
+function refill(wire: &Slice<UInt8>, buffer: &mutable Slice<UInt8>, window: &mutable R.JsonReadWindow,
+    quantum: UnsignedWord) -> Bool imports R = JsonStream, S = Stream, B = Bytes
+    effects { read(wire), write(buffer), read(window), write(window) }
+{
+    if wire.len >= buffer.len or window.last > wire.len or quantum == 0 or quantum > 3 { return false }
+    let start = window.last
+    let offered = if buffer.len - start > 3 { start + 3 } else { buffer.len }
+    let paused = S.report(WouldBlock, 0, 0)
+    if R.commit_input(window, buffer.len, offered, paused.status, paused.count, paused.error) == false { return false }
+    if window.last != start { return false }
+    if start == wire.len {
+        let eof = S.report(End, 0, 0)
+        return R.commit_input(window, buffer.len, offered, eof.status, eof.count, eof.error)
+    }
+    let count = if wire.len - start < quantum { wire.len - start } else { quantum }
+    if count > offered - start { return false }
+    let copied = B.copy(&mutable buffer[start..start + count], 0, &wire[start..start + count], 0, count)
+    if copied.ok == false { return false }
+    let progress = S.report(Progress, count, 0)
+    R.commit_input(window, buffer.len, offered, progress.status, progress.count, progress.error)
+}
+
+function read_sample(wire: &Slice<UInt8>, quantum: UnsignedWord) -> SampleRecord
+    imports R = JsonStream, C = JsonCodec, B = Bytes effects { read(wire) }
+{
+    let mutable buffer: [UInt8; 128] = [0; 128]
+    if wire.len >= buffer.len or quantum == 0 or quantum > 3 { return failure(BAD_TRANSFER) }
+    let fields: [C.JsonFieldSpec; 3] = [
+        C.JsonFieldSpec { start: 0, end: 2 },
+        C.JsonFieldSpec { start: 2, end: 4 },
+        C.JsonFieldSpec { start: 4, end: 7 },
+    ]
+    let mutable seen: [UInt8; 3] = [0, 0, 2]
+    let mutable tag: [UInt8; 8] = [165; 8]
+    let mutable state = SampleState { phase: 0, member: READY_KEY, id: 0, enabled: false, string_size: 0 }
+    let mutable window = R.empty()
+    let mutable a: [UInt8; 2] = [0; 2]
+    let mutable b: [UInt8; 2] = [0; 2]
+    let mutable active_a = true
+    let mutable attempts: UnsignedWord = 0
+    while attempts < 160 invariant attempts <= 160 {
+        let event = if active_a {
+            R.next(&buffer, &mutable window, &a, &mutable b)
+        } else {
+            R.next(&buffer, &mutable window, &b, &mutable a)
+        }
+        match event {
+            JsonTokenReady(token) => {
+                active_a = active_a == false
+                let status = accept_token(token, &buffer, &fields, &mutable seen, &mutable state, &mutable tag)
+                if status != OK { return failure(status) }
+            },
+            JsonInputRequired => {
+                if refill(wire, &mutable buffer, &mutable window, quantum) == false { return failure(BAD_TRANSFER) }
+            },
+            JsonInputEnd => {
+                if state.phase != 2 { return failure(WRONG_TYPE) }
+                match C.finish_record(&seen) {
+                    JsonRecordMissing(_) => { return failure(MISSING) },
+                    JsonRecordReady => {},
+                };
+                let expected: [UInt8; 6] = [65, 0, 240, 159, 153, 130]
+                let exact = state.string_size == 6 and B.starts_with(&tag[0..6], 0, &expected)
+                    and tag[6] == 165 and tag[7] == 165
+                return SampleRecord {
+                    status: OK, id: state.id, enabled: state.enabled, string_size: state.string_size, tag_exact: exact,
+                }
+            },
+            JsonInputSyntax(_) => { return failure(BAD_SYNTAX) },
+            JsonDepthExceeded(_) => { return failure(WRONG_TYPE) },
+            JsonWindowFull => { return failure(BAD_TRANSFER) },
+            JsonWindowInvalid => { return failure(BAD_TRANSFER) },
+        };
+        attempts = attempts + 1
+    }
+    failure(BAD_TRANSFER)
+}

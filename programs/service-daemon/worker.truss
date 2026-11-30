@@ -1,0 +1,170 @@
+record DrainResult { code: UInt8, count: UnsignedWord }
+
+function child_deadline() -> T.CheckedDeadline imports C = Clock, T = Time effects { host_io } {
+    match C.monotonic_nanoseconds() {
+        Reading(now) => T.deadline_after(T.Instant { nanoseconds: now }, T.Duration { nanoseconds: 30000000000 }),
+        ClockUnavailable => T.CheckedDeadline { valid: false, deadline: T.Deadline { nanoseconds: 0 } },
+    }
+}
+
+function deadline_expired(deadline: T.Deadline) -> Bool imports C = Clock, T = Time effects { host_io } {
+    match C.monotonic_nanoseconds() {
+        Reading(now) => T.expired(deadline, T.Instant { nanoseconds: now }),
+        ClockUnavailable => true,
+    }
+}
+
+function worker_stopped(deadline: T.Deadline) -> Bool imports T = Time, W = ProcessWorkers effects { host_io } {
+    W.termination_requested() or deadline_expired(deadline)
+}
+
+function signal_status(subscription: &S.Subscription, milliseconds: UInt32) -> UInt8
+    imports S = Signal effects { host_io, read(subscription) }
+{
+    match S.wait(subscription, milliseconds) {
+        InterruptReceived => 4, TerminationReceived => 4,
+        SignalIdle => 0, SignalInterrupted => 0,
+        SignalWaitInactive => 1, SignalWaitLimit => 1, SignalWaitFailed(_) => 1,
+    }
+}
+
+function supervisor_stop(subscription: &S.Subscription, deadline: T.Deadline) -> UInt8
+    imports S = Signal, T = Time effects { host_io, read(subscription) }
+{
+    let status = signal_status(subscription, 0)
+    if status != 0 { return status }
+    if deadline_expired(deadline) { 4 } else { 0 }
+}
+
+function write_chunk(writer: &P.Endpoints, input: &Slice<UInt8>, deadline: T.Deadline) -> Bool
+    imports P = Pipe, T = Time, W = ProcessWorkers effects { host_io, read(writer), read(input) }
+{
+    let mutable at: UnsignedWord = 0
+    while at < input.len invariant at <= input.len {
+        if worker_stopped(deadline) { return false }
+        match P.write(writer, &input[at..input.len]) {
+            WriteProgress(count) => {
+                if count == 0 or count > input.len - at { return false }
+                at = at + count
+            },
+            WriteInterrupted => {},
+            WriteWouldBlock => { if W.pause(5) == false { return false } },
+            WriteIdle => { return false },
+            WriteFailed(_) => { return false },
+        }
+    }
+    true
+}
+
+function pipe_input(writer: &P.Endpoints, deadline: T.Deadline) -> Bool
+    imports P = Pipe, F = Files, T = Time effects { host_io, read(writer) }
+{
+    let mutable bytes: [UInt8; 4096] = [0; 4096]
+    while true {
+        if worker_stopped(deadline) { return false }
+        match F.read_input(&mutable bytes) {
+            Progress(count) => {
+                if count == 0 or count > bytes.len or write_chunk(writer, &bytes[0..count], deadline) == false {
+                    return false
+                }
+            },
+            EndOfInput => { return true },
+            Interrupted => {},
+            Failed(_) => { return false },
+        }
+    }
+    false
+}
+
+function drain_pipe(reader: &P.Endpoints, output: &mutable Slice<UInt8>, subscription: &S.Subscription,
+    deadline: T.Deadline) -> DrainResult imports P = Pipe, S = Signal, T = Time, B = Bytes
+    effects { host_io, read(reader), read(subscription), write(output) }
+    ensures result.count <= output.len
+{
+    let mutable scratch: [UInt8; 4096] = [0; 4096]
+    let mutable written: UnsignedWord = 0
+    while true invariant written <= output.len {
+        let status = supervisor_stop(subscription, deadline)
+        if status != 0 { return DrainResult { code: status, count: written } }
+        match P.read(reader, &mutable scratch) {
+            ReadProgress(count) => {
+                if count == 0 or count > scratch.len { return DrainResult { code: 1, count: written } }
+                if count > output.len - written { return DrainResult { code: 3, count: written } }
+                let copied = B.copy(output, written, &scratch, 0, count)
+                if copied.ok == false { return DrainResult { code: 1, count: written } }
+                written = written + count
+            },
+            ReadEnd => { return DrainResult { code: 0, count: written } },
+            ReadInterrupted => {},
+            ReadWouldBlock => {
+                let waited = signal_status(subscription, 5)
+                if waited != 0 { return DrainResult { code: waited, count: written } }
+            },
+            ReadIdle => { return DrainResult { code: 1, count: written } },
+            ReadFailed(_) => { return DrainResult { code: 1, count: written } },
+        }
+    }
+    DrainResult { code: 1, count: 0 }
+}
+
+function reap_worker(pool: &mutable W.Pool, subscription: &S.Subscription, deadline: T.Deadline) -> UInt8
+    imports W = ProcessWorkers, S = Signal, T = Time effects { host_io, read(pool), write(pool), read(subscription) }
+{
+    while true {
+        let stop = supervisor_stop(subscription, deadline)
+        if stop != 0 { return stop }
+        match W.poll(pool) {
+            Running => {
+                let waited = signal_status(subscription, 5)
+                if waited != 0 { return waited }
+            },
+            Exited(status) => { return if status == 0 { 0 } else { 1 } },
+            WaitFailed(_) => { return 1 },
+        }
+    }
+    1
+}
+
+function supervise(pool: W.Pool, reader: P.Endpoints, directory: &Slice<UInt8>, leaf: &Slice<UInt8>, deadline: T.Deadline)
+    -> UInt8 imports W = ProcessWorkers, P = Pipe, S = Signal, T = Time effects { host_io, read(directory), read(leaf) }
+{
+    // Only the supervisor subscribes. The pool's inherited mask stays installed.
+    let subscription = S.subscribe(BothShutdownSignals)
+    if S.open_error(&subscription) != 0 {
+        P.close(reader);
+        W.close(pool);
+        S.close(subscription);
+        return 1
+    }
+    let result = supervise_active(pool, reader, directory, leaf, &subscription, deadline)
+    let restored = S.close(subscription) == 0
+    if result == 0 and restored == false { 1 } else { result }
+}
+
+function supervise_active(pool: W.Pool, reader: P.Endpoints, directory: &Slice<UInt8>, leaf: &Slice<UInt8>,
+    subscription: &S.Subscription, deadline: T.Deadline) -> UInt8
+    imports W = ProcessWorkers, P = Pipe, M = Memory, S = Signal, T = Time
+    effects { host_io, read(directory), read(leaf), read(subscription) }
+{
+    let mutable active = pool
+    let mutable output = M.reserve(1048576)
+    if output.len == 0 {
+        P.close(reader);
+        W.close(active);
+        M.release(output);
+        return 1
+    }
+    let drained = drain_pipe(&reader, &mutable output[0..output.len], subscription, deadline)
+    let reader_closed = P.close(reader) == 0
+    let worker_status: UInt8 = if drained.code == 0 and reader_closed {
+        reap_worker(&mutable active, subscription, deadline)
+    } else { 1 }
+    let stopped = W.close(active)
+    let result: UInt8 = if stopped == false or reader_closed == false { 1 }
+        else if drained.code != 0 { drained.code }
+        else if worker_status != 0 { worker_status }
+        else if drained.count > output.len { 1 }
+        else { publish_output(directory, leaf, &output[0..drained.count], subscription, deadline) }
+    M.release(output);
+    result
+}

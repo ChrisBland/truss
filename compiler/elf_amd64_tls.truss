@@ -1,0 +1,153 @@
+// Copyright Bret Taylor
+
+// Private Linux amd64 TLS image over the approved engine ABI.
+const AMD64_TLS_SLOTS: UnsignedWord = AMD64_HOST_SLOTS + ELF_TLS_ENGINE_DYNAMIC_IMPORTS
+const AMD64_TLS_GOT_THUNK: UnsignedWord = 6
+const AMD64_TLS_IDENTITIES: UnsignedWord = 64
+
+function amd64_tls_host_slot(binding: UnsignedWord) -> UnsignedWord {
+    if binding >= HOST_TLS_ENGINE_OPEN and binding <= HOST_TLS_ENGINE_CLOSE {
+        return AMD64_HOST_SLOTS + binding - HOST_TLS_ENGINE_OPEN
+    }
+    0
+}
+
+function amd64_tls_profile_local(slot: UnsignedWord) -> Bool {
+    if slot == AMD64_HOST_OPEN_READ or slot == AMD64_HOST_OPEN_PROFILE
+        or slot == AMD64_HOST_TCP_SOCKET or slot == AMD64_HOST_POLL_BATCH
+        or (slot >= AMD64_HOST_SOCKET_BIND and slot <= AMD64_HOST_SOCKET_POLL)
+        or slot == AMD64_HOST_SOCKET_IPV6_ONLY { return true }
+    slot == AMD64_HOST_ARGC or slot == AMD64_HOST_ARGV
+        or slot == AMD64_HOST_READ or slot == AMD64_HOST_READ_DESCRIPTOR
+        or slot == AMD64_HOST_WRITE or slot == AMD64_HOST_WRITE_DESCRIPTOR
+        or slot == AMD64_HOST_CLOSE or slot == AMD64_HOST_CLOCK_MONOTONIC
+        or slot == AMD64_HOST_MAP or slot == AMD64_HOST_UNMAP or slot == AMD64_HOST_ENTROPY
+        or slot == AMD64_HOST_REGULAR_LENGTH or slot == AMD64_HOST_READ_AT
+        or slot == AMD64_HOST_ROOTED_OPEN or slot == AMD64_HOST_PIPE_CREATE or slot == AMD64_HOST_PIPE_WRITE
+        or slot == AMD64_HOST_PROCESS_FORK or slot == AMD64_HOST_PROCESS_WAIT
+        or slot == AMD64_HOST_PROCESS_TERMINATE or slot == AMD64_HOST_PROCESS_IDENTITY or slot == AMD64_HOST_PROCESS_PARENT
+        or slot == AMD64_HOST_BLOCK_TERMINATION or slot == AMD64_HOST_TERMINATION_PENDING or slot == AMD64_HOST_PROCESS_PAUSE
+}
+
+function amd64_tls_plan(used: &Slice<UInt8>, starts: &mutable Slice<UnsignedWord>, profile: UnsignedWord) -> UnsignedWord
+    effects { read(used), write(starts) } {
+    let symbols = ELF_TLS_ENGINE_DYNAMIC_IMPORTS
+    if native_elf_tls_profile(profile) == false
+        or used.len != AMD64_HOST_SLOTS + symbols or starts.len != used.len { return FILE_FAILURE }
+    let local = amd64_host_plan(&used[0..AMD64_HOST_SLOTS], &mutable starts[0..AMD64_HOST_SLOTS])
+    if local == FILE_FAILURE { return FILE_FAILURE }
+    starts[0] = profile
+    let mutable slot: UnsignedWord = 1
+    while slot < AMD64_HOST_SLOTS {
+        if used[slot] != 0 and amd64_tls_profile_local(slot) == false { return FILE_FAILURE }
+        slot = slot + 1
+    }
+    let mutable backend = false
+    while slot < starts.len {
+        if used[slot] > 1 { return FILE_FAILURE }
+        starts[slot] = FILE_FAILURE
+        if used[slot] == 1 {
+            starts[slot] = local + (slot - AMD64_HOST_SLOTS) * AMD64_TLS_GOT_THUNK
+            backend = true
+        };
+        slot = slot + 1
+    }
+    if backend { local + symbols * AMD64_TLS_GOT_THUNK } else { FILE_FAILURE }
+}
+
+function amd64_tls_data(code_bytes: UnsignedWord, tail: UnsignedWord) -> UnsignedWord {
+    let page = ELF_DYNAMIC_PROBE_PAGE
+    if code_bytes == 0 or code_bytes > AMD64_ELF_MAX_TEXT or tail > page { return 0 }
+    let end = AMD64_SQLITE_PROBE_TEXT + code_bytes + tail
+    if end <= 2 * page { 2 * page } else { ((end - 1) / page + 1) * page }
+}
+
+// The checked object already establishes ordered entries and exact call
+// destinations. Every tail entry must be one of this profile's planned
+// starts, and at least one checked call must reach the shim.
+function amd64_tls_targets(code_bytes: UnsignedWord, local_bytes: UnsignedWord,
+    entries: &Slice<UnsignedWord>, starts: &Slice<UnsignedWord>, calls: &Slice<Amd64ElfCall>,
+) -> Bool effects { read(entries), read(starts), read(calls) } {
+    let mutable expected: UnsignedWord = 0
+    let mutable slot: UnsignedWord = 1
+    while slot < starts.len {
+        if starts[slot] != FILE_FAILURE {
+            if amd64_elf_has_entry(entries, code_bytes + starts[slot]) == false { return false }
+            expected = expected + 1
+        };
+        slot = slot + 1
+    }
+    let mutable first = entries.len
+    while first != 0 and entries[first - 1] >= code_bytes { first = first - 1 }
+    if entries.len - first != expected { return false }
+    let mutable call: UnsignedWord = 0
+    while call < calls.len {
+        if calls[call].target >= code_bytes + local_bytes { return true }
+        call = call + 1
+    }
+    false
+}
+
+function elf_write_amd64_tls(code: &Slice<UInt8>, main: UnsignedWord, entries: &Slice<UnsignedWord>,
+    calls: &Slice<Amd64ElfCall>, used: &Slice<UInt8>, identities: &Slice<UInt8>, image: &mutable Slice<UInt8>, profile: UnsignedWord,
+) -> UnsignedWord effects { read(code), read(entries), read(calls), read(used), read(identities), write(image) } {
+    let symbols = ELF_TLS_ENGINE_DYNAMIC_IMPORTS
+    let mutable starts: [UnsignedWord; AMD64_TLS_SLOTS] = [0; AMD64_TLS_SLOTS]
+    let slots = AMD64_HOST_SLOTS + symbols
+    let tail = amd64_tls_plan(used, &mutable starts[0..slots], profile)
+    let data = amd64_tls_data(code.len, tail)
+    if data == 0 or image.len < data + ELF_DYNAMIC_PROBE_PAGE or identities.len != AMD64_TLS_IDENTITIES
+        or amd64_elf_valid_object(code, main, tail, entries, calls) == false { return 0 }
+    let local = amd64_host_size(&used[0..AMD64_HOST_SLOTS])
+    if local == FILE_FAILURE or amd64_tls_targets(code.len, local, entries, &starts[0..slots], calls) == false { return 0 }
+    let image_bytes = data + ELF_DYNAMIC_PROBE_PAGE
+    let mutable at: UnsignedWord = 0
+    while at < image_bytes {
+        image[at] = 0
+        at = at + 1
+    }
+
+    let text = AMD64_SQLITE_PROBE_TEXT
+    let end = text + code.len
+    let thunks = end + local
+    let table = ElfSqliteDynamicTables {
+        data: data, symbols: data + 1024, hash: data + 1536, rela: data + 1632, got: data + 2048,
+    }
+    amd64_sqlite_header(image, end + tail, data)
+    amd64_elf_write_entry_at(image, ELF_DYNAMIC_PROBE_ENTRY, text, main, true)
+    elf_dynamic_probe_copy(image, text, code)
+    if amd64_host_write(&used[0..AMD64_HOST_SLOTS], &mutable image[end..thunks]) != local { return 0 }
+    at = 0
+    while at < symbols {
+        let thunk = thunks + AMD64_TLS_GOT_THUNK * at
+        elf_put(image, thunk, 2, 9727) // jmp qword ptr [rip + disp32].
+        elf_put(image, thunk + 2, 4, amd64_elf_rel32(thunk + AMD64_TLS_GOT_THUNK, table.got + 8 * at))
+        at = at + 1
+    }
+    at = 0
+    while at < calls.len {
+        let call = calls[at]
+        amd64_elf_patch_call(image, text + call.offset, text + call.target)
+        at = at + 1
+    }
+    elf_tls_engine_dynamic(image, &table, 6)
+    // The local approval coordinator checks and seals the artifact identities.
+    elf_dynamic_probe_copy(image, data + 2304 + 32, &identities[0..32])
+    elf_dynamic_probe_copy(image, data + 2304 + 96, &identities[32..64])
+    image_bytes
+}
+
+function build_sized_amd64_tls(words: &Slice<UnsignedWord>, length: UnsignedWord,
+    identities: &Slice<UInt8>, profile: UnsignedWord) -> BuiltExecutable imports Storage = Memory
+    effects { host_io, read(words), read(identities), write_stderr } {
+    let mutable selected = match workspace_words(length) {
+        Success(owner) => owner,
+        Error(_) => { return BuiltExecutable { image: Storage.reserve(0), length: 0 } },
+    }
+    defer release_storage(selected)
+    let used = elf_scoped_entry_words(words, length, &mutable selected, profile)
+    if used == 0 {
+        return amd64_build_error(&"truss: Linux TLS profile rejected a reachable host operation or invalid program\n")
+    }
+    build_sized_amd64_profile(&selected[0..used], used, profile, identities)
+}

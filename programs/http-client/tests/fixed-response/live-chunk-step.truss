@@ -1,0 +1,289 @@
+function compare_metadata_states(left: &mutable C.ClientBodyCursor, right: &mutable C.ClientBodyCursor,
+    line_left: &Slice<UInt8>, line_right: &Slice<UInt8>, count: UnsignedWord) -> C.ChunkMetadataDecision
+    imports C = HttpClient
+    effects { read(left), write(left), read(right), write(right), read(line_left), read(line_right) }
+    requires count <= line_left.len and count <= line_right.len
+    requires same_bytes(line_left, 0, line_right, 0, count)
+    requires left.body_left == right.body_left and left.framing_left == right.framing_left
+    requires left.phase == right.phase and left.remaining == right.remaining
+    ensures result.action <= 3 and result.length <= old(left.body_left) and left.phase == right.phase and left.phase == result.phase
+        and left.remaining == right.remaining
+        and left.line_used == 0 and right.line_used == 0 and left.line_match == 0 and right.line_match == 0
+        and (if result.length > 0 { left.phase == 4 and left.remaining == result.length and result.action == 0 } else { true })
+        and left.body_left == old(left.body_left) and right.body_left == old(right.body_left)
+        and left.framing_left == old(left.framing_left) and right.framing_left == old(right.framing_left)
+    terminates
+{
+    let first = C.decide_chunk_metadata(&line_left[0..count], left.body_left, left.phase)
+    let second = C.decide_chunk_metadata(&line_right[0..count], right.body_left, right.phase)
+    proof {
+        assert first.action == second.action
+        assert first.phase == second.phase
+        assert first.length == second.length
+    }
+    apply_completed_chunk_metadata(left, first);
+    apply_completed_chunk_metadata(right, second);
+    first
+}
+
+// Compare the live decoder's final metadata offer with a first-CRLF receipt
+// from any other schedule over the same wire prefix.
+function prove_completed_aligned_metadata(body: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, delimiter: &Slice<UInt8>, offered: UnsignedWord, first: UnsignedWord)
+    -> UnsignedWord imports C = HttpClient
+    effects { read(body), write(body), read(line), write(line), read(wire), read(delimiter) }
+    requires (body.phase == 3 or body.phase == 7) and body.line_used < first
+    requires 2 <= first and first <= offered and offered <= wire.len
+    requires first <= line.len and first - body.line_used <= body.framing_left
+    requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+    requires same_bytes(line, 0, wire, 0, body.line_used)
+    requires byte_pattern_absent(byte_window(line, 0, body.line_used), 13, 10)
+    requires same_bytes(wire, first - 2, delimiter, 0, 2)
+    requires byte_pattern_absent(byte_window(wire, 0, first - 1), 13, 10)
+    ensures result == first and body.line_used == 0 and body.line_match == 0
+    terminates
+{
+    let retained = body.line_used
+    proof {
+        assert capture_bytes(history, byte_window(wire, 0, offered))
+        assert same_sequence(byte_window(line, 0, retained), byte_window(captured_bytes(history), 0, retained))
+    }
+    let step = with_erased(step_aligned_chunk_body(body, line, &wire[retained..offered],
+        retained, delimiter), erased_in(history))
+    let end = retained + step.consumed
+    if body.line_used > 0 {
+        proof {
+            assert first <= end
+            assert end == body.line_used
+            assert same_sequence(byte_window(line, 0, body.line_used),
+                byte_window(captured_bytes(history), retained + step.consumed - body.line_used, body.line_used))
+            assert same_sequence(byte_window(captured_bytes(history), 0, end), byte_window(wire, 0, end))
+            assert same_sequence(byte_window(line, 0, end), byte_window(wire, 0, end))
+            assert byte_pattern_absent(byte_window(wire, 0, end), 13, 10)
+            assert byte_pattern_conflict(byte_window(wire, 0, end), first - 2, byte_window(delimiter, 0, 2), 13, 10)
+        }
+        return 0
+    }
+    proof {
+        assert same_sequence(byte_window(captured_bytes(history), end - 2, 2), byte_window(wire, end - 2, 2))
+        assert same_bytes(wire, end - 2, delimiter, 0, 2)
+        assert byte_pattern_absent(byte_window(wire, 0, end - 1), 13, 10)
+    }
+    if end < first {
+        proof { assert byte_pattern_conflict(byte_window(wire, 0, first - 1), end - 2, byte_window(delimiter, 0, 2), 13, 10) }
+        return 0
+    }
+    if first < end {
+        proof { assert byte_pattern_conflict(byte_window(wire, 0, end - 1), first - 2, byte_window(delimiter, 0, 2), 13, 10) }
+        return 0
+    }
+    end
+}
+
+// Without a CRLF within the admissible prefix, the step consumes that entire prefix.
+function prove_incomplete_aligned_metadata(body: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, delimiter: &Slice<UInt8>, offered: UnsignedWord, limit: UnsignedWord)
+    -> UnsignedWord imports C = HttpClient
+    effects { read(body), write(body), read(line), write(line), read(wire), read(delimiter) }
+    requires (body.phase == 3 or body.phase == 7) and body.line_used < limit
+    requires limit <= offered and offered <= wire.len
+    requires limit <= line.len and limit - body.line_used <= body.framing_left
+    requires limit == offered or limit == line.len or limit - body.line_used == body.framing_left
+    requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+    requires same_bytes(line, 0, wire, 0, body.line_used)
+    requires byte_pattern_absent(byte_window(line, 0, body.line_used), 13, 10)
+    requires byte_pattern_absent(byte_window(wire, 0, limit), 13, 10)
+    ensures result == limit and body.line_used == limit
+        and same_bytes(line, 0, wire, 0, limit)
+        and to_natural(body.framing_left) + limit == to_natural(old(body.framing_left)) + old(body.line_used)
+        and body.body_left == old(body.body_left) and body.remaining == old(body.remaining)
+    terminates
+{
+    let retained = body.line_used
+    let framing = body.framing_left
+    proof {
+        assert capture_bytes(history, byte_window(wire, 0, offered))
+        assert same_sequence(byte_window(line, 0, retained), byte_window(captured_bytes(history), 0, retained))
+    }
+    let step = with_erased(step_aligned_chunk_body(body, line, &wire[retained..offered], retained, delimiter), erased_in(history))
+    let end = retained + step.consumed
+    proof {
+        assert end <= line.len
+        assert end <= offered
+        assert step.consumed <= framing
+        assert end <= limit
+    }
+    if body.line_used == 0 {
+        proof {
+            assert same_sequence(byte_window(captured_bytes(history), end - 2, 2), byte_window(wire, end - 2, 2))
+            assert same_bytes(wire, end - 2, delimiter, 0, 2)
+            assert byte_pattern_conflict(byte_window(wire, 0, limit), end - 2, byte_window(delimiter, 0, 2), 13, 10)
+        }
+        return 0
+    }
+    proof {
+        assert end == body.line_used
+        assert limit <= end
+        assert end == limit
+        assert same_sequence(byte_window(line, 0, end), byte_window(captured_bytes(history), 0, end))
+        assert same_sequence(byte_window(captured_bytes(history), 0, end), byte_window(wire, 0, end))
+        assert same_bytes(line, 0, wire, 0, end)
+    }
+    end
+}
+
+function take_offered_live_payload(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>, cursor: &mutable C.ClientBodyCursor,
+    used: UnsignedWord, offer: UnsignedWord) -> UnsignedWord imports C = HttpClient
+    effects { read(output), write(output), read(wire), read(cursor), write(cursor) }
+    requires wire.len <= output.len and used <= wire.len and offer <= wire.len - used
+    requires cursor.remaining <= cursor.body_left and (if cursor.remaining == 0 { cursor.phase == 5 } else { cursor.phase == 4 })
+    requires same_bytes(output, 0, wire, 0, used)
+    ensures used <= result and result <= used + offer
+        and to_natural(cursor.remaining) + to_natural(result) == to_natural(old(cursor.remaining)) + to_natural(used)
+        and to_natural(cursor.body_left) + to_natural(result) == to_natural(old(cursor.body_left)) + to_natural(used)
+        and cursor.framing_left == old(cursor.framing_left) and cursor.remaining <= cursor.body_left
+        and (if cursor.remaining == 0 { cursor.phase == 5 } else { cursor.phase == 4 })
+        and (if cursor.remaining > 0 { result == used + offer } else { true })
+        and same_bytes(output, 0, wire, 0, result)
+    terminates
+{
+    if offer == 0 or cursor.remaining == 0 { return used }
+    let taken = take_chunk_data(cursor, offer)
+    append_fragment(output, wire, 0, 0, used, taken.payload)
+}
+
+record LivePayloadReceipt { count: UnsignedWord, remaining: UnsignedWord, body_left: UnsignedWord, phase: UInt8 }
+
+function receive_live_chunk_payload(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    widths: &Slice<UnsignedWord>, initial: C.ClientBodyCursor) -> LivePayloadReceipt imports C = HttpClient
+    effects { read(output), write(output), read(wire), read(widths) }
+    requires wire.len <= output.len and initial.remaining <= initial.body_left
+    requires if initial.remaining == 0 { initial.phase == 5 } else { initial.phase == 4 }
+    ensures result.count <= wire.len and to_natural(result.remaining) + to_natural(result.count) == to_natural(initial.remaining)
+        and to_natural(result.body_left) + to_natural(result.count) == to_natural(initial.body_left)
+        and result.remaining <= result.body_left
+        and (if result.remaining == 0 { result.phase == 5 } else { result.phase == 4 })
+        and (if result.remaining > 0 { result.count == wire.len } else { true })
+        and same_bytes(output, 0, wire, 0, result.count)
+    terminates
+{
+    let mutable cursor = initial
+    let mutable used: UnsignedWord = 0
+    let mutable next: UnsignedWord = 0
+    while next < widths.len
+        invariant next <= widths.len and used <= wire.len
+        invariant to_natural(cursor.remaining) + to_natural(used) == to_natural(initial.remaining)
+        invariant to_natural(cursor.body_left) + to_natural(used) == to_natural(initial.body_left)
+        invariant cursor.framing_left == initial.framing_left and cursor.remaining <= cursor.body_left
+        invariant if cursor.remaining == 0 { cursor.phase == 5 } else { cursor.phase == 4 }
+        invariant same_bytes(output, 0, wire, 0, used)
+        decreases widths.len - next
+    {
+        let offer = fixed_offer(wire.len - used, widths[next])
+        used = take_offered_live_payload(output, wire, &mutable cursor, used, offer)
+        next = next + 1
+    }
+    let count = take_offered_live_payload(output, wire, &mutable cursor, used, wire.len - used)
+    LivePayloadReceipt { count: count, remaining: cursor.remaining, body_left: cursor.body_left, phase: cursor.phase }
+}
+
+function same_payload_extent(accepted_left: UnsignedWord, accepted_right: UnsignedWord, remaining_left: UnsignedWord,
+    remaining_right: UnsignedWord, original: UnsignedWord, available: UnsignedWord) -> Bool
+    requires accepted_left <= available and accepted_right <= available
+    requires to_natural(accepted_left) + to_natural(remaining_left) == to_natural(original)
+        and to_natural(accepted_right) + to_natural(remaining_right) == to_natural(original)
+    requires if remaining_left > 0 { accepted_left == available } else { true }
+    requires if remaining_right > 0 { accepted_right == available } else { true }
+    ensures result and accepted_left == accepted_right and remaining_left == remaining_right
+    terminates
+{
+    if remaining_left > 0 {
+        proof { assert accepted_left == available }
+        if remaining_right > 0 { return true }
+        proof { assert accepted_right == original and accepted_left <= original }
+        return true
+    }
+    proof { assert accepted_left == original }
+    if remaining_right > 0 {
+        proof { assert accepted_right == available and accepted_right <= original }
+    }
+    true
+}
+
+function compare_live_payload_states(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, widths_left: &Slice<UnsignedWord>, widths_right: &Slice<UnsignedWord>,
+    initial: C.ClientBodyCursor) -> LivePayloadReceipt imports C = HttpClient
+    effects { read(left), write(left), read(right), write(right), read(wire), read(widths_left), read(widths_right) }
+    requires wire.len <= left.len and wire.len <= right.len and initial.remaining <= initial.body_left
+    requires if initial.remaining == 0 { initial.phase == 5 } else { initial.phase == 4 }
+    ensures result.count <= wire.len and result.count <= initial.remaining
+        and to_natural(result.remaining) + to_natural(result.count) == to_natural(initial.remaining)
+        and to_natural(result.body_left) + to_natural(result.count) == to_natural(initial.body_left)
+        and (if result.remaining > 0 { result.count == wire.len and result.phase == 4 } else { result.phase == 5 })
+        and same_bytes(left, 0, right, 0, result.count)
+        and same_bytes(left, 0, wire, 0, result.count)
+    terminates
+{
+    let a = receive_live_chunk_payload(left, wire, widths_left, initial)
+    let b = receive_live_chunk_payload(right, wire, widths_right, initial)
+    let equal = same_payload_extent(a.count, b.count, a.remaining, b.remaining, initial.remaining, wire.len)
+    proof {
+        assert equal
+        assert a.body_left == b.body_left
+        assert same_bytes(left, 0, right, 0, a.count)
+    }
+    if a.remaining == 0 {
+        proof {
+            assert b.remaining == 0
+            assert a.phase == 5 and b.phase == 5
+        }
+    } else {
+        proof {
+            assert b.remaining > 0
+            assert a.phase == 4 and b.phase == 4
+        }
+    }
+    a
+}
+
+function check_shared_chunk_boundary() -> Bool imports C = HttpClient {
+    let line = "3;name=value\r\n"
+    let payload = "xyz\r\nnext"
+    let mutable left = C.ClientBodyCursor { phase: 3, remaining: 0, body_left: 7, framing_left: 36, line_used: 12, line_match: 1 }
+    let mutable right = C.ClientBodyCursor { phase: 3, remaining: 0, body_left: 7, framing_left: 36, line_used: 4, line_match: 0 }
+    let decision = compare_metadata_states(&mutable left, &mutable right, &line, &line, line.len)
+    if decision.action != 0 or decision.length != 3 or left.phase != 4 or right.phase != 4
+        or left.remaining != 3 or right.remaining != 3 or left.line_used != 0 or right.line_used != 0
+        or left.line_match != 0 or right.line_match != 0 { return false }
+    let delimiter = "\r\n"
+    let mutable retained: [UInt8; 16] = [0; 16]
+    let mutable final_offer = C.ClientBodyCursor {
+        phase: 3, remaining: 0, body_left: 7, framing_left: 36, line_used: 13, line_match: 1,
+    }
+    let first = C.append_first_chunk_line(&mutable retained, &line, &delimiter, 0)
+    if first.complete == false or first.consumed != line.len { return false }
+    proof {
+        assert same_bytes(retained, 0, line, 0, first.consumed)
+        assert same_bytes(retained, 0, line, 0, 13)
+        assert same_bytes(line, 12, delimiter, 0, 2)
+        assert byte_pattern_absent(byte_window(retained, 0, 13), 13, 10)
+        assert byte_pattern_absent(byte_window(line, 0, 13), 13, 10)
+    }
+    let mutable partial_offer = C.ClientBodyCursor {
+        phase: 3, remaining: 0, body_left: 7, framing_left: 36, line_used: 12, line_match: 0,
+    }
+    let retained_end = prove_incomplete_aligned_metadata(&mutable partial_offer, &mutable retained, &line,
+        &delimiter, 13, 13)
+    if retained_end != 13 or partial_offer.line_used != 13 or partial_offer.framing_left != 35 { return false }
+    proof { assert byte_pattern_absent(byte_window(retained, 0, 13), 13, 10) }
+    let boundary = prove_completed_aligned_metadata(&mutable final_offer, &mutable retained, &line,
+        &delimiter, line.len, line.len)
+    if boundary != line.len or final_offer.remaining != left.remaining or final_offer.phase != left.phase { return false }
+    let mut_a: [UnsignedWord; 5] = [0, 1, 0, 1, 2]
+    let mut_b: [UnsignedWord; 2] = [8, 0]
+    let mutable a: [UInt8; 16] = [15; 16]
+    let mutable b: [UInt8; 16] = [16; 16]
+    let result = compare_live_payload_states(&mutable a, &mutable b, &payload, &mut_a, &mut_b, left)
+    result.count == 3 and result.phase == 5 and result.remaining == 0
+        and a[0] == 'x' and a[2] == 'z' and b[0] == 'x' and b[2] == 'z' and payload[result.count] == '\r'
+}

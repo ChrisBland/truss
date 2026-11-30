@@ -1,0 +1,353 @@
+// Copyright Bret Taylor
+
+// A history names the checked operation and the three exact current spans.
+const PACKAGE_AFFINE_HISTORY: UnsignedWord = 116
+const PACKAGE_AFFINE_HISTORY_LIMIT: UnsignedWord = 16
+const PACKAGE_AFFINE_HISTORY_WORDS: UnsignedWord = 14
+// The planner checks that the function ordinal is below this tag bit.
+const PACKAGE_AFFINE_PACKED_HISTORY_TAG: UnsignedWord = 16777216
+const PACKAGE_AFFINE_HISTORY_TABLE_WORDS: UnsignedWord = PACKAGE_AFFINE_HISTORY_LIMIT * PACKAGE_AFFINE_HISTORY_WORDS
+
+record PackageAffineHistorySpan { origin: UnsignedWord, start: UnsignedWord, length: UnsignedWord }
+record PackageAffineHistoryOperation { target: UnsignedWord, width: UnsignedWord, element: UnsignedWord }
+record PackageAffineHistory {
+    target: UnsignedWord, width: UnsignedWord, count: UnsignedWord,
+    output: PackageAffineHistorySpan, seed_origin: UnsignedWord, seed_start: UnsignedWord,
+    transcript: PackageAffineHistorySpan, tail: PackageAffineHistorySpan,
+}
+record PackageAffineHistoryDecision { status: UnsignedWord, fact: PackageAffineHistory }
+
+function package_affine_history_plan(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, target: UnsignedWord, parts: UnsignedWord, first: UnsignedWord,
+    depth: UnsignedWord) -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    if scope.snapshot or target == 0 or target > state[PARSER_LEMMA_FIRST_FUNCTION] or target >= PACKAGE_AFFINE_PACKED_HISTORY_TAG
+        or parts == 0 or parts > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+    let operands = proof_node_row(state, parts)
+    let views = proof_node_row(state, state[operands + 1])
+    let config = proof_node_row(state, state[operands + 2])
+    let transcript = proof_node_row(state, state[views + 3])
+    let inline = state[views] == PROOF_BLOCK_INLINE_VIEWS
+    if state[operands] != PROOF_BLOCK_VIEWS or state[views] != PROOF_BLOCK_VIEWS and inline == false
+        or state[config] != PROOF_BLOCK_CONFIG and state[config] != PROOF_PACKED_BLOCK_CONFIG
+        or state[config + 1] == 0 or state[transcript + 1] > 2 { return 0 }
+    let packed = state[config] == PROOF_PACKED_BLOCK_CONFIG or state[config + 2] != 0
+    let padded = state[transcript + 1] == 2
+    if (padded or inline) and packed == false { return 0 }
+    let element = state[config + 3]
+    if package_affine_history_target(state, scope.id, target, element) == false { return 0 }
+    let output = if inline { package_affine_inline_operand(state, plan, scope, state[views + 1], first) }
+        else { package_affine_history_slot_plan(state, plan, scope, state[views + 1], if packed { 8 } else { element }, first) }
+    if output == 0 { return 0 }
+    let seed_slot = state[views + 2]
+    let seed = if seed_slot >= PROOF_FIXED_HISTORY_SEED {
+        package_affine_fixed_seed_plan(state, plan, seed_slot - PROOF_FIXED_HISTORY_SEED, element, output)
+    } else { package_affine_history_slot_plan(state, plan, scope, seed_slot, element, output) }
+    if seed == 0 { return 0 }
+    let windowed = state[transcript + 1] != 0
+    let prior = if windowed {
+        package_affine_history_window_plan(state, plan, scope, state[transcript + 2], seed, depth)
+    } else {
+        let whole = package_affine_history_slot_plan(state, plan, scope, state[transcript + 2], 8, seed)
+        if whole == 0 { return 0 }
+        package_affine_instruction(plan, whole, PACKAGE_AFFINE_HISTORY_WINDOW, 0)
+    }
+    if prior == 0 { return 0 }
+    let tail = if padded {
+        package_affine_padded_history_plan(state, plan, scope, state[transcript + 3], prior, depth)
+    } else if windowed and state[transcript + 3] != 0 {
+        package_affine_history_window_plan(state, plan, scope, state[transcript + 3], prior, depth)
+    } else { package_affine_instruction(plan, prior, PACKAGE_AFFINE_HISTORY_WINDOW, 2) }
+    if tail == 0 { return 0 }
+    let packing = if packed { package_affine_instruction(plan, tail, 3, state[config + 2]) } else { tail }
+    if packing == 0 { return 0 }
+    let at = package_affine_ghost(state, plan, state[operands + 3], packing, depth + 1, scope)
+    if at == 0 { return 0 }
+    let end = package_affine_instruction(plan, at, PACKAGE_AFFINE_HISTORY, target)
+    if end != 0 {
+        plan[at + 2] = state[config + 1]
+        plan[at + 3] = element + (if packed { 128 } else { 0 }) + (if padded { 256 } else { 0 })
+    };
+    end
+}
+
+function package_affine_history_target(state: &Slice<UnsignedWord>, caller: UnsignedWord,
+    target: UnsignedWord, element: UnsignedWord) -> Bool effects { read(state) } {
+    if target == 0 or target > state[PARSER_LEMMA_FIRST_FUNCTION] or target >= PACKAGE_AFFINE_PACKED_HISTORY_TAG or portable_store_word(element) == false { return false }
+    let signature = function_record(target - 1)
+    let owner = state[function_record(caller) + 7]
+    owner != 0 and owner modulo 2 == 0 and state[signature + 7] == owner and state[signature + 6] == 0
+        and state[signature + 1] == 2 and state[signature + 2] == 1
+        and state[signature + 8] == slice_code(element, true) and state[signature + 9] == slice_code(8, false)
+        and proof_record_writes(state, signature, 0) and proof_record_writes(state, signature, 1) == false
+        and state[proof_function_row(state, target - 1) + 1] == 0
+}
+
+function package_affine_history_span(world: &Slice<UnsignedWord>, at: UnsignedWord)
+    -> PackageAffineHistorySpan effects { read(world) } {
+    PackageAffineHistorySpan { origin: world[at], start: world[at + 1], length: world[at + 2] }
+}
+
+function package_affine_history_at(table: &Slice<UnsignedWord>, at: UnsignedWord)
+    -> PackageAffineHistory effects { read(table) } {
+    PackageAffineHistory { target: table[at], width: table[at + 1], count: table[at + 2],
+        output: package_affine_history_span(table, at + 3), seed_origin: table[at + 6], seed_start: table[at + 7],
+        transcript: package_affine_history_span(table, at + 8), tail: package_affine_history_span(table, at + 11) }
+}
+
+function package_affine_save_history_span(table: &mutable Slice<UnsignedWord>, at: UnsignedWord,
+    span: &PackageAffineHistorySpan) -> () effects { write(table), read(span) } {
+    table[at] = span.origin
+    table[at + 1] = span.start
+    table[at + 2] = span.length
+}
+
+function package_affine_save_history(table: &mutable Slice<UnsignedWord>, at: UnsignedWord,
+    item: &PackageAffineHistory) -> () effects { write(table), read(item) } {
+    table[at] = item.target
+    table[at + 1] = item.width
+    table[at + 2] = item.count
+    package_affine_save_history_span(table, at + 3, &item.output)
+    table[at + 6] = item.seed_origin
+    table[at + 7] = item.seed_start
+    package_affine_save_history_span(table, at + 8, &item.transcript)
+    package_affine_save_history_span(table, at + 11, &item.tail)
+}
+
+function package_affine_history_equal_raw(a: &PackageAffineHistorySpan, b: &PackageAffineHistorySpan)
+    -> Bool effects { read(a), read(b) } {
+    a.origin == b.origin and a.start == b.start and a.length == b.length
+}
+
+function package_affine_remember_history(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord,
+    item: &PackageAffineHistory) -> Bool effects { read(world), write(world), read(item) } {
+    let count = world[frame + PACKAGE_AFFINE_HISTORY_COUNT]
+    if item.target >= PACKAGE_AFFINE_PACKED_HISTORY_TAG {
+        let mutable index: UnsignedWord = 0
+        while index < count {
+            let known = package_affine_history_at(&world, frame + PACKAGE_AFFINE_HISTORIES + index * PACKAGE_AFFINE_HISTORY_WORDS)
+            if known.target == item.target
+                and known.width == item.width and known.count == item.count
+                and known.seed_origin == item.seed_origin and known.seed_start == item.seed_start
+                and package_affine_history_equal_raw(&known.output, &item.output)
+                and package_affine_history_equal_raw(&known.transcript, &item.transcript)
+                and package_affine_history_equal_raw(&known.tail, &item.tail) { return true }
+            index = index + 1
+        }
+    };
+    if count >= PACKAGE_AFFINE_HISTORY_LIMIT { return false }
+    package_affine_save_history(world, frame + PACKAGE_AFFINE_HISTORIES + count * PACKAGE_AFFINE_HISTORY_WORDS, item);
+    world[frame + PACKAGE_AFFINE_HISTORY_COUNT] = count + 1
+    true
+}
+
+function package_affine_forget_history(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, origin: UnsignedWord)
+    -> () effects { read(world), write(world) } {
+    let count = world[frame + PACKAGE_AFFINE_HISTORY_COUNT]
+    let first = frame + PACKAGE_AFFINE_HISTORIES
+    let mutable next: UnsignedWord = 0
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let item = package_affine_history_at(&world, first + i * PACKAGE_AFFINE_HISTORY_WORDS)
+        if item.output.origin != origin and item.seed_origin != origin
+            and item.transcript.origin != origin and item.tail.origin != origin {
+            package_affine_save_history(world, first + next * PACKAGE_AFFINE_HISTORY_WORDS, &item);
+            next = next + 1
+        };
+        i = i + 1
+    }
+    world[frame + PACKAGE_AFFINE_HISTORY_COUNT] = next
+    package_affine_forget_digest(world, frame, origin)
+}
+
+function package_affine_history_view(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord, world: &Slice<UnsignedWord>,
+    frame: UnsignedWord, pointer: UnsignedWord, length: UnsignedWord) -> PackageAffineHistorySpan
+    effects { read(rows), write(rows), read(world) } {
+    let view = package_affine_view(world, frame, pointer, length)
+    let start = if view.offset == 0 { package_affine_literal(rows, symbols, 0) } else { view.offset }
+    PackageAffineHistorySpan { origin: view.origin, start: start, length: length }
+}
+
+function package_affine_same_history_span(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord, world: &Slice<UnsignedWord>,
+    frame: UnsignedWord, left: &PackageAffineHistorySpan, right: &PackageAffineHistorySpan)
+    -> Bool effects { read(rows), write(rows), read(world), read(left), read(right) } {
+    left.origin == right.origin and package_affine_exact_equality(rows, symbols, world, frame, left.start, right.start)
+        and package_affine_exact_equality(rows, symbols, world, frame, left.length, right.length)
+}
+
+function package_affine_history_cell(rows: &Slice<UnsignedWord>, symbols: UnsignedWord, world: &Slice<UnsignedWord>,
+    frame: UnsignedWord, span: &PackageAffineHistorySpan, cell: UnsignedWord)
+    -> UnsignedWord effects { read(rows), read(world), read(span) } {
+    if span.origin < PACKAGE_AFFINE_LITERAL_ORIGIN or span.origin - PACKAGE_AFFINE_LITERAL_ORIGIN >= PACKAGE_AFFINE_VIEW_LIMIT
+        or linear_constant_row(rows, span.start, symbols) == false { return 0 }
+    let index = linear_coefficient(rows, span.start, 0)
+    if index.high != 0 or index.low > PACKAGE_AFFINE_LITERAL_CELL_LIMIT
+        or cell > PACKAGE_AFFINE_LITERAL_CELL_LIMIT - index.low { return 0 }
+    let initializer = package_affine_array_initializer(world, frame, span.origin)
+    if initializer != 0 { return initializer }
+    let source = span.origin - PACKAGE_AFFINE_LITERAL_ORIGIN
+    let offset = index.low + cell
+    let usable = world[frame + PACKAGE_AFFINE_ARRAY_CELL_LENGTHS + source]
+    if offset >= usable or usable > PACKAGE_AFFINE_LITERAL_CELL_LIMIT { return 0 }
+    world[frame + PACKAGE_AFFINE_ARRAY_CELLS + source * PACKAGE_AFFINE_LITERAL_CELL_LIMIT + offset]
+}
+
+function package_affine_initial_history(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord, world: &Slice<UnsignedWord>,
+    frame: UnsignedWord, item: &PackageAffineHistory) -> Bool effects { read(rows), write(rows), read(world), read(item) } {
+    let zero = package_affine_literal(rows, symbols, 0)
+    if zero == 0 or package_affine_exact_equality(rows, symbols, world, frame, item.count, zero) == false
+        or linear_constant_row(&rows, item.output.length, symbols) == false { return false }
+    let words = linear_coefficient(&rows, item.output.length, 0)
+    if words.high != 0 or words.low > PACKAGE_AFFINE_LITERAL_CELL_LIMIT { return false }
+    let mutable index: UnsignedWord = 0
+    while index < words.low {
+        let actual = package_affine_history_cell(&rows, symbols, world, frame, &item.output, index)
+        let seed = PackageAffineHistorySpan { origin: item.seed_origin, start: item.seed_start, length: item.output.length }
+        let initial = package_affine_history_cell(&rows, symbols, world, frame, &seed, index)
+        if actual == 0 or initial == 0 or package_affine_exact_equality(rows, symbols, world, frame, actual, initial) == false {
+            return false
+        }
+        index = index + 1
+    }
+    true
+}
+
+function package_affine_pop_history_span(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord) -> PackageAffineHistorySpan
+    effects { read(rows), write(rows), read(world), write(world) } {
+    let length = package_affine_pop(world, frame)
+    let pointer = package_affine_pop(world, frame)
+    package_affine_history_view(rows, symbols, &world, frame, pointer, length)
+}
+
+function package_affine_evaluate_history(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, operation: &PackageAffineHistoryOperation,
+    leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>) -> PackageAffineHistoryDecision
+    effects { read(rows), write(rows), read(world), write(world), read(operation), read(leaves), write(leaves), read(roots), write(roots) } {
+    let count = package_affine_pop(world, frame)
+    let tail = package_affine_pop_history_window(world, frame)
+    let transcript = package_affine_pop_history_window(world, frame)
+    let seed = package_affine_pop_history_span(rows, symbols, world, frame)
+    let output = package_affine_pop_history_span(rows, symbols, world, frame)
+    let item = PackageAffineHistory { target: operation.target, width: operation.width, count: count,
+        output: output, seed_origin: seed.origin, seed_start: seed.start, transcript: transcript, tail: tail }
+    let invalid = PackageAffineHistoryDecision { status: 0, fact: item }
+    if output.origin == FILE_FAILURE or seed.origin == FILE_FAILURE or transcript.origin == FILE_FAILURE
+        or output.origin == seed.origin or output.origin == transcript.origin or output.origin == tail.origin
+        or count == 0 or count >= PACKAGE_AFFINE_POINTER_BASE
+        or output.start == 0 or seed.start == 0 or transcript.start == 0
+        or package_affine_view_type(&world, frame, output.origin) modulo PACKAGE_AFFINE_MUTABLE_SLICE != operation.element
+        or package_affine_view_type(&world, frame, seed.origin) modulo PACKAGE_AFFINE_MUTABLE_SLICE != operation.element
+        or package_affine_history_byte_origin(&world, frame, transcript.origin) == false { return invalid }
+    let width = package_affine_literal(rows, symbols, operation.width)
+    let extent = package_affine_product(rows, symbols, count, width)
+    let zero = proof_integer(0)
+    let total = if tail.origin == FILE_FAILURE { transcript.length }
+        else { package_affine_absolute_index(rows, symbols, transcript.length, tail.length) }
+    let available = package_affine_new_row(rows, symbols, total, extent, true, zero, true)
+    let enough_output = package_affine_new_row(rows, symbols, output.length, seed.length, true, zero, true)
+    let enough_seed = package_affine_new_row(rows, symbols, seed.length, output.length, true, zero, true)
+    if width == 0 or extent == 0
+        or package_affine_goal(&rows, &world, frame, count, leaves, roots) == false
+        or package_affine_goal(&rows, &world, frame, available, leaves, roots) == false
+        or package_affine_goal(&rows, &world, frame, enough_output, leaves, roots) == false
+        or package_affine_goal(&rows, &world, frame, enough_seed, leaves, roots) == false { return invalid }
+    let first = frame + PACKAGE_AFFINE_HISTORIES
+    let mutable i: UnsignedWord = 0
+    while i < world[frame + PACKAGE_AFFINE_HISTORY_COUNT] {
+        let prior = package_affine_history_at(&world, first + i * PACKAGE_AFFINE_HISTORY_WORDS)
+        let packed_stride = prior.target / PACKAGE_AFFINE_PACKED_HISTORY_TAG
+        let encoded = packed_stride != 0
+        let same_output = if encoded {
+            package_affine_history_is_packed(rows, symbols, &world, frame, &item.output, &prior.output, packed_stride)
+        } else { package_affine_same_history_span(rows, symbols, &world, frame, &prior.output, &item.output) }
+        let seed_matches = if encoded {
+            let stride = package_affine_literal(rows, symbols, packed_stride)
+            let bytes = package_affine_product(rows, symbols, seed.length, stride)
+            stride != 0 and bytes != 0 and package_affine_exact_equality(rows, symbols, &world, frame, bytes, prior.output.length)
+        } else { true }
+        if prior.target modulo PACKAGE_AFFINE_PACKED_HISTORY_TAG == item.target and prior.width == item.width and same_output
+            and prior.seed_origin == item.seed_origin
+            and seed_matches
+            and package_affine_exact_equality(rows, symbols, &world, frame, prior.seed_start, item.seed_start)
+            and package_affine_exact_equality(rows, symbols, &world, frame, prior.count, item.count) {
+            if package_affine_same_transcript(rows, symbols, &world, frame, &prior, &item) {
+                if encoded and package_affine_remember_history(world, frame, &item) == false { return invalid }
+                return PackageAffineHistoryDecision { status: 2, fact: item }
+            }
+            if package_affine_same_processed_bytes(rows, symbols, &world, frame, &prior, &item, extent) {
+                if package_affine_remember_history(world, frame, &item) == false { return invalid }
+                return PackageAffineHistoryDecision { status: 2, fact: item }
+            }
+
+        }
+        i = i + 1
+    }
+    if package_affine_initial_history(rows, symbols, &world, frame, &item) {
+        if package_affine_remember_history(world, frame, &item) == false { return invalid }
+        return PackageAffineHistoryDecision { status: 2, fact: item }
+    }
+    PackageAffineHistoryDecision { status: 1, fact: item }
+}
+
+function package_affine_history_call_write(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, write: &PackageAffineWriteRange, target: UnsignedWord)
+    -> Bool effects { read(rows), write(rows), read(world), write(world), read(write) } {
+    let count = world[frame + PACKAGE_AFFINE_HISTORY_COUNT]
+    if count == 0 or target == 0 { return package_affine_forget_view(rows, symbols, world, frame, write) }
+    if count > PACKAGE_AFFINE_HISTORY_LIMIT { return false }
+    let output = PackageAffineHistorySpan { origin: write.origin, start: write.offset, length: write.count }
+    let length = package_affine_argument(&world, frame, 4)
+    let pointer = package_affine_argument(&world, frame, 3)
+    let block = package_affine_history_view(rows, symbols, &world, frame, pointer, length)
+    let mutable advanced: [UnsignedWord; PACKAGE_AFFINE_HISTORY_TABLE_WORDS] = [0; PACKAGE_AFFINE_HISTORY_TABLE_WORDS]
+    let first = frame + PACKAGE_AFFINE_HISTORIES
+    let mutable kept: UnsignedWord = 0
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let old_fact = package_affine_history_at(&world, first + i * PACKAGE_AFFINE_HISTORY_WORDS)
+        if old_fact.target == target
+            and package_affine_same_history_span(rows, symbols, &world, frame, &old_fact.output, &output) {
+            let width = package_affine_literal(rows, symbols, old_fact.width)
+            let displacement = package_affine_product(rows, symbols, old_fact.count, width)
+            if width == 0 or displacement == 0 { return false }
+            if package_affine_exact_equality(rows, symbols, &world, frame, block.length, width)
+                and package_affine_history_block_matches(rows, symbols, &world, frame, &old_fact, &block, displacement) {
+                let next = package_affine_new_row(rows, symbols, old_fact.count, 0, false, proof_integer(1), false)
+                if next == 0 { return false }
+                let following = PackageAffineHistory { target: old_fact.target, width: old_fact.width, count: next,
+                    output: old_fact.output, seed_origin: old_fact.seed_origin, seed_start: old_fact.seed_start,
+                    transcript: old_fact.transcript, tail: old_fact.tail }
+                package_affine_save_history(&mutable advanced, kept * PACKAGE_AFFINE_HISTORY_WORDS, &following);
+                kept = kept + 1
+            };
+        };
+        i = i + 1
+    }
+    if package_affine_forget_view(rows, symbols, world, frame, write) == false { return false }
+    i = 0
+    while i < kept {
+        let following = package_affine_history_at(&advanced, i * PACKAGE_AFFINE_HISTORY_WORDS)
+        if package_affine_remember_history(world, frame, &following) == false { return false }
+        i = i + 1
+    }
+    true
+}
+
+function package_affine_split_history(plan: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, rows: &mutable Slice<UnsignedWord>, leaves: &mutable Slice<UInt8>,
+    roots: &mutable Slice<UnsignedWord>, depth: UnsignedWord, item: &PackageAffineHistory)
+    -> Bool effects { read(plan), read(world), write(world), read(rows), write(rows), read(leaves),
+        write(leaves), read(roots), write(roots), read(item) } {
+    if depth + 1 >= PACKAGE_AFFINE_PATH_DEPTH { return false }
+    let parent = package_affine_frame(depth)
+    let child = package_affine_frame(depth + 1)
+    let one = package_affine_literal(rows, symbols, 1)
+    let zero = package_affine_literal(rows, symbols, 0)
+    package_affine_copy_path(world, parent, child)
+        and package_affine_remember_history(world, child, item)
+        and package_affine_push(world, child, one)
+        and package_affine_run(plan, symbols, world, rows, leaves, roots, depth + 1)
+        and package_affine_copy_path(world, parent, child)
+        and package_affine_push(world, child, zero)
+        and package_affine_run(plan, symbols, world, rows, leaves, roots, depth + 1)
+}

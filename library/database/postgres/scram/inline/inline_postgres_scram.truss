@@ -1,0 +1,188 @@
+implementation InlinePostgresScram of PostgresScram {
+    private record Attribute {
+        valid: Bool,
+        key: UInt8,
+        value: ScramSpan,
+        next: UnsignedWord,
+    }
+
+    function mechanism(input: &Slice<UInt8>) -> ScramMechanism imports B = Bytes {
+        if input.len == 13 and B.matching_prefix(input, 0, &"SCRAM-SHA-256") == 13 { return ScramSha256 }
+        if input.len == 18 and B.matching_prefix(input, 0, &"SCRAM-SHA-256-PLUS") == 18 { return ScramSha256Plus }
+        UnrecognizedScramMechanism
+    }
+
+    private function ascii_letter(byte: UInt8) -> Bool
+        ensures result == (byte >= 'a' and byte <= 'z' or byte >= 'A' and byte <= 'Z')
+        terminates
+    {
+        byte >= 'a' and byte <= 'z' or byte >= 'A' and byte <= 'Z'
+    }
+
+    private function invalid_attribute() -> Attribute ensures result.valid == false terminates {
+        Attribute { valid: false, key: 0, value: ScramSpan { start: 0, end: 0 }, next: 0 }
+    }
+
+    private function read_attribute(input: &Slice<UInt8>, at: UnsignedWord) -> Attribute
+        imports B = Bytes effects { read(input) }
+        requires at <= input.len
+        ensures if result.valid {
+            at < input.len and result.value.start == at + 2
+                and result.value.start < result.value.end and result.value.end <= input.len
+                and (if result.value.end < input.len {
+                    input[result.value.end] == ',' and result.next == result.value.end + 1 and result.next < input.len
+                } else { result.next == result.value.end })
+        } else { true }
+        terminates
+    {
+        if input.len - at < 3 { return invalid_attribute() }
+        let key = input[at]
+        if ascii_letter(key) == false or input[at + 1] != '=' { return invalid_attribute() }
+        let start = at + 2
+        match B.find_byte(&input[start..input.len], ',') {
+            Some(length) => {
+                if length == 0 { return invalid_attribute() }
+                let end = start + length
+                if end + 1 == input.len { return invalid_attribute() }
+                Attribute { valid: true, key: key, value: ScramSpan { start: start, end: end }, next: end + 1 }
+            },
+            None => Attribute { valid: true, key: key, value: ScramSpan { start: start, end: input.len }, next: input.len },
+        }
+    }
+
+    private function printable_nonce(input: &Slice<UInt8>) -> Bool effects { read(input) } terminates {
+        let mutable at: UnsignedWord = 0
+        while at < input.len
+            invariant at <= input.len
+            decreases input.len - at
+        {
+            let byte = input[at]
+            if byte < 33 or byte > 126 or byte == ',' { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function lexical_base64(input: &Slice<UInt8>) -> Bool effects { read(input) } terminates {
+        if input.len < 4 or input.len modulo 4 != 0 { return false }
+        let data_end = if input[input.len - 1] == '=' {
+            if input[input.len - 2] == '=' { input.len - 2 } else { input.len - 1 }
+        } else { input.len }
+        let mutable at: UnsignedWord = 0
+        while at < data_end
+            invariant at <= data_end and data_end <= input.len
+            decreases data_end - at
+        {
+            let byte = input[at]
+            if ascii_letter(byte) == false and (byte < '0' or byte > '9') and byte != '+' and byte != '/' { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function valid_extension_value(input: &Slice<UInt8>) -> Bool
+        imports B = Bytes, U = Utf8 effects { read(input) } terminates
+    {
+        let validation = U.validate(input)
+        if validation.valid == false { return false }
+        match B.find_byte(input, 0) { Some(_) => false, None => true }
+    }
+
+    private function assigned_attribute(key: UInt8) -> Bool terminates {
+        key == 'a' or key == 'n' or key == 'r' or key == 'c' or key == 's' or key == 'i' or key == 'p' or key == 'v' or key == 'e'
+    }
+
+    private function check_extensions(input: &Slice<UInt8>, first: UnsignedWord) -> Option<ScramRejection>
+        effects { read(input) } requires first <= input.len terminates
+    {
+        let mutable at = first
+        while at < input.len
+            invariant at <= input.len
+            decreases input.len - at
+        {
+            let attr = read_attribute(input, at)
+            if attr.valid == false { return Some(MalformedScramAttributes) }
+            if attr.key == 'm' { return Some(MandatoryScramExtension) }
+            if assigned_attribute(attr.key) or valid_extension_value(&input[attr.value.start..attr.value.end]) == false {
+                return Some(MalformedScramAttributes)
+            }
+            at = attr.next
+        }
+        None
+    }
+
+    private function parse_iterations(input: &Slice<UInt8>, limit: UInt32) -> Result<UInt32, ScramRejection>
+        imports N = Numbers effects { read(input) }
+        ensures match result { Success(count) => count > 0 and count <= limit, Error(_) => true }
+        terminates
+    {
+        if input.len == 0 or input[0] < '1' or input[0] > '9' { return Error(InvalidScramIterations) }
+        let count = N.scan_decimal_prefix(input)
+        if count.overflow { return Error(ScramIterationLimit) }
+        if count.consumed != input.len or count.value == 0 { return Error(InvalidScramIterations) }
+        if count.value > UnsignedWord(limit) { return Error(ScramIterationLimit) }
+        Success(UInt32(count.value))
+    }
+
+    function server_first(input: &Slice<UInt8>, client_nonce: &Slice<UInt8>, max_message: UnsignedWord,
+        max_salt: UnsignedWord, max_iterations: UInt32) -> ScramFirst imports B = Bytes
+    {
+        if input.len > max_message { return ScramFirstRejected(ScramMessageLimit) }
+        let nonce = read_attribute(input, 0)
+        if nonce.valid == false { return ScramFirstRejected(MalformedScramAttributes) }
+        if nonce.key == 'm' { return ScramFirstRejected(MandatoryScramExtension) }
+        if nonce.key != 'r' { return ScramFirstRejected(MalformedScramAttributes) }
+        if client_nonce.len == 0 or nonce.value.end - nonce.value.start <= client_nonce.len {
+            return ScramFirstRejected(ScramNonceMismatch)
+        }
+        if printable_nonce(&input[nonce.value.start..nonce.value.end]) == false
+            or B.matching_prefix(input, nonce.value.start, client_nonce) != client_nonce.len {
+            return ScramFirstRejected(ScramNonceMismatch)
+        }
+
+        let salt = read_attribute(input, nonce.next)
+        if salt.valid == false { return ScramFirstRejected(MalformedScramAttributes) }
+        if salt.key == 'm' { return ScramFirstRejected(MandatoryScramExtension) }
+        if salt.key != 's' { return ScramFirstRejected(MalformedScramAttributes) }
+        if salt.value.end - salt.value.start > max_salt { return ScramFirstRejected(ScramSaltLimit) }
+        if lexical_base64(&input[salt.value.start..salt.value.end]) == false {
+            return ScramFirstRejected(InvalidScramBase64)
+        }
+
+        let iteration = read_attribute(input, salt.next)
+        if iteration.valid == false { return ScramFirstRejected(MalformedScramAttributes) }
+        if iteration.key == 'm' { return ScramFirstRejected(MandatoryScramExtension) }
+        if iteration.key != 'i' { return ScramFirstRejected(MalformedScramAttributes) }
+        let count = match parse_iterations(&input[iteration.value.start..iteration.value.end], max_iterations) {
+            Success(count) => count,
+            Error(reason) => { return ScramFirstRejected(reason) },
+        }
+        match check_extensions(input, iteration.next) {
+            Some(reason) => ScramFirstRejected(reason),
+            None => ScramFirstReady(ScramChallenge { nonce: nonce.value, salt: salt.value, iterations: count }),
+        }
+    }
+
+    function server_final(input: &Slice<UInt8>, max_message: UnsignedWord) -> ScramFinal {
+        if input.len > max_message { return ScramFinalRejected(ScramMessageLimit) }
+        let attr = read_attribute(input, 0)
+        if attr.valid == false { return ScramFinalRejected(MalformedScramAttributes) }
+        if attr.key == 'm' { return ScramFinalRejected(MandatoryScramExtension) }
+        if attr.key != 'v' and attr.key != 'e' { return ScramFinalRejected(MalformedScramAttributes) }
+        match check_extensions(input, attr.next) { Some(reason) => { return ScramFinalRejected(reason) }, None => {} }
+        if attr.key == 'e' {
+            if valid_extension_value(&input[attr.value.start..attr.value.end]) == false {
+                return ScramFinalRejected(MalformedScramAttributes)
+            }
+            return ScramServerError(attr.value)
+        }
+        if attr.value.end - attr.value.start != SCRAM_SHA256_VERIFIER_BYTES {
+            return ScramFinalRejected(InvalidScramBase64)
+        }
+        if input[attr.value.end - 1] != '=' or input[attr.value.end - 2] == '='
+            or lexical_base64(&input[attr.value.start..attr.value.end]) == false {
+            return ScramFinalRejected(InvalidScramBase64)
+        }
+        ScramVerifier(attr.value)
+    }
+}

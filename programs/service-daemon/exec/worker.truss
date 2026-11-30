@@ -1,0 +1,251 @@
+record PackedArguments { valid: Bool, count: UnsignedWord }
+
+function pack_exec_arguments(count: UnsignedWord, output: &mutable Slice<UInt8>) -> PackedArguments
+    effects { host_io, write(output) }
+    ensures result.count <= output.len
+{
+    if count < 4 or count > 124 { return PackedArguments { valid: false, count: 0 } }
+    let mutable index: UnsignedWord = 4
+    let mutable at: UnsignedWord = 0
+    while index < count invariant index <= count and at <= output.len {
+        let used = daemon_argument(index, &mutable output[at..output.len])
+        if used == 0 or used > output.len - at { return PackedArguments { valid: false, count: 0 } }
+        at = at + used
+        index = index + 1
+    }
+    PackedArguments { valid: true, count: at }
+}
+
+record ExecInput {
+    sent: UnsignedWord, pending: UnsignedWord, closed: Bool, failed: Bool, advanced: Bool,
+}
+
+function receive_exec_input(input: &P.Endpoints, child: &mutable X.Child, bytes: &mutable Slice<UInt8>) -> ExecInput
+    imports P = Pipe, X = Subprocess effects { host_io, read(input), read(child), write(child), write(bytes) }
+    ensures result.sent <= result.pending and result.pending <= bytes.len
+{
+    match P.read(input, bytes) {
+        ReadProgress(count) => {
+            if count > bytes.len { return ExecInput { sent: 0, pending: 0, closed: false, failed: true, advanced: false } }
+            ExecInput { sent: 0, pending: count, closed: false, failed: false, advanced: true }
+        },
+        ReadEnd => ExecInput { sent: 0, pending: 0, closed: true, failed: X.close_stdin(child) != 0, advanced: true },
+        ReadInterrupted => ExecInput { sent: 0, pending: 0, closed: false, failed: false, advanced: false },
+        ReadWouldBlock => ExecInput { sent: 0, pending: 0, closed: false, failed: false, advanced: false },
+        ReadIdle => ExecInput { sent: 0, pending: 0, closed: false, failed: true, advanced: false },
+        ReadFailed(_) => ExecInput { sent: 0, pending: 0, closed: false, failed: true, advanced: false },
+    }
+}
+
+function pump_exec_input(input: &P.Endpoints, child: &mutable X.Child, bytes: &mutable Slice<UInt8>, state: ExecInput)
+    -> ExecInput imports P = Pipe, X = Subprocess effects { host_io, read(input), read(child), write(child), read(bytes), write(bytes) }
+    requires state.sent <= state.pending and state.pending <= bytes.len
+    ensures result.sent <= result.pending and result.pending <= bytes.len
+{
+    if state.closed { return ExecInput { sent: 0, pending: 0, closed: true, failed: false, advanced: false } }
+    if state.sent == state.pending { return receive_exec_input(input, child, bytes) }
+    let mutable next = state
+    next.advanced = false
+    match X.write_stdin(&child, &bytes[state.sent..state.pending]) {
+        StdioProgress(count) => {
+            if count > state.pending - state.sent { next.failed = true }
+            else { next.sent = state.sent + count; next.advanced = true }
+        },
+        StdioInterrupted => {}, StdioWouldBlock => {},
+        StdioEnd => { next.failed = true },
+        StdioIdle => { next.failed = true },
+        StdioFailed(_) => { next.failed = true },
+    };
+    next
+}
+
+record ExecOutput { count: UnsignedWord, closed: Bool, code: UInt8 }
+
+function collect_exec_output(child: &X.Child, destination: &mutable Slice<UInt8>) -> ExecOutput
+    imports X = Subprocess, B = Bytes effects { host_io, read(child), write(destination) }
+    ensures result.count <= destination.len
+{
+    let mutable scratch: [UInt8; 4096] = [0; 4096]
+    match X.read_stdout(child, &mutable scratch) {
+        StdioProgress(count) => {
+            if count > scratch.len { return ExecOutput { count: 0, closed: false, code: 1 } }
+            if count > destination.len { return ExecOutput { count: 0, closed: false, code: 3 } }
+            if B.copy(destination, 0, &scratch, 0, count).ok == false {
+                return ExecOutput { count: 0, closed: false, code: 1 }
+            }
+            ExecOutput { count: count, closed: false, code: 0 }
+        },
+        StdioEnd => ExecOutput { count: 0, closed: true, code: 0 },
+        StdioInterrupted => ExecOutput { count: 0, closed: false, code: 0 },
+        StdioWouldBlock => ExecOutput { count: 0, closed: false, code: 0 },
+        StdioIdle => ExecOutput { count: 0, closed: false, code: 1 },
+        StdioFailed(_) => ExecOutput { count: 0, closed: false, code: 1 },
+    }
+}
+
+function exec_failed(child: &mutable X.Child) -> Bool imports X = Subprocess effects { host_io, read(child), write(child) } {
+    match X.poll_stdio(child) {
+        StdioExited(status) => status != 0,
+        StdioRunning => false,
+        StdioWaitFailed(_) => true,
+    }
+}
+
+function wait_exec_progress(child: &X.Child, staged: ExecInput, output_closed: Bool,
+    subscription: &S.Subscription, deadline: T.Deadline) -> UInt8
+    imports X = Subprocess, S = Signal, T = Time
+    effects { host_io, read(child), read(subscription) }
+{
+    let input_pending = staged.closed == false and staged.sent < staged.pending
+    if input_pending == false and (staged.closed == false or output_closed) {
+        return signal_status(subscription, 5)
+    }
+    let interest = X.StdioInterest { stdin_writable: input_pending, stdout_readable: output_closed == false }
+    let waited = X.wait_stdio_ready(child, interest, deadline.nanoseconds, false, 5)
+    let stop = supervisor_stop(subscription, deadline)
+    if stop != 0 { return stop }
+    match waited {
+        StdioReady(_) => 0, StdioWaitIdle => 0, StdioNotReady => 0, StdioWaitInterrupted => 0,
+        StdioWaitCancelled => 4, StdioWaitExpired => 4, StdioWaitClockUnavailable => 4,
+        StdioWaitFailed(_) => 1,
+    }
+}
+
+function relay_exec(input: &P.Endpoints, child: &mutable X.Child, output: &mutable Slice<UInt8>,
+    subscription: &S.Subscription, deadline: T.Deadline) -> DrainResult
+    imports P = Pipe, X = Subprocess, S = Signal, T = Time
+    effects { host_io, read(input), read(child), write(child), write(output), read(subscription) }
+    ensures result.count <= output.len
+{
+    let mutable incoming: [UInt8; 4096] = [0; 4096]
+    let mutable staged = ExecInput { sent: 0, pending: 0, closed: false, failed: false, advanced: false }
+    let mutable written: UnsignedWord = 0
+    let mutable output_closed = false
+    while true invariant staged.sent <= staged.pending and staged.pending <= incoming.len and written <= output.len {
+        let stop = supervisor_stop(subscription, deadline)
+        if stop != 0 { return DrainResult { code: stop, count: written } }
+        staged = pump_exec_input(input, child, &mutable incoming, staged)
+        if staged.failed { return DrainResult { code: 1, count: written } }
+        let drained = if output_closed { ExecOutput { count: 0, closed: true, code: 0 } }
+            else { collect_exec_output(&child, &mutable output[written..output.len]) }
+        if drained.code != 0 { return DrainResult { code: drained.code, count: written } }
+        if drained.count > output.len - written { return DrainResult { code: 1, count: written } }
+        written = written + drained.count
+        if staged.closed and drained.closed { return DrainResult { code: 0, count: written } }
+        if exec_failed(child) { return DrainResult { code: 1, count: written } }
+        if staged.advanced == false and drained.count == 0 and (drained.closed == false or output_closed) {
+            let waited = wait_exec_progress(&child, staged, drained.closed, subscription, deadline)
+            if waited != 0 { return DrainResult { code: waited, count: written } }
+        };
+        output_closed = drained.closed
+    }
+    DrainResult { code: 1, count: 0 }
+}
+
+function reap_exec(child: &mutable X.Child, subscription: &S.Subscription, deadline: T.Deadline) -> UInt8
+    imports X = Subprocess, S = Signal, T = Time effects { host_io, read(child), write(child), read(subscription) }
+{
+    while true {
+        let stop = supervisor_stop(subscription, deadline)
+        if stop != 0 { return stop }
+        match X.poll_stdio(child) {
+            StdioExited(status) => { return if status == 0 { 0 } else { 1 } },
+            StdioRunning => {
+                let waited = signal_status(subscription, 5)
+                if waited != 0 { return waited }
+            },
+            StdioWaitFailed(_) => { return 1 },
+        }
+    }
+    1
+}
+
+function setup_exec(child: &X.Child) -> UInt8 imports X = Subprocess effects { read(child) } {
+    match X.stdio_setup(child) {
+        StdioStarted => 0,
+        StdioInvalidPath => 2, StdioInvalidArguments => 2, StdioInvalidEnvironment => 2,
+        StdioLaunchFailed => 1,
+    }
+}
+
+function supervise_exec_active(pool: W.Pool, input: P.Endpoints, directory: &Slice<UInt8>, leaf: &Slice<UInt8>,
+    path: &Slice<UInt8>, arguments: &Slice<UInt8>, subscription: &S.Subscription, deadline: T.Deadline) -> UInt8
+    imports W = ProcessWorkers, P = Pipe, S = Signal, X = Subprocess, T = Time, M = Memory
+    effects { host_io, read(directory), read(leaf), read(path), read(arguments), read(subscription) }
+{
+    let mutable feeder = pool
+    let before_start = supervisor_stop(subscription, deadline)
+    if before_start != 0 {
+        let pipe_closed = P.close(input) == 0
+        let feeder_closed = W.close(feeder)
+        return if pipe_closed and feeder_closed { before_start } else { 1 }
+    }
+    let mutable child = X.start_stdio(path, arguments, &"")
+    let start = setup_exec(&child)
+    let mutable output = M.reserve(1048576)
+    let drained = if start != 0 { DrainResult { code: start, count: 0 } }
+        else if output.len == 0 { DrainResult { code: 1, count: 0 } }
+        else { relay_exec(&input, &mutable child, &mutable output[0..output.len], subscription, deadline) }
+    let pipe_closed = P.close(input) == 0
+    let process_status: UInt8 = if drained.code == 0 and pipe_closed {
+        reap_exec(&mutable child, subscription, deadline)
+    } else { 1 }
+    let child_closed = X.close_stdio(child) == 0
+    let feeder_status: UInt8 = if drained.code == 0 and pipe_closed and child_closed and process_status == 0 {
+        reap_worker(&mutable feeder, subscription, deadline)
+    } else { 1 }
+    let feeder_closed = W.close(feeder)
+    let status: UInt8 = if pipe_closed == false or child_closed == false or feeder_closed == false { 1 }
+        else if drained.code != 0 { drained.code }
+        else if process_status != 0 { process_status }
+        else if feeder_status != 0 { feeder_status }
+        else if drained.count > output.len { 1 }
+        else { publish_output(directory, leaf, &output[0..drained.count], subscription, deadline) }
+    M.release(output);
+    status
+}
+
+function supervise_exec(pool: W.Pool, input: P.Endpoints, directory: &Slice<UInt8>, leaf: &Slice<UInt8>,
+    path: &Slice<UInt8>, arguments: &Slice<UInt8>, deadline: T.Deadline) -> UInt8
+    imports W = ProcessWorkers, P = Pipe, S = Signal, T = Time
+    effects { host_io, read(directory), read(leaf), read(path), read(arguments) }
+{
+    let subscription = S.subscribe(BothShutdownSignals)
+    if S.open_error(&subscription) != 0 {
+        P.close(input);
+        W.close(pool);
+        S.close(subscription);
+        return 1
+    }
+    let status = supervise_exec_active(pool, input, directory, leaf, path, arguments, &subscription, deadline)
+    let restored = S.close(subscription) == 0
+    if status == 0 and restored == false { 1 } else { status }
+}
+
+function exec_daemon(directory: &Slice<UInt8>, leaf: &Slice<UInt8>, path: &Slice<UInt8>, arguments: &Slice<UInt8>) -> UInt8
+    imports W = ProcessWorkers, P = Pipe effects { host_io, read(directory), read(leaf), read(path), read(arguments) }
+{
+    if valid_directory(directory) == false or valid_leaf(leaf) == false or valid_directory(path) == false {
+        return report_daemon_status(2)
+    }
+    let deadline = child_deadline()
+    if deadline.valid == false { return report_daemon_status(4) }
+    let mutable pipe = P.open()
+    if P.open_error(&pipe) != 0 { P.close(pipe); return report_daemon_status(1) }
+    let mutable pool = W.begin()
+    let status: UInt8 = match W.start_worker(&mutable pool) {
+        Child => { return run_input_worker(pipe, pool, deadline.deadline) },
+        Started => {
+            if P.close_writer(&mutable pipe) == 0 {
+                supervise_exec(pool, pipe, directory, leaf, path, arguments, deadline.deadline)
+            } else {
+                P.close(pipe);
+                W.close(pool);
+                1
+            }
+        },
+        WorkerLimit => { P.close(pipe); W.close(pool); 1 },
+        SpawnFailed(_) => { P.close(pipe); W.close(pool); 1 },
+    }
+    report_daemon_status(status)
+}

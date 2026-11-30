@@ -1,0 +1,93 @@
+record ServerReceiveConnection { last_stream: UInt32, pending: UInt32 }
+enum ServerFieldAdmission { ReceiveFieldFresh, ReceiveFieldKnown, ReceiveFieldInvalid }
+
+const RECEIVE_UNDECLARED: UInt8 = 0
+const RECEIVE_DECLARED: UInt8 = 1
+const RECEIVE_ENDED_UNDECLARED: UInt8 = 2
+const RECEIVE_ENDED_DECLARED: UInt8 = 3
+record ServerReceiveStream { pending: UInt32, remaining: UInt64, phase: UInt8 }
+enum ServerBodyTurn { ReceiveBodyReady(ServerReceiveStream), ReceiveBodyError(UInt8) }
+
+record ServerDataContent {
+    stream: ServerReceiveStream,
+    start: UInt32, end: UInt32,
+    connection_update: UInt32, stream_update: UInt32,
+}
+
+record ServerDataReset { error: UInt8, connection_update: UInt32 }
+enum ServerDataTurn {
+    ReceiveDataReady(ServerDataContent), ReceiveDataDiscarded(UInt32), ReceiveDataReset(ServerDataReset),
+    ReceiveDataError(UInt8), ReceiveBadState,
+}
+
+contract HttpTwoServerReceive {
+    function begin() -> ServerReceiveConnection
+        ensures result.last_stream == 0 and result.pending == 0
+        terminates
+
+    // Advance client stream IDs after a complete header block. The caller
+    // offers every frame to HttpTwoServerFieldBlock before dispatching.
+    function admit_fields(connection: &mutable ServerReceiveConnection, stream: UInt32) -> ServerFieldAdmission
+        effects { read(connection), write(connection) }
+        ensures connection.pending == old(connection.pending)
+            and match result {
+                ReceiveFieldFresh => stream > old(connection.last_stream) and connection.last_stream == stream,
+                ReceiveFieldKnown => stream <= old(connection.last_stream) and connection.last_stream == old(connection.last_stream),
+                ReceiveFieldInvalid => unchanged(connection),
+            }
+        terminates
+
+    // A placeholder for an unused application slot.
+    function empty_stream() -> ServerReceiveStream
+        ensures result.pending == 0 and result.remaining == 0 and result.phase == RECEIVE_UNDECLARED
+        terminates
+
+    function ended(stream: &ServerReceiveStream) -> Bool effects { read(stream) }
+        ensures if result { stream.phase >= RECEIVE_ENDED_UNDECLARED } else { stream.phase < RECEIVE_ENDED_UNDECLARED }
+        terminates
+
+    // The caller has decoded and validated the initial field block and selected
+    // the body limit or validated content length.
+    function open_body(declared: Bool, remaining: UInt64, end_stream: Bool) -> ServerBodyTurn
+        ensures match result {
+            ReceiveBodyReady(next) => next.pending == 0 and next.remaining == remaining
+                and (if declared {
+                    if end_stream { next.phase == RECEIVE_ENDED_DECLARED and remaining == 0 } else { next.phase == RECEIVE_DECLARED }
+                } else {
+                    if end_stream { next.phase == RECEIVE_ENDED_UNDECLARED } else { next.phase == RECEIVE_UNDECLARED }
+                }),
+            ReceiveBodyError(error) => error == 1 and declared and end_stream and remaining != 0,
+        }
+        terminates
+
+    function trailers(stream: &ServerReceiveStream, valid: Bool, end_stream: Bool) -> ServerBodyTurn
+        effects { read(stream) }
+        ensures match result {
+            ReceiveBodyReady(next) => valid and end_stream and next.pending == stream.pending and next.remaining == stream.remaining
+                and (if stream.phase == RECEIVE_DECLARED { next.phase == RECEIVE_ENDED_DECLARED and stream.remaining == 0 }
+                    else { stream.phase == RECEIVE_UNDECLARED and next.phase == RECEIVE_ENDED_UNDECLARED }),
+            ReceiveBodyError(error) => error == 1 or error == 5,
+        }
+        terminates
+
+    // Pass None for a retired stream. For a live stream pass its newest state.
+    // Consume the offered content within this turn. Queue positive updates in
+    // connection-then-stream order, before continuing or emitting any reset.
+    function data(connection: &mutable ServerReceiveConnection, stream: Option<ServerReceiveStream>, stream_id: UInt32,
+        declared: UInt32, padded: Bool, end_stream: Bool, payload: &Slice<UInt8>) -> ServerDataTurn
+        effects { read(connection), write(connection), read(payload) }
+        ensures connection.last_stream == old(connection.last_stream)
+            and match result {
+                ReceiveDataReady(body) => body.start <= body.end and body.end <= payload.len
+                    and body.connection_update <= 65535 and body.stream_update <= 65535
+                    and connection.pending <= 65535 and body.stream.pending <= 65535
+                    and (if end_stream { body.stream_update == 0
+                        and (body.stream.phase == RECEIVE_ENDED_DECLARED or body.stream.phase == RECEIVE_ENDED_UNDECLARED) }
+                        else { body.stream.phase == RECEIVE_DECLARED or body.stream.phase == RECEIVE_UNDECLARED }),
+                ReceiveDataDiscarded(update) => update <= 65535 and connection.pending <= 65535,
+                ReceiveDataReset(reset) => reset.connection_update <= 65535 and connection.pending <= 65535,
+                ReceiveDataError(_) => connection.pending == old(connection.pending),
+                ReceiveBadState => true,
+            }
+        terminates
+}

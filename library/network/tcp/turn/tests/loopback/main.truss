@@ -1,0 +1,357 @@
+function retire_listener(listener: T.Listener) -> () imports T = TcpTurn effects { host_io } {
+    T.close_listener(listener);
+}
+
+function retire_stream(stream: T.Stream) -> () imports T = TcpTurn effects { host_io } {
+    T.close_stream(stream);
+}
+
+function retire_wake(wake: T.Wake) -> () imports T = TcpTurn effects { host_io } {
+    T.close_wake(wake);
+}
+
+function connect(stream: &mutable T.Stream) -> Bool
+    imports T = TcpTurn effects { host_io, read(stream), write(stream) }
+{
+    let writable = T.TcpTurnInterest { readable: false, writable: true }
+    let mutable attempt: UnsignedWord = 0
+    while attempt < 20 invariant attempt <= 20 decreases 20 - attempt {
+        match T.advance(&mutable stream) {
+            TurnConnected => { return true },
+            TurnConnecting => {
+                match T.wait_stream(&stream, writable, 50) {
+                    TurnReady(events) => { if events.readable or (events.writable == false and events.terminal == false) { return false } },
+                    TurnWaitInterrupted => (),
+                    TurnWaitTimeout => (),
+                    TurnWaitFailed(_) => { return false },
+                }
+            },
+            TurnIdle => { return false },
+            TurnAcceptWouldBlock => { return false },
+            TurnAcceptInterrupted => { return false },
+            TurnFailed(_) => { return false },
+        }
+        attempt = attempt + 1
+    }
+    false
+}
+
+function sent(stream: &mutable T.Stream, payload: &Slice<UInt8>) -> Bool
+    imports T = TcpTurn effects { host_io, read(stream), write(stream), read(payload) }
+{
+    let mutable at: UnsignedWord = 0
+    let mutable attempt: UnsignedWord = 0
+    let writable = T.TcpTurnInterest { readable: false, writable: true }
+    while at < payload.len and attempt < 20
+        invariant at <= payload.len and attempt <= 20
+        decreases 20 - attempt
+    {
+        match T.send(&mutable stream, &payload[at..payload.len]) {
+            TurnProgress(count) => {
+                if count > payload.len - at { return false }
+                at = at + count
+            },
+            TurnWouldBlock => { T.wait_stream(&stream, writable, 50); },
+            TurnInterrupted => (),
+            TurnTransferIdle => { return false },
+            TurnEnd => { return false },
+            TurnTransferFailed(_) => { return false },
+        }
+        attempt = attempt + 1
+    }
+    at == payload.len
+}
+
+function wait_readable(stream: &T.Stream) -> Bool imports T = TcpTurn effects { host_io, read(stream) } {
+    let interest = T.TcpTurnInterest { readable: true, writable: false }
+    match T.wait_stream(stream, interest, 50) {
+        TurnReady(events) => events.writable == false and (events.readable or events.terminal),
+        TurnWaitTimeout => false, TurnWaitInterrupted => false, TurnWaitFailed(_) => false,
+    }
+}
+
+function accept_is_empty(listener: &mutable T.Listener) -> Bool
+    imports T = TcpTurn effects { host_io, read(listener), write(listener) }
+{
+    let absent = T.accept(&mutable listener)
+    let empty = match T.state(&absent) {
+        TurnAcceptWouldBlock => true, TurnAcceptInterrupted => true, TurnIdle => false,
+        TurnConnected => false, TurnConnecting => false, TurnFailed(_) => false,
+    }
+    T.close_stream(absent) and empty
+}
+
+function listener_ready(listener: &T.Listener) -> Bool
+    imports T = TcpTurn effects { host_io, read(listener) }
+{
+    match T.wait_listener(listener, 50) {
+        TurnReady(events) => events.readable and events.writable == false,
+        TurnWaitTimeout => false, TurnWaitInterrupted => false, TurnWaitFailed(_) => false,
+    }
+}
+
+function connected(stream: &T.Stream) -> Bool imports T = TcpTurn effects { read(stream) } {
+    match T.state(stream) {
+        TurnConnected => true, TurnIdle => false, TurnConnecting => false,
+        TurnAcceptWouldBlock => false, TurnAcceptInterrupted => false, TurnFailed(_) => false,
+    }
+}
+
+function receive_is_empty(stream: &mutable T.Stream) -> Bool
+    imports T = TcpTurn effects { host_io, read(stream), write(stream) }
+{
+    let mutable output: [UInt8; 2] = [99; 2]
+    let would_block = match T.receive(&mutable stream, &mutable output) {
+        TurnWouldBlock => true, TurnInterrupted => true, TurnProgress(_) => false,
+        TurnTransferIdle => false, TurnEnd => false, TurnTransferFailed(_) => false,
+    }
+    would_block and output[0] == 99 and output[1] == 99
+}
+
+function wake_group(listener: &T.Listener, peer: &T.Stream, client: &T.Stream) -> Bool
+    imports T = TcpTurn effects { host_io, read(listener), read(peer), read(client) }
+{
+    let mutable wake = T.open_wake()
+    defer retire_wake(wake)
+    if T.wake_error(&wake) != 0 { return false }
+    let queued = match T.request_wake(&wake) {
+        TurnWakeQueued => true, TurnWakeInterrupted => false, TurnWakeFailed(_) => false,
+    }
+    if queued == false { return false }
+    let read = T.TcpTurnInterest { readable: true, writable: false }
+    let disabled = T.TcpTurnInterest { readable: false, writable: false }
+    match T.wait_group(listener, false, peer, read, client, disabled, &mutable wake, 50) {
+        TurnWakeObserved => true,
+        TurnGroupReady(_) => false, TurnGroupTimeout => false, TurnGroupInterrupted => false, TurnGroupFailed(_) => false,
+    }
+}
+
+function peer_ready(listener: &T.Listener, peer: &T.Stream, client: &T.Stream) -> Bool
+    imports T = TcpTurn effects { host_io, read(listener), read(peer), read(client) }
+{
+    let mutable wake = T.idle_wake()
+    defer retire_wake(wake)
+    let read = T.TcpTurnInterest { readable: true, writable: false }
+    let disabled = T.TcpTurnInterest { readable: false, writable: false }
+    match T.wait_group(listener, false, peer, read, client, disabled, &mutable wake, 50) {
+        TurnGroupReady(events) => events.first.readable and events.first.writable == false
+            and events.listener.readable == false and events.listener.terminal == false
+            and events.second.readable == false and events.second.writable == false and events.second.terminal == false,
+        TurnWakeObserved => false, TurnGroupTimeout => false, TurnGroupInterrupted => false, TurnGroupFailed(_) => false,
+    }
+}
+
+function receive_payload(peer: &mutable T.Stream) -> Bool
+    imports T = TcpTurn effects { host_io, read(peer), write(peer) }
+{
+    let mutable output: [UInt8; 5] = [99; 5]
+    let mutable at: UnsignedWord = 1
+    let mutable attempt: UnsignedWord = 0
+    while at < 4 and attempt < 20 invariant at <= 4 and attempt <= 20 decreases 20 - attempt {
+        match T.receive(&mutable peer, &mutable output[at..4]) {
+            TurnProgress(count) => {
+                if count > 4 - at { return false }
+                at = at + count
+            },
+            TurnWouldBlock => { if wait_readable(&peer) == false { return false } },
+            TurnInterrupted => (),
+            TurnTransferIdle => { return false },
+            TurnEnd => { return false },
+            TurnTransferFailed(_) => { return false },
+        }
+        attempt = attempt + 1
+    }
+    at == 4 and output[0] == 99 and output[1] == 'a' and output[2] == 0 and output[3] == 'b' and output[4] == 99
+}
+
+function observe_eof(peer: &mutable T.Stream) -> Bool
+    imports T = TcpTurn effects { host_io, read(peer), write(peer) }
+{
+    if wait_readable(&peer) == false { return false }
+    let mutable output: [UInt8; 2] = [99; 2]
+    let eof = match T.receive(&mutable peer, &mutable output) {
+        TurnEnd => true,
+        TurnProgress(_) => false, TurnTransferIdle => false, TurnWouldBlock => false,
+        TurnInterrupted => false, TurnTransferFailed(_) => false,
+    }
+    eof and output[0] == 99 and output[1] == 99
+}
+
+function abort_peer(peer: &mutable T.Stream, client: &mutable T.Stream) -> Bool
+    imports T = TcpTurn effects { host_io, read(peer), write(peer), read(client), write(client) }
+{
+    if T.abort_stream(&mutable peer) == false or T.abort_stream(&mutable peer) == false { return false }
+    let inert = match T.state(&peer) {
+        TurnIdle => true, TurnConnecting => false, TurnConnected => false,
+        TurnAcceptWouldBlock => false, TurnAcceptInterrupted => false, TurnFailed(_) => false,
+    }
+    inert and observe_eof(&mutable client)
+}
+
+function exchange(listener: &T.Listener, peer: &mutable T.Stream, client: &mutable T.Stream) -> UInt8
+    imports T = TcpTurn effects { host_io, read(listener), read(peer), write(peer), read(client), write(client) }
+{
+    if receive_is_empty(&mutable peer) == false { return 6 }
+    if sent(&mutable client, &"a\0b") == false { return 7 }
+    if wait_readable(&peer) == false { return 8 }
+    if wake_group(listener, &peer, &client) == false { return 8 }
+    if peer_ready(listener, &peer, &client) == false { return 9 }
+    if receive_payload(&mutable peer) == false { return 10 }
+    if T.shutdown_write(&mutable client) == false { return 11 }
+    if observe_eof(&mutable peer) == false { return 12 }
+    if abort_peer(&mutable peer, &mutable client) == false { return 13 }
+    0
+}
+
+function exercise(address: T.TcpTurnAddress) -> UInt8 imports T = TcpTurn effects { host_io } {
+    let mutable listener = T.listen(address, 0)
+    defer retire_listener(listener)
+    let port = T.local_port(&listener)
+    if port == 0 or T.listener_error(&listener) != 0 { return 1 }
+    if accept_is_empty(&mutable listener) == false { return 2 }
+    let mutable client = T.start(address, port)
+    defer retire_stream(client)
+    if connect(&mutable client) == false { return 3 }
+    if listener_ready(&listener) == false { return 4 }
+    let mutable peer = T.accept(&mutable listener)
+    defer retire_stream(peer)
+    if connected(&peer) == false { return 5 }
+    exchange(&listener, &mutable peer, &mutable client)
+}
+
+function wildcard_ipv6_only(loopback: T.TcpTurnAddress, ipv4: T.TcpTurnAddress) -> UInt8
+    imports T = TcpTurn effects { host_io }
+{
+    let wildcard = T.TcpTurnAddress { family: 6, high: 0, low: 0, scope: 0 }
+    let mutable listener = T.listen(wildcard, 0)
+    defer retire_listener(listener)
+    let port = T.local_port(&listener)
+    if port == 0 or T.listener_error(&listener) != 0 { return 41 }
+    let mutable other_family = T.start(ipv4, port)
+    defer retire_stream(other_family)
+    if connect(&mutable other_family) { return 42 }
+    let refused = match T.state(&other_family) {
+        TurnFailed(_) => true, TurnIdle => false, TurnConnected => false,
+        TurnConnecting => false, TurnAcceptWouldBlock => false, TurnAcceptInterrupted => false,
+    }
+    if refused == false { return 43 }
+    let mutable client = T.start(loopback, port)
+    defer retire_stream(client)
+    if connect(&mutable client) == false or listener_ready(&listener) == false { return 44 }
+    let accepted = T.accept(&mutable listener)
+    let ready = connected(&accepted)
+    if T.close_stream(accepted) == false or ready == false { return 45 }
+    0
+}
+
+function retire_group(group: T.ServerGroup) -> () imports T = TcpTurn effects { host_io } {
+    T.close_group(group);
+}
+
+function accept_group_peer(group: &mutable T.ServerGroup, slot: UInt8) -> Bool
+    imports T = TcpTurn effects { host_io, read(group), write(group) }
+{
+    let disabled = T.TcpTurnInterest { readable: false, writable: false }
+    let ready = match T.group_wait(&mutable group, true, disabled, disabled, 50) {
+        TurnGroupReady(events) => events.listener.readable and events.listener.writable == false,
+        TurnWakeObserved => false, TurnGroupTimeout => false, TurnGroupInterrupted => false, TurnGroupFailed(_) => false,
+    }
+    if ready == false { return false }
+    match T.group_accept(&mutable group, slot) {
+        TurnConnected => true,
+        TurnIdle => false, TurnConnecting => false, TurnAcceptWouldBlock => false,
+        TurnAcceptInterrupted => false, TurnFailed(_) => false,
+    }
+}
+
+function group_byte(group: &mutable T.ServerGroup, slot: UInt8, expected: UInt8) -> Bool
+    imports T = TcpTurn effects { host_io, read(group), write(group) }
+{
+    let first = T.TcpTurnInterest { readable: slot == 0, writable: false }
+    let second = T.TcpTurnInterest { readable: slot == 1, writable: false }
+    let ready = match T.group_wait(&mutable group, false, first, second, 50) {
+        TurnGroupReady(events) => if slot == 0 { events.first.readable } else { events.second.readable },
+        TurnWakeObserved => false, TurnGroupTimeout => false, TurnGroupInterrupted => false, TurnGroupFailed(_) => false,
+    }
+    if ready == false { return false }
+    let mutable output: [UInt8; 3] = [99; 3]
+    let read = match T.group_receive(&mutable group, slot, &mutable output[1..2]) {
+        TurnProgress(count) => count == 1,
+        TurnTransferIdle => false, TurnWouldBlock => false, TurnInterrupted => false,
+        TurnEnd => false, TurnTransferFailed(_) => false,
+    }
+    read and output[0] == 99 and output[1] == expected and output[2] == 99
+}
+
+function group_echo(group: &mutable T.ServerGroup, slot: UInt8, client: &mutable T.Stream, expected: UInt8) -> Bool
+    imports T = TcpTurn effects { host_io, read(group), write(group), read(client), write(client) }
+{
+    let payload: [UInt8; 1] = [expected]
+    let sent = match T.group_send(&mutable group, slot, &payload) {
+        TurnProgress(count) => count == 1,
+        TurnTransferIdle => false, TurnWouldBlock => false, TurnInterrupted => false,
+        TurnEnd => false, TurnTransferFailed(_) => false,
+    }
+    if sent == false or wait_readable(&client) == false { return false }
+    let mutable byte: [UInt8; 1] = [0]
+    match T.receive(&mutable client, &mutable byte) {
+        TurnProgress(count) => count == 1 and byte[0] == expected,
+        TurnTransferIdle => false, TurnWouldBlock => false, TurnInterrupted => false,
+        TurnEnd => false, TurnTransferFailed(_) => false,
+    }
+}
+
+function group_was_woken(group: &mutable T.ServerGroup) -> Bool
+    imports T = TcpTurn effects { host_io, read(group), write(group) }
+{
+    let disabled = T.TcpTurnInterest { readable: false, writable: false }
+    let read = T.TcpTurnInterest { readable: true, writable: false }
+    match T.group_wait(&mutable group, false, disabled, read, 50) {
+        TurnWakeObserved => true,
+        TurnGroupReady(_) => false, TurnGroupTimeout => false, TurnGroupInterrupted => false, TurnGroupFailed(_) => false,
+    }
+}
+
+function group_exchange(group: &mutable T.ServerGroup, first: &mutable T.Stream, second: &mutable T.Stream) -> UInt8
+    imports T = TcpTurn effects { host_io, read(group), write(group), read(first), write(first), read(second), write(second) }
+{
+    if sent(&mutable first, &"a") == false or sent(&mutable second, &"b") == false { return 50 }
+    if group_byte(&mutable group, 1, 'b') == false or group_byte(&mutable group, 0, 'a') == false { return 51 }
+    if group_echo(&mutable group, 0, &mutable first, 'a') == false { return 52 }
+    if T.group_retire(&mutable group, 0) == false or T.group_retire(&mutable group, 0) { return 53 }
+    if observe_eof(&mutable first) == false or group_echo(&mutable group, 1, &mutable second, 'b') == false { return 54 }
+    if sent(&mutable second, &"c") == false { return 55 }
+    let queued = match T.group_request_wake(&group) {
+        TurnWakeQueued => true, TurnWakeInterrupted => false, TurnWakeFailed(_) => false,
+    }
+    if queued == false or group_was_woken(&mutable group) == false or group_was_woken(&mutable group) == false { return 56 }
+    0
+}
+
+function exercise_group(address: T.TcpTurnAddress) -> UInt8 imports T = TcpTurn effects { host_io } {
+    let mutable group = T.listen_group(address, 0)
+    defer retire_group(group)
+    let port = T.group_port(&group)
+    if port == 0 or T.group_error(&group) != 0 { return 57 }
+    let mutable first = T.start(address, port)
+    defer retire_stream(first)
+    if connect(&mutable first) == false or accept_group_peer(&mutable group, 0) == false { return 58 }
+    let mutable second = T.start(address, port)
+    defer retire_stream(second)
+    if connect(&mutable second) == false or accept_group_peer(&mutable group, 1) == false { return 59 }
+    group_exchange(&mutable group, &mutable first, &mutable second)
+}
+
+function main() -> UInt8 imports T = TcpTurn effects { host_io } {
+    let ipv4 = T.TcpTurnAddress { family: 4, high: 0, low: 2130706433, scope: 0 }
+    let ipv6 = T.TcpTurnAddress { family: 6, high: 0, low: 1, scope: 0 }
+    let four = exercise(ipv4)
+    if four != 0 { return four }
+    let six = exercise(ipv6)
+    if six != 0 { return 20 + six }
+    let wildcard = wildcard_ipv6_only(ipv6, ipv4)
+    if wildcard != 0 { return wildcard }
+    let group_four = exercise_group(ipv4)
+    if group_four != 0 { return group_four }
+    exercise_group(ipv6)
+}

@@ -1,0 +1,355 @@
+// Copyright Bret Taylor
+
+// The byte arena transports a distinct opaque fact through calls and paths.
+// It must never be shortened by byte-range transformations.
+const PROOF_RANGE_FOLD: UnsignedWord = 3
+const PROOF_INLINE_FOLD_BOUNDS: UnsignedWord = 116
+// Zero cannot be a literal radix. It marks the fixed radix-sixteen ASCII
+// alphabet in parsed nodes and retained fold evidence.
+const PROOF_FOLD_ASCII_HEX: UnsignedWord = 0
+const PROOF_FOLD_FNV1A64: UnsignedWord = 1
+const PROOF_FNV1A64_SEED: UInt64 = 14695981039346656037
+const PROOF_FNV1A64_PRIME: UInt64 = 1099511628211
+const PROOF_FOLD_BASE: UnsignedWord = PROOF_BYTES_ENGINE_END
+const PROOF_FOLD_CAPACITY: UnsignedWord = 32
+const PROOF_FOLD_END: UnsignedWord = PROOF_FOLD_BASE + 1 + 4 * PROOF_FOLD_CAPACITY
+
+record ProofFoldValues {
+    initial: UnsignedWord,
+    expected: UnsignedWord,
+    radix: UnsignedWord,
+    bias: UnsignedWord,
+}
+
+function parse_proof_fold(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, fnv: Bool,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let name = state[0]
+    if identifier_token(input, tokens, name) == false or accept(tokens, state, 1) == false {
+        return proof_invalid(state)
+    }
+    let root = proof_place(input, tokens, &state, name)
+    let projected = current_token(tokens, &state) == '.'
+    let place = parse_proof_window_place(input, tokens, state, &root)
+    let base = if record_reference(root.ty) { referent_type(root.ty) } else { root.ty }
+    let inline = if projected and fnv == false and opaque_visible(&state, base) {
+        proof_inline_owner_array(&state, base)
+    } else { 0 }
+    if place.result_value and (inline == 0 or record_reference(root.ty))
+        or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    if projected {
+        if inline == 0 or inline != place.ty or root.slot != place.slot { return proof_invalid(state) }
+    } else if slice_type(place.ty) == false or sequence_element(&state, place.ty) != 8 {
+        return proof_invalid(state)
+    }
+    let start = parse_proof_expression(input, tokens, state, 0)
+    if start.sort != 1 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let end = parse_proof_expression(input, tokens, state, 0)
+    if end.sort != 1 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let initial = if fnv { proof_literal(state, PROOF_FNV1A64_SEED, 1) } else {
+        let initial = parse_proof_expression(input, tokens, state, 0)
+        if initial.sort != 1 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+        initial
+    }
+    let mutable mode = PROOF_FOLD_FNV1A64
+    let mutable offset: UnsignedWord = 0
+    if fnv == false {
+        let times = state[0]
+        if accept(tokens, state, 2) == false or accept(tokens, state, ',') == false { return proof_invalid(state) }
+        let bias = state[0]
+        let hex = token_is(input, tokens, bias, &"ascii_hex")
+        let alphabet = if hex { 1 } else { 2 }
+        if accept(tokens, state, alphabet) == false or accept(tokens, state, ',') == false { return proof_invalid(state) }
+        let radix = decimal_value(input, tokens, times)
+        if radix < 2 or (hex and radix != 16) { return proof_invalid(state) }
+        mode = if hex { PROOF_FOLD_ASCII_HEX } else { radix }
+        offset = if hex { 0 } else { decimal_value(input, tokens, bias) }
+    }
+    let expected = parse_proof_expression(input, tokens, state, 0)
+    if expected.sort != 1 or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    if state[PARSER_PROOF_MODEL_VALIDATING] == 0 {
+        let signature = state[PROOF_SIGNATURE_MODE] != 0
+        let id = if signature { state[SCOPE_SIGNATURE_OWNER] - 1 } else { state[4] }
+        let field = proof_function_row(&state, id) + PROOF_INDEXED_READS
+        if signature { state[field] = 2 } else if state[field] == 0 { state[field] = 1 }
+    }
+    let bounds = if projected {
+        mark_proof_inline_owner(state)
+        let projection_mode = if root.result_value { PROOF_INLINE_RESULT }
+            else if record_reference(root.ty) { PROOF_INLINE_BORROWED } else { PROOF_INLINE_OWNED }
+        let operand = add_proof_node(state, PROOF_BYTES_OPERAND, root.slot, projection_mode, array_length(&state, inline))
+        add_proof_node(state, PROOF_INLINE_FOLD_BOUNDS, operand, start.node, end.node)
+    } else { add_proof_node(state, PROOF_BYTES_WINDOW, place.slot, start.node, end.node) }
+    let arguments = add_proof_node(state, PROOF_BYTES_WINDOW, bounds, initial.node, expected.node)
+    ParsedProof {
+        node: add_proof_node(state, PROOF_RADIX_FOLD, arguments, mode, offset),
+        sort: PROOF_BYTES_SORT,
+    }
+}
+
+function proof_fold_payload(
+    values: &ProofFoldValues, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(values), read(engine), write(engine) } {
+    let used = engine[PROOF_FOLD_BASE]
+    if used >= PROOF_FOLD_CAPACITY { return proof_budget_exhausted(engine) }
+    let row = PROOF_FOLD_BASE + 1 + 4 * used
+    engine[row] = values.initial
+    engine[row + 1] = values.expected
+    engine[row + 2] = values.radix
+    engine[row + 3] = values.bias
+    engine[PROOF_FOLD_BASE] = used + 1
+    row
+}
+
+function proof_fold_holds(
+    wanted: &ProofByteRange, values: &ProofFoldValues, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(wanted), read(values), read(flow), read(engine), write(engine) } {
+    if values.radix == PROOF_FOLD_FNV1A64 {
+        let seed = proof_term_constant(PROOF_FNV1A64_SEED, engine)
+        return proof_bytes_compare(30, seed, values.initial, flow, engine)
+            and proof_compat_fnv_holds(wanted.destination, wanted.start, wanted.length, values.expected, flow, engine)
+    }
+    let zero = proof_term_constant(0, engine)
+    if proof_bytes_compare(30, wanted.length, zero, flow, engine)
+        and proof_bytes_compare(30, values.initial, values.expected, flow, engine)
+    { return true }
+    let base = proof_bytes_facts(flow)
+    let mutable at = flow[base]
+    while at != 0 {
+        let fact = proof_bytes_fact(flow[base + at], &engine)
+        let row = fact.source
+        if fact.kind == PROOF_RANGE_FOLD and row >= PROOF_FOLD_BASE + 1 and row + 3 < PROOF_FOLD_END
+            and engine[row + 2] == values.radix and engine[row + 3] == values.bias
+            and (fact.guard == 0 or proof_establish(flow, fact.guard, true, engine))
+            and proof_bytes_compare(30, engine[row], values.initial, flow, engine)
+            and proof_bytes_compare(30, engine[row + 1], values.expected, flow, engine)
+            and proof_bytes_compare(30, fact.length, wanted.length, flow, engine)
+        {
+            let equal = ProofByteRange {
+                destination: wanted.destination, start: wanted.start, source: fact.destination,
+                offset: fact.start, length: wanted.length, kind: PROOF_RANGE_BYTES, guard: 0,
+            }
+            if proof_bytes_known(&equal, flow, engine) { return true }
+        }
+        at = at - 1
+    }
+    false
+}
+
+function proof_hex_digit_case(
+    byte: UnsignedWord, digit: UnsignedWord, low: UnsignedWord, high: UnsignedWord, bias: UnsignedWord,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(engine), write(engine) } {
+    let lower = proof_compare(35, byte, proof_term_constant(low, engine), engine)
+    let upper = proof_compare(33, byte, proof_term_constant(high, engine), engine)
+    let offset = proof_term_constant(bias, engine)
+    let expected = proof_term_arithmetic(21, byte, offset, engine)
+    let equal = proof_compare(30, digit, expected, engine)
+    proof_predicate_combine(40, proof_predicate_combine(40, lower, upper, engine), equal, engine)
+}
+
+// The three digit ranges can combine with guarded call summaries from the
+// same loop. Retry only after the existing append proof exhausts its search.
+const PROOF_HEX_VALUE_PATH_LIMIT: UnsignedWord = 1024
+
+function proof_hex_digit_holds(
+    byte: UnsignedWord, digit: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+    expanded: Bool,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    if byte == 0 or digit == 0 { return false }
+    let decimal = proof_hex_digit_case(byte, digit, 48, 57, 48, engine)
+    let upper = proof_hex_digit_case(byte, digit, 65, 70, 55, engine)
+    let lower = proof_hex_digit_case(byte, digit, 97, 102, 87, engine)
+    let letters = proof_predicate_combine(41, upper, lower, engine)
+    let goal = proof_predicate_combine(41, decimal, letters, engine)
+    if expanded {
+        let base = proof_fact_base(flow)
+        return proof_prove_with_path_limit(goal, true, &flow[base..base + flow[3]], flow, engine,
+            false, PROOF_HEX_VALUE_PATH_LIMIT)
+    }
+    proof_establish(flow, goal, true, engine)
+}
+
+function proof_fold_fact(
+    fact: &ProofByteRange, result: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(fact), read(flow), read(engine), write(engine) } {
+    let row = fact.source
+    fact.kind == PROOF_RANGE_FOLD and row >= PROOF_FOLD_BASE + 1 and row + 3 < PROOF_FOLD_END
+        and proof_term_same(engine[row + 1], result, &engine)
+        and (fact.guard == 0 or proof_establish(flow, fact.guard, true, engine))
+}
+
+function proof_fold_values_equal(
+    left: UnsignedWord, right: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    if flow[PROOF_TRACK_BYTES] == 0 or proof_value_term_valid(left, &engine) == false
+        or proof_value_term_valid(right, &engine) == false { return false }
+    if engine[PROOF_COMPAT_FNV_CHECKED] != 0 and proof_ranked_results_equal(left, right, flow, engine) { return true }
+    let base = proof_bytes_facts(flow)
+    let mutable a = flow[base]
+    while a != 0 {
+        let first = proof_bytes_fact(flow[base + a], &engine)
+        if proof_fold_fact(&first, left, flow, engine) {
+            let mutable b = flow[base]
+            while b != 0 {
+                let second = proof_bytes_fact(flow[base + b], &engine)
+                if proof_fold_fact(&second, right, flow, engine)
+                    and engine[first.source + 2] == engine[second.source + 2]
+                    and engine[first.source + 3] == engine[second.source + 3]
+                    and proof_bytes_compare(30, engine[first.source], engine[second.source], flow, engine)
+                    and proof_bytes_compare(30, first.length, second.length, flow, engine)
+                {
+                    let equal = ProofByteRange {
+                        destination: first.destination, start: first.start, source: second.destination,
+                        offset: second.start, length: first.length, kind: PROOF_RANGE_BYTES, guard: 0,
+                    }
+                    if proof_bytes_known(&equal, flow, engine) { return true }
+                }
+                b = b - 1
+            }
+        }
+        a = a - 1
+    }
+    false
+}
+
+// Reuse a strictly shorter prefix only when its bytes still match the goal.
+function proof_fold_append(
+    wanted: &ProofByteRange, values: &ProofFoldValues, pointer: UnsignedWord, end: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>, expanded_hex: Bool,
+) -> Bool effects { read(wanted), read(values), read(flow), read(engine), write(engine) } {
+    let one = proof_term_constant(1, engine)
+    let index = proof_term_arithmetic(21, end, one, engine)
+    let count = proof_term_arithmetic(21, wanted.length, one, engine)
+    if index == 0 or count == 0 { return false }
+    let last = proof_bytes_read(pointer, index, 8, flow, engine, false)
+    let hex = values.radix == PROOF_FOLD_ASCII_HEX
+    let scale = proof_term_constant(if hex { 16 } else { values.radix }, engine)
+    let mutable digit: UnsignedWord = 0
+    if hex {
+        let zero = proof_term_constant(0, engine)
+        if proof_bytes_compare(30, count, zero, flow, engine) {
+            let product = proof_term_arithmetic(22, values.initial, scale, engine)
+            return proof_hex_digit_holds(last, proof_term_arithmetic(21, values.expected, product, engine), flow, engine, expanded_hex)
+        }
+    } else {
+        let bias = proof_term_constant(values.bias, engine)
+        digit = proof_term_arithmetic(21, last, bias, engine)
+        let zero = proof_term_constant(0, engine)
+        if proof_bytes_compare(35, digit, zero, flow, engine) == false
+            or proof_bytes_compare(32, digit, scale, flow, engine) == false { return false }
+    }
+    let base = proof_bytes_facts(flow)
+    let mutable at = flow[base]
+    while at != 0 {
+        let fact = proof_bytes_fact(flow[base + at], &engine)
+        let row = fact.source
+        if fact.kind == PROOF_RANGE_FOLD and row >= PROOF_FOLD_BASE + 1 and row + 3 < PROOF_FOLD_END
+            and engine[row + 2] == values.radix and engine[row + 3] == values.bias
+            and (fact.guard == 0 or proof_establish(flow, fact.guard, true, engine))
+            and proof_bytes_compare(30, engine[row], values.initial, flow, engine)
+            and proof_bytes_compare(30, fact.length, count, flow, engine)
+        {
+            let equal = ProofByteRange {
+                destination: wanted.destination, start: wanted.start, source: fact.destination,
+                offset: fact.start, length: count, kind: PROOF_RANGE_BYTES, guard: 0,
+            }
+            if proof_bytes_known(&equal, flow, engine) {
+                let product = proof_term_arithmetic(22, engine[row + 1], scale, engine)
+                if hex {
+                    let recovered = proof_term_arithmetic(21, values.expected, product, engine)
+                    if proof_hex_digit_holds(last, recovered, flow, engine, expanded_hex) { return true }
+                } else {
+                    let expected = proof_term_arithmetic(20, product, digit, engine)
+                    if proof_bytes_compare(30, expected, values.expected, flow, engine) { return true }
+                }
+            }
+        }
+        at = at - 1
+    }
+    false
+}
+
+function proof_fold_formula(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let arguments = proof_node_row(parser, parser[row + 1])
+    let bounds = proof_node_row(parser, parser[arguments + 1])
+    let projected = parser[bounds] == PROOF_INLINE_FOLD_BOUNDS
+    let reference = parser[bounds + 1]
+    let slot = PROOF_LOCAL_BASE + reference
+    let operand = if projected { proof_node_row(parser, reference) } else { 0 }
+    let length = if projected { proof_term_constant(parser[operand + 3], engine) } else { flow[slot + 1] }
+    let pointer = if projected { proof_inline_byte_pointer(parser, operand, &flow, &engine, false) } else { flow[slot] }
+    let saved = flow[3]
+    if guard != 0 and proof_fact(flow, guard, true) == false { return false }
+    let start = proof_expression(parser[bounds + 2], parser, &flow, engine, false)
+    let end = proof_expression(parser[bounds + 3], parser, &flow, engine, false)
+    let initial = proof_expression(parser[arguments + 2], parser, &flow, engine, false)
+    let expected = proof_expression(parser[arguments + 3], parser, &flow, engine, false)
+    flow[3] = saved
+    let count = proof_term_arithmetic(21, end, start, engine)
+    if start == 0 or count == 0 or initial == 0 or expected == 0 { return false }
+    let point = proof_bytes_address(pointer, start, &flow, engine, false)
+    if point.root == 0 or point.index == 0 { return false }
+    let zero = proof_term_constant(0, engine)
+    let values = ProofFoldValues { initial: initial, expected: expected, radix: parser[row + 2], bias: parser[row + 3] }
+    let mutable wanted = ProofByteRange {
+        destination: point.root, start: point.index, source: 0, offset: zero,
+        length: count, kind: PROOF_RANGE_FOLD, guard: guard,
+    }
+    if values.radix == PROOF_FOLD_FNV1A64 {
+        let width = proof_width_predicate(expected, 64, engine)
+        if guard != 0 {
+            let inverse = proof_predicate_negate(guard, engine)
+            if proof_fact(flow, proof_predicate_combine(41, inverse, width, engine), true) == false { return false }
+        } else if proof_establish(&flow, width, true, engine) == false { return false }
+        return proof_compat_fnv_formula(start, count, length, &point, expected, guard, flow, engine)
+    }
+    if guard != 0 {
+        let same = ProofByteRange {
+            destination: point.root, start: point.index, source: point.root, offset: point.index,
+            length: count, kind: PROOF_RANGE_BYTES, guard: guard,
+        }
+        wanted.source = proof_fold_payload(&values, engine)
+        return wanted.source != 0 and proof_bytes_assume_bounds(start, count, length, guard, flow, engine)
+            and proof_bytes_add(&same, flow, engine) and proof_bytes_add(&wanted, flow, engine)
+    }
+    if proof_bytes_bounds(start, count, length, &flow, engine) == false { return false }
+    if proof_fold_holds(&wanted, &values, &flow, engine) { return true }
+    if proof_bytes_compare(34, count, zero, &flow, engine) == false { return false }
+    if values.radix == PROOF_FOLD_ASCII_HEX {
+        let prior_failure = engine[PROOF_FAILURE_KIND]
+        if proof_fold_append(&wanted, &values, pointer, end, &flow, engine, false) { return true }
+        if prior_failure != 0 or engine[PROOF_FAILURE_KIND] != PROOF_BUDGET_FAILURE { return false }
+        engine[PROOF_FAILURE_KIND] = 0
+        return proof_fold_append(&wanted, &values, pointer, end, &flow, engine, true)
+    }
+    // A nonempty bounded window admits the current byte and a strict suffix.
+    let first = proof_bytes_read(pointer, start, 8, &flow, engine, false)
+    let scale = proof_term_constant(values.radix, engine)
+    let bias = proof_term_constant(values.bias, engine)
+    let digit = proof_term_arithmetic(21, first, bias, engine)
+    if proof_bytes_compare(35, digit, zero, &flow, engine)
+        and proof_bytes_compare(32, digit, scale, &flow, engine)
+    {
+        let product = proof_term_arithmetic(22, values.initial, scale, engine)
+        let one = proof_term_constant(1, engine)
+        let accumulator = proof_term_arithmetic(20, product, digit, engine)
+        let suffix_start = proof_term_arithmetic(20, wanted.start, one, engine)
+        let suffix_length = proof_term_arithmetic(21, count, one, engine)
+        let suffix = ProofByteRange {
+            destination: wanted.destination, start: suffix_start, source: wanted.source, offset: wanted.offset,
+            length: suffix_length, kind: wanted.kind, guard: wanted.guard,
+        }
+        let advanced = ProofFoldValues {
+            initial: accumulator, expected: values.expected, radix: values.radix, bias: values.bias,
+        }
+        if accumulator != 0 and suffix_start != 0 and suffix_length != 0
+            and proof_fold_holds(&suffix, &advanced, &flow, engine) { return true }
+    }
+    proof_fold_append(&wanted, &values, pointer, end, &flow, engine, false)
+}

@@ -1,0 +1,140 @@
+function confirm_value<Key, Value>(
+    one: &Slice<M.ScalarEntry<Key, Value>>, witness: UInt64, expected: Value,
+) -> Bool imports M = ScalarMap effects { read(one) }
+    requires one.len == 1 and witness < one.len and one[0].value == expected
+    ensures result and one[witness].value == expected
+    terminates
+{
+    proof { assert instantiate(at, one.len, one[at].value == expected, witness) }
+    true
+}
+
+function checked_lookup<Key, Value>(
+    rows: &Slice<M.ScalarEntry<Key, Value>>, buckets: &Slice<M.ScalarBucket>,
+    position: UInt64, key: Key, value: Value,
+) -> Bool imports M = ScalarMap effects { read(rows), read(buckets) }
+    requires position < rows.len and rows[position].key == key and rows[position].value == value
+        and forall(prior, position, rows[prior].key != key)
+    ensures result
+    terminates
+{
+    match M.lookup<Key, Value>(rows, buckets, key) {
+        None => {
+            proof {
+                assert instantiate(prior, rows.len, rows[prior].key != key, position)
+                assert false
+            }
+            false
+        },
+        Some(found) => {
+            if found.index < position {
+                proof {
+                    assert instantiate(prior, position, rows[prior].key != key, found.index)
+                    assert false
+                }
+            }
+            if position < found.index {
+                proof {
+                    assert instantiate(prior, found.index, rows[prior].key != key, position)
+                    assert false
+                }
+            }
+            let agrees = confirm_value<Key, Value>(&rows[position..position + 1], found.index - position, value)
+            proof {
+                assert agrees
+                assert found.value == value
+            }
+            found.value == value
+        },
+    }
+}
+
+function put_replacement<Key, Value>(
+    rows: Storage<M.ScalarEntry<Key, Value>>, buckets: Storage<M.ScalarBucket>, key: Key, value: Value, limit: UInt64,
+) -> Result<M.ScalarPut<Key, Value>, Result<M.ScalarPut<Key, Value>, M.ScalarFailure<Key, Value>>> imports M = ScalarMap effects { host_io }
+    ensures match result {
+        Success(updated) => updated.rows.len == old(rows.len) and if updated.index < updated.rows.len {
+            updated.rows[updated.index].key == key and updated.rows[updated.index].value == value
+                and exists(chosen, old(rows.len), old(rows[chosen].key) == key, updated.index)
+                and same_elements_range(updated.rows, old(rows), 0, updated.index)
+                and same_elements_range(updated.rows, old(rows), to_natural(updated.index) + 1,
+                    old(rows.len) - to_natural(updated.index) - 1)
+        } else { false },
+        Error(_) => true,
+    }
+{
+    match M.put<Key, Value>(rows, buckets, key, value, limit) {
+        Error(failed) => Error(Error(failed)),
+        Success(updated) => if updated.replaced { Success(updated) } else { Error(Success(updated)) },
+    }
+}
+
+function retain_after_replacement<Key, Value>(
+    rows: Storage<M.ScalarEntry<Key, Value>>, buckets: Storage<M.ScalarBucket>,
+    witness: UInt64, keep: Key, saved: Value, key: Key, value: Value, limit: UInt64,
+) -> UInt8 imports M = ScalarMap effects { host_io }
+    requires witness < rows.len and keep != key
+        and rows[witness].key == keep and rows[witness].value == saved
+        and forall(prior, witness, rows[prior].key != keep)
+{
+    match put_replacement<Key, Value>(rows, buckets, key, value, limit) {
+        Error(skipped) => match skipped {
+            Error(failed) => { release_storage(failed.original); release_storage(failed.buckets); 1 },
+            Success(appended) => { release_storage(appended.rows); release_storage(appended.buckets); 2 },
+        },
+        Success(updated) => {
+            let current = updated.rows
+            let slots = updated.buckets
+            let pivot = updated.index
+            proof {
+                assert pivot != witness
+                assert witness < current.len
+                assert current[pivot].key != keep
+                assert current[pivot].value == value
+                assert forall(prior, witness, current[prior].key != keep)
+            }
+            if witness < pivot {
+                proof { assert current[witness].key == keep and current[witness].value == saved }
+            } else {
+                proof {
+                    assert pivot < witness
+                    assert current[witness].key == keep and current[witness].value == saved
+                }
+            }
+            let hit = checked_lookup<Key, Value>(&current, &slots, witness, keep, saved)
+            release_storage(current)
+            release_storage(slots)
+            if hit { 0 } else { 5 }
+        },
+    }
+}
+
+function exercise_put(key: UInt16, limit: UInt64) -> UInt8 imports M = ScalarMap effects { host_io }
+    requires key != 2
+{
+    let mutable rows = match allocate<M.ScalarEntry<UInt16, UInt8>>(2) {
+        Success(owner) => owner,
+        Error(_) => { return 3 },
+    }
+    let buckets = match allocate<M.ScalarBucket>(0) {
+        Success(owner) => owner,
+        Error(_) => { release_storage(rows); return 4 },
+    }
+    let kept: UInt16 = 2
+    let added: UInt16 = 6
+    let leading = initialize_next(rows, M.ScalarEntry { key: added, value: 19 })
+    let inserted = initialize_next(rows, M.ScalarEntry { key: kept, value: 41 })
+    proof { assert leading and inserted }
+    rows[0] = M.ScalarEntry { key: added, value: 19 }
+    proof { assert rows[0].key != kept }
+    proof { assert forall(prior, 1, rows[prior].key != kept) }
+    retain_after_replacement<UInt16, UInt8>(rows, buckets, 1, kept, 41, key, 93, limit)
+}
+
+function main() -> UInt8 effects { host_io } {
+    // Replace an existing row, append a new row, and refuse a new row at the limit.
+    if exercise_put(6, 3) != 0 { return 1 }
+    if exercise_put(10, 3) != 2 { return 2 }
+    if exercise_put(10, 2) != 1 { return 3 }
+    0
+}

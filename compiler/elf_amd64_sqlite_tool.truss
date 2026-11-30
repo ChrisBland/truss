@@ -1,0 +1,133 @@
+// Copyright Bret Taylor
+
+// Scoped profiles share startup and GOT instructions with the version
+// probe, with page-rounded text and a profile-specific symbol inventory.
+function amd64_sqlite_scoped_data(code_bytes: UnsignedWord, tail: UnsignedWord) -> UnsignedWord {
+    if code_bytes == 0 or code_bytes > AMD64_ELF_MAX_TEXT or tail > ELF_DYNAMIC_PROBE_PAGE {
+        return 0
+    }
+    let end = AMD64_SQLITE_PROBE_TEXT + code_bytes + tail
+    let pages = (end - 1) / ELF_DYNAMIC_PROBE_PAGE + 1
+    pages * ELF_DYNAMIC_PROBE_PAGE
+}
+
+function amd64_sqlite_scoped_targets(code_bytes: UnsignedWord, entries: &Slice<UnsignedWord>,
+    starts: &Slice<UnsignedWord>, calls: &Slice<Amd64ElfCall>) -> Bool
+    effects { read(entries), read(starts), read(calls) } {
+    let mutable entry: UnsignedWord = 0
+    while entry < entries.len {
+        if entries[entry] >= code_bytes {
+            let wanted = entries[entry] - code_bytes
+            let mutable slot: UnsignedWord = 1
+            while slot < starts.len and starts[slot] != wanted { slot = slot + 1 }
+            if slot == starts.len { return false }
+        };
+        entry = entry + 1
+    }
+    let mutable slot: UnsignedWord = 1
+    while slot < starts.len {
+        if starts[slot] != FILE_FAILURE {
+            let target = code_bytes + starts[slot]
+            let mutable call: UnsignedWord = 0
+            while call < calls.len and calls[call].target != target { call = call + 1 }
+            if call == calls.len { return false }
+        };
+        slot = slot + 1
+    }
+    true
+}
+
+function amd64_sqlite_tables(data: UnsignedWord, profile: UnsignedWord) -> ElfSqliteDynamicTables {
+    if profile == NATIVE_ELF_SQLITE_LIFECYCLE {
+        return ElfSqliteDynamicTables {
+            data: data, symbols: data + 512, hash: data + 768, rela: data + 800, got: data + 912,
+        }
+    }
+    let got = if profile == NATIVE_ELF_SQLITE_SHARED { data + 2112 } else { data + 2048 }
+    ElfSqliteDynamicTables { data: data, symbols: data + 1024, hash: data + 1536, rela: data + 1632, got: got }
+}
+
+function amd64_sqlite_pins_at(data: UnsignedWord, profile: UnsignedWord) -> UnsignedWord {
+    if profile == NATIVE_ELF_SQLITE_LIFECYCLE { return data + 960 }
+    if profile == NATIVE_ELF_SQLITE_SHARED { return data + 2304 }
+    data + 2208
+}
+
+function elf_write_amd64_sqlite_scoped(code: &Slice<UInt8>, main: UnsignedWord, entries: &Slice<UnsignedWord>,
+    calls: &Slice<Amd64ElfCall>, used: &Slice<UInt8>, pins: &Slice<UInt8>,
+    image: &mutable Slice<UInt8>, profile: UnsignedWord,
+) -> UnsignedWord effects { read(code), read(entries), read(calls), read(used), read(pins), write(image) } {
+    let mutable starts: [UnsignedWord; AMD64_SQLITE_EXTENDED_SLOTS] = [0; AMD64_SQLITE_EXTENDED_SLOTS]
+    let symbols = amd64_sqlite_symbol_count(profile)
+    if symbols <= 1 { return 0 }
+    let tail = amd64_sqlite_plan(used, &mutable starts, profile)
+    let data = amd64_sqlite_scoped_data(code.len, tail)
+    if data == 0 or image.len < data + ELF_DYNAMIC_PROBE_PAGE or pins.len != AMD64_SQLITE_PROBE_PINS
+        or amd64_elf_valid_object(code, main, tail, entries, calls) == false
+        or amd64_sqlite_scoped_targets(code.len, entries, &starts, calls) == false {
+        return 0
+    }
+    let local = amd64_host_size(&used[0..AMD64_HOST_SLOTS])
+    if local == FILE_FAILURE { return 0 }
+    let image_bytes = data + ELF_DYNAMIC_PROBE_PAGE
+    let mutable at: UnsignedWord = 0
+    while at < image_bytes {
+        image[at] = 0
+        at = at + 1
+    }
+
+    let text = AMD64_SQLITE_PROBE_TEXT
+    let end = text + code.len
+    let thunks_at = end + local
+    let table = amd64_sqlite_tables(data, profile)
+    amd64_sqlite_header(image, end + tail, data)
+    amd64_elf_write_entry_at(image, ELF_DYNAMIC_PROBE_ENTRY, text, main, true)
+    elf_dynamic_probe_copy(image, text, code)
+    if amd64_host_write(&used[0..AMD64_HOST_SLOTS], &mutable image[end..thunks_at]) != local { return 0 }
+
+    let mutable got_thunks: [UnsignedWord; AMD64_SQLITE_MAX_SYMBOLS] = [0; AMD64_SQLITE_MAX_SYMBOLS]
+    at = 0
+    while at < symbols {
+        let thunk = thunks_at + 6 * at
+        got_thunks[at] = thunk
+        elf_put(image, thunk, 2, 9727) // jmp qword ptr [rip + disp32].
+        elf_put(image, thunk + 2, 4, amd64_elf_rel32(thunk + 6, table.got + 8 * at))
+        at = at + 1
+    }
+    at = AMD64_HOST_SLOTS
+    while at < AMD64_SQLITE_VERSION_SLOT {
+        if starts[at] != FILE_FAILURE {
+            let binding = HOST_SQLITE_OPEN_MEMORY + at - AMD64_HOST_SLOTS
+            amd64_sqlite_write_adapter(image, end + starts[at], binding, &got_thunks)
+        };
+        at = at + 1
+    }
+    at = 0
+    while at < calls.len {
+        let call = calls[at]
+        amd64_elf_patch_call(image, text + call.offset, text + call.target)
+        at = at + 1
+    }
+    if profile == NATIVE_ELF_SQLITE_LIFECYCLE { elf_sqlite_lifecycle_dynamic(image, &table, 6) }
+    else if profile == NATIVE_ELF_SQLITE_SHARED { elf_sqlite_shared_dynamic(image, &table, 6) }
+    else { elf_sqlite_query_dynamic(image, &table, 6) };
+    elf_dynamic_probe_copy(image, amd64_sqlite_pins_at(data, profile), pins)
+    image_bytes
+}
+
+// Keep the same source closure and logical effect gate as the ARM64 Tool
+// profile. In particular, unrelated operations from Files stay outside it.
+function build_sized_amd64_sqlite_scoped(words: &Slice<UnsignedWord>, length: UnsignedWord,
+    pins: &Slice<UInt8>, profile: UnsignedWord) -> BuiltExecutable imports Storage = Memory
+    effects { host_io, read(words), read(pins), write_stderr } {
+    let mutable selected = match workspace_words(length) {
+        Success(owner) => owner,
+        Error(_) => { return BuiltExecutable { image: Storage.reserve(0), length: 0 } },
+    }
+    defer release_storage(selected)
+    let used = elf_scoped_entry_words(words, length, &mutable selected, profile)
+    if used == 0 {
+        return amd64_build_error(&"truss: Linux SQLite profile rejected a reachable host operation or invalid program\n")
+    }
+    build_sized_amd64_profile(&selected[0..used], used, profile, pins)
+}

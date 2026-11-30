@@ -1,0 +1,355 @@
+// Copyright Bret Taylor
+
+// Exact partial evidence for a typed byte radix fold.
+const PACKAGE_AFFINE_RADIX_FOLD: UnsignedWord = 89
+const PACKAGE_AFFINE_FOLD_LIMIT: UnsignedWord = 16
+const PACKAGE_AFFINE_FOLD_WORDS: UnsignedWord = 8
+const PACKAGE_FOLD_UNKNOWN: UnsignedWord = 1
+const PACKAGE_FOLD_KNOWN: UnsignedWord = 2
+const PACKAGE_FOLD_EMPTY: UnsignedWord = 3
+
+record PackageAffineFold {
+    origin: UnsignedWord,
+    start: UnsignedWord,
+    end: UnsignedWord,
+    count: UnsignedWord,
+    initial: UnsignedWord,
+    expected: UnsignedWord,
+    radix: UnsignedWord,
+    bias: UnsignedWord,
+}
+
+record PackageAffineFoldDecision { mode: UnsignedWord, fold: PackageAffineFold }
+
+function package_affine_fold_plan(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, parts: UnsignedWord, radix: UnsignedWord, bias: UnsignedWord,
+    first: UnsignedWord, depth: UnsignedWord) -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    if scope.snapshot or radix == 1 or radix == 0 and bias != 0 or parts == 0 or parts > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+    let arguments = proof_node_row(state, parts)
+    let window = state[arguments + 1]
+    if state[arguments] != PROOF_BYTES_WINDOW or window == 0 or window > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+    let bounds = proof_node_row(state, window)
+    let slot = state[bounds + 1]
+    let length = if state[bounds] == PROOF_INLINE_FOLD_BOUNDS {
+        package_affine_inline_operand(state, plan, scope, slot, first)
+    } else {
+        if state[bounds] != PROOF_BYTES_WINDOW or slot >= scope.slots or scope.slots - slot < 2
+            or package_affine_slice_slot(state, scope.id, slot) != 8 { return 0 }
+        let pointer = package_affine_instruction(plan, first, PACKAGE_AFFINE_ARGUMENT, slot + 1)
+        if pointer == 0 { return 0 }
+        package_affine_instruction(plan, pointer, PACKAGE_AFFINE_ARGUMENT, slot + 2)
+    }
+    if length == 0 { return 0 }
+    let start = package_affine_ghost(state, plan, state[bounds + 2], length, depth + 1, scope)
+    if start == 0 { return 0 }
+    let end = package_affine_ghost(state, plan, state[bounds + 3], start, depth + 1, scope)
+    if end == 0 { return 0 }
+    let initial = package_affine_ghost(state, plan, state[arguments + 2], end, depth + 1, scope)
+    if initial == 0 { return 0 }
+    let expected = package_affine_ghost(state, plan, state[arguments + 3], initial, depth + 1, scope)
+    if expected == 0 { return 0 }
+    let next = package_affine_instruction(plan, expected, PACKAGE_AFFINE_RADIX_FOLD, radix)
+    if next != 0 { plan[expected + 2] = bias }
+    next
+}
+
+function package_affine_fold_at(world: &Slice<UnsignedWord>, frame: UnsignedWord, index: UnsignedWord)
+    -> PackageAffineFold effects { read(world) } {
+    package_affine_fold_at_site(world, frame + PACKAGE_AFFINE_FOLDS + PACKAGE_AFFINE_FOLD_WORDS * index)
+}
+
+function package_affine_fold_at_site(world: &Slice<UnsignedWord>, row: UnsignedWord)
+    -> PackageAffineFold effects { read(world) } {
+    PackageAffineFold { origin: world[row], start: world[row + 1], end: world[row + 2], count: world[row + 3],
+        initial: world[row + 4], expected: world[row + 5], radix: world[row + 6], bias: world[row + 7] }
+}
+
+function package_affine_has_fold(world: &Slice<UnsignedWord>, frame: UnsignedWord, fold: &PackageAffineFold)
+    -> Bool effects { read(world), read(fold) } {
+    let used = world[frame + PACKAGE_AFFINE_FOLD_COUNT]
+    let mutable index: UnsignedWord = 0
+    while index < used {
+        let prior = package_affine_fold_at(world, frame, index)
+        if prior.origin == fold.origin and prior.start == fold.start and prior.end == fold.end
+            and prior.count == fold.count and prior.initial == fold.initial and prior.expected == fold.expected
+            and prior.radix == fold.radix and prior.bias == fold.bias { return true }
+        index = index + 1
+    }
+    false
+}
+
+function package_affine_remember_fold(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord,
+    fold: &PackageAffineFold) -> Bool effects { read(world), write(world), read(fold) } {
+    let used = world[frame + PACKAGE_AFFINE_FOLD_COUNT]
+    if fold.radix == PROOF_FOLD_ASCII_HEX {
+        let mutable index: UnsignedWord = 0
+        while index < used {
+            let prior = package_affine_fold_at(&world, frame, index)
+            if prior.origin == fold.origin and prior.start == fold.start and prior.end == fold.end
+                and prior.count == fold.count and prior.initial == fold.initial and prior.expected == fold.expected
+                and prior.radix == fold.radix and prior.bias == fold.bias { return true }
+            index = index + 1
+        }
+    }
+    if used >= PACKAGE_AFFINE_FOLD_LIMIT { return false }
+    let row = frame + PACKAGE_AFFINE_FOLDS + PACKAGE_AFFINE_FOLD_WORDS * used
+    world[row] = fold.origin
+    world[row + 1] = fold.start
+    world[row + 2] = fold.end
+    world[row + 3] = fold.count
+    world[row + 4] = fold.initial
+    world[row + 5] = fold.expected
+    world[row + 6] = fold.radix
+    world[row + 7] = fold.bias
+    world[frame + PACKAGE_AFFINE_FOLD_COUNT] = used + 1
+    true
+}
+
+// Matching current byte observations with the same fold profile identify one result.
+function package_affine_same_fold_results(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, left: UnsignedWord, right: UnsignedWord)
+    -> Bool effects { read(rows), write(rows), read(world) } {
+    if left == right { return false }
+    let checkpoint = rows[PACKAGE_AFFINE_COUNT]
+    let used = world[frame + PACKAGE_AFFINE_FOLD_COUNT]
+    let mutable a: UnsignedWord = 0
+    while a < used {
+        let first = package_affine_fold_at(world, frame, a)
+        if first.expected == left {
+            let mutable b: UnsignedWord = 0
+            while b < used {
+                let second = package_affine_fold_at(world, frame, b)
+                if second.expected == right and first.origin == second.origin and first.radix == second.radix
+                    and first.bias == second.bias {
+                    let same = package_affine_exact_equality(rows, symbols, world, frame, first.start, second.start)
+                        and package_affine_exact_equality(rows, symbols, world, frame, first.end, second.end)
+                        and package_affine_exact_equality(rows, symbols, world, frame, first.initial, second.initial)
+                    rows[PACKAGE_AFFINE_COUNT] = checkpoint
+                    if same { return true }
+                };
+                b = b + 1
+            }
+        };
+        a = a + 1
+    }
+    false
+}
+
+function package_affine_forget_folds(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord,
+    origin: UnsignedWord) -> Bool effects { read(world), write(world) } {
+    let used = world[frame + PACKAGE_AFFINE_FOLD_COUNT]
+    world[frame + PACKAGE_AFFINE_FOLD_COUNT] = 0
+    let mutable index: UnsignedWord = 0
+    while index < used {
+        let fold = package_affine_fold_at(&world, frame, index)
+        if fold.origin != origin and package_affine_remember_fold(world, frame, &fold) == false { return false }
+        index = index + 1
+    }
+    true
+}
+
+function package_affine_store_folds(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, written: &PackageAffineWrite)
+    -> Bool effects { read(rows), write(rows), read(world), write(world), read(written) } {
+    let used = world[frame + PACKAGE_AFFINE_FOLD_COUNT]
+    world[frame + PACKAGE_AFFINE_FOLD_COUNT] = 0
+    let mutable index: UnsignedWord = 0
+    while index < used {
+        let fold = package_affine_fold_at(&world, frame, index)
+        if (fold.origin != written.origin
+                or package_affine_disjoint_write(rows, symbols, &world, frame, written.index, fold.start, fold.count))
+            and package_affine_remember_fold(world, frame, &fold) == false { return false }
+        index = index + 1
+    }
+    true
+}
+
+record PackageAffineFoldStep { byte: UnsignedWord, before_value: UnsignedWord, after_value: UnsignedWord, mode: UnsignedWord }
+
+function package_affine_fold_step(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, wanted: &PackageAffineFold)
+    -> PackageAffineFoldStep effects { read(rows), write(rows), read(world), read(wanted) } {
+    let one = proof_integer(1)
+    let successor = package_affine_new_row(rows, symbols, wanted.start, 0, false, one, false)
+    let predecessor = package_affine_new_row(rows, symbols, wanted.end, 0, false, proof_integer_negate(one), false)
+    let used = world[frame + PACKAGE_AFFINE_FOLD_COUNT]
+    let mutable index: UnsignedWord = 0
+    while index < used {
+        let prior = package_affine_fold_at(world, frame, index)
+        if prior.origin == wanted.origin and prior.start == wanted.start and prior.end == wanted.end
+            and prior.count == wanted.count and prior.initial == wanted.initial and prior.expected == wanted.expected
+            and prior.radix == wanted.radix and prior.bias == wanted.bias {
+            return PackageAffineFoldStep { byte: 0, before_value: 0, after_value: 0, mode: PACKAGE_FOLD_KNOWN }
+        };
+        index = index + 1
+    }
+    index = 0
+    while index < used {
+        let prior = package_affine_fold_at(world, frame, index)
+        let same_profile = prior.radix == wanted.radix and prior.bias == wanted.bias
+        if same_profile and package_affine_exact_equality(rows, symbols, world, frame, prior.count, wanted.count)
+            and package_affine_exact_equality(rows, symbols, world, frame, prior.initial, wanted.initial)
+            and package_affine_exact_equality(rows, symbols, world, frame, prior.expected, wanted.expected) {
+            let equal = PackageAffineWindow { left_origin: prior.origin, left_offset: prior.start,
+                right_origin: wanted.origin, right_offset: wanted.start, count: wanted.count }
+            if package_affine_seen_window(rows, symbols, world, frame, &equal) {
+                return PackageAffineFoldStep { byte: 0, before_value: 0, after_value: 0, mode: PACKAGE_FOLD_KNOWN }
+            }
+        };
+        if same_profile and prior.origin == wanted.origin {
+            let same_start = package_affine_exact_equality(rows, symbols, world, frame, prior.start, wanted.start)
+            let same_end = package_affine_exact_equality(rows, symbols, world, frame, prior.end, wanted.end)
+            let same_value = package_affine_exact_equality(rows, symbols, world, frame, prior.expected, wanted.expected)
+            let same_initial = package_affine_exact_equality(rows, symbols, world, frame, prior.initial, wanted.initial)
+            if same_start and same_end and same_initial {
+                let checkpoint = rows[PACKAGE_AFFINE_COUNT]
+                let equivalent = same_value or package_affine_composed_symbol_equality(rows, symbols, world, frame,
+                    prior.expected, wanted.expected)
+                rows[PACKAGE_AFFINE_COUNT] = checkpoint
+                if equivalent {
+                    return PackageAffineFoldStep { byte: 0, before_value: 0, after_value: 0, mode: PACKAGE_FOLD_KNOWN }
+                }
+            }
+            if same_end and same_value and package_affine_exact_equality(rows, symbols, world, frame, prior.start, successor) {
+                let byte = package_affine_known_read(world, frame, wanted.origin, wanted.start)
+                if byte != 0 { return PackageAffineFoldStep { byte: byte, before_value: wanted.initial, after_value: prior.initial, mode: 0 } }
+            } else if same_start and same_initial and package_affine_exact_equality(rows, symbols, world, frame, prior.end, predecessor) {
+                let byte = package_affine_known_read(world, frame, wanted.origin, prior.end)
+                if byte != 0 { return PackageAffineFoldStep { byte: byte, before_value: prior.expected, after_value: wanted.expected, mode: 0 } }
+            };
+        };
+        index = index + 1
+    }
+    if wanted.radix == PROOF_FOLD_ASCII_HEX
+        or package_affine_view_type(world, frame, wanted.origin) < PACKAGE_AFFINE_MUTABLE_SLICE {
+        let single = package_affine_literal(rows, symbols, 1)
+        if package_affine_exact_equality(rows, symbols, world, frame, wanted.count, single) {
+            let byte = package_affine_known_read(world, frame, wanted.origin, wanted.start)
+            if byte != 0 {
+                return PackageAffineFoldStep { byte: byte,
+                    before_value: wanted.initial, after_value: wanted.expected, mode: 0 }
+            }
+        }
+    }
+    PackageAffineFoldStep { byte: 0, before_value: 0, after_value: 0, mode: PACKAGE_FOLD_UNKNOWN }
+}
+
+function package_affine_fold_goal(rows: &Slice<UnsignedWord>, world: &Slice<UnsignedWord>, frame: UnsignedWord,
+    goal: UnsignedWord, leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(rows), read(world), read(leaves), write(leaves), read(roots), write(roots) } {
+    goal != 0 and (package_affine_path_fact(world, frame, goal) or package_affine_goal(rows, world, frame, goal, leaves, roots))
+}
+
+record PackageAffineFoldDigitDomain { low: ProofInteger, high: ProofInteger, bias: ProofInteger }
+
+function package_affine_fold_digit_domain(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord,
+    wanted: &PackageAffineFold, product: UnsignedWord, step: &PackageAffineFoldStep) -> PackageAffineFoldDigitDomain
+    effects { read(rows), write(rows), read(world), read(wanted), read(step) } {
+    if wanted.radix != PROOF_FOLD_ASCII_HEX {
+        let bias = proof_integer(wanted.bias)
+        return PackageAffineFoldDigitDomain { low: bias, high: proof_integer_add(bias, proof_integer(wanted.radix - 1)), bias: bias }
+    }
+    let zero = proof_integer(0)
+    let digit = package_affine_new_row(rows, symbols, step.after_value, product, true, zero, false)
+    let inferred = if digit == 0 { 0 } else { package_affine_new_row(rows, symbols, step.byte, digit, true, zero, false) }
+    if inferred != 0 {
+        let decimal = package_affine_literal(rows, symbols, 48)
+        if package_affine_exact_equality(rows, symbols, world, frame, inferred, decimal) {
+            return PackageAffineFoldDigitDomain { low: proof_integer(48), high: proof_integer(57), bias: proof_integer(48) }
+        }
+        let capital = package_affine_literal(rows, symbols, 55)
+        if package_affine_exact_equality(rows, symbols, world, frame, inferred, capital) {
+            return PackageAffineFoldDigitDomain { low: proof_integer(65), high: proof_integer(70), bias: proof_integer(55) }
+        }
+        let lower = package_affine_literal(rows, symbols, 87)
+        if package_affine_exact_equality(rows, symbols, world, frame, inferred, lower) {
+            return PackageAffineFoldDigitDomain { low: proof_integer(97), high: proof_integer(102), bias: proof_integer(87) }
+        }
+    };
+    let invalid = ProofInteger { low: 0, high: 0, valid: false }
+    PackageAffineFoldDigitDomain { low: invalid, high: invalid, bias: invalid }
+}
+
+function package_affine_validate_fold_step(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, wanted: &PackageAffineFold, step: &PackageAffineFoldStep,
+    leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(rows), write(rows), read(world), read(wanted), read(step), read(leaves), write(leaves), read(roots), write(roots) } {
+    let zero = proof_integer(0)
+    let radix = if wanted.radix == PROOF_FOLD_ASCII_HEX { 16 } else { wanted.radix }
+    let scale = package_affine_literal(rows, symbols, radix)
+    if scale == 0 { return false }
+    let product = package_affine_product(rows, symbols, step.before_value, scale)
+    if product == 0 { return false }
+    let domain = package_affine_fold_digit_domain(rows, symbols, world, frame, wanted, product, step)
+    if domain.bias.valid == false or domain.low.valid == false or domain.high.valid == false { return false }
+    let digit = package_affine_new_row(rows, symbols, step.byte, 0, false, proof_integer_negate(domain.bias), false)
+    if digit == 0 { return false }
+    let sum = package_affine_new_row(rows, symbols, product, digit, false, zero, false)
+    if sum == 0 { return false }
+    let minimum = package_affine_new_row(rows, symbols, step.byte, 0, false, proof_integer_negate(domain.low), false)
+    let maximum = package_affine_new_row(rows, symbols, 0, step.byte, true, domain.high, false)
+    let above = package_affine_new_row(rows, symbols, sum, step.after_value, true, zero, false)
+    let below = package_affine_new_row(rows, symbols, step.after_value, sum, true, zero, false)
+    package_affine_fold_goal(&rows, world, frame, minimum, leaves, roots)
+        and package_affine_fold_goal(&rows, world, frame, maximum, leaves, roots)
+        and package_affine_fold_goal(&rows, world, frame, above, leaves, roots)
+        and package_affine_fold_goal(&rows, world, frame, below, leaves, roots)
+}
+
+record PackageAffineFoldProfile { radix: UnsignedWord, bias: UnsignedWord }
+
+function package_affine_evaluate_fold(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, profile: &PackageAffineFoldProfile,
+    leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>) -> PackageAffineFoldDecision
+    effects { read(rows), write(rows), read(world), write(world), read(profile), read(leaves), write(leaves), read(roots), write(roots) } {
+    let expected = package_affine_pop(world, frame)
+    let initial = package_affine_pop(world, frame)
+    let end = package_affine_pop(world, frame)
+    let start = package_affine_pop(world, frame)
+    let length = package_affine_pop(world, frame)
+    let pointer = package_affine_pop(world, frame)
+    let view = package_affine_view(&world, frame, pointer, length)
+    let zero = proof_integer(0)
+    let count = package_affine_new_row(rows, symbols, end, start, true, zero, false)
+    let absolute_start = package_affine_absolute_index(rows, symbols, view.offset, start)
+    let absolute_end = package_affine_absolute_index(rows, symbols, view.offset, end)
+    let fold = PackageAffineFold { origin: view.origin, start: absolute_start, end: absolute_end, count: count,
+        initial: initial, expected: expected, radix: profile.radix, bias: profile.bias }
+    let invalid = PackageAffineFoldDecision { mode: 0, fold: fold }
+    if view.origin == FILE_FAILURE or package_affine_view_type(&world, frame, view.origin) modulo PACKAGE_AFFINE_MUTABLE_SLICE != 8
+        or start == 0 or start >= PACKAGE_AFFINE_POINTER_BASE or end == 0 or end >= PACKAGE_AFFINE_POINTER_BASE
+        or initial == 0 or initial >= PACKAGE_AFFINE_POINTER_BASE or expected == 0 or expected >= PACKAGE_AFFINE_POINTER_BASE
+        or count == 0 or absolute_start == 0 or absolute_end == 0 { return invalid }
+    let remaining = package_affine_new_row(rows, symbols, length, end, true, zero, false)
+    if package_affine_fold_goal(&rows, &world, frame, start, leaves, roots) == false
+        or package_affine_fold_goal(&rows, &world, frame, count, leaves, roots) == false
+        or package_affine_fold_goal(&rows, &world, frame, remaining, leaves, roots) == false { return invalid }
+    let empty = package_affine_literal(rows, symbols, 0)
+    if package_affine_exact_equality(rows, symbols, &world, frame, count, empty) {
+        return PackageAffineFoldDecision { mode: PACKAGE_FOLD_EMPTY, fold: fold }
+    }
+    let step = package_affine_fold_step(rows, symbols, &world, frame, &fold)
+    if step.mode != 0 { return PackageAffineFoldDecision { mode: step.mode, fold: fold } }
+    if package_affine_validate_fold_step(rows, symbols, &world, frame, &fold, &step, leaves, roots) == false { return invalid }
+    PackageAffineFoldDecision { mode: PACKAGE_FOLD_KNOWN, fold: fold }
+}
+
+function package_affine_split_fold(plan: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, rows: &mutable Slice<UnsignedWord>, leaves: &mutable Slice<UInt8>,
+    roots: &mutable Slice<UnsignedWord>, depth: UnsignedWord, fold: &PackageAffineFold)
+    -> Bool effects { read(plan), read(world), write(world), read(rows), write(rows), read(leaves), write(leaves),
+        read(roots), write(roots), read(fold) } {
+    if depth + 1 >= PACKAGE_AFFINE_PATH_DEPTH { return false }
+    let parent = package_affine_frame(depth)
+    let child = package_affine_frame(depth + 1)
+    let one = package_affine_literal(rows, symbols, 1)
+    let zero = package_affine_literal(rows, symbols, 0)
+    package_affine_copy_path(world, parent, child)
+        and package_affine_remember_fold(world, child, fold)
+        and package_affine_push(world, child, one)
+        and package_affine_run(plan, symbols, world, rows, leaves, roots, depth + 1)
+        and package_affine_copy_path(world, parent, child)
+        and package_affine_push(world, child, zero)
+        and package_affine_run(plan, symbols, world, rows, leaves, roots, depth + 1)
+}

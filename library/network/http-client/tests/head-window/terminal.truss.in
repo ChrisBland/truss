@@ -1,0 +1,186 @@
+const FetchComplete: UInt8 = 0
+const NetworkFailure: UInt8 = 2
+const ExchangeTimedOut: UInt8 = 3
+const InvalidResponse: UInt8 = 4
+const ResponseLimit: UInt8 = 5
+const TruncatedResponse: UInt8 = 6
+
+const REPORT_PROGRESS: UInt8 = 0
+const REPORT_EOF: UInt8 = 1
+const REPORT_TIMEOUT: UInt8 = 2
+const REPORT_ERROR: UInt8 = 3
+
+record HeadRead { origin: UnsignedWord, status: UInt8 }
+
+function report_receive_end(report: UInt8, capacity: UnsignedWord) -> UInt8 imports B = BufferedBytes
+    requires report <= REPORT_ERROR
+    ensures if report == REPORT_EOF { result == TruncatedResponse } else {
+        if report == REPORT_TIMEOUT { result == ExchangeTimedOut } else { result == NetworkFailure }
+    }
+    terminates
+{
+    if report == REPORT_EOF { return @read_eof@ }
+    if report == REPORT_TIMEOUT { return @read_timeout@ }
+    if report == REPORT_PROGRESS {
+        let mutable window = B.filled(0)
+        let accepted = publish_receive(&mutable window, capacity, 0)
+        proof { assert accepted == false }
+        return @bad_progress@
+    }
+    @read_error@
+}
+
+const ReadExhausted: UInt8 = 11
+
+function collect_head_reason(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, buffer: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, script: &mutable ReceiveScript, head: &mutable Slice<UInt8>,
+    start: UnsignedWord) -> HeadRead imports C = HttpClient, B = BufferedBytes
+    effects { read(wire), read(widths), read(buffer), write(buffer), read(window), write(window),
+        read(script), write(script), read(head), write(head) }
+    requires window.first <= window.last and window.last <= buffer.len
+    requires start <= wire.len and script.next <= wire.len and script.part <= widths.len
+    requires to_natural(start) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+    requires same_bytes(buffer, window.first, wire, start, window.last - window.first)
+    ensures result.origin >= start and result.origin <= wire.len
+        and (if result.status == FetchComplete {
+            result.origin - start <= head.len
+                and same_bytes(head, 0, wire, start, result.origin - start)
+        } else { true })
+        and window.first <= window.last and window.last <= buffer.len
+        and (if result.status == ReadExhausted { window.first == window.last } else { true })
+        and to_natural(result.origin) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+        and same_bytes(buffer, window.first, wire, result.origin, window.last - window.first)
+    terminates
+{
+    let mutable origin = start
+    let mutable cursor = C.begin_head()
+    while true
+        invariant origin >= start
+        invariant origin <= wire.len
+        invariant window.first <= window.last
+        invariant window.last <= buffer.len
+        invariant script.next <= wire.len
+        invariant script.part <= widths.len
+        invariant to_natural(origin) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+        invariant same_bytes(buffer, window.first, wire, origin, window.last - window.first)
+        invariant cursor.used <= head.len
+        invariant to_natural(start) + to_natural(cursor.used) == to_natural(origin)
+        invariant same_bytes(head, 0, wire, start, cursor.used)
+        decreases to_natural(wire.len) - to_natural(origin)
+    {
+        let used = cursor.used
+        fill_exact_offer(wire, widths, buffer, window, script, origin)
+        if window.first == window.last {
+            return HeadRead { origin: origin, status: ReadExhausted }
+        }
+        let step = append_wire_head_frame(head, &mutable cursor, &buffer[0..buffer.len], window, wire, start, origin)
+        if step.status == ClientHeadLimit {
+            return HeadRead { origin: origin + step.consumed, status: ResponseLimit }
+        }
+        proof { assert to_natural(origin) + to_natural(step.consumed) <= to_natural(wire.len) }
+        origin = origin + step.consumed
+        if step.consumed == 0 {
+            let status = if step.status == ClientHeadLimit { @head_limit@ } else { @head_stalled@ }
+            return HeadRead { origin: origin, status: status }
+        }
+        proof { assert cursor.used <= head.len }
+        proof { assert to_natural(cursor.used) == to_natural(used) + to_natural(step.consumed) }
+        if step.status == ClientHeadLimit { return HeadRead { origin: origin, status: @head_limit@ } }
+        if step.status == ClientHeadReady { return HeadRead { origin: origin, status: @head_ready@ } }
+    }
+    HeadRead { origin: origin, status: InvalidResponse }
+}
+function report_at_boundary(origin: UnsignedWord, extent: UnsignedWord, report: UInt8)
+    -> UInt8
+    requires origin <= extent and report <= REPORT_ERROR
+    ensures result <= REPORT_ERROR and (if origin == extent { result == report } else { result == REPORT_PROGRESS })
+    terminates
+{
+    if origin == extent { report } else { REPORT_PROGRESS }
+}
+
+record TerminalCase { report: UInt8, capacity: UnsignedWord, status: UInt8, origin: UnsignedWord, assembled: Bool }
+
+function exact_terminal_suffix(input: &Slice<UInt8>, wire: &Slice<UInt8>, window: &B.BufferWindow,
+    origin: UnsignedWord, end: UnsignedWord) -> Bool imports B = BufferedBytes, X = Bytes
+    effects { read(input), read(wire), read(window) }
+{
+    if end < origin or end > wire.len { return false }
+    if window.first > window.last or window.last > input.len { return false }
+    if window.last - window.first != end - origin { return false }
+    X.matching_prefix(&input[window.first..window.last], 0, &wire[origin..end]) == end - origin
+}
+
+function terminal_status(head: &Slice<UInt8>, wire: &Slice<UInt8>, stop: HeadRead,
+    capacity: UnsignedWord, expected: TerminalCase) -> Bool imports C = HttpClient, X = Bytes
+    effects { read(head), read(wire) }
+{
+    if stop.status == FetchComplete {
+        if expected.assembled == false or stop.origin == 0 or stop.origin > wire.len { return false }
+        let length = stop.origin - 1
+        if length > head.len { return false }
+        if X.matching_prefix(&head[0..length], 0, &wire[1..stop.origin]) != length { return false }
+        let response = C.parse_response(&head[0..length], ClientGet)
+        let status = if @parse_rejected@ {
+            @bad_parse@
+        } else { FetchComplete }
+        return status == expected.status
+    }
+    if expected.assembled { return false }
+    if stop.status != ReadExhausted { return stop.status == expected.status }
+    if stop.origin > wire.len or expected.report > REPORT_ERROR { return false }
+    let report = report_at_boundary(stop.origin, wire.len, expected.report)
+    report_receive_end(report, capacity) == expected.status
+}
+
+function terminal_case(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, expected: TerminalCase)
+    -> Bool imports B = BufferedBytes effects { read(wire), read(widths) }
+{
+    if wire.len == 0 or expected.capacity > 32 { return false }
+    let mutable input: [UInt8; 8] = [165; 8]
+    let mutable head: [UInt8; 32] = [25; 32]
+    let mutable window = B.filled(0)
+    let mutable script = ReceiveScript { next: 1, part: 0 }
+    let stop = collect_head_reason(wire, widths, &mutable input[0..8], &mutable window, &mutable script,
+        &mutable head[0..expected.capacity], 1)
+    if stop.origin != expected.origin { return false }
+    if exact_terminal_suffix(&input[0..8], wire, &window, stop.origin, script.next) == false { return false }
+    terminal_status(&head[0..expected.capacity], wire, stop, input.len, expected)
+}
+
+function every_positive_cut(wire: &Slice<UInt8>, expected: TerminalCase)
+    -> Bool effects { read(wire) }
+{
+    if wire.len < 3 { return false }
+    let mutable cut: UnsignedWord = 1
+    while cut < wire.len - 1 {
+        let widths: [UnsignedWord; 2] = [cut, wire.len - 1 - cut]
+        if terminal_case(wire, &widths[0..2], expected) == false { return false }
+        cut = cut + 1
+    }
+    true
+}
+
+function check_terminal_cases() -> UInt8 {
+    let partial = "qHTTP/1.1 20"
+    let good = "qHTTP/1.1 200 OK\r\n\r\nrest"
+    let malformed = "qNOTHTTP\r\n\r\nrest"
+    if every_positive_cut(&partial, TerminalCase { report: REPORT_EOF, capacity: 32,
+        status: TruncatedResponse, origin: partial.len, assembled: false }) == false { return 4 }
+    if every_positive_cut(&partial, TerminalCase { report: REPORT_TIMEOUT, capacity: 32,
+        status: ExchangeTimedOut, origin: partial.len, assembled: false }) == false { return 5 }
+    if every_positive_cut(&partial, TerminalCase { report: REPORT_ERROR, capacity: 32,
+        status: NetworkFailure, origin: partial.len, assembled: false }) == false { return 6 }
+    let zero: [UnsignedWord; 1] = [0]
+    if terminal_case(&good, &zero[0..1], TerminalCase { report: REPORT_EOF, capacity: 32,
+        status: NetworkFailure, origin: 1, assembled: false }) == false { return 7 }
+    if every_positive_cut(&good, TerminalCase { report: REPORT_EOF, capacity: 4,
+        status: ResponseLimit, origin: 5, assembled: false }) == false { return 8 }
+    if every_positive_cut(&good, TerminalCase { report: REPORT_EOF, capacity: 0,
+        status: ResponseLimit, origin: 1, assembled: false }) == false { return 9 }
+    if every_positive_cut(&malformed, TerminalCase { report: REPORT_EOF, capacity: 32,
+        status: InvalidResponse, origin: malformed.len - 4, assembled: true }) == false { return 10 }
+    if every_positive_cut(&good, TerminalCase { report: REPORT_EOF, capacity: 32,
+        status: FetchComplete, origin: good.len - 4, assembled: true }) == false { return 11 }
+    0
+}

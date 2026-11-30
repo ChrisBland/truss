@@ -1,0 +1,178 @@
+function match_query(query: &Slice<UInt8>, expected: &Slice<UInt8>, transaction: UInt16) -> Bool
+    imports Q = DnsWire, B = Bytes effects { read(query), read(expected) }
+{
+    let mutable candidate: [UInt8; 271] = [0; 271]
+    match Q.query(expected, transaction, true, 1, &mutable candidate) {
+        DnsQueryWritten(count) => count == query.len and B.starts_with(query, 0, &candidate[0..count]),
+        DnsInvalidHost => false, DnsQueryNoSpace(_) => false,
+    }
+}
+
+function write_alias(stream: &mutable T.Stream, query: &Slice<UInt8>, deadline: UnsignedWord)
+    -> Bool imports T = Tcp, B = Bytes effects { host_io, read(stream), write(stream), read(query) }
+{
+    let mutable output: [UInt8; 512] = [0; 512]
+    let prefix = response_prefix(query, 33152, 1, &mutable output)
+    if prefix == 0 or prefix > output.len { return false }
+    // owner.local, pointing back to the second label of node.local.
+    let alias: [UInt8; 20] = [192, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 8, 5, 'o', 'w', 'n', 'e', 'r', 192, 17]
+    let written = B.copy(&mutable output, prefix, &alias, 0, alias.len)
+    if written.ok == false or written.next > output.len { return false }
+    fixture_frame(stream, &output[0..written.next], deadline)
+}
+
+function answer_tcp(listener: &mutable T.Listener, query: &Slice<UInt8>, deadline: UnsignedWord)
+    -> Bool imports T = Tcp, B = Bytes, E = ByteOrder
+    effects { host_io, read(listener), write(listener), read(query) }
+{
+    let mutable stream = T.accept_until(listener, deadline)
+    defer close_dns_stream(stream)
+    if T.stream_open(&stream) == false { return false }
+    let mutable prefix: [UInt8; 2] = [0; 2]
+    if tcp_read(&mutable stream, &mutable prefix, deadline) != READY { return false }
+    let count = UnsignedWord(E.read_big_16(&prefix))
+    let mutable packet: [UInt8; 271] = [0; 271]
+    if count != query.len or count > packet.len { return false }
+    if tcp_read(&mutable stream, &mutable packet[0..count], deadline) != READY
+        or B.starts_with(&packet[0..count], 0, query) == false { return false }
+    write_alias(&mutable stream, query, deadline)
+}
+
+record FixtureStep { step: UInt8, transaction: UInt16, previous: UInt16, deadline: UnsignedWord }
+
+function answer_step(server: &U.Socket, noise: &U.Socket, listener: &mutable T.Listener, remote: &U.UdpEndpoint,
+    query: &Slice<UInt8>, current: &FixtureStep)
+    -> Bool imports U = Udp, T = Tcp
+    effects { host_io, read(server), read(noise), read(listener), write(listener), read(remote), read(query), read(current) }
+{
+    if current.step == 0 {
+        return match_query(query, &"node.missing.test", current.transaction)
+            and unrelated_responses(server, noise, remote, query)
+            and send_response(server, remote, query, &"", 33155, 0)
+    }
+    if current.step == 1 {
+        return match_query(query, &"node.local", current.transaction)
+            and send_response(server, remote, query, &"", 33664, 0)
+            and answer_tcp(listener, query, current.deadline)
+    }
+    if current.step == 2 {
+        if current.transaction == current.previous or match_query(query, &"owner.local", current.transaction) == false { return false }
+    } else if match_query(query, &"node.local.", current.transaction) == false {
+        return false
+    }
+    let answer: [UInt8; 16] = [192, 12, 0, 1, 0, 1, 0, 0, 0, 90, 0, 4, 192, 0, 2, 77]
+    send_response(server, remote, query, &answer, 33152, 1)
+}
+
+function server_run(server: &U.Socket, alternate: &U.Socket, noise: &U.Socket, listener: &mutable T.Listener) -> UInt8
+    imports U = Udp, T = Tcp, E = ByteOrder
+    effects { host_io, read(server), read(alternate), read(noise), read(listener), write(listener) }
+{
+    let deadline = match deadline_after(6000000000) { Some(value) => value, None => { return 41 } }
+    let mutable step: UInt8 = 0
+    let mutable previous: UInt16 = 0
+    let mutable bytes: [UInt8; 512] = [0; 512]
+    while step < 3 invariant step <= 3 {
+        let packet = match wait_query(server, &mutable bytes, deadline) {
+            Some(value) => value, None => { return 42 },
+        }
+        if packet.count < 2 or packet.count > bytes.len { return 43 }
+        let transaction = E.read_big_16(&bytes[0..2])
+        let current = FixtureStep { step: step, transaction: transaction, previous: previous, deadline: deadline }
+        if answer_step(server, noise, listener, &packet.peer, &bytes[0..packet.count], &current) == false {
+            return 44 + step
+        }
+        previous = transaction
+        step = step + 1
+    }
+    let rejected = match wait_query(alternate, &mutable bytes, deadline) {
+        Some(value) => value, None => { return 48 },
+    }
+    if rejected.count < 2 or rejected.count > bytes.len { return 49 }
+    if match_query(&bytes[0..rejected.count], &"node.local.", E.read_big_16(&bytes[0..2])) == false
+        or send_response(alternate, &rejected.peer, &bytes[0..rejected.count], &"", 33154, 0) == false { return 50 }
+    let accepted = match wait_query(server, &mutable bytes, deadline) {
+        Some(value) => value, None => { return 51 },
+    }
+    if accepted.count < 2 or accepted.count > bytes.len { return 52 }
+    let last = FixtureStep { step: 3, transaction: E.read_big_16(&bytes[0..2]), previous: 0, deadline: deadline }
+    if answer_step(server, noise, listener, &accepted.peer, &bytes[0..accepted.count], &last) == false { return 53 }
+    0
+}
+
+function published_check(output: &Slice<UInt8>) -> Bool imports R = DnsResolver effects { read(output) } {
+    match R.address(output, 0) {
+        Some(found) => found.family == 4 and found.high == 0 and found.low == 3221226061 and found.ttl == 90,
+        None => false,
+    }
+}
+
+function is_expected_result(result: D.DnsLookupResult, expected: UInt8) -> Bool imports D = DnsClient {
+    match result {
+        DnsLookupReady(value) => expected == 0 and value.count == 1
+            and value.alias_hops == 1 and value.minimum_alias_ttl == 60,
+        DnsLookupInvalidConfig => expected == 1,
+        DnsLookupDeadline => expected == 2,
+        DnsLookupLimit => expected == 3,
+        DnsLookupInvalidName => false, DnsLookupNameError => false, DnsLookupNoAddress => false,
+        DnsLookupServerError(_) => false, DnsLookupTransport => false, DnsLookupClock => false,
+        DnsLookupEntropy => false, DnsLookupMalformed => false, DnsLookupAliasCycle => false,
+        DnsLookupAliasDepth => false,
+    }
+}
+
+function client_checks(port: UInt16) -> UInt8 imports D = DnsClient effects { host_io } {
+    let config = "nameserver 127.0.0.1\ndomain unused.test\nsearch missing.test local\noptions ndots:1 timeout:1 attempts:1 rotate"
+    let deadline = match deadline_after(4000000000) { Some(value) => value, None => { return 9 } }
+    let request = D.DnsLookup {
+        deadline: deadline, kind: 1, port: port, maximum_addresses: 2, maximum_alias_hops: 1, rotation: 12,
+    }
+    let mutable buffer: [UInt8; 42] = [165; 42]
+    if is_expected_result(D.lookup(&config, &"node", &request, &mutable buffer), 0) == false
+        or published_check(&buffer[0..21]) == false or untouched(&buffer[21..42]) == false { return 10 }
+    let alternate = "nameserver 127.0.0.1\nnameserver ::1\noptions timeout:1 attempts:1 rotate"
+    let rotated = D.DnsLookup {
+        deadline: deadline, kind: 1, port: port, maximum_addresses: 2, maximum_alias_hops: 1, rotation: 1,
+    }
+    let mutable short: [UInt8; 20] = [165; 20]
+    if is_expected_result(D.lookup(&alternate, &"node.local.", &rotated, &mutable short), 3) == false
+        or untouched(&short) == false { return 11 }
+    let expired = D.DnsLookup {
+        deadline: 0, kind: 1, port: port, maximum_addresses: 2, maximum_alias_hops: 1, rotation: 0,
+    }
+    let mutable unchanged: [UInt8; 21] = [165; 21]
+    if is_expected_result(D.lookup(&config, &"node", &expired, &mutable unchanged), 2) == false
+        or untouched(&unchanged) == false { return 12 }
+    let bad = "nameserver 127.0.0.1\noptions timeout:0"
+    if is_expected_result(D.lookup(&bad, &"node", &request, &mutable unchanged), 1) == false
+        or untouched(&unchanged) == false { return 13 }
+    0
+}
+
+function main() -> UInt8 imports U = Udp, W = ProcessWorkers, T = Tcp effects { host_io } {
+    let mutable listener = T.listen_ipv4(T.ipv4(127, 0, 0, 1), 0)
+    defer close_listener(listener)
+    let port = T.local_port(&listener)
+    if T.listener_open(&listener) == false or port == 0 { return 6 }
+    let server = U.open(U.UdpEndpoint { family: 4, high: 0, low: 2130706433, scope: 0, port: port })
+    defer close_socket(server)
+    let alternate = U.open(U.UdpEndpoint { family: 6, high: 0, low: 1, scope: 0, port: port })
+    defer close_socket(alternate)
+    let noise = U.open(U.UdpEndpoint { family: 4, high: 0, low: 2130706433, scope: 0, port: 0 })
+    defer close_socket(noise)
+    match U.local_endpoint(&server) { Some(_) => {}, None => { return 1 } };
+    match U.local_endpoint(&noise) { Some(_) => {}, None => { return 2 } };
+    match U.local_endpoint(&alternate) { Some(_) => {}, None => { return 3 } };
+    let mutable pool = W.begin()
+    defer close_workers(pool)
+    match W.start_worker(&mutable pool) {
+        Child => server_run(&server, &alternate, &noise, &mutable listener),
+        Started => {
+            let checked = client_checks(port)
+            if checked != 0 { return checked }
+            reap(&mutable pool)
+        },
+        WorkerLimit => 4,
+        SpawnFailed(_) => 5,
+    }
+}

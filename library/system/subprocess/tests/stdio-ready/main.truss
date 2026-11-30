@@ -1,0 +1,205 @@
+function test_deadline() -> UnsignedWord imports C = Clock effects { host_io } {
+    match C.monotonic_nanoseconds() {
+        Reading(now) => if now <= 18446744069709551615 { now + 4000000000 } else { 0 },
+        ClockUnavailable => 0,
+    }
+}
+
+function idle_outcome(child: &X.Child, deadline: UnsignedWord) -> Bool
+    imports X = Subprocess effects { host_io, read(child) }
+{
+    let interests = X.StdioInterest { stdin_writable: false, stdout_readable: false }
+    match X.wait_stdio_ready(child, interests, deadline, false, 0) {
+        StdioWaitIdle => true,
+        StdioReady(_) => false, StdioNotReady => false, StdioWaitInterrupted => false,
+        StdioWaitCancelled => false, StdioWaitExpired => false, StdioWaitClockUnavailable => false,
+        StdioWaitFailed(_) => false,
+    }
+}
+
+function stop_precedence(child: &X.Child, deadline: UnsignedWord) -> Bool
+    imports X = Subprocess effects { host_io, read(child) }
+{
+    let interests = X.StdioInterest { stdin_writable: true, stdout_readable: true }
+    let cancelled = match X.wait_stdio_ready(child, interests, 0, true, 20) {
+        StdioWaitCancelled => true,
+        StdioReady(_) => false, StdioWaitIdle => false, StdioNotReady => false,
+        StdioWaitInterrupted => false, StdioWaitExpired => false, StdioWaitClockUnavailable => false,
+        StdioWaitFailed(_) => false,
+    }
+    let expired = match X.wait_stdio_ready(child, interests, 0, false, 20) {
+        StdioWaitExpired => true,
+        StdioReady(_) => false, StdioWaitIdle => false, StdioNotReady => false,
+        StdioWaitInterrupted => false, StdioWaitCancelled => false, StdioWaitClockUnavailable => false,
+        StdioWaitFailed(_) => false,
+    }
+    cancelled and expired and idle_outcome(child, deadline)
+}
+
+function bounded_wait(child: &X.Child, deadline: UnsignedWord) -> Bool
+    imports X = Subprocess, C = Clock effects { host_io, read(child) }
+{
+    let output_only = X.StdioInterest { stdin_writable: false, stdout_readable: true }
+    let ready = match X.wait_stdio_ready(child, output_only, deadline, false, 0) {
+        StdioNotReady => true,
+        StdioReady(_) => false, StdioWaitIdle => false, StdioWaitInterrupted => false,
+        StdioWaitCancelled => false, StdioWaitExpired => false, StdioWaitClockUnavailable => false,
+        StdioWaitFailed(_) => false,
+    }
+    if ready == false { return false }
+    let start = match C.monotonic_nanoseconds() {
+        Reading(value) => value, ClockUnavailable => { return false },
+    }
+    let paused = match X.wait_stdio_ready(child, output_only, deadline, false, 2) {
+        StdioNotReady => true,
+        StdioReady(_) => false, StdioWaitIdle => false, StdioWaitInterrupted => false,
+        StdioWaitCancelled => false, StdioWaitExpired => false, StdioWaitClockUnavailable => false,
+        StdioWaitFailed(_) => false,
+    }
+    if paused == false { return false }
+    match C.monotonic_nanoseconds() {
+        Reading(value) => value >= start and value - start >= 1000000,
+        ClockUnavailable => false,
+    }
+}
+
+function input_ready(child: &X.Child, deadline: UnsignedWord) -> Bool
+    imports X = Subprocess effects { host_io, read(child) }
+{
+    let input = X.StdioInterest { stdin_writable: true, stdout_readable: false }
+    match X.wait_stdio_ready(child, input, deadline, false, 0) {
+        StdioReady(flags) => {
+            proof { assert flags.stdout_readable == false and flags.stdout_terminal == false }
+            flags.stdin_writable and flags.stdin_terminal == false
+        },
+        StdioWaitIdle => false, StdioNotReady => false, StdioWaitInterrupted => false,
+        StdioWaitCancelled => false, StdioWaitExpired => false, StdioWaitClockUnavailable => false,
+        StdioWaitFailed(_) => false,
+    }
+}
+
+function saturate_input(child: &X.Child, deadline: UnsignedWord) -> Bool
+    imports X = Subprocess effects { host_io, read(child) }
+{
+    let input: [UInt8; 4096] = [42; 4096]
+    let input_interest = X.StdioInterest { stdin_writable: true, stdout_readable: false }
+    let mutable offers: UnsignedWord = 0
+    while offers < 512 invariant offers <= 512 {
+        match X.write_stdin(child, &input) {
+            StdioProgress(_) => {},
+            StdioInterrupted => {},
+            StdioWouldBlock => {
+                return match X.wait_stdio_ready(child, input_interest, deadline, false, 2) {
+                    StdioNotReady => true,
+                    StdioReady(_) => false, StdioWaitIdle => false, StdioWaitInterrupted => false,
+                    StdioWaitCancelled => false, StdioWaitExpired => false, StdioWaitClockUnavailable => false,
+                    StdioWaitFailed(_) => false,
+                }
+            },
+            StdioEnd => { return false }, StdioIdle => { return false }, StdioFailed(_) => { return false },
+        };
+        offers = offers + 1
+    }
+    false
+}
+
+function blocked_child(deadline: UnsignedWord) -> UInt8 imports X = Subprocess effects { host_io } {
+    let mutable child = X.start_stdio(&"/bin/sleep\0", &"20\0", &"")
+    let code: UInt8 = if X.stdio_setup(&child) != StdioStarted { 2 }
+        else if stop_precedence(&child, deadline) == false { 3 }
+        else if bounded_wait(&child, deadline) == false { 4 }
+        else if input_ready(&child, deadline) == false { 5 }
+        else if saturate_input(&child, deadline) == false { 6 }
+        else if X.close_stdin(&mutable child) != 0 { 7 }
+        else {
+            let input = X.StdioInterest { stdin_writable: true, stdout_readable: false }
+            match X.wait_stdio_ready(&child, input, deadline, false, 20) {
+                StdioWaitIdle => 0,
+                StdioReady(_) => 8, StdioNotReady => 8, StdioWaitInterrupted => 8,
+                StdioWaitCancelled => 8, StdioWaitExpired => 8, StdioWaitClockUnavailable => 8,
+                StdioWaitFailed(_) => 8,
+            }
+        }
+    let closed = X.close_stdio(child)
+    if code != 0 { code } else if closed != 0 { 9 } else { 0 }
+}
+
+function poll_until_exit(child: &mutable X.Child) -> Bool
+    imports X = Subprocess, W = ProcessWorkers effects { host_io, read(child), write(child) }
+{
+    let mutable attempts: UnsignedWord = 0
+    while attempts < 200 invariant attempts <= 200 {
+        match X.poll_stdio(child) {
+            StdioExited(code) => { return code == 0 },
+            StdioRunning => { if W.pause(1) == false { return false } },
+            StdioWaitFailed(_) => { return false },
+        };
+        attempts = attempts + 1
+    }
+    false
+}
+
+function drain_after_exit(child: &X.Child, deadline: UnsignedWord) -> UInt8
+    imports X = Subprocess effects { host_io, read(child) }
+{
+    let both = X.StdioInterest { stdin_writable: true, stdout_readable: true }
+    let output = X.StdioInterest { stdin_writable: false, stdout_readable: true }
+    let selected = match X.wait_stdio_ready(child, both, deadline, false, 20) {
+        StdioReady(flags) => flags.stdin_terminal and (flags.stdout_readable or flags.stdout_terminal),
+        StdioWaitIdle => false, StdioNotReady => false, StdioWaitInterrupted => false,
+        StdioWaitCancelled => false, StdioWaitExpired => false, StdioWaitClockUnavailable => false,
+        StdioWaitFailed(_) => false,
+    }
+    if selected == false { return 12 }
+    let mutable bytes: [UInt8; 3] = [7; 3]
+    match X.read_stdout(child, &mutable bytes[0..1]) {
+        StdioProgress(count) => { if count != 1 or bytes[0] != 'x' { return 13 } },
+        StdioEnd => { return 13 }, StdioIdle => { return 13 }, StdioInterrupted => { return 13 },
+        StdioWouldBlock => { return 13 }, StdioFailed(_) => { return 13 },
+    };
+    match X.read_stdout(child, &mutable bytes[1..2]) {
+        StdioProgress(count) => { if count != 1 or bytes[1] != 'y' or bytes[2] != 7 { return 14 } },
+        StdioEnd => { return 14 }, StdioIdle => { return 14 }, StdioInterrupted => { return 14 },
+        StdioWouldBlock => { return 14 }, StdioFailed(_) => { return 14 },
+    };
+    let hanging = match X.wait_stdio_ready(child, output, deadline, false, 20) {
+        StdioReady(flags) => flags.stdout_terminal and flags.stdin_writable == false
+            and flags.stdin_terminal == false,
+        StdioWaitIdle => false, StdioNotReady => false, StdioWaitInterrupted => false,
+        StdioWaitCancelled => false, StdioWaitExpired => false, StdioWaitClockUnavailable => false,
+        StdioWaitFailed(_) => false,
+    }
+    if hanging == false { return 15 }
+    match X.read_stdout(child, &mutable bytes) {
+        StdioEnd => 0,
+        StdioProgress(_) => 16, StdioIdle => 16, StdioInterrupted => 16,
+        StdioWouldBlock => 16, StdioFailed(_) => 16,
+    }
+}
+
+function exited_child(deadline: UnsignedWord) -> UInt8 imports X = Subprocess effects { host_io } {
+    let mutable child = X.start_stdio(&"/bin/sh\0", &"-c\0printf xy\0", &"")
+    let code: UInt8 = if X.stdio_setup(&child) != StdioStarted { 10 }
+        else if poll_until_exit(&mutable child) == false { 11 }
+        else { drain_after_exit(&child, deadline) }
+    let closed = X.close_stdio(child)
+    if code != 0 { code } else if closed != 0 { 17 } else { 0 }
+}
+
+function main() -> UInt8 imports X = Subprocess effects { host_io } {
+    let deadline = test_deadline()
+    if deadline == 0 { return 1 }
+    let inert = X.start_stdio(&"", &"", &"")
+    let stopped = stop_precedence(&inert, deadline)
+    let inactive = X.StdioInterest { stdin_writable: true, stdout_readable: true }
+    let idle = match X.wait_stdio_ready(&inert, inactive, deadline, false, 20) {
+        StdioWaitIdle => true,
+        StdioReady(_) => false, StdioNotReady => false, StdioWaitInterrupted => false,
+        StdioWaitCancelled => false, StdioWaitExpired => false, StdioWaitClockUnavailable => false,
+        StdioWaitFailed(_) => false,
+    }
+    if X.close_stdio(inert) != 0 or stopped == false or idle == false { return 18 }
+    let blocked = blocked_child(deadline)
+    if blocked != 0 { return blocked }
+    exited_child(deadline)
+}

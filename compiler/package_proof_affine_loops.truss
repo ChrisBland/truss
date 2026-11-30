@@ -1,0 +1,300 @@
+// Copyright Bret Taylor
+
+const PACKAGE_AFFINE_LOOP_GUARD: UnsignedWord = 77
+const PACKAGE_AFFINE_LOOP_HAVOC: UnsignedWord = 78
+const PACKAGE_AFFINE_LOOP_RANK: UnsignedWord = 79
+const PACKAGE_AFFINE_LOOP_BACK: UnsignedWord = 80
+const PACKAGE_AFFINE_LOOP_MEMORY: UnsignedWord = 83
+const PACKAGE_AFFINE_LOOP_RECORD_HAVOC: UnsignedWord = 108
+
+record PackageAffineLoop {
+    marker: UnsignedWord, head: UnsignedWord, guard: UnsignedWord, back: UnsignedWord, metadata: UnsignedWord,
+}
+
+function package_affine_next_loop(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>,
+    start: UnsignedWord, end: UnsignedWord) -> PackageAffineLoop effects { read(state), read(words) } {
+    let absent = PackageAffineLoop { marker: 0, head: 0, guard: 0, back: 0, metadata: 0 }
+    let invalid = PackageAffineLoop { marker: 0, head: 0, guard: 0, back: 0, metadata: FILE_FAILURE }
+    let mutable at = start
+    while at < end and words[at] != PROOF_LOOP_INSTRUCTION { at = at + 4 }
+    if at == end { return absent }
+
+    let metadata = words[at + 3]
+    let head = at + 4
+    if metadata == 0 or metadata > state.len or state.len - metadata < PROOF_LOOP_WORDS {
+        return invalid
+    }
+    let guard = state[metadata + 2]
+    let back = state[metadata + 3]
+    if guard <= head or back <= guard or back >= end or end - back < 8
+        or (guard - head) modulo 4 != 0 or (back - head) modulo 4 != 0
+        or words[head] != 7 or words[head + 1] != words[at + 1]
+        or words[guard] != 9 or words[guard + 1] != words[at + 2]
+        or words[back] != 8 or words[back + 1] != words[at + 1]
+        or words[back + 4] != 7 or words[back + 5] != words[at + 2] { return invalid }
+
+    let mutable instruction = head + 4
+    while instruction < back {
+        if words[instruction] == PROOF_LOOP_INSTRUCTION { return invalid }
+        instruction = instruction + 4
+    }
+    PackageAffineLoop { marker: at, head: head, guard: guard, back: back, metadata: metadata }
+}
+
+// A native record permutation needs explicit induction across the
+// arbitrary-head memory invalidation, like the separately checked pair loop.
+function package_affine_loop_record_permutation(state: &Slice<UnsignedWord>, formula: UnsignedWord, depth: UnsignedWord)
+    -> Bool effects { read(state) } {
+    if formula == 0 or formula > state[PARSER_PROOF_NODE_COUNT] or depth >= PACKAGE_AFFINE_GHOST_DEPTH { return false }
+    let row = proof_node_row(state, formula)
+    let kind = state[row]
+    if kind == PROOF_PAIR_PERMUTED { return state[row + 1] == state[row + 2] }
+    if kind == PROOF_BYTES_IF or kind == PROOF_IF {
+        return package_affine_loop_record_permutation(state, state[row + 2], depth + 1)
+            or package_affine_loop_record_permutation(state, state[row + 3], depth + 1)
+    }
+    if kind == 40 or kind == PROOF_BYTES_AND {
+        return package_affine_loop_record_permutation(state, state[row + 1], depth + 1)
+            or package_affine_loop_record_permutation(state, state[row + 2], depth + 1)
+    }
+    false
+}
+
+function package_affine_loop_invariants(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, first_clause: UnsignedWord, first: UnsignedWord, operation: UnsignedWord,
+    native_permutation: Bool)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    let mutable clause = first_clause
+    let mutable at = first
+    let mutable count: UnsignedWord = 0
+    while clause != 0 {
+        if clause > state[PARSER_PROOF_NODE_COUNT] or count >= PACKAGE_AFFINE_GHOST_DEPTH { return 0 }
+        let row = proof_node_row(state, clause)
+        let formula = state[row + 1]
+        let heap = package_affine_heap_contains(state, formula, 0, false)
+        at = if native_permutation or heap {
+            let action = if operation == PACKAGE_AFFINE_REQUIRES { operation } else { PACKAGE_AFFINE_ENSURES }
+            let edge = PackageAffineHeapClause { formula: state[row + 1], first: at, action: action, depth: 0, paired: false }
+            package_affine_heap_ghost(state, plan, scope, &edge)
+        } else { package_affine_ghost(state, plan, state[row + 1], at, 0, scope) }
+        if at == 0 { return 0 }
+        at = package_affine_instruction(plan, at, operation, 0)
+        if at == 0 { return 0 }
+        clause = state[row]
+        count = count + 1
+    }
+    at
+}
+
+// Recognize the typed storage descriptor updated by record initialization.
+function package_affine_record_length_store(words: &Slice<UnsignedWord>, at: UnsignedWord, floor: UnsignedWord)
+    -> Bool effects { read(words) } {
+    if at < floor or at - floor < 16 or at + 3 >= words.len or words[at] != 5
+        or words[at + 1] == 0 or words[at + 2] != 64 or words[at - 16] != RECORD_INDEX_STORE { return false }
+    let element = words[at - 15]
+    if native_record_type(element) == false { return false }
+    let width = value_words(element)
+    let distance = 16 + 4 * (width + 8)
+    if at - floor < distance { return false }
+    let begin = at - distance
+    let slot = words[at + 1] - 1
+    words[begin] == OWNED_USE_INSTRUCTION and words[begin + 1] == slot
+        and words[begin + 3] == 3 + OWNED_RELEASE_REQUIRED
+        and words[begin + 4] == 4 and words[begin + 5] == slot + 1
+        and words[begin + 8] == 4 and words[begin + 9] == slot + 2
+        and words[begin + 12] == 32 and words[begin + 13] == 64 and words[begin + 16] == 9
+        and words[begin + 20] == 4 and words[begin + 21] == slot
+        and words[begin + 24] == 4 and words[begin + 25] == slot + 2
+        and words[begin + 28] == 4 and words[begin + 29] == slot + 1
+        and words[at - 12] == 4 and words[at - 11] == slot + 1
+        and words[at - 8] == 3 and words[at - 7] == 1
+        and words[at - 4] == 20 and words[at - 3] == 64
+}
+
+// Stores identify changed frame slots. A slot allocated in the loop
+// body is still uninitialized when execution reaches the abstract head.
+function package_affine_loop_havoc(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, loop: &PackageAffineLoop, first: UnsignedWord, gaps: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(state), read(words), read(plan), write(plan), read(scope), read(loop), read(gaps) } {
+    let mutable adjusted: [UnsignedWord; PACKAGE_AFFINE_LOCAL_LIMIT] = [0; PACKAGE_AFFINE_LOCAL_LIMIT]
+    let mutable at = loop.head + 4
+    while at < loop.back {
+        let append = package_affine_loop_scalar_append(state, words, scope.id, loop, at)
+        if append != FILE_FAILURE {
+            let base = package_affine_local_slot(gaps, append, 3, scope.slots)
+            if base >= adjusted.len or adjusted.len - base < 3 { return 0 }
+            adjusted[base + 1] = FILE_FAILURE
+            at = at + 12
+        } else if package_affine_storage_initialize_element(words, at, loop.back) != 0
+            or package_affine_storage_pop_element(words, at, loop.back) != 0 {
+            let base = package_affine_local_slot(gaps, words[at + 1], 3, scope.slots)
+            if base >= adjusted.len or adjusted.len - base < 3 { return 0 }
+            adjusted[base + 1] = FILE_FAILURE
+        } else if words[at] == 5 {
+            let slot = package_affine_local_slot(gaps, words[at + 1], 1, scope.slots)
+            let bound = words[at + 2]
+            if slot >= adjusted.len or bound > SIGNED_INTEGER_BASE + 64 { return 0 }
+            if (package_affine_has_record_owner(state, function_record(scope.id))
+                    or package_affine_fresh_record_element(state, scope.id) != 0)
+                and package_affine_record_length_store(words, at, loop.head) {
+                if words[at + 1] == 0 { return 0 }
+                let base = package_affine_local_slot(gaps, words[at + 1] - 1, 3, scope.slots)
+                if base == FILE_FAILURE or slot != base + 1 { return 0 }
+                adjusted[slot] = FILE_FAILURE
+            } else if adjusted[slot] != FILE_FAILURE { adjusted[slot] = bound + 1 };
+        } else if words[at] == PROOF_BORROW_INSTRUCTION and words[at + 2] == 1 and loop.back - at >= 8
+            and words[at + 4] == 27 and words[at + 6] == 0 and words[at + 7] == 0 {
+            let ty = words[at + 1]
+            let width = package_affine_record_width(state, ty)
+            let record_slot = package_affine_local_slot(gaps, words[at + 5], width, scope.slots)
+            if record_slot >= adjusted.len or width > adjusted.len - record_slot { return 0 }
+            let mutable field: UnsignedWord = 0
+            while field < width {
+                let cell = package_affine_record_field_type(state, ty, field, 0)
+                if package_affine_scalar(cell) == false { return 0 }
+                adjusted[record_slot + field] = if cell == 2 { 2 } else { cell + 1 }
+                field = field + 1
+            }
+        };
+        at = at + 4
+    }
+    let mutable slot: UnsignedWord = 0
+    let mutable used = first
+    let locals = if gaps.len == 0 { scope.slots } else { adjusted.len }
+    while slot < locals {
+        if adjusted[slot] != 0 {
+            let inst = used
+            if adjusted[slot] == FILE_FAILURE {
+                if slot == 0 { return 0 }
+                used = package_affine_instruction(plan, inst, PACKAGE_AFFINE_STORAGE_HAVOC, slot - 1)
+                if used == 0 { return 0 }
+            } else {
+                used = package_affine_instruction(plan, inst, PACKAGE_AFFINE_LOOP_HAVOC, slot)
+                if used == 0 { return 0 }
+                let bound = adjusted[slot] - 1
+                plan[inst + 2] = if bound == 1 { 2 } else { bound }
+            };
+        };
+        slot = slot + 1
+    }
+    used
+}
+
+function package_affine_loop_record_havoc(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    id: UnsignedWord, first: UnsignedWord) -> UnsignedWord effects { read(state), write(plan) } {
+    let signature = function_record(id)
+    let mutable parameter: UnsignedWord = 0
+    let mutable slot: UnsignedWord = 0
+    let mutable used = first
+    while parameter < state[signature + 1] {
+        let ty = state[signature + 8 + parameter]
+        let access = state[signature + 24 + parameter]
+        if record_reference(ty) and access / 2 modulo 2 != 0 {
+            used = package_affine_record_havoc_fields(state, plan, state[signature + 7], ty, slot, used, PACKAGE_AFFINE_LOOP_RECORD_HAVOC)
+            if used == 0 { return 0 }
+        };
+        slot = slot + value_words(ty)
+        parameter = parameter + 1
+    }
+    used
+}
+
+// Entry and back-edge checks use the same explicit unconditional invariant.
+function package_affine_loop_permutation_slot(state: &Slice<UnsignedWord>, id: UnsignedWord,
+    clauses: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    let mutable clause = clauses
+    let mutable selected: UnsignedWord = 0
+    let mutable count: UnsignedWord = 0
+    while clause != 0 {
+        if clause > state[PARSER_PROOF_NODE_COUNT] or count >= PACKAGE_AFFINE_GHOST_DEPTH { return FILE_FAILURE }
+        let row = proof_node_row(state, clause)
+        let formula = state[row + 1]
+        if package_affine_loop_record_permutation(state, formula, 0) {
+            let node = proof_node_row(state, formula)
+            let slot = state[node + 1]
+            let ty = package_affine_parameter_at_slot(state, id, slot)
+            if selected != 0 or state[node] != PROOF_PAIR_PERMUTED or package_affine_record_slice(state, ty) == 0
+                or mutable_borrow(ty) == false { return FILE_FAILURE }
+            selected = slot + 1
+        };
+        clause = state[row]
+        count = count + 1
+    }
+    selected
+}
+
+const PACKAGE_AFFINE_LOOP_RECORD_PERMUTATION: UnsignedWord = 218
+
+record PackageAffineLoopContext { id: UnsignedWord, header: UnsignedWord, body: UnsignedWord }
+
+function package_affine_loop_plan(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>,
+    plan: &mutable Slice<UnsignedWord>, loop: &PackageAffineLoop, context: &PackageAffineLoopContext,
+    first: UnsignedWord, gaps: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(state), read(words), read(plan), write(plan), read(loop), read(context), read(gaps) } {
+    let id = context.id
+    let header = context.header
+    let body = context.body
+    let scope = PackageAffineGhost { id: id, slots: words[header + 2], current: true, snapshot: false, bound: false, projected: false }
+    let clauses = state[loop.metadata]
+    let permutation = package_affine_loop_permutation_slot(state, id, clauses)
+    if permutation == FILE_FAILURE { return 0 }
+    let measure = state[loop.metadata + 1]
+    if measure == 0 and state[proof_function_row(state, id) + 2] != 0 { return 0 }
+    let entry = body + loop.marker - header - 4
+    let head = body + loop.head - header - 4
+    let back = body + loop.back - header - 4
+    let selected = if package_affine_loop_byte_exclusions(state, clauses) {
+        package_affine_instruction(plan, first, PACKAGE_AFFINE_LOOP_BYTE_EXCLUSIONS, 0)
+    } else { first }
+    if selected == 0 { return 0 }
+    let initialized = package_affine_loop_invariants(state, plan, &scope, clauses, selected, PACKAGE_AFFINE_CALL_PRE, permutation != 0)
+    if initialized == 0 { return 0 }
+    let havoc = package_affine_loop_havoc(state, words, plan, &scope, loop, initialized, gaps)
+    if havoc == 0 { return 0 }
+    let counted = if package_affine_count_target(state, id) == 0 { havoc }
+        else { package_affine_instruction(plan, havoc, PACKAGE_AFFINE_CALL_COUNT_HAVOC, 0) }
+    if counted == 0 { return 0 }
+    let records = package_affine_loop_record_havoc(state, plan, id, counted)
+    if records == 0 { return 0 }
+    let storage_memory = package_affine_storage_parameters(state, function_record(id)) == 1 and package_affine_loop_writes_storage(words, loop)
+    let borrow_memory: UnsignedWord = if package_affine_writes(state, id) { 1 } else { 0 }
+    let record_memory = package_affine_single_record_parameter(state, function_record(id)) != 0
+    let owned_bytes = record_memory and package_affine_byte_owner_count(state, function_record(id)) == 1
+    let memory = package_affine_instruction(plan, records, PACKAGE_AFFINE_LOOP_MEMORY,
+        borrow_memory + (if storage_memory { 2 } else { 0 }) + (if record_memory { 4 } else { 0 })
+            + (if owned_bytes { 8 } else { 0 }))
+    if memory == 0 { return 0 }
+    let marked = if permutation == 0 { memory }
+        else { package_affine_instruction(plan, memory, PACKAGE_AFFINE_LOOP_RECORD_PERMUTATION, permutation) }
+    if marked == 0 { return 0 }
+    let assumed = package_affine_loop_invariants(state, plan, &scope, clauses, marked, PACKAGE_AFFINE_REQUIRES, permutation != 0)
+    if assumed == 0 { return 0 }
+    let ranked = if measure != 0 {
+        let initial = package_affine_ghost(state, plan, measure, assumed, 0, &scope)
+        if initial == 0 { return 0 }
+        package_affine_instruction(plan, initial, PACKAGE_AFFINE_LOOP_RANK, 0)
+    } else { assumed }
+    if ranked == 0 { return 0 }
+    let iteration = package_affine_instruction(plan, ranked, 8, head)
+    if iteration == 0 { return 0 }
+    let preserved = package_affine_loop_invariants(state, plan, &scope, clauses, iteration, PACKAGE_AFFINE_CALL_PRE, permutation != 0)
+    if preserved == 0 { return 0 }
+    let latest = if measure != 0 { package_affine_ghost(state, plan, measure, preserved, 0, &scope) }
+        else { preserved }
+    if latest == 0 { return 0 }
+    let done = package_affine_instruction(plan, latest, PACKAGE_AFFINE_LOOP_BACK, 0)
+    if done == 0 { return 0 }
+    plan[entry + 1] = first
+    plan[back + 1] = iteration
+    done
+}
+
+function package_affine_loop_writes_storage(words: &Slice<UnsignedWord>, loop: &PackageAffineLoop)
+    -> Bool effects { read(words), read(loop) } {
+    let mutable at = loop.head + 4
+    while at < loop.back {
+        if words[at] == 18 and words[at + 1] == 8 or words[at] == 10 or words[at] == 37 { return true }
+        at = at + 4
+    }
+    false
+}

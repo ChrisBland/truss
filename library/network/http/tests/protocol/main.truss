@@ -1,0 +1,423 @@
+function head_kind(input: &Slice<UInt8>) -> UInt8 imports H = Http effects { read(input) } {
+    match H.parse_request_head(input).kind {
+        MalformedHead => 0,
+        NoBody => 1,
+        FixedLength => 2,
+        Chunked => 3,
+        UnsupportedTransfer => 4,
+        UnsupportedExpectation => 5,
+        UnsupportedVersion => 6,
+        ContentLengthOverflow => 7,
+    }
+}
+
+function chunk_kind(input: &Slice<UInt8>, expected: UnsignedWord) -> UInt8
+    imports H = Http effects { read(input) }
+{
+    let chunk = H.parse_chunk_head(input)
+    if chunk.length != expected { return 9 }
+    match chunk.kind {
+        MalformedChunk => 0,
+        DataChunk => 1,
+        LastChunk => 2,
+        ChunkSizeOverflow => 3,
+    }
+}
+
+function trailer_kind(input: &Slice<UInt8>) -> UInt8 imports H = Http effects { read(input) } {
+    match H.parse_trailer_line(input) {
+        MalformedTrailer => 0,
+        TrailerField => 1,
+        TrailersDone => 2,
+    }
+}
+
+function check_headers() -> Bool imports H = Http, B = Bytes {
+    let input = "POST /echo?name=%2F HTTP/1.1\r\nHost: localhost\r\nX-Example:\t value \t\r\n\r\n"
+    let result = H.parse_request_head(&input)
+    if result.method != 2 or result.minor != 1 or result.keep_alive == false or result.expect_continue {
+        return false
+    }
+    if B.starts_with(&input, result.target_start, &"/echo?name=%2F") == false
+        or result.target_end - result.target_start != 14
+    { return false }
+    let host = H.next_header(&input, 0)
+    let custom = H.next_header(&input, host.next)
+    if custom.name_end - custom.name_start != 9 or custom.value_end - custom.value_start != 5
+        or B.starts_with(&input, custom.name_start, &"X-Example") == false
+        or B.starts_with(&input, custom.value_start, &"value") == false
+    { return false }
+    let end = H.next_header(&input, custom.next)
+    match end.kind {
+        HeaderEnd => end.next == input.len,
+        HeaderField => false,
+        MalformedHeader => false,
+    }
+}
+
+function check_large_head() -> Bool imports H = Http, B = Bytes {
+    let mutable input: [UInt8; 5024] = ['a'; 5024]
+    let head = "GET / HTTP/1.1\r\nHost: local\r\nX-Pad: "
+    B.copy(&mutable input, 0, &head, 0, head.len);
+    B.copy(&mutable input, 5020, &"\r\n\r\n", 0, 4);
+    H.request_head_end(&input[0..5023], 0) == 0
+        and H.request_head_end(&input, 5020) == input.len
+        and head_kind(&input) == 1
+}
+
+function check_request_boundary() -> Bool imports H = Http {
+    let request = "POST /echo HTTP/1.1\r\nHost: localhost\r\ncOnTeNt-LeNgTh:\t5 \r\n\r\nhello"
+    let end = H.request_head_end(&request, 0)
+    if end == 0 or end + 5 != request.len { return false }
+    let header = H.parse_request_head(&request[0..end])
+    header.kind == FixedLength and header.method == 2 and header.target_start == 5
+        and header.target_end == 10 and header.content_length == 5
+        and H.request_head_end(&request[0..end - 1], 0) == 0
+        and H.request_head_end(&request, end - 4) == end
+        and H.request_head_end(&"a\r\n\r\nb\r\n\r\n", 0) == 5
+        and H.request_head_end(&"a\r\n\r\nb\r\n\r\n", 2) == 10
+}
+
+function check_transfer() -> Bool {
+    head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: ChUnKeD\r\n\r\n") == 3
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip, chunked\r\n\r\n") == 4
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: custom; p=\"a,b\"\r\nTransfer-Encoding: chunked\r\n\r\n") == 4
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n") == 0
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked, gzip\r\n\r\n") == 0
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked, chunked\r\n\r\n") == 0
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked; param=x\r\n\r\n") == 0
+        and head_kind(&"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n") == 0
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n") == 0
+}
+
+function check_lengths() -> Bool imports H = Http {
+    let request = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 00018446744073709551615\r\n\r\n"
+    let head = H.parse_request_head(&request)
+    head_kind(&request) == 2 and head.content_length == 18446744073709551615
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 18446744073709551616\r\n\r\n") == 7
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 18446744073709551616x\r\n\r\n") == 0
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n") == 0
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 0, 1\r\n\r\n") == 0
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1, 1\r\n\r\n") == 0
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: +1\r\n\r\n") == 0
+}
+
+function check_connections() -> Bool imports H = Http {
+    let ordinary = H.parse_request_head(&"GET / HTTP/1.0\r\n\r\n")
+    let persistent = H.parse_request_head(&"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    let closed = H.parse_request_head(&"GET / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, CLOSE\r\n\r\n")
+    let awaiting = H.parse_request_head(&"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\nExpect: 100-CONTINUE\r\n\r\n")
+    let empty = H.parse_request_head(&"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n")
+    let old = H.parse_request_head(&"POST / HTTP/1.0\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n")
+    ordinary.minor == 0 and ordinary.keep_alive == false and persistent.keep_alive
+        and closed.keep_alive == false and awaiting.expect_continue
+        and empty.expect_continue == false and old.expect_continue == false
+        and head_kind(&"POST / HTTP/1.1\r\nHost: h\r\nExpect: custom\r\n\r\n") == 5
+        and head_kind(&"GET / HTTP/1.1\r\n\r\n") == 0
+        and head_kind(&"GET / HTTP/1.1\r\nHost: h\r\nHost: h\r\n\r\n") == 0
+        and head_kind(&"GET / HTTP/1.1\r\nHost : h\r\n\r\n") == 0
+        and head_kind(&"GET / HTTP/1.1\r\nHost: h\r\n folded\r\n\r\n") == 0
+        and head_kind(&"GET / HTTP/1.1\nHost: h\r\n\r\n") == 0
+        and head_kind(&"GET / HTTP/2.0\r\nHost: h\r\n\r\n") == 6
+        and head_kind(&"OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n") == 1
+}
+
+function check_targets() -> Bool imports H = Http, B = Bytes {
+    let input = "GET HTTP://[2001:db8::7]:8080/health?item=%2F HTTP/1.1\r\nHost: elsewhere\r\n\r\n"
+    let head = H.parse_request_head(&input)
+    let target = H.parse_request_target(&input, head.target_start, head.target_end)
+    let authority = "[2001:db8::7]:8080"
+    let query = "item=%2F"
+    if head_kind(&input) != 1 or target.kind != AbsoluteTarget
+        or target.authority_end - target.authority_start != authority.len
+        or B.starts_with(&input, target.authority_start, &authority) == false
+        or target.path_end - target.path_start != 7
+        or B.starts_with(&input, target.path_start, &"/health") == false
+        or target.query_end - target.query_start != query.len
+        or B.starts_with(&input, target.query_start, &query) == false
+    { return false }
+
+    let empty = "http://example.test?x=1"
+    let omitted = H.parse_request_target(&empty, 0, empty.len)
+    if omitted.kind != AbsoluteTarget or omitted.path_start != omitted.path_end
+        or omitted.query_end - omitted.query_start != 3
+    { return false }
+
+    head_kind(&"GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n") == 1
+        and head_kind(&"GET / HTTP/1.1\r\nHost: [::ffff:192.0.2.1]:80\r\n\r\n") == 1
+        and head_kind(&"GET / HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:8]\r\n\r\n") == 1
+        and head_kind(&"GET / HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:8::]\r\n\r\n") == 0
+        and head_kind(&"GET / HTTP/1.1\r\nHost: [1::2::3]\r\n\r\n") == 0
+        and head_kind(&"GET / HTTP/1.1\r\nHost: [::ffff:192.0.2.256]\r\n\r\n") == 0
+        and head_kind(&"GET http://example.test HTTP/1.1\r\n\r\n") == 0
+        and head_kind(&"GET http://example.test HTTP/1.1\r\nHost: invalid host\r\n\r\n") == 0
+        and head_kind(&"GET http://user@example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n") == 0
+        and head_kind(&"GET http://[::1/path HTTP/1.1\r\nHost: example.test\r\n\r\n") == 0
+        and head_kind(&"GET http://example.test/%ZZ HTTP/1.1\r\nHost: example.test\r\n\r\n") == 0
+        and head_kind(&"GET /%3 HTTP/1.1\r\nHost: h\r\n\r\n") == 0
+        and head_kind(&"GET /< HTTP/1.1\r\nHost: h\r\n\r\n") == 0
+}
+
+function check_chunks() -> Bool imports H = Http {
+    H.framing_line_end(&"a\r", 0) == 0
+        and H.framing_line_end(&"a\r\nhello", 1) == 3
+        and chunk_kind(&"a; item=\"one\\\"two\"; flag\r\n", 10) == 1
+        and chunk_kind(&"000\r\n", 0) == 2
+        and chunk_kind(&"FFFFFFFFFFFFFFFF\r\n", 18446744073709551615) == 1
+        and chunk_kind(&"10000000000000000\r\n", 0) == 3
+        and chunk_kind(&"10 ;=invalid\r\n", 0) == 0
+        and chunk_kind(&"10\r\nbody", 0) == 0
+        and trailer_kind(&"Digest: data\r\n") == 1
+        and trailer_kind(&"\r\n") == 2
+        and trailer_kind(&"Content-Length: 10\r\n") == 0
+        and trailer_kind(&" folded\r\n") == 0
+}
+
+function check_incremental_delimiters() -> Bool imports H = Http {
+    let input = "\r\r\n\r\npayload\r\n\r\n"
+    let mutable split: UnsignedWord = 0
+    while split <= input.len {
+        let first = H.scan_head_delimiter(&input[0..split], 0)
+        if first.complete {
+            if first.consumed != 5 or first.matched != 0 { return false }
+        } else {
+            if first.consumed != split { return false }
+            let second = H.scan_head_delimiter(&input[split..input.len], first.matched)
+            if second.complete == false or split + second.consumed != 5 { return false }
+        };
+        split = split + 1
+    }
+    let line = H.scan_line_delimiter(&"\r\r\nremaining\r\n", 255)
+    let pending = H.scan_line_delimiter(&"chunk-size\r", 0)
+    let finished = H.scan_line_delimiter(&"\ncontent", pending.matched)
+    line.complete and line.consumed == 3 and pending.complete == false
+        and pending.matched == 1 and finished.complete and finished.consumed == 1
+}
+
+function first_delimiter(input: &Slice<UInt8>, head: Bool) -> UnsignedWord effects { read(input) } {
+    let width: UnsignedWord = if head { 4 } else { 2 }
+    let mutable at = width
+    while at <= input.len {
+        if input[at - 2] == '\r' and input[at - 1] == '\n' {
+            if head == false or (input[at - 4] == '\r' and input[at - 3] == '\n') { return at }
+        };
+        at = at + 1
+    }
+    0
+}
+
+function suffix_match(input: &Slice<UInt8>, head: Bool) -> UInt8 effects { read(input) } {
+    let end = input.len
+    if head {
+        if end >= 3 and input[end - 3] == '\r' and input[end - 2] == '\n' and input[end - 1] == '\r' {
+            return 3
+        }
+        if end >= 2 and input[end - 2] == '\r' and input[end - 1] == '\n' { return 2 }
+    };
+    if end >= 1 and input[end - 1] == '\r' { 1 } else { 0 }
+}
+
+function scan_part(input: &Slice<UInt8>, prefix: UInt8, head: Bool) -> H.HttpDelimiterScan
+    imports H = Http effects { read(input) }
+{
+    if head { H.scan_head_delimiter(input, prefix) } else { H.scan_line_delimiter(input, prefix) }
+}
+
+function check_delimiter_splits(input: &Slice<UInt8>, head: Bool) -> Bool effects { read(input) } {
+    let end = first_delimiter(input, head)
+    let mutable split: UnsignedWord = 0
+    while split <= input.len {
+        let first = scan_part(&input[0..split], 0, head)
+        if end != 0 and end <= split {
+            if first.complete == false or first.consumed != end or first.matched != 0 { return false }
+        } else {
+            if first.complete or first.consumed != split or first.matched != suffix_match(&input[0..split], head) {
+                return false
+            }
+            let second = scan_part(&input[split..input.len], first.matched, head)
+            if end == 0 {
+                if second.complete or second.consumed != input.len - split
+                    or second.matched != suffix_match(input, head) { return false }
+            } else if second.complete == false or split + second.consumed != end or second.matched != 0 {
+                return false
+            };
+        };
+        split = split + 1
+    }
+    true
+}
+
+function check_delimiter_corpus() -> Bool {
+    let mutable input: [UInt8; 7] = [0; 7]
+    let mutable word: UnsignedWord = 0
+    while word < 2187 {
+        let mutable encoded = word
+        let mutable at: UnsignedWord = 0
+        while at < input.len {
+            let byte = encoded modulo 3
+            input[at] = if byte == 0 { '\r' } else if byte == 1 { '\n' } else { 'x' }
+            encoded = encoded / 3
+            at = at + 1
+        }
+        if check_delimiter_splits(&input, true) == false or check_delimiter_splits(&input, false) == false {
+            return false
+        }
+        word = word + 1
+    }
+    true
+}
+
+function check_response() -> Bool imports H = Http, B = Bytes {
+    let mutable output: [UInt8; 384] = [0; 384]
+    let response = H.response_head(0, 200, ResponseFixedLength, 18446744073709551615, true)
+    let expected = "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 18446744073709551615\r\nContent-Type: application/octet-stream\r\n\r\n"
+    let size = H.write_response_head(&mutable output, &response, &"application/octet-stream")
+    if size != expected.len or B.starts_with(&output, 0, &expected) == false { return false }
+
+    let chunked = H.response_head(1, 200, ResponseChunked, 0, true)
+    let chunked_text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    if H.write_response_head(&mutable output, &chunked, &"") != chunked_text.len
+        or B.starts_with(&output, 0, &chunked_text) == false
+    { return false }
+
+    let informational = H.response_head(1, 100, ResponseNoBody, 0, true)
+    let informational_text = "HTTP/1.1 100 Continue\r\n\r\n"
+    if H.write_response_head(&mutable output, &informational, &"") != informational_text.len
+        or B.starts_with(&output, 0, &informational_text) == false
+    { return false }
+
+    let no_content = H.response_head(1, 204, ResponseFixedLength, 0, true)
+    let old_continue = H.response_head(0, 100, ResponseNoBody, 0, false)
+    let reset_content = H.response_head(1, 205, ResponseFixedLength, 1, true)
+    let switching = H.response_head(1, 101, ResponseNoBody, 0, true)
+    let upgrade_required = H.response_head(1, 426, ResponseFixedLength, 0, false)
+    let mutable small: [UInt8; 8] = [77; 8]
+    if H.write_response_head(&mutable output, &no_content, &"") != 0
+        or H.write_response_head(&mutable output, &old_continue, &"") != 0
+        or H.write_response_head(&mutable output, &reset_content, &"") != 0
+        or H.write_response_head(&mutable output, &switching, &"") != 0
+        or H.write_response_head(&mutable output, &upgrade_required, &"") != 0
+        or B.starts_with(&output, 0, &informational_text) == false
+        or H.write_response_head(&mutable small, &response, &"") != 0 or small[0] != 77
+        or H.write_response_head(&mutable output, &response, &"bad\r\nheader") != 0
+    { return false }
+    let long_type: [UInt8; 240] = ['a'; 240]
+    if H.write_response_head(&mutable output, &chunked, &long_type) <= 240 { return false }
+    let count = H.write_chunk_head(&mutable output, 18446744073709551615)
+    count == 18 and B.starts_with(&output, 0, &"ffffffffffffffff\r\n")
+        and H.write_chunk_head(&mutable small, 18446744073709551615) == 0 and small[0] == 77
+        and H.write_chunk_head(&mutable output, 0) == 3 and B.starts_with(&output, 0, &"0\r\n")
+}
+
+function check_decimal_lengths() -> Bool imports H = Http, B = Bytes {
+    let prefix = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+    let suffix = "\r\nContent-Type: text/plain\r\n\r\n"
+    let mutable output: [UInt8; 192] = [0; 192]
+    let mutable length: UnsignedWord = 0
+    while length <= 16384 {
+        let response = H.response_head(1, 200, ResponseFixedLength, length, false)
+        let end = H.write_response_head(&mutable output, &response, &"text/plain")
+        if end <= prefix.len + suffix.len or end > prefix.len + suffix.len + 5 { return false }
+        let digits_end = end - suffix.len
+        if B.starts_with(&output, 0, &prefix) == false
+            or B.starts_with(&output, digits_end, &suffix) == false
+            or (digits_end > prefix.len + 1 and output[prefix.len] == '0')
+        { return false }
+        let mutable parsed: UnsignedWord = 0
+        let mutable at = prefix.len
+        while at < digits_end {
+            let digit = output[at]
+            if digit < '0' or digit > '9' { return false }
+            parsed = parsed * 10 + UnsignedWord(digit - '0')
+            at = at + 1
+        }
+        if parsed != length { return false }
+        length = length + 1
+    }
+    true
+}
+
+function check_application_fields() -> Bool imports H = Http, B = Bytes {
+    let head = H.response_head(1, 200, ResponseFixedLength, 7, true)
+    let fields = "Date: Thu, 01 Jan 1970 00:00:00 GMT\r\nX-Flag: yes\r\n"
+    let expected = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nContent-Type: text/plain\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nX-Flag: yes\r\n\r\n"
+    let mutable output: [UInt8; 256] = [77; 256]
+    if H.write_response_head_with_fields(&mutable output, &head, &"text/plain", &fields) != expected.len
+        or B.starts_with(&output, 0, &expected) == false
+    { return false }
+    H.write_response_head_with_fields(&mutable output, &head, &"", &"cOnTeNt-LeNgTh: 0\r\n") == 0
+        and H.write_response_head_with_fields(&mutable output, &head, &"", &"Transfer-Encoding: chunked\r\n") == 0
+        and H.write_response_head_with_fields(&mutable output, &head, &"", &"Connection: close\r\n") == 0
+        and H.write_response_head_with_fields(&mutable output, &head, &"", &"X-Flag: yes") == 0
+        and H.write_response_head_with_fields(&mutable output, &head, &"", &"X-Flag: yes\r\n\r\n") == 0
+        and B.starts_with(&output, 0, &expected)
+}
+
+function sentinel_suffix(input: &Slice<UInt8>, start: UnsignedWord) -> Bool effects { read(input) } {
+    let mutable at = start
+    while at < input.len {
+        if input[at] != 77 { return false }
+        at = at + 1
+    }
+    true
+}
+
+function rejected_field_preserves(field: &Slice<UInt8>) -> Bool imports H = Http effects { read(field) } {
+    let response = H.response_head(1, 200, ResponseFixedLength, 5, false)
+    let mutable output: [UInt8; 256] = [77; 256]
+    H.write_response_head_with_fields(&mutable output, &response, &"text/plain", field) == 0
+        and sentinel_suffix(&output, 0)
+}
+
+function check_writer_boundaries() -> Bool imports H = Http, B = Bytes {
+    let response = H.response_head(1, 200, ResponseFixedLength, 5, false)
+    let fields = "X-Empty:\r\nX-Test:\t x \t\r\n"
+    let expected = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nX-Empty:\r\nX-Test:\t x \t\r\n\r\n"
+    let mutable limit: UnsignedWord = 0
+    while limit <= expected.len + 1 {
+        let mutable output: [UInt8; 256] = [77; 256]
+        let produced = H.write_response_head_with_fields(&mutable output[0..limit], &response, &"text/plain", &fields)
+        if limit < expected.len {
+            if produced != 0 or sentinel_suffix(&output, 0) == false { return false }
+        } else if produced != expected.len or B.starts_with(&output, 0, &expected) == false
+            or sentinel_suffix(&output, produced) == false { return false };
+        limit = limit + 1
+    }
+    let chunk = "ffffffffffffffff\r\n"
+    let mutable available: UnsignedWord = 0
+    while available <= chunk.len + 1 {
+        let mutable output: [UInt8; 20] = [77; 20]
+        let produced = H.write_chunk_head(&mutable output[0..available], 18446744073709551615)
+        if available < chunk.len {
+            if produced != 0 or sentinel_suffix(&output, 0) == false { return false }
+        } else if produced != chunk.len or B.starts_with(&output, 0, &chunk) == false
+            or sentinel_suffix(&output, produced) == false { return false };
+        available = available + 1
+    }
+    rejected_field_preserves(&"X-Allowed: value\r\nTrAiLeR: payload\r\n")
+        and rejected_field_preserves(&"X: a\r\n\tcontinued\r\n")
+        and rejected_field_preserves(&"X : a\r\n")
+        and rejected_field_preserves(&"X: a\n")
+        and rejected_field_preserves(&"X: a\r\n\r\n")
+        and rejected_field_preserves(&"Upgrade: other\r\n")
+        and rejected_field_preserves(&"Content-Type: application/xml\r\n")
+        and rejected_field_preserves(&"Proxy-Connection: close\r\n")
+}
+
+function main() -> UInt8 {
+    if check_headers() == false { return 1 }
+    if check_large_head() == false { return 2 }
+    if check_transfer() == false { return 3 }
+    if check_lengths() == false { return 4 }
+    if check_connections() == false { return 5 }
+    if check_chunks() == false { return 6 }
+    if check_response() == false { return 7 }
+    if check_incremental_delimiters() == false { return 8 }
+    if check_targets() == false { return 9 }
+    if check_application_fields() == false { return 10 }
+    if check_delimiter_corpus() == false { return 11 }
+    if check_writer_boundaries() == false { return 12 }
+    if check_request_boundary() == false { return 13 }
+    if check_decimal_lengths() == false { return 14 }
+    0
+}

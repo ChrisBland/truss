@@ -1,0 +1,1527 @@
+implementation ProtectedPostgres of Sql {
+    const IDLE: UInt8 = 0
+    const BINDING: UInt8 = 1
+    const ROW: UInt8 = 2
+    const DONE: UInt8 = 3
+    const RETIRED: UInt8 = 4
+    const AUTO: UInt8 = 0
+    const ACTIVE: UInt8 = 1
+    const UNKNOWN: UInt8 = 2
+    const FAILED: UInt8 = 3
+
+    const LOST: UInt8 = 0
+    const ACCEPTED: UInt8 = 1
+    const REJECTED: UInt8 = 2
+    const BUDGET: UInt8 = 3
+    const QUERY_SUSPENDED: UInt8 = 6
+
+    const CANCEL_TOKEN_BYTES: UnsignedWord = 8
+    const CANCEL_REQUEST_BYTES: UnsignedWord = 16
+
+    const INVALID: UInt32 = 4294967295
+    const INT8: UInt32 = 20
+    const INT2: UInt32 = 21
+    const INT4: UInt32 = 23
+    const TEXT: UInt32 = 25
+    const VARCHAR: UInt32 = 1043
+    const BPCHAR: UInt32 = 1042
+    const BYTEA: UInt32 = 17
+    const COLUMN_LIMIT: UnsignedWord = 16
+    const CELL_BYTES: UnsignedWord = 512
+    const ROW_META_BYTES: UnsignedWord = 64
+    const CACHE_BYTES: UnsignedWord = 1088
+    const CACHE_WORDS: UnsignedWord = 136
+    const CACHE_CELLS: UnsignedWord = 23
+    const SESSION_CELLS: UnsignedWord = 25
+    const WORDS_PER_CELL: UnsignedWord = 6
+    const CELL_TAG_RADIX: UInt64 = 1024
+    const CELL_HEADER_RADIX: UInt64 = 8192
+    const BINDING_RADIX: UInt64 = 8192
+    const CELL_NULL: UInt8 = 1
+    const CELL_INTEGER: UInt8 = 2
+    const CELL_TEXT: UInt8 = 3
+    const CELL_BLOB: UInt8 = 4
+    const FIELD_INT2: UInt8 = 1
+    const FIELD_INT4: UInt8 = 2
+    const FIELD_INT8: UInt8 = 3
+    const FIELD_TEXT: UInt8 = 4
+    const FIELD_BLOB: UInt8 = 5
+    const UNBOUND: UInt8 = 0
+    const NULL: UInt8 = 1
+    const INTEGER: UInt8 = 2
+    const TEXT_VALUE: UInt8 = 16
+
+    // Text tags encode the byte extent as 16 through 24. Both the signed
+    // integer and the eight text bytes fit in the same payload word.
+    private record Value { kind: UInt8, bits: UInt64 }
+    private record Session {
+        phase: UInt8, transaction: UInt8,
+        control: UInt64, word0: UInt64, word1: UInt64, word2: UInt64, word3: UInt64, word4: UInt64,
+    }
+    private record Target {
+        port: UInt16, endpoint: UnsignedWord, dial_port: UnsignedWord, identity: UnsignedWord,
+        anchors: UnsignedWord, user: UnsignedWord, database: UnsignedWord,
+    }
+    private record Startup { valid: Bool, keyed: Bool, key: UInt64 }
+    private record ReceivedFrame { valid: Bool, kind: UInt8, end: UnsignedWord }
+    private record Reply {
+        status: UInt8, transaction: UInt8, parameter: UInt32,
+    }
+    private record QueryReply {
+        status: UInt8, transaction: UInt8, portal_schema: UInt64, row_end: UnsignedWord, columns: UInt8,
+    }
+    private record QueryProgress { phase: UInt8, schema: UInt64, row_end: UnsignedWord }
+
+    // Keep the one connected owner separate from copyable SQL state cells.
+    // Cell zero carries the cancellation token and its presence flag.
+    // Cell one carries SQL lifecycle state and the current row extent.
+    // The remaining cells hold the current row's header table and payload.
+    representation Connection { session: Storage<Session>, channel: TlsStream.ChannelSession }
+
+    model predicate idle(connection: &Connection) {
+        connection.session.len == 1 or connection.session.len > 1 and connection.session[1].phase == 0
+    }
+    model predicate binding(connection: &Connection) {
+        connection.session.len > 1 and connection.session[1].phase == 1
+    }
+    model predicate row_ready(connection: &Connection) {
+        connection.session.len > 1 and connection.session[1].phase == 2
+    }
+    model predicate complete(connection: &Connection) {
+        connection.session.len > 1 and connection.session[1].phase == 3
+    }
+    model predicate retired(connection: &Connection) {
+        connection.session.len > 1 and connection.session[1].phase == 4
+    }
+    model predicate autocommit(connection: &Connection) {
+        connection.session.len == 1 or connection.session.len > 1 and connection.session[1].transaction == 0
+    }
+    model predicate transaction_active(connection: &Connection) {
+        connection.session.len > 1 and
+            (connection.session[1].transaction == 1 or connection.session[1].transaction == 3)
+    }
+    model predicate transaction_unknown(connection: &Connection) {
+        connection.session.len > 1 and connection.session[1].transaction == 2
+    }
+
+    private function current_time() -> UnsignedWord imports C = Clock effects { host_io } {
+        match C.monotonic_nanoseconds() {
+            Reading(now) => now,
+            ClockUnavailable => 18446744073709551615,
+        }
+    }
+
+    private function deadline() -> UnsignedWord effects { host_io } {
+        let now = current_time()
+        if now <= 18446744063709551615 { now + 10000000000 } else { 0 }
+    }
+
+    private function pause_budget(now: UnsignedWord, stop: UnsignedWord) -> UInt32
+        requires now < stop
+        ensures 1 <= result and result <= 50
+        terminates
+    {
+        let remaining = (stop - now - 1) / 1000000
+        if remaining >= 50 { 50 } else { UInt32(remaining + 1) }
+    }
+
+    private function wait_handshake(handshake: &T.Handshake, direction: T.TlsDirection, stop: UnsignedWord) -> Bool
+        imports T = TlsStream effects { host_io, read(handshake) }
+    {
+        let now = current_time()
+        if now >= stop { return false }
+        match T.wait_handshake(handshake, direction, pause_budget(now, stop)) {
+            TlsReady(_) => true,
+            TlsWaitTimeout => true,
+            TlsWaitInterrupted => true,
+            TlsWaitFailed => false,
+        }
+    }
+
+    private function complete_handshake(handshake: &mutable T.Handshake, stop: UnsignedWord) -> Bool
+        imports T = TlsStream effects { host_io, read(handshake), write(handshake) }
+    {
+        let mutable attempts: UInt32 = 0
+        while attempts < 1024 invariant attempts <= 1024 decreases 1024 - attempts {
+            let now = current_time()
+            if now >= stop { return false }
+            match T.advance(handshake, now, stop) {
+                TlsAuthenticated => { return true },
+                TlsPending(direction) => { if wait_handshake(&handshake, direction, stop) == false { return false } },
+                TlsVersionRejected => { return false }, TlsIdentityRejected => { return false },
+                TlsTrustRejected => { return false }, TlsAlpnRejected => { return false },
+                TlsInvalidConfiguration => { return false }, TlsHandshakeFailed => { return false },
+                TlsHandshakeTimedOut => { return false }, TlsHandshakeClosed => { return false },
+            };
+            attempts = attempts + 1
+        }
+        false
+    }
+
+    private function wait_channel(channel: &T.ChannelSession, direction: T.TlsDirection,
+        receiving: Bool, stop: UnsignedWord) -> Bool
+        imports T = TlsStream effects { host_io, read(channel) }
+    {
+        let now = current_time()
+        if now >= stop { return false }
+        let reading = direction == TlsRead
+        let interest = T.TlsInterest { socket_read: reading, socket_write: direction == TlsWrite,
+            plaintext: reading and receiving }
+        match T.wait(channel, interest, pause_budget(now, stop)) {
+            TlsReady(_) => true,
+            TlsWaitTimeout => true,
+            TlsWaitInterrupted => true,
+            TlsWaitFailed => false,
+        }
+    }
+
+    private function receive_exact(channel: &mutable T.ChannelSession, output: &mutable Slice<UInt8>, stop: UnsignedWord) -> Bool
+        imports T = TlsStream effects { host_io, read(channel), write(channel), write(output) }
+    {
+        let mutable at: UnsignedWord = 0
+        let mutable attempts: UInt32 = 0
+        while at < output.len and attempts < 16384
+            invariant at <= output.len and attempts <= 16384
+            decreases 16384 - attempts
+        {
+            let now = current_time()
+            if now >= stop { return false }
+            match T.receive(channel, &mutable output[at..output.len], now, stop) {
+                TlsProgress(count) => {
+                    if count == 0 or count > output.len - at { return false }
+                    at = at + count
+                },
+                TlsWouldBlock(direction) => { if wait_channel(&channel, direction, true, stop) == false { return false } },
+                TlsIdle => { return false }, TlsClosed => { return false }, TlsTransferTimedOut => { return false },
+                TlsTruncated => { return false }, TlsTransferIo => { return false },
+            };
+            attempts = attempts + 1
+        }
+        at == output.len
+    }
+
+    private function send_all(channel: &mutable T.ChannelSession, input: &Slice<UInt8>, stop: UnsignedWord) -> Bool
+        imports T = TlsStream effects { host_io, read(channel), write(channel), read(input) }
+    {
+        let mutable at: UnsignedWord = 0
+        let mutable attempts: UInt32 = 0
+        while at < input.len and attempts < 16384
+            invariant at <= input.len and attempts <= 16384
+            decreases 16384 - attempts
+        {
+            let now = current_time()
+            if now >= stop { return false }
+            // A pending send leaves both the starting offset and source bytes
+            // unchanged. It may need socket readability before the same retry.
+            match T.send(channel, &input[at..input.len], now, stop) {
+                TlsProgress(count) => {
+                    if count == 0 or count > input.len - at { return false }
+                    at = at + count
+                },
+                TlsWouldBlock(direction) => { if wait_channel(&channel, direction, false, stop) == false { return false } },
+                TlsIdle => { return false }, TlsClosed => { return false }, TlsTransferTimedOut => { return false },
+                TlsTruncated => { return false }, TlsTransferIo => { return false },
+            };
+            attempts = attempts + 1
+        }
+        at == input.len
+    }
+
+    private function receive_frame(channel: &mutable T.ChannelSession, output: &mutable Slice<UInt8>, deadline: UnsignedWord) -> ReceivedFrame
+        imports T = TlsStream, W = PostgresWire effects { host_io, read(channel), write(channel), read(output), write(output) }
+        ensures if result.valid { 5 <= result.end and result.end <= output.len } else { result.end == 0 }
+    {
+        let invalid = ReceivedFrame { valid: false, kind: 0, end: 0 }
+        if output.len < 5 or output.len - 5 > 2147483643 { return invalid }
+        if receive_exact(channel, &mutable output[0..5], deadline) == false { return invalid }
+        match W.inspect_frame(&output[0..5], UInt32(output.len - 5)) {
+            BackendFrameReady(span) => ReceivedFrame { valid: true, kind: span.header.kind, end: span.payload_end },
+            NeedBackendPayload(header) => {
+                let end = UnsignedWord(header.length) + 1
+                if end > output.len or end < 5 { return invalid }
+                if receive_exact(channel, &mutable output[5..end], deadline) == false { return invalid }
+                ReceivedFrame { valid: true, kind: header.kind, end: end }
+            },
+            NeedBackendHeader => invalid,
+            InvalidBackendLength(_) => invalid,
+            BackendPayloadLimit(_) => invalid,
+        }
+    }
+
+    private function offered_scram(list: &Slice<UInt8>) -> Bool
+        imports S = PostgresSasl, C = PostgresScram effects { read(list) }
+    {
+        let mutable at: UnsignedWord = 0
+        let mutable offered = false
+        while at < list.len invariant at <= list.len decreases list.len - at {
+            match S.mechanism_at(list, at) {
+                SaslMechanism(mechanism) => {
+                    if C.mechanism(&list[mechanism.start..mechanism.end]) == ScramSha256 { offered = true }
+                    at = mechanism.next
+                },
+                SaslMechanismsEnd => { return offered },
+                InvalidSaslMechanisms => { return false },
+            }
+        }
+        false
+    }
+
+    private function first_message(output: &mutable Slice<UInt8>) -> Bool
+        imports R = Random, E = Base64, B = Bytes effects { host_io, write(output) }
+    {
+        if output.len != 37 { return false }
+        let mutable random: [UInt8; 18] = [0; 18]
+        if R.fill(&mutable random) != EntropyFilled { return false }
+        match E.encode(&random, &mutable output[13..37]) {
+            Written(count) => { if count != 24 { return false } },
+            InvalidInput => { return false },
+            InsufficientSpace => { return false },
+        }
+        let prefix = "n,,n=truss,r="
+        B.copy(output, 0, &prefix, 0, prefix.len).ok
+    }
+
+    private function write_auth_message(output: &mutable Slice<UInt8>, first_bare: &Slice<UInt8>,
+        server_first: &Slice<UInt8>, final_bare: &Slice<UInt8>) -> UnsignedWord
+        imports B = Bytes effects { write(output), read(first_bare), read(server_first), read(final_bare) }
+        ensures result <= output.len
+    {
+        if first_bare.len > output.len { return 0 }
+        let first = B.copy(output, 0, first_bare, 0, first_bare.len)
+        if first.ok == false or first.next >= output.len { return 0 }
+        output[first.next] = ','
+        let second = B.copy(output, first.next + 1, server_first, 0, server_first.len)
+        if second.ok == false or second.next >= output.len { return 0 }
+        output[second.next] = ','
+        let last = B.copy(output, second.next + 1, final_bare, 0, final_bare.len)
+        if last.ok and last.next <= output.len { last.next } else { 0 }
+    }
+
+    private function write_final(output: &mutable Slice<UInt8>, expected: &mutable Slice<UInt8>,
+        password: &Slice<UInt8>, first_bare: &Slice<UInt8>, nonce: &Slice<UInt8>, server_first: &Slice<UInt8>) -> UnsignedWord
+        imports C = PostgresScram, A = PostgresScramAuth, B = Bytes
+        effects { write(output), write(expected), read(password), read(first_bare), read(nonce), read(server_first) }
+        ensures result <= output.len
+    {
+        let challenge = match C.server_first(server_first, nonce, 1024, 172, 16384) {
+            ScramFirstReady(result) => result,
+            ScramFirstRejected(_) => { return 0 },
+        }
+        let mutable final_message: [UInt8; 1024] = [0; 1024]
+        let prefix = "c=biws,r="
+        let nonce_length = challenge.nonce.end - challenge.nonce.start
+        if nonce_length > final_message.len - prefix.len - 47 { return 0 }
+        let bare_end = prefix.len + nonce_length
+        if B.copy(&mutable final_message, 0, &prefix, 0, prefix.len).ok == false { return 0 }
+        if B.copy(&mutable final_message, prefix.len, server_first, challenge.nonce.start, nonce_length).ok == false { return 0 }
+        let mutable message: [UInt8; 4096] = [0; 4096]
+        let count = write_auth_message(&mutable message, first_bare, server_first, &final_message[0..bare_end])
+        if count == 0 { return 0 }
+        let limits = A.ScramAuthLimits { iterations: 16384, salt_bytes: 128, message_bytes: message.len }
+        let mutable proof_bytes: [UInt8; 44] = [0; 44]
+        if A.derive(password, &server_first[challenge.salt.start..challenge.salt.end], &message[0..count],
+            challenge.iterations, &limits, &mutable proof_bytes, expected) != ScramCredentialsReady { return 0 }
+
+        let tail = ",p="
+        let full_length = bare_end + 47
+        if full_length > output.len { return 0 }
+        if B.copy(output, 0, &final_message, 0, bare_end).ok == false { return 0 }
+        if B.copy(output, bare_end, &tail, 0, tail.len).ok == false { return 0 }
+        if B.copy(output, bare_end + tail.len, &proof_bytes, 0, proof_bytes.len).ok == false { return 0 }
+        full_length
+    }
+
+    private function verify_final(expected: &Slice<UInt8>, input: &Slice<UInt8>) -> Bool
+        imports S = PostgresSasl, C = PostgresScram, A = PostgresScramAuth effects { read(expected), read(input) }
+    {
+        match S.authentication(input, 1024) {
+            AuthenticationFinal(span) => {
+                match C.server_final(&input[span.start..span.end], 1024) {
+                    ScramVerifier(proof_bytes) => A.verify_server(expected,
+                        &input[span.start + proof_bytes.start..span.start + proof_bytes.end]) == ScramVerified,
+                    ScramServerError(_) => false,
+                    ScramFinalRejected(_) => false,
+                }
+            },
+            AuthenticationOk => false, AuthenticationSasl(_) => false, AuthenticationContinue(_) => false,
+            UnsupportedAuthentication(_) => false, InvalidAuthentication => false,
+        }
+    }
+
+    private function startup_failed() -> Startup {
+        Startup { valid: false, keyed: false, key: 0 }
+    }
+
+    private function expect_startup_ready(channel: &mutable T.ChannelSession, deadline: UnsignedWord) -> Startup
+        imports T = TlsStream, W = PostgresCancelWire, B = ByteOrder
+        effects { host_io, read(channel), write(channel) }
+    {
+        let mutable frame: [UInt8; 4096] = [0; 4096]
+        let authentication = receive_frame(channel, &mutable frame, deadline)
+        if authentication.valid == false or authentication.kind != 'R' or authentication.end != 9 { return startup_failed() }
+        if frame[5] != 0 or frame[6] != 0 or frame[7] != 0 or frame[8] != 0 { return startup_failed() }
+        let mutable keyed = false
+        let mutable key: UInt64 = 0
+        let mutable at: UnsignedWord = 0
+        while at < 32 invariant at <= 32 decreases 32 - at {
+            let response = receive_frame(channel, &mutable frame, deadline)
+            if response.valid == false { return startup_failed() }
+            if response.kind == 'Z' {
+                if response.end != 6 or frame[5] != 'I' { return startup_failed() }
+                return Startup { valid: true, keyed: keyed, key: key }
+            }
+            if response.kind == 'K' {
+                if keyed { return startup_failed() }
+                match W.key_window(&frame[0..response.end], false) {
+                    PostgresKeyReady(end) => {
+                        if end != 13 { return startup_failed() }
+                        key = B.read_big_64(&frame[5..13])
+                        keyed = true
+                    },
+                    PostgresBadKey => { return startup_failed() },
+                }
+            } else if response.kind != 'S' { return startup_failed() }
+            at = at + 1
+        }
+        startup_failed()
+    }
+
+    private function start_scram(channel: &mutable T.ChannelSession, user: &Slice<UInt8>, database: &Slice<UInt8>, deadline: UnsignedWord) -> Bool
+        imports T = TlsStream, W = PostgresWire, S = PostgresSasl
+        effects { host_io, read(channel), write(channel), read(user), read(database) }
+    {
+        let mutable output: [UInt8; 2048] = [0; 2048]
+        let startup = W.write_startup(&mutable output, user, database, 2048)
+        if startup == 0 or startup > output.len or send_all(channel, &output[0..startup], deadline) == false { return false }
+        let mutable input: [UInt8; 4096] = [0; 4096]
+        let mechanisms = receive_frame(channel, &mutable input, deadline)
+        if mechanisms.valid == false or mechanisms.kind != 'R' { return false }
+        match S.authentication(&input[5..mechanisms.end], 1024) {
+            AuthenticationSasl(span) => offered_scram(&input[5 + span.start..5 + span.end]),
+            AuthenticationOk => false, AuthenticationContinue(_) => false, AuthenticationFinal(_) => false,
+            UnsupportedAuthentication(_) => false, InvalidAuthentication => false,
+        }
+    }
+
+    private function submit_first(channel: &mutable T.ChannelSession, first: &Slice<UInt8>, deadline: UnsignedWord) -> Bool
+        imports T = TlsStream, S = PostgresSasl effects { host_io, read(channel), write(channel), read(first) }
+    {
+        let mutable output: [UInt8; 128] = [0; 128]
+        let count = S.write_initial(&mutable output, &"SCRAM-SHA-256", first, 128)
+        if count == 0 or count > output.len { return false }
+        send_all(channel, &output[0..count], deadline)
+    }
+
+    private function answer_challenge(channel: &mutable T.ChannelSession, password: &Slice<UInt8>, first: &Slice<UInt8>,
+        signature: &mutable Slice<UInt8>, deadline: UnsignedWord) -> Bool
+        imports T = TlsStream, S = PostgresSasl effects { host_io, read(channel), write(channel), read(password), read(first), write(signature) }
+        requires first.len == 37
+    {
+        let mutable input: [UInt8; 4096] = [0; 4096]
+        let challenge = receive_frame(channel, &mutable input, deadline)
+        if challenge.valid == false or challenge.kind != 'R' { return false }
+        let span = match S.authentication(&input[5..challenge.end], 1024) {
+            AuthenticationContinue(span) => span,
+            AuthenticationOk => { return false }, AuthenticationSasl(_) => { return false },
+            AuthenticationFinal(_) => { return false }, UnsupportedAuthentication(_) => { return false },
+            InvalidAuthentication => { return false },
+        }
+        let mutable reply: [UInt8; 1024] = [0; 1024]
+        let bare = write_final(&mutable reply, signature, password, &first[3..37], &first[13..37],
+            &input[5 + span.start..5 + span.end])
+        if bare == 0 { return false }
+        let mutable output: [UInt8; 2048] = [0; 2048]
+        let response = S.write_response(&mutable output, &reply[0..bare], 2048)
+        if response == 0 or response > output.len { return false }
+        send_all(channel, &output[0..response], deadline)
+    }
+
+    private function confirm_scram(channel: &mutable T.ChannelSession, signature: &Slice<UInt8>, deadline: UnsignedWord) -> Startup
+        imports T = TlsStream effects { host_io, read(channel), write(channel), read(signature) }
+    {
+        let mutable input: [UInt8; 4096] = [0; 4096]
+        let result = receive_frame(channel, &mutable input, deadline)
+        if result.valid == false or result.kind != 'R' or verify_final(signature, &input[5..result.end]) == false { return startup_failed() }
+        expect_startup_ready(channel, deadline)
+    }
+
+    private function authenticate(channel: &mutable T.ChannelSession, user: &Slice<UInt8>, database: &Slice<UInt8>,
+        password: &Slice<UInt8>, deadline: UnsignedWord) -> Startup
+        imports T = TlsStream effects { host_io, read(channel), write(channel), read(user), read(database), read(password) }
+    {
+        if start_scram(channel, user, database, deadline) == false { return startup_failed() }
+        let mutable first: [UInt8; 37] = [0; 37]
+        if first_message(&mutable first) == false or submit_first(channel, &first, deadline) == false { return startup_failed() }
+        let mutable signature: [UInt8; 32] = [0; 32]
+        if answer_challenge(channel, password, &first, &mutable signature, deadline) == false { return startup_failed() }
+        confirm_scram(channel, &signature, deadline)
+    }
+
+    private function line_end(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= input.len
+        ensures start <= result and result <= input.len
+        terminates
+    {
+        let mutable at = start
+        while at < input.len invariant start <= at and at <= input.len decreases input.len - at {
+            if input[at] == 10 { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function printable(input: &Slice<UInt8>, limit: UnsignedWord) -> Bool effects { read(input) }
+        terminates
+    {
+        if input.len == 0 or input.len > limit { return false }
+        let mutable at: UnsignedWord = 0
+        while at < input.len invariant at <= input.len decreases input.len - at {
+            if input[at] < 32 or input[at] > 126 { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function target_parts(input: &Slice<UInt8>) -> Target
+        imports N = Numbers, I = IpAddress effects { read(input) }
+        ensures if result.port != 0 {
+            result.endpoint < result.dial_port and result.dial_port < result.identity
+                and result.identity < result.anchors and result.anchors < result.user
+                and result.user < result.database and result.database < input.len
+        } else { true }
+    {
+        let invalid = Target { port: 0, endpoint: 0, dial_port: 0, identity: 0, anchors: 0, user: 0, database: 0 }
+        if input.len > 1684 { return invalid }
+        let endpoint = line_end(input, 0)
+        if endpoint == 0 or endpoint > 15 or endpoint == input.len { return invalid }
+        if I.parse(&input[0..endpoint]).kind != Ipv4Literal { return invalid }
+        let dial_port = line_end(input, endpoint + 1)
+        if dial_port == input.len or dial_port <= endpoint + 1 or dial_port - endpoint > 6 { return invalid }
+        let identity = line_end(input, dial_port + 1)
+        if identity == input.len or printable(&input[dial_port + 1..identity], 253) == false { return invalid }
+        let anchors = line_end(input, identity + 1)
+        if anchors == input.len or printable(&input[identity + 1..anchors], 1023) == false { return invalid }
+        if anchors - identity <= 1 or input[identity + 1] != '/' { return invalid }
+        let user = line_end(input, anchors + 1)
+        if user == input.len or printable(&input[anchors + 1..user], 63) == false { return invalid }
+        let database = line_end(input, user + 1)
+        if database == input.len or printable(&input[user + 1..database], 63) == false { return invalid }
+        let password_length = input.len - database - 1
+        if password_length == 0 or password_length > 256 { return invalid }
+        match N.parse_decimal(&input[endpoint + 1..dial_port]) {
+            NumberParsed(port) => if port != 0 and port <= 65535 {
+                Target { port: UInt16(port), endpoint: endpoint, dial_port: dial_port, identity: identity,
+                    anchors: anchors, user: user, database: database }
+            } else { invalid },
+            NumberEmpty => invalid, NumberInvalidByte(_) => invalid, NumberOverflow(_) => invalid,
+        }
+    }
+
+    private function empty_value(kind: UInt8) -> Value
+        ensures result.kind == kind
+        terminates
+    {
+        Value { kind: kind, bits: 0 }
+    }
+
+    private function secure_channel(target: &Slice<UInt8>, parts: &Target, stop: UnsignedWord)
+        -> Result<T.ChannelSession, SqlOpenError>
+        imports T = TlsStream effects { host_io, read(target), read(parts) }
+        requires parts.endpoint < parts.dial_port and parts.dial_port < parts.identity
+            and parts.identity < parts.anchors and parts.anchors < parts.user
+            and parts.user < parts.database and parts.database < target.len
+    {
+        let mutable handshake = T.start_client(&target[0..parts.endpoint], parts.port,
+            &target[parts.dial_port + 1..parts.identity], &target[parts.identity + 1..parts.anchors],
+            Tls13Only, TlsPostgresql, stop)
+        if complete_handshake(&mutable handshake, stop) == false {
+            T.close_handshake(handshake);
+            return Error(SqlOpenFailed)
+        }
+        let channel = T.finish(handshake)
+        if T.channel_state(&channel) != TlsChannelAuthenticated or T.application_protocol(&channel) != TlsPostgresql {
+            T.close(channel);
+            return Error(SqlOpenFailed)
+        }
+        Success(channel)
+    }
+
+    private function terminate(channel: &mutable T.ChannelSession) -> Bool
+        imports T = TlsStream effects { host_io, read(channel), write(channel) }
+    {
+        send_all(channel, &['X', 0, 0, 0, 4], deadline())
+    }
+
+    private function new_session(flag: UInt64, key: UInt64) -> Result<Storage<Session>, AllocationError>
+        effects { host_io }
+        ensures match result {
+            Success(state) => state.len == SESSION_CELLS and state.capacity == SESSION_CELLS
+                and state[1].phase == 0 and state[1].transaction == 0,
+            Error(_) => true,
+        }
+    {
+        let mutable state = try allocate<Session>(SESSION_CELLS)
+        let initial = Session { phase: IDLE, transaction: AUTO, control: flag, word0: key, word1: 0, word2: 0, word3: 0, word4: 0 }
+        let zero = idle_state()
+        while state.len < SESSION_CELLS
+            invariant state.len <= SESSION_CELLS and state.capacity == SESSION_CELLS
+            invariant if state.len > 1 { state[1].phase == 0 and state[1].transaction == 0 } else { true }
+            decreases SESSION_CELLS - state.len
+        {
+            let cell = if state.len == 0 { initial } else { zero }
+            initialize_next(state, cell);
+        }
+        Success(state)
+    }
+
+    function open(target: &Slice<UInt8>) -> Result<Connection, SqlOpenError> imports T = TlsStream {
+        let parts = target_parts(target)
+        if parts.port == 0 { return Error(SqlInvalidTarget) }
+        let stop = deadline()
+        if stop == 0 { return Error(SqlOpenFailed) }
+        let mutable channel = try secure_channel(target, &parts, stop)
+        let startup = authenticate(&mutable channel, &target[parts.anchors + 1..parts.user],
+            &target[parts.user + 1..parts.database], &target[parts.database + 1..target.len], stop)
+        if startup.valid == false {
+            T.close(channel);
+            return Error(SqlOpenFailed)
+        }
+        let state = match new_session(if startup.keyed { 1 } else { 0 }, startup.key) {
+            Success(storage) => storage,
+            Error(_) => { T.close(channel); return Error(SqlOpenFailed) },
+        }
+        Success(Connection { session: state, channel: channel })
+    }
+
+    function close(connection: Connection) -> () imports T = TlsStream {
+        let mutable owner = connection
+        let state = owner.session
+        if state.len != 0 and (state.len == 1 or state[1].phase != RETIRED) {
+            terminate(&mutable owner.channel);
+        }
+        T.close(owner.channel);
+        release_storage(state)
+    }
+
+    private function asynchronous(kind: UInt8) -> Bool terminates {
+        kind == 'N' or kind == 'S' or kind == 'A'
+    }
+
+    private function ready(payload: &Slice<UInt8>) -> UInt8 imports M = PostgresMessages effects { read(payload) }
+        ensures result <= FAILED
+        terminates
+    {
+        match M.ready_status(payload) {
+            ReadyIdle => AUTO,
+            ReadyInTransaction => ACTIVE,
+            ReadyFailedTransaction => FAILED,
+            InvalidReadyStatus => UNKNOWN,
+        }
+    }
+
+    private function reply(status: UInt8, transaction: UInt8) -> Reply
+        ensures result.status == status and result.transaction == transaction
+        terminates
+    {
+        Reply { status: status, transaction: transaction, parameter: 0 }
+    }
+
+    private function retired_session() -> Session
+        ensures result.phase == RETIRED and result.transaction == UNKNOWN
+        terminates
+    {
+        Session { phase: RETIRED, transaction: UNKNOWN, control: 0, word0: 0, word1: 0, word2: 0, word3: 0, word4: 0 }
+    }
+
+    private function ordinary_sql(sql: &Slice<UInt8>) -> Bool imports B = Bytes effects { read(sql) } terminates {
+        if sql.len < 7 { return false }
+        B.starts_with(sql, 0, &"SELECT ") or B.starts_with(sql, 0, &"INSERT ")
+            or B.starts_with(sql, 0, &"UPDATE ") or B.starts_with(sql, 0, &"DELETE ")
+    }
+
+    private function parameter_oid(input: &Slice<UInt8>) -> UInt32
+        imports E = ByteOrder effects { read(input) }
+        terminates
+    {
+        if input.len == 2 and input[0] == 0 and input[1] == 0 { return 0 }
+        if input.len != 6 or input[0] != 0 or input[1] != 1 { return INVALID }
+        let oid = E.read_big_32(&input[2..6])
+        if oid == INT8 or oid == TEXT { oid } else { INVALID }
+    }
+
+    private function describe_reply(channel: &mutable T.ChannelSession, transaction: UInt8, stop: UnsignedWord) -> Reply imports T = TlsStream effects { host_io, read(channel), write(channel) } {
+        let mutable frame: [UInt8; 4096] = [0; 4096]
+        let mutable phase: UInt8 = 0
+        let mutable parameter: UInt32 = 0
+        let mutable seen: UnsignedWord = 0
+        while seen < 24 invariant seen <= 24 {
+            let message = receive_frame(channel, &mutable frame, stop)
+            if message.valid == false { return reply(LOST, UNKNOWN) }
+            if message.kind == 'Z' {
+                let status = ready(&frame[5..message.end])
+                if status == UNKNOWN { return reply(LOST, UNKNOWN) }
+                if phase == 4 { return reply(REJECTED, status) }
+                if phase != 3 or status != transaction { return reply(LOST, UNKNOWN) }
+                if parameter == INVALID { return reply(BUDGET, status) }
+                return Reply { status: ACCEPTED, transaction: status, parameter: parameter }
+            }
+            if asynchronous(message.kind) == false {
+                if message.kind == 'E' { phase = 4 }
+                else if phase == 0 and message.kind == '1' and message.end == 5 { phase = 1 }
+                else if phase == 1 and message.kind == 't' {
+                    parameter = parameter_oid(&frame[5..message.end])
+                    phase = 2
+                } else if phase == 2 and (message.kind == 'T' or (message.kind == 'n' and message.end == 5)) {
+                    phase = 3
+                } else { return reply(LOST, UNKNOWN) }
+            }
+            seen = seen + 1
+        }
+        reply(LOST, UNKNOWN)
+    }
+
+    private function prepare_wire(channel: &mutable T.ChannelSession, sql: &Slice<UInt8>, transaction: UInt8) -> Reply
+        imports T = TlsStream, Q = PostgresQuery effects { host_io, read(channel), write(channel), read(sql) }
+    {
+        let stop = deadline()
+        let mutable output: [UInt8; 1024] = [0; 1024]
+        let types: [UInt32; 0] = [0; 0]
+        let count = Q.write_parse(&mutable output, sql, &types, 1024)
+        if count == 0 or count > output.len { return reply(REJECTED, transaction) }
+        // Describe the unnamed statement, then Sync.
+        let control: [UInt8; 12] = ['D', 0, 0, 0, 6, 'S', 0, 'S', 0, 0, 0, 4]
+        if send_all(channel, &output[0..count], stop) == false or send_all(channel, &control, stop) == false {
+            return reply(LOST, UNKNOWN)
+        }
+        describe_reply(channel, transaction, stop)
+    }
+
+    private function idle_state() -> Session
+        ensures result.phase == IDLE and result.transaction == AUTO
+        terminates
+    {
+        Session { phase: IDLE, transaction: AUTO, control: 0, word0: 0, word1: 0, word2: 0, word3: 0, word4: 0 }
+    }
+
+    function prepare(connection: Connection, sql: &Slice<UInt8>) -> SqlChange {
+        let mutable owner = connection
+        let mutable state = owner.session
+        if state.len == 0 { return SqlInvalidState(Connection { session: state, channel: owner.channel }) }
+        let opening = state.len == 1
+        if opening and state.capacity < 2 { return SqlLimit(Connection { session: state, channel: owner.channel }) }
+        if sql.len > 512 { return SqlLimit(Connection { session: state, channel: owner.channel }) }
+        if ordinary_sql(sql) == false { return SqlRejected(Connection { session: state, channel: owner.channel }) }
+        let mutable current = if opening { idle_state() } else { state[1] }
+        if current.phase != IDLE or current.transaction == FAILED { return SqlInvalidState(Connection { session: state, channel: owner.channel }) }
+        let observed = prepare_wire(&mutable owner.channel, sql, current.transaction)
+        if observed.status == LOST {
+            current = retired_session()
+        } else {
+            current.transaction = observed.transaction
+            if observed.status == ACCEPTED {
+                current.phase = BINDING
+                current.control = binding_control(observed.parameter, UNBOUND)
+                current.word0 = 0
+            }
+        };
+        if opening {
+            let stored = initialize_next(state, current)
+            proof { assert stored and state.len == 2 }
+        } else {
+            state[1] = current
+        };
+        if observed.status == LOST {
+            proof { assert state[1].phase == RETIRED and state[1].transaction == UNKNOWN }
+            return SqlOutcomeUnknown(Connection { session: state, channel: owner.channel })
+        }
+        if observed.status == BUDGET { return SqlLimit(Connection { session: state, channel: owner.channel }) }
+        if observed.status != ACCEPTED { return SqlRejected(Connection { session: state, channel: owner.channel }) }
+        proof { assert state[1].phase == BINDING }
+        SqlApplied(Connection { session: state, channel: owner.channel })
+    }
+
+    function parameter_count(connection: &Connection) -> UInt32 {
+        parameter_slots(&connection.session)
+    }
+
+    private function parameter_slots(state: &Slice<Session>) -> UInt32 effects { read(state) } terminates {
+        if state.len < 2 or parameter_type(state[1].control) == 0 { 0 } else { 1 }
+    }
+
+    // Control packs the parameter OID and binding kind. In BINDING, word0
+    // holds the bound value. In ROW, word1 through word3 describe the portal
+    // schema, the initialized row window, and the number of current columns.
+    private function binding_control(parameter: UInt32, kind: UInt8) -> UInt64 terminates {
+        UInt64(parameter) modulo 256 + 256 * (UInt64(kind) modulo 32)
+    }
+
+    private function parameter_type(control: UInt64) -> UInt32 terminates {
+        UInt32(control modulo 256)
+    }
+
+    private function binding_kind(control: UInt64) -> UInt8 terminates {
+        UInt8(shift_right(control, 8) modulo 32)
+    }
+
+    private function pack_bytes(input: &Slice<UInt8>) -> UInt64 effects { read(input) }
+        requires input.len <= 8
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        let mutable packed: UInt64 = 0
+        while at < input.len invariant at <= input.len decreases input.len - at {
+            packed = bitwise_or(packed, shift_left(UInt64(input[at]), at * 8))
+            at = at + 1
+        }
+        packed
+    }
+
+    private function byte_at(packed: UInt64, offset: UnsignedWord) -> UInt8
+        requires offset < 8
+        terminates
+    {
+        let byte = bitwise_and(shift_right(packed, offset * 8), UInt64(255))
+        if byte > 255 { return 0 }
+        UInt8(byte)
+    }
+
+    private function text_value(input: &Slice<UInt8>) -> Value effects { read(input) }
+        requires input.len <= 8
+        terminates
+    {
+        Value { kind: TEXT_VALUE + UInt8(input.len), bits: pack_bytes(input) }
+    }
+
+    private function signed_value(integer: Int64) -> Value terminates {
+        Value { kind: INTEGER, bits: reinterpret_bits<UInt64>(integer) }
+    }
+
+    function bind_scalar(connection: Connection, index: UInt32, value: SqlScalar) -> SqlChange {
+        let owner = connection
+        let mutable state = owner.session
+        if state.len < 2 or state[1].phase != BINDING { return SqlInvalidState(Connection { session: state, channel: owner.channel }) }
+        let mutable current = state[1]
+        if index != 0 or parameter_type(current.control) == 0 { return SqlInvalidParameter(Connection { session: state, channel: owner.channel }) }
+        let bound = match value {
+            SqlNull => empty_value(NULL),
+            SqlInteger(integer) => {
+                if parameter_type(current.control) != INT8 { return SqlInvalidParameter(Connection { session: state, channel: owner.channel }) }
+                signed_value(integer)
+            },
+        }
+        current.control = binding_control(parameter_type(current.control), bound.kind)
+        current.word0 = bound.bits
+        state[1] = current
+        proof { assert state[1].phase == BINDING }
+        SqlApplied(Connection { session: state, channel: owner.channel })
+    }
+
+    private function valid_text(input: &Slice<UInt8>) -> Bool
+        imports B = Bytes, U = Utf8 effects { read(input) }
+        terminates
+    {
+        if U.validate(input).valid == false { return false }
+        match B.find_byte(input, 0) { Some(_) => false, None => true }
+    }
+
+    function bind_bytes(connection: Connection, index: UInt32, kind: SqlBytes, input: &Slice<UInt8>) -> SqlChange {
+        let owner = connection
+        let mutable state = owner.session
+        if state.len < 2 or state[1].phase != BINDING { return SqlInvalidState(Connection { session: state, channel: owner.channel }) }
+        let mutable current = state[1]
+        if index != 0 or kind != SqlText or parameter_type(current.control) != TEXT {
+            return SqlInvalidParameter(Connection { session: state, channel: owner.channel })
+        }
+        if input.len > 8 { return SqlLimit(Connection { session: state, channel: owner.channel }) }
+        if valid_text(input) == false { return SqlInvalidParameter(Connection { session: state, channel: owner.channel }) }
+        let bound = text_value(input)
+        current.control = binding_control(parameter_type(current.control), bound.kind)
+        current.word0 = bound.bits
+        state[1] = current
+        proof { assert state[1].phase == BINDING }
+        SqlApplied(Connection { session: state, channel: owner.channel })
+    }
+
+    private function parameter_bytes(output: &mutable Slice<UInt8>, parameter: UInt32, bound: &Value) -> UnsignedWord
+        imports P = PostgresBind, E = ByteOrder effects { write(output), read(bound) }
+        ensures result <= output.len
+        terminates
+    {
+        if output.len < 14 { return 0 }
+        if parameter == 0 { if P.write_count(output, 0) { return 2 } return 0 }
+        if P.write_count(output, 1) == false { return 0 }
+        if bound.kind == NULL { if P.write_null(&mutable output[2..6]) { return 6 } return 0 }
+        let mutable bytes: [UInt8; 8] = [0; 8]
+        if bound.kind == INTEGER {
+            E.write_big_int64(&mutable bytes, reinterpret_bits<Int64>(bound.bits));
+            if P.write_binary(&mutable output[2..14], &bytes, 8) == 12 { return 14 }
+            return 0
+        }
+        if bound.kind < TEXT_VALUE or bound.kind > TEXT_VALUE + 8 { return 0 }
+        let length = UnsignedWord(bound.kind - TEXT_VALUE)
+        let mutable at: UnsignedWord = 0
+        while at < length invariant at <= length decreases length - at {
+            bytes[at] = byte_at(bound.bits, at)
+            at = at + 1
+        }
+        let count = P.write_binary(&mutable output[2..14], &bytes[0..length], 8)
+        if count == 0 or count > 12 { 0 } else { count + 2 }
+    }
+
+    private function field_tag(oid: UInt32) -> UInt8 terminates {
+        if oid == INT2 { return FIELD_INT2 }
+        if oid == INT4 { return FIELD_INT4 }
+        if oid == INT8 { return FIELD_INT8 }
+        if oid == TEXT or oid == VARCHAR or oid == BPCHAR { return FIELD_TEXT }
+        if oid == BYTEA { return FIELD_BLOB }
+        0
+    }
+
+    private function schema_count(schema: UInt64) -> UInt8
+        ensures result <= COLUMN_LIMIT
+        terminates
+    {
+        let count = shift_right(schema, 48)
+        if count > COLUMN_LIMIT { return 0 }
+        UInt8(count)
+    }
+
+    private function schema_tag(schema: UInt64, index: UnsignedWord) -> UInt8
+        requires index < COLUMN_LIMIT
+        terminates
+    {
+        let tag = bitwise_and(shift_right(schema, 3 * index), UInt64(7))
+        if tag > 7 { return 0 }
+        UInt8(tag)
+    }
+
+    private function result_schema(payload: &Slice<UInt8>) -> UInt64
+        imports D = PostgresDescription effects { read(payload) } terminates
+    {
+        if payload.len < 2 or payload[0] != 0 or payload[1] == 0 or UnsignedWord(payload[1]) > COLUMN_LIMIT { return 0 }
+        let count = UnsignedWord(payload[1])
+        let mutable index: UnsignedWord = 0
+        let mutable at: UnsignedWord = 2
+        let mutable packed = shift_left(UInt64(count), 48)
+        while index < count
+            invariant index <= count and count <= COLUMN_LIMIT and 2 <= at and at <= payload.len
+            decreases count - index
+        {
+            match D.row_field(payload, at, 256) {
+                RowFieldReady(field) => {
+                    let tag = field_tag(field.type_oid)
+                    if tag == 0 or field.format != 1 { return 0 }
+                    packed = bitwise_or(packed, shift_left(UInt64(tag), 3 * index))
+                    at = field.next
+                },
+                MalformedRowField => { return 0 },
+                RowFieldNameLimit => { return 0 },
+            };
+            index = index + 1
+        }
+        if at == payload.len { packed } else { 0 }
+    }
+
+    private function cache_value(input: &Slice<UInt8>, tag: UInt8, destination: &mutable Slice<UInt8>) -> UInt64
+        imports E = ByteOrder, B = Bytes effects { read(input), write(destination) }
+        ensures result < CELL_HEADER_RADIX
+        terminates
+    {
+        if tag == FIELD_TEXT or tag == FIELD_BLOB {
+            if input.len > CELL_BYTES or (tag == FIELD_TEXT and valid_text(input) == false) { return 0 }
+            if B.copy(destination, 0, input, 0, input.len).ok == false { return 0 }
+            let kind = if tag == FIELD_TEXT { CELL_TEXT } else { CELL_BLOB }
+            return UInt64(kind) * CELL_TAG_RADIX + input.len
+        }
+        if destination.len < 8 { return 0 }
+        let integer = if tag == FIELD_INT2 and input.len == 2 { Int64(E.read_big_int16(input)) }
+            else if tag == FIELD_INT4 and input.len == 4 { Int64(E.read_big_int32(input)) }
+            else if tag == FIELD_INT8 and input.len == 8 { E.read_big_int64(input) }
+            else { return 0 }
+        E.write_little_64(&mutable destination[0..8], reinterpret_bits<UInt64>(integer))
+        UInt64(CELL_INTEGER) * CELL_TAG_RADIX + 8
+    }
+
+    private function cache_row(payload: &Slice<UInt8>, schema: UInt64, destination: &mutable Slice<UInt8>) -> UnsignedWord
+        imports M = PostgresMessages, B = ByteOrder effects { read(payload), write(destination) }
+        requires destination.len == CACHE_BYTES
+        ensures result <= CACHE_BYTES
+        terminates
+    {
+        let count = UnsignedWord(schema_count(schema))
+        if count == 0 or payload.len < 2 or payload[0] != 0 or UnsignedWord(payload[1]) != count { return 0 }
+        let mutable index: UnsignedWord = 0
+        let mutable at: UnsignedWord = 2
+        let mutable written: UnsignedWord = ROW_META_BYTES
+        while index < count
+            invariant index <= count and count <= COLUMN_LIMIT and 2 <= at and at <= payload.len
+            invariant ROW_META_BYTES <= written and written <= destination.len
+            decreases count - index
+        {
+            let header = match M.row_value(payload, at, 512) {
+                RowBytes(span) => {
+                    at = span.end
+                    cache_value(&payload[span.start..span.end], schema_tag(schema, index),
+                        &mutable destination[written..destination.len])
+                },
+                NullRowValue(next) => { at = next; UInt64(CELL_NULL) * CELL_TAG_RADIX },
+                InvalidRowOffset => { return 0 }, InvalidRowLength(_) => { return 0 },
+                RowValueLimit(_) => { return 0 }, MissingRowValue(_) => { return 0 },
+            }
+            if header == 0 or header >= CELL_HEADER_RADIX { return 0 }
+            let length = header modulo CELL_TAG_RADIX
+            if length > destination.len - written { return 0 }
+            let entry = index * 4
+            let packed = UInt32(written * CELL_HEADER_RADIX + header)
+            B.write_little_32(&mutable destination[entry..entry + 4], packed);
+            written = written + length
+            index = index + 1
+        }
+        if at == payload.len { written } else { 0 }
+    }
+
+    private function valid_error(payload: &Slice<UInt8>) -> Bool
+        imports M = PostgresMessages effects { read(payload) } terminates
+    {
+        let mutable at: UnsignedWord = 0
+        while at < payload.len invariant at <= payload.len decreases payload.len - at {
+            match M.error_field(payload, at, 1024) {
+                ErrorEnd => { return true },
+                ErrorMalformed => { return false },
+                ErrorValueLimit => { return false },
+                ErrorField(field) => { at = field.next },
+            }
+        }
+        false
+    }
+
+    private function command_tag(payload: &Slice<UInt8>) -> Bool
+        imports B = Bytes effects { read(payload) } terminates
+    {
+        match B.find_byte(payload, 0) {
+            Some(end) => end != 0 and end + 1 == payload.len,
+            None => false,
+        }
+    }
+
+    private function query_progress(phase: UInt8, schema: UInt64, row_end: UnsignedWord) -> QueryProgress
+        ensures result.phase == phase terminates
+    {
+        QueryProgress { phase: phase, schema: schema, row_end: row_end }
+    }
+
+    private function read_query_packet(state: &QueryProgress, kind: UInt8, payload: &Slice<UInt8>,
+        row: &mutable Slice<UInt8>) -> QueryProgress
+        effects { read(state), read(payload), write(row) } requires row.len == CACHE_BYTES terminates
+    {
+        let invalid = query_progress(5, 0, 0)
+        if kind == 'E' and (state.phase < 3 or state.phase == QUERY_SUSPENDED) and valid_error(payload) {
+            return query_progress(4, 0, 0)
+        }
+        if state.phase == 0 {
+            if kind == '2' and payload.len == 0 { return query_progress(1, 0, 0) }
+            return invalid
+        }
+        if state.phase == 1 {
+            if kind == 'n' and payload.len == 0 { return query_progress(2, 0, 0) }
+            if kind != 'T' { return invalid }
+            let schema = result_schema(payload)
+            if schema == 0 { return invalid }
+            return query_progress(2, schema, 0)
+        }
+        if state.phase != 2 { return invalid }
+        if kind == 'C' and command_tag(payload) { return query_progress(3, state.schema, state.row_end) }
+        if kind == 's' and payload.len == 0 and state.schema != 0 and state.row_end != 0 {
+            return query_progress(QUERY_SUSPENDED, state.schema, state.row_end)
+        }
+        if kind != 'D' or state.schema == 0 or state.row_end != 0 { return invalid }
+        let row_end = cache_row(payload, state.schema, &mutable row)
+        if row_end == 0 { return invalid }
+        query_progress(2, state.schema, row_end)
+    }
+
+    private function empty_query_reply(status: UInt8, transaction: UInt8) -> QueryReply
+        terminates
+    {
+        QueryReply { status: status, transaction: transaction, portal_schema: 0, row_end: 0, columns: 0 }
+    }
+
+    private function when_ready(state: &QueryProgress, prior: UInt8, input: &Slice<UInt8>) -> QueryReply
+        effects { read(state), read(input) }
+        terminates
+    {
+        let transaction = ready(input)
+        if transaction == UNKNOWN { return empty_query_reply(LOST, UNKNOWN) }
+        if state.phase == 4 { return empty_query_reply(REJECTED, transaction) }
+        if transaction != prior { return empty_query_reply(LOST, UNKNOWN) }
+        if state.phase != 3 and (state.phase != QUERY_SUSPENDED or transaction != ACTIVE) {
+            return empty_query_reply(LOST, UNKNOWN)
+        }
+        let portal_schema = if state.phase == QUERY_SUSPENDED { state.schema } else { 0 }
+        QueryReply { status: ACCEPTED, transaction: transaction, portal_schema: portal_schema,
+            row_end: state.row_end, columns: schema_count(state.schema) }
+    }
+
+    private function query_reply(channel: &mutable T.ChannelSession, transaction: UInt8, stop: UnsignedWord,
+        portal_schema: UInt64, row: &mutable Slice<UInt8>) -> QueryReply
+        imports T = TlsStream effects { host_io, read(channel), write(channel), write(row) }
+        requires row.len == CACHE_BYTES
+    {
+        let phase: UInt8 = if portal_schema == 0 { 0 } else { 2 }
+        let mutable state = query_progress(phase, portal_schema, 0)
+        let mutable frame: [UInt8; 4096] = [0; 4096]
+        let mutable seen: UnsignedWord = 0
+        while seen < 24 invariant seen <= 24 {
+            let message = receive_frame(channel, &mutable frame, stop)
+            if message.valid == false { return empty_query_reply(LOST, UNKNOWN) }
+            if message.kind == 'Z' { return when_ready(&state, transaction, &frame[5..message.end]) }
+            if asynchronous(message.kind) == false {
+                state = read_query_packet(&state, message.kind, &frame[5..message.end], row)
+                if state.phase == 5 { return empty_query_reply(LOST, UNKNOWN) }
+            }
+            seen = seen + 1
+        }
+        empty_query_reply(LOST, UNKNOWN)
+    }
+
+    private function write_binary_results(output: &mutable Slice<UInt8>, parameters: &Slice<UInt8>,
+        arity: UInt16) -> UnsignedWord imports P = PostgresBind, E = ByteOrder
+        effects { write(output), read(parameters) }
+        ensures result <= output.len
+        terminates
+    {
+        if output.len < 2 { return 0 }
+        let used = P.write_bind(output, parameters, arity, 8, output.len - 2)
+        if used < 13 or used > output.len - 2 or used > 4294967294 { return 0 }
+        // Bind's final result format count becomes one binary result format.
+        E.write_big_32(&mutable output[1..5], UInt32(used + 1));
+        output[used - 2] = 0
+        output[used - 1] = 1
+        output[used] = 0
+        output[used + 1] = 1
+        used + 2
+    }
+
+    private function execute_query(channel: &mutable T.ChannelSession, transaction: UInt8, parameter: UInt32, kind: UInt8, bits: UInt64,
+        row: &mutable Slice<UInt8>) -> QueryReply
+        imports T = TlsStream, Q = PostgresQuery effects { host_io, read(channel), write(channel), write(row) }
+        requires row.len == CACHE_BYTES
+    {
+        let mutable parameters: [UInt8; 14] = [0; 14]
+        let value = Value { kind: kind, bits: bits }
+        let count = parameter_bytes(&mutable parameters, parameter, &value)
+        if count == 0 { return empty_query_reply(REJECTED, transaction) }
+        let mutable output: [UInt8; 64] = [0; 64]
+        let arity: UInt16 = if parameter == 0 { 0 } else { 1 }
+        let bound_end = write_binary_results(&mutable output, &parameters[0..count], arity)
+        if bound_end == 0 or bound_end > output.len - 22 { return empty_query_reply(REJECTED, transaction) }
+        let max_rows: UInt32 = if transaction == ACTIVE { 1 } else { 0 }
+        if Q.write_control(&mutable output[bound_end..bound_end + 7], DescribePortal, 7) != 7
+            or Q.write_execute(&mutable output[bound_end + 7..bound_end + 17], max_rows, 10) != 10
+            or Q.write_control(&mutable output[bound_end + 17..bound_end + 22], SyncQuery, 5) != 5 {
+            return empty_query_reply(REJECTED, transaction)
+        }
+        let stop = deadline()
+        if send_all(channel, &output[0..bound_end + 22], stop) == false { return empty_query_reply(LOST, UNKNOWN) }
+        query_reply(channel, transaction, stop, 0, row)
+    }
+
+    private function resume_portal(channel: &mutable T.ChannelSession, schema: UInt64, row: &mutable Slice<UInt8>) -> QueryReply
+        imports T = TlsStream, Q = PostgresQuery effects { host_io, read(channel), write(channel), write(row) }
+        requires row.len == CACHE_BYTES
+    {
+        if schema_count(schema) == 0 { return empty_query_reply(LOST, UNKNOWN) }
+        let mutable output: [UInt8; 15] = [0; 15]
+        if Q.write_execute(&mutable output[0..10], 1, 10) != 10
+            or Q.write_control(&mutable output[10..15], SyncQuery, 5) != 5 { return empty_query_reply(LOST, UNKNOWN) }
+        let stop = deadline()
+        if send_all(channel, &output, stop) == false { return empty_query_reply(LOST, UNKNOWN) }
+        query_reply(channel, ACTIVE, stop, schema, row)
+    }
+
+    private function next_query(channel: &mutable T.ChannelSession, transaction: UInt8, parameter: UInt32,
+        kind: UInt8, bits: UInt64, portal_schema: UInt64, row: &mutable Slice<UInt8>) -> QueryReply
+        imports T = TlsStream effects { host_io, read(channel), write(channel), write(row) }
+        requires row.len == CACHE_BYTES
+    {
+        if portal_schema != 0 {
+            if transaction != ACTIVE { return empty_query_reply(LOST, UNKNOWN) }
+            return resume_portal(channel, portal_schema, row)
+        }
+        execute_query(channel, transaction, parameter, kind, bits, row)
+    }
+
+    private function completed_session(control: UInt64, transaction: UInt8) -> Session
+        ensures result.phase == DONE
+        terminates
+    {
+        Session { phase: DONE, transaction: transaction, control: control modulo BINDING_RADIX,
+            word0: 0, word1: 0, word2: 0, word3: 0, word4: 0 }
+    }
+
+    private function cache_word(row: &Slice<UInt8>, word: UnsignedWord) -> UInt64
+        imports B = ByteOrder effects { read(row) } requires row.len == CACHE_BYTES terminates
+    {
+        if word >= CACHE_WORDS { return 0 }
+        let at = word * 8
+        B.read_little_64(&row[at..at + 8])
+    }
+
+    private function cache_cell(row: &Slice<UInt8>, index: UnsignedWord) -> Session
+        effects { read(row) } requires row.len == CACHE_BYTES and index < CACHE_CELLS terminates
+    {
+        let start = index * WORDS_PER_CELL
+        Session { phase: 0, transaction: 0, control: cache_word(row, start),
+            word0: cache_word(row, start + 1), word1: cache_word(row, start + 2),
+            word2: cache_word(row, start + 3), word3: cache_word(row, start + 4),
+            word4: cache_word(row, start + 5) }
+    }
+
+    private function publish_row(state: &mutable Slice<Session>, row: &Slice<UInt8>, keep: UnsignedWord) -> ()
+        effects { write(state), read(row) }
+        requires state.len >= SESSION_CELLS and row.len == CACHE_BYTES and 2 <= keep and keep <= SESSION_CELLS
+        terminates
+    {
+        let mutable at: UnsignedWord = 2
+        while at < keep
+            invariant 2 <= at and at <= keep and keep <= SESSION_CELLS
+            invariant state.len >= SESSION_CELLS and row.len == CACHE_BYTES
+            decreases keep - at
+        {
+            state[at] = cache_cell(row, at - 2)
+            at = at + 1
+        }
+    }
+
+    function step(connection: Connection, cancelled: Bool) -> SqlAdvance {
+        let mutable owner = connection
+        let mutable state = owner.session
+        if state.len < 2 { return SqlStepInvalidState(Connection { session: state, channel: owner.channel }) }
+        let mutable current = state[1]
+        if current.phase != BINDING and current.phase != ROW { return SqlStepInvalidState(Connection { session: state, channel: owner.channel }) }
+        if cancelled { return SqlStepCancelled(Connection { session: state, channel: owner.channel }) }
+        if current.phase == ROW and current.word1 == 0 {
+            state[1] = completed_session(current.control, current.transaction)
+            proof { assert state[1].phase == DONE }
+            return SqlStepDone(Connection { session: state, channel: owner.channel })
+        }
+        if current.phase == BINDING and parameter_type(current.control) != 0 and binding_kind(current.control) == UNBOUND { return SqlStepNeedParameter(Connection { session: state, channel: owner.channel }) }
+        let mutable cache: [UInt8; CACHE_BYTES] = [0; CACHE_BYTES]
+        let observed = next_query(&mutable owner.channel, current.transaction, parameter_type(current.control),
+            binding_kind(current.control), current.word0, current.word1, &mutable cache)
+        if observed.status == LOST {
+            state[1] = retired_session()
+            proof { assert state[1].phase == RETIRED and state[1].transaction == UNKNOWN }
+            return SqlStepOutcomeUnknown(Connection { session: state, channel: owner.channel })
+        }
+        current.transaction = observed.transaction
+        if observed.status != ACCEPTED or observed.row_end == 0 {
+            state[1] = completed_session(current.control, current.transaction)
+            if observed.status != ACCEPTED { return SqlStepRejected(Connection { session: state, channel: owner.channel }) }
+            proof { assert state[1].phase == DONE }
+            return SqlStepDone(Connection { session: state, channel: owner.channel })
+        }
+        if observed.row_end < ROW_META_BYTES or observed.row_end > CACHE_BYTES or observed.columns == 0
+            or UnsignedWord(observed.columns) > COLUMN_LIMIT or state.len < SESSION_CELLS {
+            state[1] = retired_session()
+            proof { assert state[1].phase == RETIRED and state[1].transaction == UNKNOWN }
+            return SqlStepOutcomeUnknown(Connection { session: state, channel: owner.channel })
+        }
+        let keep = 2 + (observed.row_end + 47) / 48
+        publish_row(&mutable state, &cache, keep);
+        current.word1 = observed.portal_schema
+        current.word2 = observed.row_end
+        current.word3 = UInt64(observed.columns)
+        current.phase = ROW
+        state[1] = current
+        proof { assert state[1].phase == ROW }
+        SqlStepRow(Connection { session: state, channel: owner.channel })
+    }
+
+    private function row_word(state: &Slice<Session>, word: UnsignedWord) -> UInt64
+        effects { read(state) } terminates
+    {
+        if word >= CACHE_WORDS { return 0 }
+        let index = 2 + word / WORDS_PER_CELL
+        if index >= state.len { return 0 }
+        let cell = state[index]
+        let lane = word modulo WORDS_PER_CELL
+        if lane == 0 { return cell.control }
+        if lane == 1 { return cell.word0 }
+        if lane == 2 { return cell.word1 }
+        if lane == 3 { return cell.word2 }
+        if lane == 4 { return cell.word3 }
+        cell.word4
+    }
+
+    private function column_header(state: &Slice<Session>, index: UnsignedWord) -> UInt64
+        effects { read(state) } requires index < COLUMN_LIMIT terminates
+    {
+        let word = row_word(state, index / 2)
+        if index modulo 2 == 0 { word modulo 4294967296 } else { shift_right(word, 32) }
+    }
+
+    private function integer_at(state: &Slice<Session>, start: UnsignedWord) -> Int64
+        effects { read(state) } requires start <= CACHE_BYTES - 8 terminates
+    {
+        let word = start / 8
+        let lane = start modulo 8
+        let low = row_word(state, word)
+        if lane == 0 { return reinterpret_bits<Int64>(low) }
+        let high = row_word(state, word + 1)
+        reinterpret_bits<Int64>(bitwise_or(shift_right(low, lane * 8), shift_left(high, (8 - lane) * 8)))
+    }
+
+    function column(connection: &Connection, index: UInt32) -> SqlColumn {
+        cached_column(&connection.session, index)
+    }
+
+    private function cached_column(state: &Slice<Session>, index: UInt32) -> SqlColumn
+        effects { read(state) } terminates
+    {
+        if state.len < 2 or state[1].phase != ROW or UnsignedWord(index) >= COLUMN_LIMIT { return SqlColumnMissing }
+        let current = state[1]
+        if UInt64(index) >= current.word3 { return SqlColumnMissing }
+        let header = column_header(state, UnsignedWord(index))
+        let kind = (header modulo CELL_HEADER_RADIX) / CELL_TAG_RADIX
+        let length = header modulo CELL_TAG_RADIX
+        let start = header / CELL_HEADER_RADIX
+        if start < ROW_META_BYTES or start > current.word2 or current.word2 > CACHE_BYTES
+            or length > current.word2 - start { return SqlColumnMissing }
+        if kind == UInt64(CELL_NULL) { return SqlColumnNull }
+        if kind == UInt64(CELL_INTEGER) {
+            if length != 8 or start > CACHE_BYTES - 8 { return SqlColumnMissing }
+            return SqlColumnInteger(integer_at(state, start))
+        }
+        if kind == UInt64(CELL_TEXT) { return SqlColumnText(length) }
+        if kind == UInt64(CELL_BLOB) { return SqlColumnBlob(length) }
+        SqlColumnMissing
+    }
+
+    function column_byte(connection: &Connection, index: UInt32, offset: UnsignedWord) -> Option<UInt8> {
+        cached_column_byte(&connection.session, index, offset)
+    }
+
+    private function cached_column_byte(state: &Slice<Session>, index: UInt32, offset: UnsignedWord)
+        -> Option<UInt8> effects { read(state) } terminates
+    {
+        if state.len < 2 or state[1].phase != ROW or UnsignedWord(index) >= COLUMN_LIMIT { return None }
+        let current = state[1]
+        if UInt64(index) >= current.word3 { return None }
+        let header = column_header(state, UnsignedWord(index))
+        let kind = (header modulo CELL_HEADER_RADIX) / CELL_TAG_RADIX
+        if kind != UInt64(CELL_TEXT) and kind != UInt64(CELL_BLOB) { return None }
+        if offset >= header modulo CELL_TAG_RADIX or offset >= CELL_BYTES { return None }
+        let start = header / CELL_HEADER_RADIX
+        if start < ROW_META_BYTES or start > current.word2 or current.word2 > CACHE_BYTES
+            or offset >= current.word2 - start { return None }
+        let at = start + offset
+        let lane = at modulo 8
+        if lane >= 8 { return None }
+        Some(byte_at(row_word(state, at / 8), lane))
+    }
+
+    private function exact(input: &Slice<UInt8>, expected: &Slice<UInt8>) -> Bool
+        imports B = Bytes effects { read(input), read(expected) } terminates
+    {
+        input.len == expected.len and B.starts_with(input, 0, expected)
+    }
+
+    private function control_reply(channel: &mutable T.ChannelSession, completion: UInt8, tag: &Slice<UInt8>,
+        wanted: UInt8, stop: UnsignedWord) -> Reply imports T = TlsStream effects { host_io, read(channel), write(channel), read(tag) }
+        ensures if result.status == ACCEPTED { result.transaction == wanted } else { true }
+    {
+        let mutable frame: [UInt8; 4096] = [0; 4096]
+        let mutable saw_completion = false
+        let mutable rejected = false
+        let mutable at: UnsignedWord = 0
+        while at < 24 invariant at <= 24 {
+            let message = receive_frame(channel, &mutable frame, stop)
+            if message.valid == false { return reply(LOST, UNKNOWN) }
+            if message.kind == 'Z' {
+                let state = ready(&frame[5..message.end])
+                if state == UNKNOWN { return reply(LOST, UNKNOWN) }
+                if rejected { return reply(REJECTED, state) }
+                if saw_completion == false or state != wanted { return reply(LOST, UNKNOWN) }
+                return reply(ACCEPTED, state)
+            }
+            if asynchronous(message.kind) == false {
+                if rejected or saw_completion { return reply(LOST, UNKNOWN) }
+                if message.kind == 'E' { rejected = true }
+                else if message.kind == completion {
+                    if exact(&frame[5..message.end], tag) { saw_completion = true }
+                    else if completion == 'C' and exact(tag, &"COMMIT\0")
+                        and exact(&frame[5..message.end], &"ROLLBACK\0") { rejected = true }
+                    else { return reply(LOST, UNKNOWN) }
+                } else { return reply(LOST, UNKNOWN) }
+            }
+            at = at + 1
+        }
+        reply(LOST, UNKNOWN)
+    }
+
+    private function close_statement(channel: &mutable T.ChannelSession, transaction: UInt8) -> Reply imports T = TlsStream effects { host_io, read(channel), write(channel) } {
+        let stop = deadline()
+        let message: [UInt8; 12] = ['C', 0, 0, 0, 6, 'S', 0, 'S', 0, 0, 0, 4]
+        if send_all(channel, &message, stop) == false { return reply(LOST, UNKNOWN) }
+        control_reply(channel, '3', &"", transaction, stop)
+    }
+
+    function finish(connection: Connection) -> SqlChange {
+        let mutable owner = connection
+        let mutable state = owner.session
+        if state.len < 2 { return SqlInvalidState(Connection { session: state, channel: owner.channel }) }
+        let mutable current = state[1]
+        if current.phase == IDLE or current.phase == RETIRED { return SqlInvalidState(Connection { session: state, channel: owner.channel }) }
+        let observed = close_statement(&mutable owner.channel, current.transaction)
+        if observed.status == LOST {
+            state[1] = retired_session()
+            proof { assert state[1].phase == RETIRED and state[1].transaction == UNKNOWN }
+            return SqlOutcomeUnknown(Connection { session: state, channel: owner.channel })
+        }
+        current.phase = IDLE
+        current.transaction = observed.transaction
+        current.control = 0
+        current.word0 = 0
+        current.word1 = 0
+        current.word2 = 0
+        current.word3 = 0
+        current.word4 = 0
+        state[1] = current
+        if observed.status != ACCEPTED { return SqlRejected(Connection { session: state, channel: owner.channel }) }
+        proof { assert state[1].phase == IDLE }
+        SqlApplied(Connection { session: state, channel: owner.channel })
+    }
+
+    private function simple_command(channel: &mutable T.ChannelSession, command: &Slice<UInt8>, wanted: UInt8) -> Reply
+        imports T = TlsStream, E = ByteOrder, B = Bytes effects { host_io, read(channel), write(channel), read(command) }
+        requires command.len <= 16
+        ensures if result.status == ACCEPTED { result.transaction == wanted } else { true }
+    {
+        let mutable output: [UInt8; 21] = [0; 21]
+        output[0] = 'Q'
+        E.write_big_32(&mutable output[1..5], UInt32(command.len + 4));
+        if B.copy(&mutable output, 5, command, 0, command.len).ok == false { return reply(LOST, UNKNOWN) }
+        let stop = deadline()
+        if send_all(channel, &output[0..5 + command.len], stop) == false { return reply(LOST, UNKNOWN) }
+        control_reply(channel, 'C', command, wanted, stop)
+    }
+
+    function begin(connection: Connection) -> SqlChange {
+        let mutable owner = connection
+        let mutable state = owner.session
+        if state.len == 0 { return SqlInvalidState(Connection { session: state, channel: owner.channel }) }
+        let opening = state.len == 1
+        if opening and state.capacity < 2 { return SqlLimit(Connection { session: state, channel: owner.channel }) }
+        let mutable current = if opening { idle_state() } else { state[1] }
+        if current.phase != IDLE or current.transaction != AUTO {
+            return SqlInvalidState(Connection { session: state, channel: owner.channel })
+        }
+        let observed = simple_command(&mutable owner.channel, &"BEGIN\0", ACTIVE)
+        if observed.status == LOST {
+            current = retired_session()
+        } else {
+            current.transaction = observed.transaction
+        };
+        if opening {
+            let stored = initialize_next(state, current)
+            proof { assert stored and state.len == 2 }
+        } else {
+            state[1] = current
+        };
+        if observed.status == LOST {
+            proof { assert state[1].phase == RETIRED and state[1].transaction == UNKNOWN }
+            return SqlOutcomeUnknown(Connection { session: state, channel: owner.channel })
+        }
+        if observed.status != ACCEPTED { return SqlRejected(Connection { session: state, channel: owner.channel }) }
+        proof { assert state[1].phase == IDLE and state[1].transaction == ACTIVE }
+        SqlApplied(Connection { session: state, channel: owner.channel })
+    }
+
+    function commit(connection: Connection) -> SqlChange {
+        let mutable owner = connection
+        let mutable state = owner.session
+        if state.len < 2 { return SqlInvalidState(Connection { session: state, channel: owner.channel }) }
+        let mutable current = state[1]
+        if current.phase != IDLE or (current.transaction != ACTIVE and current.transaction != FAILED) {
+            return SqlInvalidState(Connection { session: state, channel: owner.channel })
+        }
+        let observed = simple_command(&mutable owner.channel, &"COMMIT\0", AUTO)
+        if observed.status == LOST {
+            state[1] = retired_session()
+            proof { assert state[1].phase == RETIRED and state[1].transaction == UNKNOWN }
+            return SqlOutcomeUnknown(Connection { session: state, channel: owner.channel })
+        }
+        current.transaction = observed.transaction
+        state[1] = current
+        if observed.status != ACCEPTED { return SqlRejected(Connection { session: state, channel: owner.channel }) }
+        proof { assert state[1].phase == IDLE and state[1].transaction == AUTO }
+        SqlApplied(Connection { session: state, channel: owner.channel })
+    }
+
+    function rollback(connection: Connection) -> SqlChange {
+        let mutable owner = connection
+        let mutable state = owner.session
+        if state.len < 2 { return SqlInvalidState(Connection { session: state, channel: owner.channel }) }
+        let mutable current = state[1]
+        if current.phase != IDLE or (current.transaction != ACTIVE and current.transaction != FAILED) {
+            return SqlInvalidState(Connection { session: state, channel: owner.channel })
+        }
+        let observed = simple_command(&mutable owner.channel, &"ROLLBACK\0", AUTO)
+        if observed.status == LOST {
+            state[1] = retired_session()
+            proof { assert state[1].phase == RETIRED and state[1].transaction == UNKNOWN }
+            return SqlOutcomeUnknown(Connection { session: state, channel: owner.channel })
+        }
+        current.transaction = observed.transaction
+        state[1] = current
+        if observed.status != ACCEPTED { return SqlRejected(Connection { session: state, channel: owner.channel }) }
+        proof { assert state[1].phase == IDLE and state[1].transaction == AUTO }
+        SqlApplied(Connection { session: state, channel: owner.channel })
+    }
+
+
+    private function session_cancel_key(state: &Slice<Session>) -> Option<UInt64>
+        effects { read(state) } terminates
+    {
+        if state.len == 0 { return None }
+        if state.len > 1 and state[1].phase == RETIRED { return None }
+        let key = state[0]
+        if key.control == 0 { return None }
+        Some(key.word0)
+    }
+
+    function copy_cancel_token(connection: &Connection, output: &mutable Slice<UInt8>) -> UnsignedWord
+        imports B = ByteOrder
+    {
+        if output.len < CANCEL_TOKEN_BYTES { return 0 }
+        match session_cancel_key(&connection.session) {
+            None => 0,
+            Some(key) => {
+                B.write_big_64(&mutable output[0..CANCEL_TOKEN_BYTES], key);
+                CANCEL_TOKEN_BYTES
+            },
+        }
+    }
+
+    function request_cancel(target: &Slice<UInt8>, token: &Slice<UInt8>) -> SqlCancelDispatch
+        imports T = TlsStream, W = PostgresCancelWire
+    {
+        if token.len == 0 { return SqlCancelUnavailable }
+        if token.len != CANCEL_TOKEN_BYTES { return SqlCancelFailed }
+        let parts = target_parts(target)
+        if parts.port == 0 { return SqlCancelFailed }
+        let stop = deadline()
+        if stop == 0 { return SqlCancelFailed }
+        let mutable request: [UInt8; CANCEL_REQUEST_BYTES] = [0; CANCEL_REQUEST_BYTES]
+        if W.write_request(&mutable request, token) != CANCEL_REQUEST_BYTES { return SqlCancelFailed }
+        let mutable channel = match secure_channel(target, &parts, stop) {
+            Success(connected) => connected,
+            Error(_) => { return SqlCancelFailed },
+        }
+        let sent = send_all(&mutable channel, &request, stop)
+        T.close(channel);
+        if sent { SqlCancelSent } else { SqlCancelFailed }
+    }
+}

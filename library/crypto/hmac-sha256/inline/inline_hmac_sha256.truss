@@ -1,0 +1,188 @@
+implementation InlineHmacSha256 of HmacSha256 {
+    const BLOCK_BYTES: UnsignedWord = 64
+    const INNER_MASK_WORD: UInt64 = 3906369333256140342 // Eight 0x36 bytes.
+    const OUTER_MASK_WORD: UInt64 = 6655295901103053916 // Eight 0x5c bytes.
+
+    private function copy_short_key(key: &Slice<UInt8>, block: &mutable Slice<UInt8>) -> ()
+        effects { read(key), write(block) }
+        requires key.len <= BLOCK_BYTES and block.len == BLOCK_BYTES
+        ensures same_bytes(block, 0, key, 0, key.len)
+            and same_bytes(block, key.len, old(block), key.len, BLOCK_BYTES - key.len)
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        while at < key.len
+            invariant at <= key.len
+            invariant same_bytes(block, 0, key, 0, at)
+            invariant same_bytes(block, key.len, old(block), key.len, BLOCK_BYTES - key.len)
+            decreases key.len - at
+        {
+            block[at] = key[at]
+            at = at + 1
+        }
+    }
+
+    private function normalize_key(key: &Slice<UInt8>, block: &mutable Slice<UInt8>) -> ()
+        imports H = Sha256 effects { read(key), write(block) }
+        requires key.len <= SHA256_MAX_INPUT_BYTES and block.len == BLOCK_BYTES
+        ensures if key.len <= BLOCK_BYTES {
+            same_bytes(block, 0, key, 0, key.len)
+                and same_bytes(block, key.len, old(block), key.len, BLOCK_BYTES - key.len)
+        } else {
+            H.digest_prefix(block, key)
+                and same_bytes(block, HMAC_SHA256_TAG_BYTES, old(block), HMAC_SHA256_TAG_BYTES,
+                    BLOCK_BYTES - HMAC_SHA256_TAG_BYTES)
+        }
+        terminates
+    {
+        if key.len <= BLOCK_BYTES {
+            copy_short_key(key, block)
+            return
+        }
+        let ready = H.digest(key, block)
+        proof { assert ready }
+    }
+
+    private function key_word(key: &Slice<UInt8>, at: UnsignedWord) -> UInt64
+        effects { read(key) }
+        requires at + 8 <= key.len
+        terminates
+    {
+        UInt64(key[at]) * 72057594037927936
+            + UInt64(key[at + 1]) * 281474976710656
+            + UInt64(key[at + 2]) * 1099511627776
+            + UInt64(key[at + 3]) * 4294967296
+            + UInt64(key[at + 4]) * 16777216
+            + UInt64(key[at + 5]) * 65536
+            + UInt64(key[at + 6]) * 256
+            + UInt64(key[at + 7])
+    }
+
+    // One complete key block XORs into the eight mask words.
+    private function xor_key_block(words: &mutable Slice<UInt64>, key: &Slice<UInt8>) -> ()
+        effects { read(words), write(words), read(key) }
+        requires words.len == 8 and key.len == BLOCK_BYTES
+        terminates
+    {
+        let mutable word: UnsignedWord = 0
+        while word < 8
+            invariant word <= 8
+            decreases 8 - word
+        {
+            words[word] = bitwise_xor(words[word], key_word(key, 8 * word))
+            word = word + 1
+        }
+    }
+
+    private function encode_big_endian(output: &mutable Slice<UInt8>, value: UInt64) -> ()
+        effects { write(output) }
+        requires radix_fits(value, output.len, 256)
+        ensures radix_fold(output, 0, output.len, 0, 256, 0, value)
+        terminates
+    {
+        let mutable at = output.len
+        let mutable remaining = value
+        while at > 0
+            invariant at <= output.len
+            invariant radix_fits(remaining, at, 256)
+            invariant radix_fold(output, at, output.len, remaining, 256, 0, value)
+            decreases at
+        {
+            let quotient = remaining / 256
+            let digit = remaining - 256 * quotient
+            remaining = quotient
+            at = at - 1
+            output[at] = UInt8(digit)
+        }
+        proof { assert radix_fits(remaining, 0, 256) }
+    }
+
+    private function store_pad(words: &Slice<UInt64>, output: &mutable Slice<UInt8>) -> ()
+        effects { read(words), write(output) }
+        requires words.len == 8 and output.len == BLOCK_BYTES
+        ensures forall(rank, 8, radix_fold(output, 8 * rank, 8 * rank + 8, 0, 256, 0, words[rank]))
+        terminates
+    {
+        let mutable word: UnsignedWord = 0
+        while word < 8
+            invariant word <= 8
+            invariant forall(rank, word, radix_fold(output, 8 * rank, 8 * rank + 8, 0, 256, 0, words[rank]))
+            decreases 8 - word
+        {
+            let value = words[word]
+            proof { assert radix_fits(value, 8, 256) }
+            encode_big_endian(&mutable output[8 * word..8 * word + 8], value)
+            word = word + 1
+        }
+    }
+
+    private function fill_inner_pad(key: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> ()
+        effects { read(key), write(output) }
+        requires key.len == BLOCK_BYTES and output.len == BLOCK_BYTES
+        ensures block_history(xor_key_block, output, [64,
+            3906369333256140342, 3906369333256140342, 3906369333256140342, 3906369333256140342,
+            3906369333256140342, 3906369333256140342, 3906369333256140342, 3906369333256140342],
+            key, 1, BLOCK_BYTES, packed_bytes(0))
+        terminates
+    {
+        let mutable words: [UInt64; 8] = [INNER_MASK_WORD; 8]
+        proof { assert block_history(xor_key_block, words, [64,
+            3906369333256140342, 3906369333256140342, 3906369333256140342, 3906369333256140342,
+            3906369333256140342, 3906369333256140342, 3906369333256140342, 3906369333256140342],
+            key, 0, BLOCK_BYTES, 0) }
+        xor_key_block(&mutable words, key)
+        proof { assert block_history(xor_key_block, words, [64,
+            3906369333256140342, 3906369333256140342, 3906369333256140342, 3906369333256140342,
+            3906369333256140342, 3906369333256140342, 3906369333256140342, 3906369333256140342],
+            key, 1, BLOCK_BYTES, 0) }
+        store_pad(&words, output)
+    }
+
+    private function fill_outer_pad(key: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> ()
+        effects { read(key), write(output) }
+        requires key.len == BLOCK_BYTES and output.len == BLOCK_BYTES
+        ensures block_history(xor_key_block, output, [64,
+            6655295901103053916, 6655295901103053916, 6655295901103053916, 6655295901103053916,
+            6655295901103053916, 6655295901103053916, 6655295901103053916, 6655295901103053916],
+            key, 1, BLOCK_BYTES, packed_bytes(0))
+        terminates
+    {
+        let mutable words: [UInt64; 8] = [OUTER_MASK_WORD; 8]
+        proof { assert block_history(xor_key_block, words, [64,
+            6655295901103053916, 6655295901103053916, 6655295901103053916, 6655295901103053916,
+            6655295901103053916, 6655295901103053916, 6655295901103053916, 6655295901103053916],
+            key, 0, BLOCK_BYTES, 0) }
+        xor_key_block(&mutable words, key)
+        proof { assert block_history(xor_key_block, words, [64,
+            6655295901103053916, 6655295901103053916, 6655295901103053916, 6655295901103053916,
+            6655295901103053916, 6655295901103053916, 6655295901103053916, 6655295901103053916],
+            key, 1, BLOCK_BYTES, 0) }
+        store_pad(&words, output)
+    }
+
+    private function authenticate_normalized(key: &Slice<UInt8>, message: &Slice<UInt8>,
+        output: &mutable Slice<UInt8>) -> Bool imports H = Sha256 effects { read(key), read(message), write(output) }
+        requires key.len == BLOCK_BYTES and message.len <= HMAC_SHA256_MAX_MESSAGE_BYTES
+        requires output.len >= HMAC_SHA256_TAG_BYTES
+        ensures result and same_bytes(output, HMAC_SHA256_TAG_BYTES, old(output), HMAC_SHA256_TAG_BYTES,
+            output.len - HMAC_SHA256_TAG_BYTES)
+        terminates
+    {
+        let mutable pad: [UInt8; BLOCK_BYTES] = [0; BLOCK_BYTES]
+        let mutable outer: [UInt8; 96] = [0; 96]
+        fill_inner_pad(key, &mutable pad)
+        fill_outer_pad(key, &mutable outer[0..BLOCK_BYTES])
+        let inner_ready = H.digest_pair(&pad, message, &mutable outer[BLOCK_BYTES..96])
+        proof { assert inner_ready }
+        H.digest(&outer, output)
+    }
+
+    function authenticate(key: &Slice<UInt8>, message: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> Bool
+    {
+        if key.len > SHA256_MAX_INPUT_BYTES or message.len > HMAC_SHA256_MAX_MESSAGE_BYTES
+            or output.len < HMAC_SHA256_TAG_BYTES { return false }
+        let mutable normalized: [UInt8; BLOCK_BYTES] = [0; BLOCK_BYTES]
+        normalize_key(key, &mutable normalized)
+        authenticate_normalized(&normalized, message, output)
+    }
+}

@@ -1,0 +1,198 @@
+function enroll(queue: &A.AdmissionQueue, number: UInt64) -> Result<A.AdmissionQueue, UInt8>
+    imports A = SqlAdmission effects { read(queue) }
+{
+    if A.valid(queue) == false { return Error(11) }
+    match A.enroll(queue, 0, 100) {
+        AdmissionEnrolled(next, ticket) => {
+            if ticket.queue != 7 or ticket.sequence != number { Error(12) } else { Success(next) }
+        },
+        AdmissionFull => Error(13), AdmissionDeadlinePassed => Error(13), AdmissionSequenceExhausted => Error(13), AdmissionInvalid => Error(13),
+    }
+}
+
+function enqueue_waiters(first: &P.Endpoints, second: &P.Endpoints) -> Result<A.AdmissionQueue, UInt8>
+    imports P = Pipe, A = SqlAdmission effects { host_io, read(first), read(second) }
+{
+    if receive_byte(first, 'J') == false { return Error(14) }
+    let queue = A.begin(7)
+    let first_waiting = try enroll(&queue, 1)
+    if receive_byte(second, 'J') == false { return Error(15) }
+    enroll(&first_waiting, 2)
+}
+
+function borrowed_blocks(queue: &A.AdmissionQueue, ticket: &A.AdmissionTicket, borrowed: &S.PoolSlot) -> Bool
+    imports A = SqlAdmission, S = SqlPool effects { read(queue), read(ticket), read(borrowed) }
+    requires queue.count <= 4 and borrowed.phase == 2
+{
+    let available = match S.checkout(borrowed) {
+        PoolUnavailable(_) => false,
+        PoolAcquired(_, _) => { return false },
+    }
+    match A.grant(queue, ticket, 1, available) {
+        AdmissionUnchanged => true,
+        AdmissionRemoved(_) => false,
+    }
+}
+
+function cancel_first(queue: &A.AdmissionQueue, ticket: &A.AdmissionTicket)
+    -> Result<A.AdmissionQueue, UInt8> imports A = SqlAdmission effects { read(queue), read(ticket) }
+    requires queue.count <= 4
+{
+    let one = match A.cancel(queue, ticket) {
+        AdmissionRemoved(next) => next,
+        AdmissionUnchanged => { return Error(20) },
+    }
+    if one.count != 1 or one.first_sequence != 2 or one.issued != 2 { return Error(21) }
+    match A.cancel(&one, ticket) {
+        AdmissionUnchanged => Success(one),
+        AdmissionRemoved(_) => Error(22),
+    }
+}
+
+function wait_for_cancellation(first: &P.Endpoints, first_reply: &P.Endpoints, second: &P.Endpoints,
+    borrowed: &S.PoolSlot) -> Result<A.AdmissionQueue, UInt8>
+    imports A = SqlAdmission, S = SqlPool, P = Pipe
+    effects { host_io, read(first), read(first_reply), read(second), read(borrowed) }
+    requires borrowed.phase == 2
+{
+    // The registration acknowledgement is sent only after both waiters are queued.
+    let original = A.AdmissionTicket { queue: 7, sequence: 1 }
+    let two = try enqueue_waiters(first, second)
+    if A.valid(&two) == false { return Error(16) }
+    if borrowed_blocks(&two, &original, borrowed) == false { return Error(17) }
+    if send_byte(first_reply, 'Q') == false or receive_byte(first, 'C') == false { return Error(19) }
+    let pending = try cancel_first(&two, &original)
+    if send_byte(first_reply, 'X') == false { return Error(23) }
+    Success(pending)
+}
+
+function admitted(queue: &A.AdmissionQueue, reply: &P.Endpoints, returned: &S.PoolSlot)
+    -> Result<S.PoolSlot, UInt8> imports A = SqlAdmission, P = Pipe, S = SqlPool
+    effects { host_io, read(queue), read(reply), read(returned) }
+    requires returned.phase == 1 and returned.generation == 1
+    ensures match result {
+        Success(slot) => slot.phase == 2 and slot.generation == 2 and slot.id == returned.id,
+        Error(_) => true,
+    }
+{
+    if A.valid(queue) == false { return Error(24) }
+    let waiting = A.AdmissionTicket { queue: 7, sequence: 2 }
+    match S.checkout(returned) {
+        PoolAcquired(next, lease) => {
+            if lease.generation != 2 or lease.slot_id != returned.id { return Error(25) }
+            match A.grant(queue, &waiting, 2, true) {
+                AdmissionRemoved(empty) => {
+                    if empty.count != 0 or send_byte(reply, 'G') == false { Error(26) } else { Success(next) }
+                },
+                AdmissionUnchanged => Error(26),
+            }
+        },
+        PoolUnavailable(_) => Error(27),
+    }
+}
+
+function initial_slot() -> Result<S.PoolSlot, UInt8> imports S = SqlPool
+    ensures match result { Success(slot) => slot.phase == 2 and slot.id == 51 and slot.generation == 1, Error(_) => true }
+{
+    let start = S.new_slot(51)
+    let ready = S.offer(&start)
+    match S.checkout(&ready.slot) {
+        PoolAcquired(next, _) => Success(next),
+        PoolUnavailable(_) => Error(28),
+    }
+}
+
+function return_clean(slot: &S.PoolSlot) -> Result<S.PoolSlot, UInt8>
+    imports S = SqlPool effects { read(slot) }
+    requires slot.phase == 2 and slot.generation == 1
+    ensures match result {
+        Success(returned) => returned.phase == 1 and returned.generation == 1 and returned.id == slot.id,
+        Error(_) => true,
+    }
+{
+    let token = S.PoolLease { slot_id: slot.id, generation: 1 }
+    match S.give_back(slot, &token, true) {
+        PoolReturnKeep(next) => Success(next),
+        PoolReturnClose(_) => Error(29), PoolReturnRejected(_) => Error(29),
+    }
+}
+
+function retire_generation(slot: &S.PoolSlot) -> UInt8 imports S = SqlPool, O = SqlOwnedPool
+    effects { host_io, read(slot) }
+    requires slot.phase == 2 and slot.generation == 2
+{
+    let stale = S.PoolLease { slot_id: slot.id, generation: 1 }
+    match S.give_back(slot, &stale, false) {
+        PoolReturnRejected(unchanged) => { if unchanged.phase != 2 or unchanged.generation != 2 { return 30 } },
+        PoolReturnClose(_) => { return 30 }, PoolReturnKeep(_) => { return 30 },
+    };
+    let current = S.PoolLease { slot_id: slot.id, generation: 2 }
+    let vacant = match S.give_back(slot, &current, false) {
+        PoolReturnClose(next) => next,
+        PoolReturnKeep(_) => { return 31 }, PoolReturnRejected(_) => { return 31 },
+    }
+    let replacement = match open_fixture_database() {
+        PoolOpened(owner) => owner,
+        PoolOpenFailed => { return 32 }, PoolOpenInvalid => { return 32 },
+    }
+    let offered = S.offer(&vacant)
+    if offered.applied == false or offered.slot.phase != 1 or offered.slot.generation != 2 {
+        O.close(replacement)
+        return 33
+    }
+    match S.checkout(&offered.slot) {
+        PoolAcquired(next, lease) => {
+            O.retire(O.checkout(replacement))
+            if next.generation == 3 and lease.generation == 3 { 0 } else { 34 }
+        },
+        PoolUnavailable(_) => { O.close(replacement); 34 },
+    }
+}
+
+function next_owner(parked: O.Parked, slot: &S.PoolSlot) -> UInt8
+    imports S = SqlPool, O = SqlOwnedPool effects { host_io, read(slot) }
+    requires slot.phase == 2 and slot.generation == 2
+{
+    let lease = O.checkout(parked)
+    match O.begin(lease) {
+        PoolStarted(dirty) => {
+            O.retire_dirty(dirty)
+            retire_generation(slot)
+        },
+        PoolBeginFailed => 35,
+    }
+}
+
+function serve_queued(queue: &A.AdmissionQueue, reply: &P.Endpoints, borrowed: &S.PoolSlot, initial: O.Lease)
+    -> UInt8 imports P = Pipe, A = SqlAdmission, S = SqlPool, O = SqlOwnedPool
+    effects { host_io, read(queue), read(reply), read(borrowed) }
+    requires borrowed.phase == 2 and borrowed.generation == 1
+{
+    let parked = O.give_back(initial)
+    let returned = match return_clean(borrowed) {
+        Success(slot) => slot,
+        Error(code) => { O.close(parked); return code },
+    }
+    match admitted(queue, reply, &returned) {
+        Success(slot) => next_owner(parked, &slot),
+        Error(code) => { O.close(parked); code },
+    }
+}
+
+function coordinate(first: &P.Endpoints, first_reply: &P.Endpoints, second: &P.Endpoints, second_reply: &P.Endpoints)
+    -> UInt8 imports S = SqlPool, P = Pipe, O = SqlOwnedPool
+    effects { host_io, read(first), read(first_reply), read(second), read(second_reply) }
+{
+    let borrowed = match initial_slot() { Success(slot) => slot, Error(code) => { return code } }
+    let parked = match open_fixture_database() {
+        PoolOpened(owner) => owner,
+        PoolOpenFailed => { return 36 }, PoolOpenInvalid => { return 36 },
+    }
+    let initial = O.checkout(parked)
+    let waiting = match wait_for_cancellation(first, first_reply, second, &borrowed) {
+        Success(queue) => queue,
+        Error(code) => { O.retire(initial); return code },
+    }
+    if send_byte(second_reply, 'Q') == false { O.retire(initial); return 37 }
+    serve_queued(&waiting, second_reply, &borrowed, initial)
+}

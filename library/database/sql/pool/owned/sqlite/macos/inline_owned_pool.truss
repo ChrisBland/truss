@@ -1,0 +1,209 @@
+implementation InlineOwnedPool of SqlOwnedPool {
+    private record DispatchProgress { owner: Sql.Connection, value: Int64, has_value: Bool }
+
+    representation Parked { owner: Sql.Connection }
+    representation Lease { owner: Sql.Connection }
+    representation DirtyLease { owner: Sql.Connection }
+    representation Statement { owner: Sql.Connection }
+    representation Rows { owner: Sql.Connection }
+    representation Row { owner: Sql.Connection }
+
+    model predicate row_ready(row: &Row) { Sql.row_ready(row.owner) }
+
+    function rows(statement: Statement) -> Rows { Rows { owner: statement.owner } }
+    function resume(row: Row) -> Rows { Rows { owner: row.owner } }
+
+    function next_row(rows: Rows, cancelled: Bool) -> PoolRowsStep imports D = Sql {
+        if cancelled { return PoolRowsCancelled(rows) }
+        match D.step(rows.owner, false) {
+            SqlStepRow(owner) => PoolRowReady(Row { owner: owner }),
+            SqlStepDone(owner) => match D.finish(owner) {
+                SqlApplied(ready) => PoolRowsDone(DirtyLease { owner: ready }),
+                SqlInvalidState(failed) => { D.close(failed); PoolRowsFailed },
+                SqlInvalidParameter(failed) => { D.close(failed); PoolRowsFailed },
+                SqlLimit(failed) => { D.close(failed); PoolRowsFailed },
+                SqlRejected(failed) => { D.close(failed); PoolRowsFailed },
+                SqlOutcomeUnknown(failed) => { D.close(failed); PoolRowsFailed },
+            },
+            SqlStepInvalidState(owner) => { D.close(owner); PoolRowsFailed },
+            SqlStepNeedParameter(owner) => { D.close(owner); PoolRowsFailed },
+            SqlStepCancelled(owner) => { D.close(owner); PoolRowsFailed },
+            SqlStepRejected(owner) => { D.close(owner); PoolRowsFailed },
+            SqlStepOutcomeUnknown(owner) => { D.close(owner); PoolRowsFailed },
+        }
+    }
+
+    function column(row: &Row, index: UInt32) -> PoolColumn imports D = Sql {
+        match D.column(&row.owner, index) {
+            SqlColumnMissing => PoolColumnMissing,
+            SqlColumnNull => PoolColumnNull,
+            SqlColumnInteger(value) => PoolColumnInteger(value),
+            SqlColumnText(count) => PoolColumnText(count),
+            SqlColumnBlob(count) => PoolColumnBlob(count),
+        }
+    }
+    function column_byte(row: &Row, index: UInt32, offset: UnsignedWord) -> Option<UInt8> imports D = Sql {
+        D.column_byte(&row.owner, index, offset)
+    }
+    function finish_rows(rows: Rows) -> PoolRowsRelease imports D = Sql {
+        match D.finish(rows.owner) {
+            SqlApplied(owner) => {
+                proof { assert D.idle(owner) }
+                PoolRowsReleased(DirtyLease { owner: owner })
+            },
+            SqlInvalidState(owner) => { D.close(owner); PoolRowsReleaseFailed },
+            SqlInvalidParameter(owner) => { D.close(owner); PoolRowsReleaseFailed },
+            SqlLimit(owner) => { D.close(owner); PoolRowsReleaseFailed },
+            SqlRejected(owner) => { D.close(owner); PoolRowsReleaseFailed },
+            SqlOutcomeUnknown(owner) => { D.close(owner); PoolRowsReleaseFailed },
+        }
+    }
+    function retire_rows(rows: Rows) -> () imports D = Sql { D.close(rows.owner) }
+
+    function open(target: &Slice<UInt8>) -> PoolOpen imports D = Sql {
+        match D.open(target) {
+            Success(owner) => {
+                proof { assert D.idle(owner) and D.autocommit(owner) }
+                PoolOpened(Parked { owner: owner })
+            },
+            Error(issue) => if issue == SqlInvalidTarget { PoolOpenInvalid } else { PoolOpenFailed },
+        }
+    }
+    function checkout(parked: Parked) -> Lease { Lease { owner: parked.owner } }
+    function give_back(lease: Lease) -> Parked { Parked { owner: lease.owner } }
+    function close(parked: Parked) -> () imports D = Sql { D.close(parked.owner) }
+    function retire(lease: Lease) -> () imports D = Sql { D.close(lease.owner) }
+
+    function begin(lease: Lease) -> PoolBegin imports D = Sql {
+        match D.begin(lease.owner) {
+            SqlApplied(owner) => {
+                proof { assert D.idle(owner) and D.transaction_active(owner) }
+                PoolStarted(DirtyLease { owner: owner })
+            },
+            SqlInvalidState(owner) => { D.close(owner); PoolBeginFailed },
+            SqlInvalidParameter(owner) => { D.close(owner); PoolBeginFailed },
+            SqlLimit(owner) => { D.close(owner); PoolBeginFailed },
+            SqlRejected(owner) => { D.close(owner); PoolBeginFailed },
+            SqlOutcomeUnknown(owner) => {
+                proof { assert D.retired(owner) and D.transaction_unknown(owner) }
+                D.close(owner)
+                PoolBeginFailed
+            },
+        }
+    }
+    function prepare(lease: DirtyLease, sql: &Slice<UInt8>) -> PoolPrepare imports D = Sql {
+        match D.prepare(lease.owner, sql) {
+            SqlApplied(owner) => {
+                proof { assert D.binding(owner) }
+                PoolPrepared(Statement { owner: owner })
+            },
+            SqlInvalidState(owner) => { D.close(owner); PoolPrepareFailed },
+            SqlInvalidParameter(owner) => { D.close(owner); PoolPrepareFailed },
+            SqlLimit(owner) => { D.close(owner); PoolPrepareFailed },
+            SqlRejected(owner) => { D.close(owner); PoolPrepareFailed },
+            SqlOutcomeUnknown(owner) => { D.close(owner); PoolPrepareFailed },
+        }
+    }
+
+    function bind_scalar(statement: Statement, index: UInt32, value: Option<Int64>) -> PoolPrepare imports D = Sql {
+        let scalar: D.SqlScalar = match value { Some(integer) => SqlInteger(integer), None => SqlNull }
+        match D.bind_scalar(statement.owner, index, scalar) {
+            SqlApplied(owner) => {
+                proof { assert D.binding(owner) }
+                PoolPrepared(Statement { owner: owner })
+            },
+            SqlInvalidState(owner) => { D.close(owner); PoolPrepareFailed },
+            SqlInvalidParameter(owner) => { D.close(owner); PoolPrepareFailed },
+            SqlLimit(owner) => { D.close(owner); PoolPrepareFailed },
+            SqlRejected(owner) => { D.close(owner); PoolPrepareFailed },
+            SqlOutcomeUnknown(owner) => { D.close(owner); PoolPrepareFailed },
+        }
+    }
+
+    function bind_bytes(statement: Statement, index: UInt32, kind: PoolBytes, input: &Slice<UInt8>) -> PoolPrepare imports D = Sql {
+        let bytes: D.SqlBytes = match kind { PoolText => SqlText, PoolBlob => SqlBlob }
+        match D.bind_bytes(statement.owner, index, bytes, input) {
+            SqlApplied(owner) => {
+                proof { assert D.binding(owner) }
+                PoolPrepared(Statement { owner: owner })
+            },
+            SqlInvalidState(owner) => { D.close(owner); PoolPrepareFailed },
+            SqlInvalidParameter(owner) => { D.close(owner); PoolPrepareFailed },
+            SqlLimit(owner) => { D.close(owner); PoolPrepareFailed },
+            SqlRejected(owner) => { D.close(owner); PoolPrepareFailed },
+            SqlOutcomeUnknown(owner) => { D.close(owner); PoolPrepareFailed },
+        }
+    }
+
+    function retire_statement(statement: Statement) -> () imports D = Sql { D.close(statement.owner) }
+
+    function execute(statement: Statement) -> PoolDispatch imports D = Sql {
+        let progress = match D.step(statement.owner, false) {
+            SqlStepDone(owner) => DispatchProgress { owner: owner, value: 0, has_value: false },
+            SqlStepRow(owner) => {
+                let value = match D.column(&owner, 0) {
+                    SqlColumnInteger(found) => found,
+                    SqlColumnMissing => { D.close(owner); return PoolDispatchFailed },
+                    SqlColumnNull => { D.close(owner); return PoolDispatchFailed },
+                    SqlColumnText(_) => { D.close(owner); return PoolDispatchFailed },
+                    SqlColumnBlob(_) => { D.close(owner); return PoolDispatchFailed },
+                }
+                DispatchProgress { owner: owner, value: value, has_value: true }
+            },
+            SqlStepInvalidState(owner) => { D.close(owner); return PoolDispatchFailed },
+            SqlStepNeedParameter(owner) => { D.close(owner); return PoolDispatchFailed },
+            SqlStepCancelled(owner) => { D.close(owner); return PoolDispatchFailed },
+            SqlStepRejected(owner) => { D.close(owner); return PoolDispatchFailed },
+            SqlStepOutcomeUnknown(owner) => { D.close(owner); return PoolDispatchFailed },
+        }
+        match D.finish(progress.owner) {
+            SqlApplied(owner) => {
+                proof { assert D.idle(owner) }
+                if progress.has_value {
+                    PoolInteger(DirtyLease { owner: owner }, progress.value)
+                } else { PoolCommand(DirtyLease { owner: owner }) }
+            },
+            SqlInvalidState(owner) => { D.close(owner); PoolDispatchFailed },
+            SqlInvalidParameter(owner) => { D.close(owner); PoolDispatchFailed },
+            SqlLimit(owner) => { D.close(owner); PoolDispatchFailed },
+            SqlRejected(owner) => { D.close(owner); PoolDispatchFailed },
+            SqlOutcomeUnknown(owner) => { D.close(owner); PoolDispatchFailed },
+        }
+    }
+
+    function commit(lease: DirtyLease) -> PoolReset imports D = Sql {
+        match D.commit(lease.owner) {
+            SqlApplied(owner) => {
+                proof { assert D.idle(owner) and D.autocommit(owner) }
+                PoolResetClean(Parked { owner: owner })
+            },
+            SqlInvalidState(owner) => { D.close(owner); PoolResetFailed },
+            SqlInvalidParameter(owner) => { D.close(owner); PoolResetFailed },
+            SqlLimit(owner) => { D.close(owner); PoolResetFailed },
+            SqlRejected(owner) => { D.close(owner); PoolResetFailed },
+            SqlOutcomeUnknown(owner) => {
+                proof { assert D.retired(owner) and D.transaction_unknown(owner) }
+                D.close(owner)
+                PoolResetUnknown
+            },
+        }
+    }
+    function rollback(lease: DirtyLease) -> PoolReset imports D = Sql {
+        match D.rollback(lease.owner) {
+            SqlApplied(owner) => {
+                proof { assert D.idle(owner) and D.autocommit(owner) }
+                PoolResetClean(Parked { owner: owner })
+            },
+            SqlInvalidState(owner) => { D.close(owner); PoolResetFailed },
+            SqlInvalidParameter(owner) => { D.close(owner); PoolResetFailed },
+            SqlLimit(owner) => { D.close(owner); PoolResetFailed },
+            SqlRejected(owner) => { D.close(owner); PoolResetFailed },
+            SqlOutcomeUnknown(owner) => {
+                proof { assert D.retired(owner) and D.transaction_unknown(owner) }
+                D.close(owner)
+                PoolResetUnknown
+            },
+        }
+    }
+    function retire_dirty(lease: DirtyLease) -> () imports D = Sql { D.close(lease.owner) }
+}

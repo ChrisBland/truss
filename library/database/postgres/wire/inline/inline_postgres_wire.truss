@@ -1,0 +1,91 @@
+implementation InlinePostgresWire of PostgresWire {
+    function read_header(input: &Slice<UInt8>) -> BackendHeader {
+        let length = UInt32(input[1]) * 16777216 + UInt32(input[2]) * 65536
+            + UInt32(input[3]) * 256 + UInt32(input[4])
+        BackendHeader { kind: input[0], length: length }
+    }
+
+    function inspect_frame(input: &Slice<UInt8>, max_payload: UInt32) -> BackendWindow {
+        if input.len < BACKEND_HEADER_BYTES { return NeedBackendHeader }
+        let header = read_header(input)
+        if header.length < 4 or header.length > MAX_WIRE_LENGTH { return InvalidBackendLength(header) }
+        let payload = header.length - 4
+        if payload > max_payload { return BackendPayloadLimit(header) }
+        let end = UnsignedWord(header.length) + 1
+        if input.len < end { return NeedBackendPayload(header) }
+        BackendFrameReady(BackendSpan { header: header, payload_end: end })
+    }
+
+    private function write_startup_header(output: &mutable Slice<UInt8>, size: UnsignedWord) -> ()
+        effects { write(output) }
+        requires output.len >= 8 and size <= MAX_WIRE_LENGTH
+        ensures to_natural(size) == 16777216 * to_natural(output[0]) + 65536 * to_natural(output[1])
+            + 256 * to_natural(output[2]) + to_natural(output[3])
+            and output[4] == 0 and output[5] == 3 and output[6] == 0 and output[7] == 0
+        terminates
+    {
+        let upper = size / 256
+        let middle = upper / 256
+        let high = middle / 256
+        output[0] = UInt8(high)
+        output[1] = UInt8(middle - high * 256)
+        output[2] = UInt8(upper - middle * 256)
+        output[3] = UInt8(size - upper * 256)
+        output[4] = 0
+        output[5] = 3
+        output[6] = 0
+        output[7] = 0
+    }
+
+    private function write_startup_packet(output: &mutable Slice<UInt8>, user: &Slice<UInt8>, database: &Slice<UInt8>,
+        total: UnsignedWord) -> () imports B = Bytes effects { write(output), read(user), read(database) }
+        requires user.len > 0 and database.len > 0
+        requires to_natural(total) == to_natural(user.len) + to_natural(database.len) + STARTUP_OVERHEAD
+            and total == output.len and total <= MAX_WIRE_LENGTH
+        ensures same_bytes(output, 13, old(user), 0, user.len)
+            and same_bytes(output, 23 + user.len, old(database), 0, database.len)
+        terminates
+    {
+        write_startup_header(&mutable output[0..8], total);
+        output[8] = 117
+        output[9] = 115
+        output[10] = 101
+        output[11] = 114
+        output[12] = 0
+        let user_end = 13 + user.len
+        output[user_end] = 0
+        output[user_end + 1] = 100
+        output[user_end + 2] = 97
+        output[user_end + 3] = 116
+        output[user_end + 4] = 97
+        output[user_end + 5] = 98
+        output[user_end + 6] = 97
+        output[user_end + 7] = 115
+        output[user_end + 8] = 101
+        output[user_end + 9] = 0
+        output[total - 2] = 0
+        output[total - 1] = 0
+        let database_start = user_end + 10
+        let database_end = database_start + database.len
+        B.copy(&mutable output[13..user_end], 0, user, 0, user.len);
+        B.copy(&mutable output[database_start..database_end], 0, database, 0, database.len);
+    }
+
+    function write_startup(output: &mutable Slice<UInt8>, user: &Slice<UInt8>, database: &Slice<UInt8>,
+        max_packet: UnsignedWord) -> UnsignedWord imports B = Bytes
+    {
+        if user.len == 0 or database.len == 0 or user.len > UnsignedWord(MAX_WIRE_LENGTH)
+            or database.len > UnsignedWord(MAX_WIRE_LENGTH) { return 0 }
+        let total = STARTUP_OVERHEAD + user.len + database.len
+        if total > UnsignedWord(MAX_WIRE_LENGTH) or total > max_packet or total > output.len { return 0 }
+        match B.find_byte(user, 0) { Some(_) => { return 0 }, None => {} }
+        match B.find_byte(database, 0) { Some(_) => { return 0 }, None => {} }
+        proof {
+            assert forall(user_index, user.len, user[user_index] != 0)
+            assert forall(database_index, database.len, database[database_index] != 0)
+            assert same_bytes(output, total, old(output), total, output.len - total)
+        }
+        write_startup_packet(&mutable output[0..total], user, database, total);
+        total
+    }
+}

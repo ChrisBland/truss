@@ -1,0 +1,160 @@
+// Copyright Bret Taylor
+
+const PACKAGE_LEMMA_SEAL_BYTES: UnsignedWord = 2 * PATH_CAPACITY + 64
+
+function package_declaration_owner(state: &Slice<UnsignedWord>, id: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    let context = state[function_record(id) + 7]
+    if context modulo 2 == 0 { return 0 }
+    let first = state[scope_binding_row(state, scope_binding(context)) + 5]
+    if first < 3 { 0 } else { first - 2 }
+}
+
+// The immutable view supplies both the extent and the cell read.
+function package_lemma_key(nodes: &Slice<UnsignedWord>, value: UnsignedWord,
+    scalar: UnsignedWord, extent: PortableRow) -> UnsignedWord effects { read(nodes) } {
+    let cell = portable_get(nodes, value).row
+    let key = portable_get(nodes, scalar).row
+    let index = portable_get(nodes, cell.b).row
+    if extent.rule == PORTABLE_LENGTH and cell.rule == PORTABLE_READ and cell.a == extent.a
+        and key.rule == PORTABLE_ELEMENT_PARAMETER and index.rule == PORTABLE_INDEX and index.a == 0 {
+        return key.a
+    }
+    PORTABLE_INVALID
+}
+
+function package_lemma_assertion(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>,
+    row: UnsignedWord) -> UnsignedWord effects { read(state), read(words) } {
+    let start = state[row + 4]
+    let end = state[row + 7]
+    if state[row + PROOF_LEMMA_RANK] != 0 or start > end or end > words.len or end - start != 12
+        or words[start] != 1 or words[start + 4] != PROOF_ASSERT_INSTRUCTION
+        or words[start + 8] != 2 or words[start + 9] != 0 { return 0 }
+    words[start + 5]
+}
+
+function package_lemma_judgment(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, id: UnsignedWord,
+    subject: &mutable Slice<UInt8>) -> UnsignedWord effects { read(state), read(words), write(subject) } {
+    let row = proof_function_row(state, id)
+    let signature = function_record(id)
+    if state[signature + 1] != 3 or state[row + PROOF_LEMMA_PREMISE_COUNT] != 2 { return 0 }
+    let assertion = package_lemma_assertion(state, words, row)
+    if assertion == 0 { return 0 }
+    let hint = proof_node_row(state, assertion)
+    if state[hint] != PROOF_PREFIX_INSTANTIATE { return 0 }
+    let requirements = proof_node_row(state, state[row])
+    if state[requirements] != PROOF_BYTES_AND { return 0 }
+    let universal_source = state[requirements + 1]
+    if state[proof_node_row(state, universal_source)] != PROOF_PREFIX_ALL { return 0 }
+    let mutable nodes: [UnsignedWord; PORTABLE_WORKSPACE] = [0; PORTABLE_WORKSPACE]
+    if portable_subject_parameters(state, signature, &mutable nodes) == false { return 0 }
+    let universal = portable_project_node(state, signature, &mutable nodes, universal_source, 0, 0)
+    let upper = portable_project_node(state, signature, &mutable nodes, state[requirements + 2], 0, 0)
+    let goal = portable_project_node(state, signature, &mutable nodes, state[row + 1], 0, 0)
+    if portable_closed(&nodes, universal) == false or portable_closed(&nodes, upper) == false
+        or portable_closed(&nodes, goal) == false { return 0 }
+    let bounded = portable_get(&nodes, universal).row
+    let extent = portable_get(&nodes, bounded.a).row
+    let comparison = portable_get(&nodes, bounded.b).row
+    let left_key = package_lemma_key(&nodes, comparison.a, comparison.b, extent)
+    let key = if left_key != PORTABLE_INVALID { left_key }
+        else { package_lemma_key(&nodes, comparison.b, comparison.a, extent) }
+    if bounded.rule != PORTABLE_FORALL or key == PORTABLE_INVALID { return 0 }
+    let count = nodes[PORTABLE_NODE_COUNT]
+    let asserted = portable_project_node(state, signature, &mutable nodes, state[hint + 1], 0, 0)
+    let witness = portable_project_node(state, signature, &mutable nodes, state[hint + 2], 0, 0)
+    if asserted != universal or witness >= count or nodes[PORTABLE_NODE_COUNT] != count { return 0 }
+    let point = portable_get(&nodes, witness).row
+    if point.rule != PORTABLE_PARAMETER_TERM or point.a == key
+        or nodes[PORTABLE_PARAMETER_BASE + point.a] != 64 { return 0 }
+    nodes[PORTABLE_WITNESS_NODES] = count
+    let known: [UnsignedWord; 2] = [universal, upper]
+    let step = PortableRow { rule: PORTABLE_INSTANTIATE, a: 0, b: witness, c: 1 }
+    if portable_step(&mutable nodes, &known, step) != goal or nodes[PORTABLE_NODE_COUNT] != count { return 0 }
+    nodes[PORTABLE_PREMISE_BASE] = universal
+    nodes[PORTABLE_PREMISE_BASE + 1] = upper
+    portable_encode_subject(&nodes, 2, goal, subject)
+}
+
+function package_lemma_subject(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, id: UnsignedWord,
+    owner: &Slice<UInt8>, name: &Slice<UInt8>, subject: &mutable Slice<UInt8>, digest: &mutable Slice<UInt8>)
+    -> UnsignedWord effects { read(state), read(words), read(owner), read(name), read(subject), write(subject), write(digest) } {
+    let first = PORTABLE_BUNDLE_HEADER + 2
+    if owner.len == 0 or owner.len >= PATH_CAPACITY or name.len == 0 or name.len >= PATH_CAPACITY
+        or subject.len < first + PORTABLE_JUDGMENT_MAX { return 0 }
+    let used = package_lemma_judgment(state, words, id, &mutable subject[first..first + PORTABLE_JUDGMENT_MAX])
+    if used == 0 { return 0 }
+    let domain = "truss-package-public-lemma-v1\0"
+    let mutable seal: [UInt8; PACKAGE_LEMMA_SEAL_BYTES] = [0; PACKAGE_LEMMA_SEAL_BYTES]
+    proof_cache_copy_bytes(&mutable seal, 0, &domain, domain.len)
+    proof_cache_write_word(&mutable seal, domain.len, 4, owner.len)
+    proof_cache_copy_bytes(&mutable seal, domain.len + 4, owner, owner.len)
+    let member = domain.len + 4 + owner.len
+    proof_cache_write_word(&mutable seal, member, 4, name.len)
+    proof_cache_copy_bytes(&mutable seal, member + 4, name, name.len)
+    let magic: [UInt8; 8] = [84, 82, 74, 68, 83, 1, 0, 0]
+    proof_cache_copy_bytes(subject, 0, &magic, magic.len)
+    if sha256(&seal, 0, member + 4 + name.len, subject, 8) == false { return 0 }
+    proof_cache_write_word(subject, 40, 2, 1)
+    proof_cache_write_word(subject, 42, 2, used)
+    let end = first + used
+    if sha256(&subject, 0, end, digest, 0) { end } else { 0 }
+}
+
+// Sort the declaration inventory by claim kind and the two wire identifiers.
+function package_declaration_plan(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, input: &Slice<UInt8>,
+    tokens: &Slice<UnsignedWord>, rows: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord imports Storage = Memory
+    effects { host_io, read(state), read(words), read(input), read(tokens), read(rows), write(rows) } {
+    package_declaration_plan_for_scope(state, words, input, tokens, rows, 0)
+}
+
+function package_declaration_plan_for_scope(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>,
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, rows: &mutable Slice<UnsignedWord>,
+    chosen: UnsignedWord) -> UnsignedWord imports Storage = Memory
+    effects { host_io, read(state), read(words), read(input), read(tokens), read(rows), write(rows) } {
+    let first = state[PARSER_LEMMA_FIRST_FUNCTION]
+    let count = state[PARSER_FUNCTION_COUNT]
+    if first > count or count > rows.len / PACKAGE_PROOF_ORDER_WORDS { return FILE_FAILURE }
+    let start = if state[PARSER_PROOF_BLOCK_HISTORIES] == 0 { first } else { 0 }
+    if start == count { return 0 }
+    let capacity = (count - start) * (2 * PATH_CAPACITY + 1)
+    let mutable keys = Storage.reserve(capacity)
+    defer Storage.release(keys)
+    if keys.len != capacity { return FILE_FAILURE }
+    let mutable cursor: UnsignedWord = 0
+    let mutable id = start
+    let mutable row: UnsignedWord = 0
+    while id < count {
+        let support = id < first and package_digest_owns(state, id)
+            or id >= first and package_ranked_definition_node(state, words, id) != 0
+        let context = state[function_record(id) + 7]
+        let own = if chosen == 0 { scope_replays_root_interface(state, context) } else { context == chosen }
+        if (id >= first or support) and own {
+            if id >= first {
+                let expected = if support { PROOF_MODEL_RANKED_BODY } else { PROOF_MODEL_LEMMA_BODY }
+                if state[proof_function_row(state, id) + PROOF_PUBLIC_MODEL_BODY] != expected { return FILE_FAILURE }
+            }
+            let owner = package_declaration_owner(state, id)
+            if owner == 0 { return FILE_FAILURE }
+            let name = state[function_record(id)]
+            let a = tokens[3 * owner + 1]
+            let b = tokens[3 * owner + 2]
+            let c = tokens[3 * name + 1]
+            let d = tokens[3 * name + 2]
+            if b <= a or b - a >= PATH_CAPACITY or d <= c or d - c >= PATH_CAPACITY { return FILE_FAILURE }
+            let key_length = b - a + 2 + d - c
+            keys[cursor] = if support { PACKAGE_PROOF_SUPPORT } else { PACKAGE_PROOF_PUBLIC_LEMMA }
+            proof_cache_copy_bytes(&mutable keys, cursor + 1, &input[a..b], b - a)
+            keys[cursor + b - a + 1] = 0
+            proof_cache_copy_bytes(&mutable keys, cursor + b - a + 2, &input[c..d], d - c)
+            rows[row] = cursor
+            rows[row + 1] = key_length
+            rows[row + 2] = id
+            cursor = cursor + key_length
+            row = row + PACKAGE_PROOF_ORDER_WORDS
+        };
+        id = id + 1
+    }
+    package_proof_order(&keys, &mutable rows[0..row])
+    row
+}

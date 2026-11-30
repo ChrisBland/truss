@@ -1,0 +1,152 @@
+const MAX_WORD: UInt64 = 18446744073709551615
+
+function until(nanoseconds: UInt64) -> UInt64 imports Time = Clock effects { host_io } {
+    let now = match Time.monotonic_nanoseconds() {
+        Reading(value) => value, ClockUnavailable => { return 0 },
+    }
+    if nanoseconds > MAX_WORD - now { 0 } else { now + nanoseconds }
+}
+
+function announce(port: UInt16) -> Bool imports N = Numbers, F = Files effects { host_io } {
+    let mutable text: [UInt8; 20] = [0; 20]
+    let count = N.format_decimal(UInt64(port), &mutable text)
+    if count == 0 or count >= text.len { return false }
+    text[count] = '\n'
+    F.write_all_output(&text[0..count + 1])
+}
+
+function send_all(stream: &mutable Net.Stream, bytes: &Slice<UInt8>, deadline: UInt64) -> Bool
+    imports Net = TlsServer effects { host_io, read(stream), write(stream), read(bytes) }
+{
+    let mutable sent: UInt64 = 0
+    while sent < bytes.len {
+        let step = Net.send_until(stream, &bytes[sent..bytes.len], deadline)
+        if step.status != ServerProgress or step.count == 0 or step.count > bytes.len - sent { return false }
+        sent = sent + step.count
+    }
+    true
+}
+
+function echo(stream: &mutable Net.Stream, deadline: UInt64) -> UInt8
+    imports Net = TlsServer effects { host_io, read(stream), write(stream) }
+{
+    let mutable bytes: [UInt8; 11] = [0; 11]
+    let mutable total: UInt64 = 0
+    while total < 32 {
+        let limit: UInt64 = if 32 - total < bytes.len { 32 - total } else { bytes.len }
+        let step = Net.receive_until(stream, &mutable bytes[0..limit], deadline)
+        if step.status != ServerProgress or step.count == 0 or step.count > limit { return 10 }
+        if send_all(stream, &bytes[0..step.count], deadline) == false { return 11 }
+        total = total + step.count
+    }
+    0
+}
+
+function blocked_send(stream: &mutable Net.Stream) -> UInt8 imports Net = TlsServer
+    effects { host_io, read(stream), write(stream) }
+{
+    let data: [UInt8; 16384] = ['x'; 16384]
+    let deadline = until(400000000)
+    let mutable attempts: UInt64 = 0
+    while attempts < 4096 {
+        let step = Net.send_until(stream, &data, deadline)
+        if step.status == ServerTransferTimedOut and step.count == 0 {
+            let rejected = Net.send_until(stream, &"second write", until(1000000000))
+            if rejected.status == ServerTransferFailed and rejected.count == 0 { return 12 }
+            return 13
+        }
+        if step.status != ServerProgress or step.count != data.len { return 13 }
+        attempts = attempts + 1
+    }
+    13
+}
+
+function send_with_backpressure(stream: &mutable Net.Stream) -> UInt8 imports Net = TlsServer
+    effects { host_io, read(stream), write(stream) }
+{
+    let even: [UInt8; 16384] = ['e'; 16384]
+    let odd: [UInt8; 16384] = ['o'; 16384]
+    let deadline = until(5000000000)
+    let mutable pair: UInt64 = 0
+    while pair < 128 {
+        if send_all(stream, &even, deadline) == false { return 15 }
+        if send_all(stream, &odd, deadline) == false { return 15 }
+        pair = pair + 1
+    }
+    0
+}
+
+function communicate(stream: &mutable Net.Stream, mode: UInt8) -> UInt8 imports Net = TlsServer
+    effects { host_io, read(stream), write(stream) }
+{
+    if mode == 'n' { return echo(stream, until(3000000000)) }
+    if mode == 's' { return blocked_send(stream) }
+    if mode == 'b' { return send_with_backpressure(stream) }
+    if mode == 'p' {
+        let data: [UInt8; 32768] = ['p'; 32768]
+        let deadline = until(3000000000)
+        let first = Net.send_until(stream, &data, deadline)
+        if first.status != ServerProgress or first.count != 16384 { return 14 }
+        if send_all(stream, &data[16384..32768], deadline) { return 0 }
+        return 14
+    }
+    let mutable bytes: [UInt8; 1] = [0; 1]
+    let delay: UInt64 = if mode == 'r' { 220000000 } else { 3000000000 }
+    let received = Net.receive_until(stream, &mutable bytes, until(delay))
+    match received.status {
+        ServerProgress => 10,
+        ServerPeerClosed => 8,
+        ServerTransferTimedOut => 9,
+        ServerTransferFailed => 11,
+    }
+}
+
+function serve(der: &Slice<UInt8>, keychain: &Slice<UInt8>, mode: UInt8) -> UInt8
+    imports Net = TlsServer effects { host_io, read(der), read(keychain) }
+{
+    let context = Net.prepare(der, keychain)
+    let ready = match Net.status(&context) {
+        ServerContextReady => true, InvalidServerCertificate => false, ServerKeychainUnavailable => false,
+        ServerIdentityUnavailable => false, ServerContextFailed(_) => false,
+    }
+    if ready == false { Net.close(context); return 2 }
+    let mutable listener = Net.listen_ipv4(127, 0, 0, 1, 0)
+    let port = Net.listener_port(&listener)
+    if port == 0 or announce(port) == false {
+        Net.close_listener(listener);
+        Net.close(context);
+        return 3
+    }
+    let delay: UInt64 = if mode == 'a' or mode == 'h' { 350000000 } else { 3000000000 }
+    let mutable stream = Net.accept_until(&mutable listener, context, until(delay))
+    Net.close_listener(listener);
+    let status: UInt8 = match Net.accept_status(&stream) {
+        ServerEstablished => communicate(&mutable stream, mode),
+        ServerContextRejected => 2,
+        ServerAcceptTimedOut => 4,
+        ServerAcceptFailed(_) => 5,
+        ServerHandshakeTimedOut => 6,
+        ServerHandshakeFailed(_) => 7,
+    }
+    Net.close_stream(stream);
+    status
+}
+
+function main() -> UInt8 imports F = Files, P = Process effects { host_io } {
+    if P.argument_count() != 3 { return 1 }
+    let mutable keychain: [UInt8; 4096] = [0; 4096]
+    let mutable mode: [UInt8; 2] = [0; 2]
+    let path_size = match P.copy_argument(1, &mutable keychain) {
+        Present(count) => count, Missing => { return 1 }, Truncated => { return 1 },
+    }
+    let mode_size = match P.copy_argument(2, &mutable mode) {
+        Present(count) => count, Missing => { return 1 }, Truncated => { return 1 },
+    }
+    if path_size == 0 or path_size > keychain.len or mode_size != 2 { return 1 }
+    let mutable der: [UInt8; 16384] = [0; 16384]
+    let size = match F.read_all_input(&mutable der) {
+        Complete(count) => count, Limit => { return 1 }, ReadFailed(_) => { return 1 },
+    }
+    if size > der.len { return 1 }
+    serve(&der[0..size], &keychain[0..path_size - 1], mode[0])
+}

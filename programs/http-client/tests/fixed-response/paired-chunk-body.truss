@@ -1,0 +1,309 @@
+const ChunkDataLine: UInt8 = 6
+const ChunkLastLine: UInt8 = 7
+const ChunkTrailerField: UInt8 = 8
+
+record MetadataDecision { consumed: UnsignedWord, length: UnsignedWord, status: UInt8 }
+
+function classify_paired_chunk_line(left: &Slice<UInt8>, right: &Slice<UInt8>,
+    state: C.ClientBodyCursor, count: UnsignedWord) -> MetadataDecision imports C = HttpClient
+    effects { read(left), read(right) }
+    requires 2 <= count and count <= left.len and count <= right.len and count <= state.framing_left
+    requires same_bytes(left, 0, right, 0, count)
+    ensures result.consumed == count and result.length <= state.body_left and result.status != ChunkWriteStopped
+        and (if result.status == ChunkDataLine { result.length > 0 } else { true })
+    terminates
+{
+    let mutable state_left = state
+    state_left.framing_left = state.framing_left - count
+    let mutable state_right = state_left
+    let decision = compare_metadata_states(&mutable state_left, &mutable state_right, &left[0..count], &right[0..count], count)
+    if decision.action == 1 { return MetadataDecision { consumed: count, length: 0, status: ChunkComplete } }
+    if decision.action == 2 { return MetadataDecision { consumed: count, length: 0, status: ChunkMalformed } }
+    if decision.action == 3 { return MetadataDecision { consumed: count, length: 0, status: ChunkLimit } }
+    if state.phase == 7 { return MetadataDecision { consumed: count, length: 0, status: ChunkTrailerField } }
+    if decision.length == 0 { return MetadataDecision { consumed: count, length: 0, status: ChunkLastLine } }
+    MetadataDecision { consumed: count, length: decision.length, status: ChunkDataLine }
+}
+
+record SeparatorDecision { consumed: UnsignedWord, status: UInt8 }
+
+function paired_chunk_separator(wire: &Slice<UInt8>, budget: UnsignedWord)
+    -> SeparatorDecision imports C = HttpClient effects { read(wire) }
+    ensures result.consumed <= wire.len and result.consumed <= budget
+        and (if result.status == ChunkOfferExhausted { result.consumed == 2 } else { result.consumed < 2 })
+        and result.status != ChunkWriteStopped
+        and (if result.status == ChunkTruncated { result.consumed == wire.len } else { true })
+        and (if result.status == ChunkMalformed or result.status == ChunkLimit { result.consumed < wire.len } else { true })
+    terminates
+{
+    let mutable cursor = C.ClientBodyCursor { phase: 5, remaining: 0, body_left: 0,
+        framing_left: budget, line_used: 0, line_match: 0 }
+    let mutable line: [UInt8; 1] = [0]
+    if wire.len == 0 {
+        C.step_chunk_body(&mutable cursor, &mutable line, wire, true);
+        return SeparatorDecision { consumed: 0, status: ChunkTruncated }
+    }
+    let first = C.step_chunk_body(&mutable cursor, &mutable line, &wire[0..1], false)
+    if first.status == ClientBodyLimit { return SeparatorDecision { consumed: 0, status: ChunkLimit } }
+    if first.status != ClientBodyProgress { return SeparatorDecision { consumed: 0, status: ChunkMalformed } }
+    if wire.len == 1 {
+        C.step_chunk_body(&mutable cursor, &mutable line, &wire[1..1], true);
+        return SeparatorDecision { consumed: 1, status: ChunkTruncated }
+    }
+    let second = C.step_chunk_body(&mutable cursor, &mutable line, &wire[1..2], false)
+    if second.status == ClientBodyLimit { return SeparatorDecision { consumed: 1, status: ChunkLimit } }
+    if second.status != ClientBodyProgress { return SeparatorDecision { consumed: 1, status: ChunkMalformed } }
+    SeparatorDecision { consumed: 2, status: ChunkOfferExhausted }
+}
+
+record PairedChunkLimits { decoded: UnsignedWord, framing: UnsignedWord, line: UnsignedWord }
+
+record ChunkTransportLimits { decode: PairedChunkLimits, writable: UnsignedWord, terminal: UInt8 }
+
+record PairedChunkTransportReceipt {
+    left_committed: UnsignedWord, right_committed: UnsignedWord,
+    logical: UnsignedWord, acknowledged: UnsignedWord, status: UInt8, framing_left: UnsignedWord,
+    left_published: UnsignedWord, right_published: UnsignedWord,
+    left_offers: UnsignedWord, right_offers: UnsignedWord,
+}
+
+function transport_chunk_status(status: UInt8, terminal: UInt8) -> UInt8
+    ensures if status != ChunkWriteStopped { result != ChunkWriteStopped } else { result == ChunkWriteStopped }
+    terminates
+{
+    if status != ChunkTruncated { return status }
+    if terminal == ScriptReceiveTimeout { return ChunkReceiveTimedOut }
+    if terminal == ScriptReceiveFailure { return ChunkReceiveFailed }
+    ChunkTruncated
+}
+
+function paired_chunk_transport(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    widths_left: &Slice<UnsignedWord>, widths_right: &Slice<UnsignedWord>, limits: ChunkTransportLimits, receive: ClientReceiveSetup)
+    -> PairedChunkTransportReceipt imports C = HttpClient
+    effects { read(left), write(left), read(right), write(right), read(wire), read(widths_left), read(widths_right) }
+    requires wire.len <= left.len and wire.len <= right.len and limits.decode.line <= 1024
+    requires limits.terminal <= ScriptReceiveFailure and receive.capacity > 0
+    requires receive.left_prefetched <= wire.len and receive.right_prefetched <= wire.len
+    requires receive.left_prefetched <= receive.capacity and receive.right_prefetched <= receive.capacity
+    ensures result.left_committed <= result.logical and result.right_committed <= result.logical
+        and result.logical <= wire.len and result.acknowledged <= result.logical and result.acknowledged <= limits.writable
+        and result.acknowledged <= limits.decode.decoded
+        and to_natural(result.logical) + result.framing_left == to_natural(limits.decode.framing) + result.acknowledged
+        and result.logical <= result.left_published and result.left_published <= wire.len
+        and result.logical <= result.right_published and result.right_published <= wire.len
+        and result.left_published - result.left_committed <= receive.capacity
+        and result.right_published - result.right_committed <= receive.capacity
+        and result.left_offers <= widths_left.len and result.right_offers <= widths_right.len
+        and (if result.status == ChunkWriteStopped {
+            result.acknowledged == limits.writable and result.acknowledged < limits.decode.decoded
+                and result.logical < wire.len
+        } else { result.left_committed == result.logical and result.right_committed == result.logical })
+    and same_bytes(left, 0, right, 0, result.acknowledged)
+    and same_bytes(wire, result.logical, old(wire), result.logical, wire.len - result.logical)
+    terminates
+{
+    let mutable schedule = ChunkTranscriptCursor {
+        consumed: 0, left_published: receive.left_prefetched, right_published: receive.right_prefetched,
+        left_offers: 0, right_offers: 0,
+    }
+    let capacity = receive.capacity
+    let line_size = limits.decode.line
+    let decoded = limits.decode.decoded
+    let writable = limits.writable
+    let mutable written: UnsignedWord = 0
+    let mutable body = decoded
+    let mutable framing = limits.decode.framing
+    let mutable trailers = false
+    let mutable line_left: [UInt8; 1024] = [16; 1024]
+    let mutable line_right: [UInt8; 1024] = [17; 1024]
+    let mutable delimiter: [UInt8; 2] = [0; 2]
+    delimiter[0] = '\r'
+    delimiter[1] = '\n'
+    while schedule.consumed < wire.len
+        invariant written <= schedule.consumed and written <= writable
+        invariant to_natural(written) + body == decoded
+        invariant to_natural(schedule.consumed) + framing == to_natural(limits.decode.framing) + written
+        invariant schedule.consumed <= schedule.left_published and schedule.left_published <= wire.len
+        invariant schedule.consumed <= schedule.right_published and schedule.right_published <= wire.len
+        invariant schedule.left_offers <= widths_left.len and schedule.right_offers <= widths_right.len
+        invariant schedule.left_published - schedule.consumed <= capacity
+        invariant schedule.right_published - schedule.consumed <= capacity
+        invariant same_bytes(left, 0, right, 0, written)
+        invariant delimiter[0] == '\r' and delimiter[1] == '\n'
+        decreases wire.len - schedule.consumed
+    {
+        let metadata_phase: UInt8 = if trailers { 7 } else { 3 }
+        let metadata_state = C.ClientBodyCursor { phase: metadata_phase, remaining: 0, body_left: body,
+            framing_left: framing, line_used: 0, line_match: 0 }
+        let metadata_request = ChunkMetadataRequest { cursor: schedule, capacity: capacity }
+        let line = next_received_chunk_metadata(&mutable line_left[0..line_size], &mutable line_right[0..line_size],
+            wire, &delimiter, widths_left, widths_right, metadata_request, metadata_state)
+        schedule = line.cursor
+        let metadata = line.decision
+        framing = framing - metadata.consumed
+        if metadata.status == ChunkLastLine {
+            trailers = true
+        } else if metadata.status == ChunkDataLine {
+            let start = schedule.consumed
+            let phase: UInt8 = if metadata.length == 0 { 5 } else { 4 }
+            let decoder = C.ClientBodyCursor { phase: phase, remaining: metadata.length, body_left: body,
+                framing_left: framing, line_used: 0, line_match: 0 }
+            let payload_request = ChunkPayloadRequest { cursor: schedule, writable: writable - written, capacity: capacity }
+            let payload = next_received_chunk_payload(&mutable left[written..left.len], &mutable right[written..right.len],
+                wire, widths_left, widths_right, payload_request, decoder)
+            let data = payload.result
+            proof {
+                assert same_bytes(left, 0, right, 0, written)
+                assert same_bytes(left, written, right, written, data.acknowledged)
+                assert same_bytes(left, 0, right, 0, written + data.acknowledged)
+            }
+            written = written + data.acknowledged
+            schedule = payload.cursor
+            if data.failed {
+                return PairedChunkTransportReceipt {
+                    left_committed: start + data.left_committed, right_committed: start + data.right_committed,
+                    logical: schedule.consumed, acknowledged: written, status: ChunkWriteStopped,
+                    framing_left: framing, left_published: schedule.left_published, right_published: schedule.right_published,
+                    left_offers: schedule.left_offers, right_offers: schedule.right_offers,
+                }
+            }
+            body = body - data.acknowledged
+            if data.acknowledged < metadata.length {
+                return PairedChunkTransportReceipt {
+                    left_committed: schedule.consumed, right_committed: schedule.consumed, logical: schedule.consumed,
+                    acknowledged: written, status: transport_chunk_status(ChunkTruncated, limits.terminal),
+                    framing_left: framing, left_published: schedule.left_published, right_published: schedule.right_published,
+                    left_offers: schedule.left_offers, right_offers: schedule.right_offers,
+                }
+            }
+            let separator = next_received_chunk_separator(wire, widths_left, widths_right, schedule, capacity, framing)
+            schedule = separator.cursor
+            framing = framing - separator.decision.consumed
+            if separator.decision.status != ChunkOfferExhausted {
+                return PairedChunkTransportReceipt {
+                    left_committed: schedule.consumed, right_committed: schedule.consumed, logical: schedule.consumed,
+                    acknowledged: written, status: transport_chunk_status(separator.decision.status, limits.terminal),
+                    framing_left: framing, left_published: schedule.left_published, right_published: schedule.right_published,
+                    left_offers: schedule.left_offers, right_offers: schedule.right_offers,
+                }
+            }
+        } else if metadata.status != ChunkTrailerField {
+            return PairedChunkTransportReceipt {
+                left_committed: schedule.consumed, right_committed: schedule.consumed, logical: schedule.consumed,
+                acknowledged: written, status: transport_chunk_status(metadata.status, limits.terminal),
+                framing_left: framing, left_published: schedule.left_published, right_published: schedule.right_published,
+                left_offers: schedule.left_offers, right_offers: schedule.right_offers,
+            }
+        }
+    }
+    PairedChunkTransportReceipt {
+        left_committed: schedule.consumed, right_committed: schedule.consumed, logical: schedule.consumed,
+        acknowledged: written, status: transport_chunk_status(ChunkTruncated, limits.terminal),
+        framing_left: framing, left_published: schedule.left_published, right_published: schedule.right_published,
+        left_offers: schedule.left_offers, right_offers: schedule.right_offers,
+    }
+}
+
+function paired_chunk_body(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    widths_left: &Slice<UnsignedWord>, widths_right: &Slice<UnsignedWord>, limits: PairedChunkLimits) -> ChunkDelivery
+    effects { read(left), write(left), read(right), write(right), read(wire), read(widths_left), read(widths_right) }
+    requires wire.len <= left.len and wire.len <= right.len and limits.line <= 1024
+    ensures result.payload <= result.committed and result.committed <= wire.len
+        and same_bytes(left, 0, right, 0, result.payload)
+        and same_bytes(wire, result.committed, old(wire), result.committed, wire.len - result.committed)
+    terminates
+{
+    let result = paired_chunk_transport(left, right, wire, widths_left, widths_right,
+        ChunkTransportLimits { decode: limits, writable: limits.decoded, terminal: ScriptReceiveEof },
+        ClientReceiveSetup { left_prefetched: 0, right_prefetched: 0, capacity: READ_BYTES })
+    proof {
+        assert result.status != ChunkWriteStopped
+        assert result.left_committed == result.logical and result.right_committed == result.logical
+    }
+    ChunkDelivery { committed: result.logical, payload: result.acknowledged, status: result.status }
+}
+
+function check_paired_chunk_body() -> Bool imports X = Bytes {
+    let wire = "2\r\nab\r\n3\r\nxyz\r\n0\r\nX-End: value\r\n\r\nnext"
+    let expected = "abxyz"
+    let widths_left: [UnsignedWord; 8] = [0, 1, 0, 1, 1, 2, 7, 5]
+    let widths_right: [UnsignedWord; 7] = [1, 3, 1, 0, 2, 5, 6]
+    let mutable left: [UInt8; 64] = [18; 64]
+    let mutable right: [UInt8; 64] = [19; 64]
+    let result = paired_chunk_body(&mutable left, &mutable right, &wire, &widths_left, &widths_right,
+        PairedChunkLimits { decoded: 8, framing: 64, line: 32 })
+    result.status == ChunkComplete and result.payload == expected.len and result.committed == wire.len - 4
+        and X.matching_prefix(&left, 0, &expected) == expected.len and X.matching_prefix(&right, 0, &expected) == expected.len
+        and wire[result.committed] == 'n'
+}
+
+record PairedChunkMessages {
+    first_end: UnsignedWord, second_start: UnsignedWord, end: UnsignedWord,
+    payload: UnsignedWord, status: UInt8, started_second: Bool,
+}
+
+function paired_two_chunked_messages(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    widths_left: &Slice<UnsignedWord>, widths_right: &Slice<UnsignedWord>, limits: PairedChunkLimits)
+    -> PairedChunkMessages effects { read(left), write(left), read(right), write(right), read(wire), read(widths_left), read(widths_right) }
+    requires wire.len <= left.len and wire.len <= right.len and limits.line <= 1024
+    ensures result.payload <= result.end and result.first_end <= result.end and result.end <= wire.len
+        and (if result.started_second { result.second_start == result.first_end } else { result.end == result.first_end })
+        and same_bytes(left, 0, right, 0, result.payload)
+        and same_bytes(wire, result.end, old(wire), result.end, wire.len - result.end)
+    terminates
+{
+    let stream = receive_two_paired_chunk_responses(left, right, wire, widths_left, widths_right,
+        ChunkTransportLimits { decode: limits, writable: wire.len, terminal: ScriptReceiveEof },
+        ClientReceiveSetup { left_prefetched: 0, right_prefetched: 0, capacity: READ_BYTES })
+    PairedChunkMessages {
+        first_end: stream.first_end, second_start: stream.second_start, end: stream.result.cursor.consumed,
+        payload: stream.acknowledged, status: stream.result.status, started_second: stream.started_second,
+    }
+}
+
+function scripted_chunk_matches_schedule(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    script: ChunkTransportScript, expected: ChunkTransportReceipt) -> Bool
+    imports B = BufferedBytes, X = Bytes effects { read(wire), read(widths) }
+{
+    if wire.len > 64 or script.prefetched > wire.len or script.prefetched > 32
+        or script.terminal > ScriptReceiveFailure { return false }
+    let mutable output: [UInt8; 64] = [99; 64]
+    let mutable input: [UInt8; 32] = [99; 32]
+    let mutable window = B.BufferWindow { first: 0, last: 0 }
+    let actual = simulate_chunked_reads(&mutable output, &mutable input, wire, widths, &mutable window, script)
+    actual.committed == expected.committed and actual.logical == expected.logical
+        and actual.published == expected.published and actual.acknowledged == expected.acknowledged
+        and actual.status == expected.status and X.matching_prefix(&output, 0, &"abc") == 3
+}
+
+function check_paired_chunk_transport() -> Bool imports X = Bytes {
+    let wire = "2\r\nab\r\n3\r\ncde\r\n0\r\n\r\nnext"
+    let whole: [UnsignedWord; 1] = [32]
+    let split: [UnsignedWord; 6] = [3, 2, 2, 3, 1, 32]
+    let decode = PairedChunkLimits { decoded: 5, framing: 64, line: LINE_BYTES }
+    let short = ChunkTransportLimits { decode: decode, writable: 3, terminal: ScriptReceiveEof }
+    let mutable left: [UInt8; 48] = [99; 48]
+    let mutable right: [UInt8; 48] = [99; 48]
+    let receive = ClientReceiveSetup { left_prefetched: 0, right_prefetched: 0, capacity: 32 }
+    let result = paired_chunk_transport(&mutable left, &mutable right, &wire, &whole, &split, short, receive)
+    if result.status != ChunkWriteStopped or result.acknowledged != 3 or result.logical != 11
+        or result.left_committed != 10 or result.right_committed != 11
+        or X.matching_prefix(&left, 0, &"abc") != 3 or X.matching_prefix(&right, 0, &"abc") != 3 { return false }
+    let script = ChunkTransportScript {
+        prefetched: 0, writable: short.writable, terminal: short.terminal, decoded: decode.decoded, framing: decode.framing,
+    }
+    let left_expected = ChunkTransportReceipt {
+        committed: result.left_committed, logical: result.logical, acknowledged: result.acknowledged,
+        published: result.left_published, status: result.status,
+    }
+    let right_expected = ChunkTransportReceipt {
+        committed: result.right_committed, logical: result.logical, acknowledged: result.acknowledged,
+        published: result.right_published, status: result.status,
+    }
+    if scripted_chunk_matches_schedule(&wire, &whole, script, left_expected) == false
+        or scripted_chunk_matches_schedule(&wire, &split, script, right_expected) == false { return false }
+    let timeout = ChunkTransportLimits { decode: decode, writable: 3, terminal: ScriptReceiveTimeout }
+    let report = paired_chunk_transport(&mutable left, &mutable right, &"2\r\nab\r\n3\r\nc", &whole, &split, timeout, receive)
+    report.status == ChunkReceiveTimedOut and report.acknowledged == 3 and report.logical == 11
+        and report.left_committed == 11 and report.right_committed == 11
+}

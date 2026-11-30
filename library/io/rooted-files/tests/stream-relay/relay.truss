@@ -1,0 +1,191 @@
+record RelayWindow { first: UInt64, last: UInt64, delivered: UInt64 }
+
+function rooted_report(outcome: R.RootedRead) -> S.Transfer
+    imports R = RootedDirectories, S = Stream
+{
+    match outcome {
+        ReadProgress(count) => S.report(Progress, count, 0),
+        ReadEnd => S.report(End, 0, 0),
+        ReadIdle => S.report(Idle, 0, 0),
+        ReadInterrupted => S.report(Interrupted, 0, 0),
+        ReadFailed(error) => S.report(Failed, 0, error),
+    }
+}
+
+function sink_report(outcome: N.NativeTransfer) -> S.Transfer imports N = NativeStream, S = Stream {
+    match outcome {
+        NativeProgress(count) => S.report(Progress, count, 0),
+        NativeEnd => S.report(End, 0, 0),
+        NativeIdle => S.report(Idle, 0, 0),
+        NativeInterrupted => S.report(Interrupted, 0, 0),
+        NativeWouldBlock => S.report(WouldBlock, 0, 0),
+        NativeFailed(error) => S.report(Failed, 0, error),
+    }
+}
+
+function receive(source: &R.File, window: &mutable RelayWindow, data: &mutable Slice<UInt8>) -> UInt8
+    imports R = RootedDirectories, P = StreamPump
+    effects { host_io, read(source), read(window), write(window), write(data) }
+{
+    let report = rooted_report(R.read_chunk(source, window.delivered, data))
+    let step = P.receive(P.PumpWindow { first: window.first, last: window.last },
+        data.len, report.status, report.count, report.error)
+    if step.accepted == false { return 5 }
+    window.first = step.next.first
+    window.last = step.next.last
+    report.status
+}
+
+function send(sink: &N.Port, window: &mutable RelayWindow, data: &Slice<UInt8>) -> UInt8
+    imports N = NativeStream, P = StreamPump
+    effects { host_io, read(sink), read(window), write(window), read(data) }
+{
+    if window.first >= window.last or window.last > data.len { return 5 }
+    let report = sink_report(N.write(sink, &data[window.first..window.last]))
+    let step = P.send(P.PumpWindow { first: window.first, last: window.last },
+        window.last, report.status, report.count, report.error)
+    if step.accepted == false or report.count > 18446744073709551615 - window.delivered { return 5 }
+    window.first = step.next.first
+    window.last = step.next.last
+    window.delivered = window.delivered + report.count
+    report.status
+}
+
+function filled_with(data: &Slice<UInt8>, value: UInt8) -> Bool effects { read(data) } {
+    let mutable index: UInt64 = 0
+    while index < data.len {
+        if data[index] != value { return false }
+        index = index + 1
+    }
+    true
+}
+
+function framed_reads(source: &R.File) -> Bool imports R = RootedDirectories effects { host_io, read(source) } {
+    let mutable first: [UInt8; 5005] = [93; 5005]
+    match R.read_chunk(source, 0, &mutable first) {
+        ReadProgress(count) => if count != 4096 { return false },
+        ReadEnd => { return false }, ReadIdle => { return false },
+        ReadInterrupted => { return false }, ReadFailed(_) => { return false },
+    }
+    if first[0] != 0 or first[4095] != 254 or filled_with(&first[4096..5005], 93) == false { return false }
+    let mutable tail: [UInt8; 1024] = [93; 1024]
+    match R.read_chunk(source, 4096, &mutable tail) {
+        ReadProgress(count) => if count != 907 { return false },
+        ReadEnd => { return false }, ReadIdle => { return false },
+        ReadInterrupted => { return false }, ReadFailed(_) => { return false },
+    }
+    if tail[0] != 255 or tail[906] != 0 or filled_with(&tail[907..1024], 93) == false { return false }
+    let mutable untouched: [UInt8; 8] = [93; 8]
+    match R.read_chunk(source, 5003, &mutable untouched) {
+        ReadEnd => {}, ReadProgress(_) => { return false }, ReadIdle => { return false },
+        ReadInterrupted => { return false }, ReadFailed(_) => { return false },
+    }
+    match R.read_chunk(source, 0, &mutable untouched[0..0]) {
+        ReadIdle => {}, ReadProgress(_) => { return false }, ReadEnd => { return false },
+        ReadInterrupted => { return false }, ReadFailed(_) => { return false },
+    }
+    match R.read_chunk(source, 9223372036854775808, &mutable untouched) {
+        ReadFailed(_) => {}, ReadProgress(_) => { return false }, ReadEnd => { return false },
+        ReadIdle => { return false }, ReadInterrupted => { return false },
+    }
+    filled_with(&untouched, 93)
+}
+
+function relay(source: &R.File, sink: &N.Port, expected: UInt64) -> UInt8
+    imports R = RootedDirectories, N = NativeStream effects { host_io, read(source), read(sink) }
+{
+    if framed_reads(source) == false { return 10 }
+    let mutable data: [UInt8; 5005] = [93; 5005]
+    let mutable window = RelayWindow { first: 0, last: 0, delivered: 0 }
+    let mutable attempts: UInt64 = 0
+    while attempts < 64 {
+        attempts = attempts + 1
+        let status = if window.first == window.last { receive(source, &mutable window, &mutable data) }
+            else { send(sink, &mutable window, &data) }
+        if status == 1 { return if window.delivered == expected { 0 } else { 11 } }
+        if status != 0 and status != 3 { return 12 }
+    }
+    13
+}
+
+function verify_file(path: &Slice<UInt8>, expected: &Slice<UInt8>) -> Bool
+    imports F = Files effects { host_io, read(path), read(expected) }
+{
+    let file = F.open_read(path)
+    let mutable output: [UInt8; 5003] = [93; 5003]
+    let opened = F.open_error(&file) == 0
+    let read = opened and match F.read_all(&file, &mutable output) {
+        Complete(count) => count == expected.len,
+        Limit => false, ReadFailed(_) => false,
+    }
+    let closed = F.close(file)
+    if closed == false or read == false or expected.len != output.len { return false }
+    let mutable index: UInt64 = 0
+    while index < output.len and index < expected.len {
+        if output[index] != expected[index] { return false }
+        index = index + 1
+    }
+    index == expected.len
+}
+
+function rejected_file(parent: &R.Directory) -> Bool
+    imports R = RootedDirectories effects { host_io, read(parent) }
+{
+    let blocked = R.open_file(parent, &"../outside")
+    let mutable output: [UInt8; 8] = [93; 8]
+    let invalid = R.file_error(&blocked) != 0
+    let result = R.read_chunk(&blocked, 0, &mutable output)
+    let closed = R.close_file(blocked) == 0
+    match result {
+        ReadFailed(_) => invalid and closed and filled_with(&output, 93),
+        ReadProgress(_) => false, ReadEnd => false, ReadIdle => false, ReadInterrupted => false,
+    }
+}
+
+function copy_unlinked(root: &Slice<UInt8>, source_path: &Slice<UInt8>, sink_path: &Slice<UInt8>, expected: UInt64) -> UInt8
+    imports R = RootedDirectories, N = NativeStream
+    effects { host_io, read(root), read(source_path), read(sink_path) }
+{
+    if source_path.len < 2 or root.len >= source_path.len - 1 { return 20 }
+    let parent = R.open_root(root)
+    let valid = R.open_error(&parent) == 0 and rejected_file(&parent)
+    let source = R.open_file(&parent, &source_path[root.len..source_path.len - 1])
+    let opened = R.file_error(&source) == 0
+    let unlinked = opened and R.remove(&parent, &source_path[root.len..source_path.len - 1]) == 0
+    let parent_closed = R.close(parent) == 0
+    if valid == false or parent_closed == false or unlinked == false { R.close_file(source); return 21 }
+    let sink = N.create(sink_path, 384)
+    let result: UInt8 = if N.open_error(&sink) == 0 { relay(&source, &sink, expected) } else { 22 }
+    let source_closed = R.close_file(source) == 0
+    let sink_closed = N.close(sink) == 0
+    if result != 0 { return result }
+    if source_closed and sink_closed { 0 } else { 23 }
+}
+
+function exercise(root: &Slice<UInt8>, source: &mutable Slice<UInt8>, destination: &mutable Slice<UInt8>) -> UInt8
+    imports F = Files effects { host_io, read(root), read(source), write(source), read(destination), write(destination) }
+{
+    let mutable payload: [UInt8; 5003] = [65; 5003]
+    payload[0] = 0
+    payload[4095] = 254
+    payload[4096] = 255
+    payload[5002] = 0
+    let fixture = F.create_temporary(source)
+    let opened = F.open_error(&fixture) == 0
+    let written = opened and F.write_all(&fixture, &payload)
+    let closed = F.close(fixture)
+    if opened == false { return 1 }
+    if written == false or closed == false { F.remove(&source); return 2 }
+    let reservation = F.create_temporary(destination)
+    let reserved = F.open_error(&reservation) == 0
+    let reservation_closed = F.close(reservation)
+    if reserved == false { F.remove(&source); return 3 }
+    let removed = F.remove(&destination)
+    if reservation_closed == false or removed == false { F.remove(&source); return 4 }
+    let result = copy_unlinked(root, &source, &destination, payload.len)
+    if result == 20 or result == 21 { F.remove(&source); }
+    let copied = result == 0 and verify_file(&destination, &payload)
+    let destination_removed = F.remove(&destination)
+    if result != 0 { return result }
+    if copied and destination_removed { 0 } else { 6 }
+}

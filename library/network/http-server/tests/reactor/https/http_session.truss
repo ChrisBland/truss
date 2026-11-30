@@ -1,0 +1,132 @@
+record TlsPeer { authenticated: Bool, write_blocked: Bool }
+
+function tls_peer() -> TlsPeer {
+    TlsPeer { authenticated: false, write_blocked: false }
+}
+
+function waiting_body(peer: &Peer<C.ChunkRequestCursor>, input: &Slice<UInt8>) -> Bool
+    imports D = HttpDispatch, C = HttpChunkedBody effects { read(peer), read(input) }
+{
+    if peer.generation == 0 or peer.pending != 0 or peer.used > input.len { return false }
+    match peer.payload {
+        ChunkedInput(_) => { return true },
+        StreamFixed(_) => { return true },
+        StreamChunks(_) => { return true },
+        NoPayload => {},
+        StaticOutput(_) => {},
+    }
+    match D.inspect(&input[0..peer.used], HEAD_LIMIT, BODY_LIMIT) {
+        DispatchWaitingBody(_, _) => true,
+        DispatchWaitingHead => false,
+        DispatchRejected(_, _) => false,
+        DispatchReady(_) => false,
+    }
+}
+
+function immediate(peer: &Peer<C.ChunkRequestCursor>, transport: &TlsPeer) -> Bool
+    imports C = HttpChunkedBody effects { read(peer), read(transport) }
+{
+    peer.generation != 0 and peer.pending != 0 and transport.write_blocked == false
+}
+
+function send_turn(reactor: &mutable T.Reactor, peer: &mutable Peer<C.ChunkRequestCursor>, transport: &mutable TlsPeer,
+    input: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>, chunk_storage: &mutable Slice<UInt8>, file: &R.File,
+    now: UInt64) -> HttpAction
+    imports T = TlsReactor, C = HttpChunkedBody, R = RootedDirectories
+    effects { host_io, read(reactor), write(reactor), read(peer), write(peer), read(transport), write(transport),
+        read(input), write(input), read(output), write(output), read(chunk_storage), write(chunk_storage), read(file) }
+{
+    if peer.sent >= peer.pending or peer.pending > output.len { return HttpRetire }
+    let left = peer.pending - peer.sent
+    let offered = if left < SEND_QUANTUM { left } else { SEND_QUANTUM }
+    let start = peer.sent
+    let result = T.send(reactor, peer.slot, peer.generation, &output[start..start + offered], now)
+    match result {
+        TlsProgress(count) => {
+            if count == 0 or count > offered { return HttpRetire }
+            peer.sent = start + count
+            transport.write_blocked = false
+            if peer.sent < peer.pending { return HttpContinue }
+            if peer.sent != peer.pending or peer.pending == 0 { return HttpRetire }
+            complete_output(peer, input, output, chunk_storage, file, &"/__fixture_cancel")
+        },
+        TlsWouldBlock(_) => {
+            transport.write_blocked = true
+            HttpContinue
+        },
+        TlsIdle => HttpRetire,
+        TlsTransferTimedOut => HttpRetire,
+        TlsClosed => HttpRetire,
+        TlsTruncated => HttpRetire,
+        TlsTransferIo => HttpRetire,
+    }
+}
+
+function receive_turn(reactor: &mutable T.Reactor, peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>,
+    output: &mutable Slice<UInt8>, chunk_storage: &mutable Slice<UInt8>,
+    now: UInt64) -> HttpAction imports T = TlsReactor, C = HttpChunkedBody
+    effects { host_io, read(reactor), write(reactor), read(peer), write(peer),
+        read(input), write(input), write(output), read(chunk_storage), write(chunk_storage) }
+{
+    let start = peer.used
+    if start >= input.len { return HttpRetire }
+    match T.receive(reactor, peer.slot, peer.generation, &mutable input[start..input.len], now) {
+        TlsProgress(count) => {
+            if count == 0 or count > input.len - start { return HttpRetire }
+            peer.used = start + count
+            prepare_request(peer, input, output, chunk_storage, &"/__fixture_cancel")
+        },
+        TlsWouldBlock(_) => HttpContinue,
+        TlsIdle => HttpRetire,
+        TlsTransferTimedOut => HttpRetire,
+        TlsClosed => HttpRetire,
+        TlsTruncated => HttpRetire,
+        TlsTransferIo => HttpRetire,
+    }
+}
+
+function handshake_turn(reactor: &mutable T.Reactor, peer: &mutable Peer<C.ChunkRequestCursor>,
+    transport: &mutable TlsPeer, now: UInt64) -> HttpAction imports T = TlsReactor, C = HttpChunkedBody
+    effects { host_io, read(reactor), write(reactor), read(peer), read(transport), write(transport) }
+{
+    match T.advance(reactor, peer.slot, peer.generation, now) {
+        TlsPending(_) => HttpContinue,
+        TlsAuthenticated => { transport.authenticated = true; HttpContinue },
+        TlsVersionRejected => HttpRetire,
+        TlsIdentityRejected => HttpRetire,
+        TlsTrustRejected => HttpRetire,
+        TlsAlpnRejected => HttpRetire,
+        TlsInvalidConfiguration => HttpRetire,
+        TlsHandshakeFailed => HttpRetire,
+        TlsHandshakeTimedOut => HttpRetire,
+        TlsHandshakeClosed => HttpRetire,
+    }
+}
+
+function ready_turn(reactor: &mutable T.Reactor, peer: &mutable Peer<C.ChunkRequestCursor>, transport: &mutable TlsPeer,
+    input: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>, chunk_storage: &mutable Slice<UInt8>, file: &R.File,
+    batch: T.TlsBatch) -> HttpAction imports T = TlsReactor, C = HttpChunkedBody, R = RootedDirectories
+    effects { host_io, read(reactor), write(reactor), read(peer), write(peer), read(transport), write(transport),
+        read(input), write(input), read(output), write(output), read(chunk_storage), write(chunk_storage), read(file) }
+{
+    let now = clock()
+    if peer.generation == 0 or T.ready(reactor, batch, peer.slot, now) == false { return HttpContinue }
+    if transport.authenticated == false { return handshake_turn(reactor, peer, transport, now) }
+    if transport.write_blocked { return send_turn(reactor, peer, transport, input, output, chunk_storage, file, now) }
+    if peer.pending != 0 { return HttpContinue }
+    receive_turn(reactor, peer, input, output, chunk_storage, now)
+}
+
+function apply_action(reactor: &mutable T.Reactor, peer: &mutable Peer<C.ChunkRequestCursor>, action: HttpAction) -> Bool
+    imports T = TlsReactor, C = HttpChunkedBody effects { host_io, read(reactor), write(reactor), read(peer), write(peer) }
+{
+    match action {
+        HttpContinue => false,
+        HttpCancel => true,
+        HttpRetire => {
+            let retired = T.retire(reactor, peer.slot, peer.generation)
+            peer.generation = 0
+            false
+        },
+    }
+}

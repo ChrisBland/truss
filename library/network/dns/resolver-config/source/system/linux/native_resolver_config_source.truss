@@ -1,0 +1,182 @@
+implementation NativeResolverConfigSource of ResolverConfigSource {
+    external function host_open(path: &Slice<UInt8>, flags: UInt32, mode: UInt16) -> UInt32
+        effects { host_io, read(path) } = "open_checked";
+    external function host_regular_length(fd: UInt32) -> UnsignedWord
+        effects { host_io } = "regular_file_length";
+    external function host_read(fd: UInt32, output: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { host_io, write(output) } = "read";
+    external function host_close(fd: UInt32) -> UInt32 effects { host_io } = "close";
+
+    const SYSTEM_READ_FLAGS: UInt32 = 16777220 // O_RDONLY | O_CLOEXEC | O_NONBLOCK
+    const NEGATIVE_INT: UInt32 = 2147483648
+    const NEGATIVE_WORD: UnsignedWord = 9223372036854775808
+    const INTERRUPTED: UInt32 = 4
+    const INVALID_READ_COUNT: UInt32 = 4294967295
+
+    function load(path: &Slice<UInt8>, scratch: &mutable Slice<UInt8>, maximum_line: UnsignedWord) -> ResolverConfigLoad {
+        match snapshot(path, &mutable scratch) {
+            ResolverSnapshotReady(count) => { select(&scratch[0..count], maximum_line) },
+            ResolverSnapshotInvalidPath => ConfigInvalidPath,
+            ResolverSnapshotOpenFailed(error) => ConfigOpenFailed(error),
+            ResolverSnapshotNotRegular => ConfigNotRegular,
+            ResolverSnapshotReadFailed(error) => ConfigReadFailed(error),
+            ResolverSnapshotCloseFailed => ConfigCloseFailed,
+            ResolverSnapshotTooLarge => ConfigTooLarge,
+        }
+    }
+
+    function snapshot(path: &Slice<UInt8>, scratch: &mutable Slice<UInt8>) -> ResolverSnapshot imports B = Bytes, F = Files {
+        if path.len < 2 or path.len > 4096 or path[0] != '/' { return ResolverSnapshotInvalidPath }
+        match B.find_byte(path, 0) {
+            Some(end) => { if end != path.len - 1 { return ResolverSnapshotInvalidPath } },
+            None => { return ResolverSnapshotInvalidPath },
+        }
+        let file = F.open_read(path)
+        let open_error = F.open_error(&file)
+        if open_error != 0 {
+            F.close(file);
+            return ResolverSnapshotOpenFailed(open_error)
+        }
+        match F.regular_length(&file) {
+            Regular(_) => {},
+            LengthUnavailable => {
+                if F.close(file) == false { return ResolverSnapshotCloseFailed }
+                return ResolverSnapshotNotRegular
+            },
+        }
+        let loaded = F.read_all(&file, &mutable scratch)
+        if F.close(file) == false { return ResolverSnapshotCloseFailed }
+        match loaded {
+            Complete(count) => {
+                if count > scratch.len { return ResolverSnapshotReadFailed(INVALID_READ_COUNT) }
+                ResolverSnapshotReady(count)
+            },
+            Limit => ResolverSnapshotTooLarge,
+            ReadFailed(error) => ResolverSnapshotReadFailed(error),
+        }
+    }
+
+    function system_snapshot(scratch: &mutable Slice<UInt8>) -> ResolverSnapshot {
+        let fd = host_open(&"/etc/resolv.conf\0", SYSTEM_READ_FLAGS, 0)
+        if fd >= NEGATIVE_INT { return ResolverSnapshotOpenFailed(open_error_code(fd)) }
+        let loaded = if host_regular_length(fd) >= NEGATIVE_WORD { ResolverSnapshotNotRegular }
+            else { read_system_descriptor(fd, &mutable scratch) }
+        if host_close(fd) != 0 { return ResolverSnapshotCloseFailed }
+        loaded
+    }
+
+    private function read_system_descriptor(fd: UInt32, scratch: &mutable Slice<UInt8>) -> ResolverSnapshot
+        effects { host_io, write(scratch) }
+        ensures match result {
+            ResolverSnapshotReady(count) => count <= scratch.len,
+            ResolverSnapshotInvalidPath => false, ResolverSnapshotOpenFailed(_) => false,
+            ResolverSnapshotNotRegular => false, ResolverSnapshotReadFailed(_) => true,
+            ResolverSnapshotCloseFailed => false, ResolverSnapshotTooLarge => true,
+        }
+    {
+        let capacity = scratch.len
+        let mutable at: UnsignedWord = 0
+        while at < capacity invariant at <= capacity {
+            let count = host_read(fd, &mutable scratch[at..capacity])
+            if count == 0 { return ResolverSnapshotReady(at) }
+            if count >= NEGATIVE_WORD {
+                let error = read_error_code(count)
+                if error != INTERRUPTED { return ResolverSnapshotReadFailed(error) }
+            } else {
+                if count > capacity - at { return ResolverSnapshotReadFailed(INVALID_READ_COUNT) }
+                at = at + count
+            }
+        }
+        let mutable extra: [UInt8; 1] = [0]
+        while true {
+            let count = host_read(fd, &mutable extra)
+            if count == 0 { return ResolverSnapshotReady(at) }
+            if count < NEGATIVE_WORD {
+                if count != 1 { return ResolverSnapshotReadFailed(INVALID_READ_COUNT) }
+                return ResolverSnapshotTooLarge
+            }
+            let error = read_error_code(count)
+            if error != INTERRUPTED { return ResolverSnapshotReadFailed(error) }
+        }
+        ResolverSnapshotReadFailed(INVALID_READ_COUNT)
+    }
+
+    private function open_error_code(raw: UInt32) -> UInt32 effects {} {
+        let distance = INVALID_READ_COUNT - raw
+        if distance < 4095 { distance + 1 } else { INVALID_READ_COUNT }
+    }
+
+    private function read_error_code(raw: UnsignedWord) -> UInt32 effects {} {
+        let distance = 18446744073709551615 - raw
+        if distance < 4095 { UInt32(distance + 1) } else { INVALID_READ_COUNT }
+    }
+
+    private function select(input: &Slice<UInt8>, maximum_line: UnsignedWord) -> ResolverConfigLoad
+        imports R = ResolverConfigFile effects { read(input) }
+        ensures match result {
+            ConfiguredServer(server) => server.start < server.end and server.end <= input.len
+                and (server.family == 4 or server.family == 6)
+                and (if server.family == 4 { server.high == 0 and server.low <= 4294967295 and server.scope == 0 }
+                    else { true }),
+            ConfigWithoutServer => true, ConfigInvalidPath => true, ConfigOpenFailed(_) => true,
+            ConfigNotRegular => true, ConfigReadFailed(_) => true, ConfigCloseFailed => true,
+            ConfigTooLarge => true, ConfigLineTooLong => true, ConfigMalformed => true,
+        }
+    {
+        let size = input.len
+        let mutable cursor: UnsignedWord = 0
+        let mutable server = ResolverConfiguredServer { family: 0, high: 0, low: 0, scope: 0, start: 0, end: 0 }
+        while cursor < size
+            invariant cursor <= size
+            invariant if server.family != 0 { server.start < server.end and server.end <= size
+                and (server.family == 4 or server.family == 6)
+                and (if server.family == 4 { server.high == 0 and server.low <= 4294967295 and server.scope == 0 }
+                    else { true }) } else { true }
+            decreases size - cursor
+        {
+            match R.next_line(input, cursor, maximum_line) {
+                ResolverEntry(entry) => {
+                    if entry.kind == ResolverMalformed { return ConfigMalformed }
+                    if entry.kind == ResolverOptions and valid_options(input, entry.value_start, entry.value_end) == false {
+                        return ConfigMalformed
+                    }
+                    if server.family == 0 and entry.kind == ResolverNameserver and entry.family != 0 {
+                        server = ResolverConfiguredServer { family: entry.family, high: entry.high, low: entry.low,
+                            scope: entry.scope, start: entry.value_start, end: entry.value_end }
+                    }
+                    cursor = entry.next
+                },
+                ResolverLineLimit => { return ConfigLineTooLong },
+                ResolverConfigEnd => { return ConfigMalformed },
+            }
+        }
+        if server.family == 0 { return ConfigWithoutServer }
+        ConfiguredServer(server)
+    }
+
+    private function valid_options(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord) -> Bool
+        imports R = ResolverConfigFile effects { read(input) }
+        requires start <= end and end <= input.len
+        terminates
+    {
+        let mutable cursor = start
+        while cursor < end
+            invariant start <= cursor and cursor <= end
+            decreases end - cursor
+        {
+            match R.token(input, cursor, end) {
+                Some(word) => {
+                    match R.option(&input[word.start..word.end]) {
+                        ResolverMalformedOption => { return false },
+                        ResolverNdots(_) => {}, ResolverTimeoutSeconds(_) => {}, ResolverAttempts(_) => {},
+                        ResolverRotate => {}, ResolverUnknownOption => {},
+                    }
+                    cursor = word.end
+                },
+                None => { return true },
+            }
+        }
+        true
+    }
+
+}

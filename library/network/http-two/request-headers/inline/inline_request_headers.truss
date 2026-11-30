@@ -1,0 +1,324 @@
+implementation InlineHttpTwoRequestHeaders of HttpTwoRequestHeaders {
+    const PSEUDO_METHOD: UInt8 = 1
+    const PSEUDO_SCHEME: UInt8 = 2
+    const PSEUDO_PATH: UInt8 = 3
+    const PSEUDO_AUTHORITY: UInt8 = 4
+    const PSEUDO_PROTOCOL: UInt8 = 5
+
+    private function alpha(byte: UInt8) -> Bool terminates {
+        (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z')
+    }
+
+    private function digit(byte: UInt8) -> Bool terminates { byte >= '0' and byte <= '9' }
+
+    private function whitespace(byte: UInt8) -> Bool
+        ensures result == (byte == ' ' or byte == '\t')
+        terminates
+    {
+        byte == ' ' or byte == '\t'
+    }
+
+    private function punctuation(byte: UInt8) -> Bool terminates {
+        if byte < '0' {
+            return byte == '!' or (byte >= '#' and byte <= '\'')
+                or byte == '*' or byte == '+' or byte == '-' or byte == '.'
+        }
+        (byte >= '^' and byte <= '`') or byte == '|' or byte == '~'
+    }
+
+    private function token(input: &Slice<UInt8>, lowercase: Bool) -> Bool
+        effects { read(input) }
+        ensures if result { input.len > 0 } else { true }
+        terminates
+    {
+        if input.len == 0 { return false }
+        let mutable at: UnsignedWord = 0
+        while at < input.len
+            invariant at <= input.len
+            decreases input.len - at
+        {
+            let byte = input[at]
+            if lowercase and byte >= 'A' and byte <= 'Z' { return false }
+            if alpha(byte) == false and digit(byte) == false and punctuation(byte) == false { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function field_value(value: &Slice<UInt8>) -> Bool effects { read(value) }
+        ensures if result and value.len != 0 {
+            value[0] != ' ' and value[0] != '\t' and value[value.len - 1] != ' ' and value[value.len - 1] != '\t'
+        } else { true }
+        terminates
+    {
+        if value.len == 0 { return true }
+        if whitespace(value[0]) or whitespace(value[value.len - 1]) { return false }
+        let mutable at: UnsignedWord = 0
+        while at < value.len
+            invariant at <= value.len
+            decreases value.len - at
+        {
+            let byte = value[at]
+            if (byte < 32 and byte != '\t') or byte == 127 { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function exact(input: &Slice<UInt8>, literal: &Slice<UInt8>) -> Bool
+        imports B = Bytes effects { read(input), read(literal) }
+        ensures if result { input.len == literal.len and same_bytes(input, 0, literal, 0, literal.len) } else { true }
+        terminates
+    {
+        input.len == literal.len and B.starts_with(input, 0, literal)
+    }
+
+    private function method_type(value: &Slice<UInt8>) -> UInt8 effects { read(value) }
+        ensures result > NO_VALUE and result <= OPTIONS_METHOD
+        terminates
+    {
+        if exact(value, &"CONNECT") { return CONNECT_METHOD }
+        if exact(value, &"OPTIONS") { return OPTIONS_METHOD }
+        OTHER_METHOD
+    }
+
+    private function scheme_valid(value: &Slice<UInt8>) -> Bool effects { read(value) } terminates {
+        if value.len == 0 or alpha(value[0]) == false { return false }
+        let mutable at: UnsignedWord = 1
+        while at < value.len
+            invariant at <= value.len
+            decreases value.len - at
+        {
+            let byte = value[at]
+            if alpha(byte) == false and digit(byte) == false and byte != '+' and byte != '-' and byte != '.' {
+                return false
+            }
+            at = at + 1
+        }
+        true
+    }
+
+    private function path_type(value: &Slice<UInt8>) -> UInt8 imports H = Http effects { read(value) }
+        ensures result <= ASTERISK_PATH
+        terminates
+    {
+        if value.len == 0 { return NO_VALUE }
+        if value.len == 1 and value[0] == '*' { return ASTERISK_PATH }
+        if value[0] != '/' { return NO_VALUE }
+        let target = H.parse_request_target(value, 0, value.len)
+        if target.kind == OriginTarget { ORIGIN_PATH } else { NO_VALUE }
+    }
+
+    private function positive_port(value: &Slice<UInt8>) -> Bool effects { read(value) } terminates {
+        let mutable at = value.len
+        let mutable nonzero = false
+        while at > 0
+            invariant at <= value.len
+            decreases at
+        {
+            let byte = value[at - 1]
+            if digit(byte) == false { return byte == ':' and nonzero }
+            if byte != '0' { nonzero = true }
+            at = at - 1
+        }
+        false
+    }
+
+    private function authority_type(value: &Slice<UInt8>) -> UInt8
+        imports H = Http, B = Bytes effects { read(value) }
+        ensures result <= PORT_AUTHORITY
+        terminates
+    {
+        if value.len == 0 or value.len > 512 { return NO_VALUE }
+        let mutable uri: [UInt8; 519] = [0; 519]
+        let scheme = B.copy(&mutable uri, 0, &"http://", 0, 7)
+        let authority = B.copy(&mutable uri, scheme.next, value, 0, value.len)
+        let target = H.parse_request_target(&uri, 0, authority.next)
+        if target.kind != AbsoluteTarget or target.authority_end != authority.next { return NO_VALUE }
+        if positive_port(value) { PORT_AUTHORITY } else { HOST_AUTHORITY }
+    }
+
+    private function pseudo_type(name: &Slice<UInt8>) -> UInt8 effects { read(name) }
+        ensures result <= PSEUDO_PROTOCOL
+            and (if result == PSEUDO_PROTOCOL { name.len == 9 } else { true })
+        terminates
+    {
+        if exact(name, &":method") { return PSEUDO_METHOD }
+        if exact(name, &":scheme") { return PSEUDO_SCHEME }
+        if exact(name, &":path") { return PSEUDO_PATH }
+        if exact(name, &":authority") { return PSEUDO_AUTHORITY }
+        if exact(name, &":protocol") { return PSEUDO_PROTOCOL }
+        NO_VALUE
+    }
+
+    private function spent(prior: &RequestHeaderState, fields: UnsignedWord, bytes: UnsignedWord) -> RequestHeaderState
+        effects { read(prior) }
+        ensures result.fields == fields and result.bytes == bytes and result.regular_started == prior.regular_started
+            and result.method == prior.method and result.scheme == prior.scheme and result.path == prior.path
+            and result.authority == prior.authority
+        terminates
+    {
+        RequestHeaderState { fields: fields, bytes: bytes, regular_started: prior.regular_started,
+            method: prior.method, scheme: prior.scheme, path: prior.path, authority: prior.authority }
+    }
+
+    private function add_pseudo(prior: &RequestHeaderState, name: &Slice<UInt8>, value: &Slice<UInt8>,
+        fields: UnsignedWord, bytes: UnsignedWord) -> RequestHeaderStep effects { read(prior), read(name), read(value) }
+        requires prior.method <= OPTIONS_METHOD and prior.path <= ASTERISK_PATH and prior.authority <= PORT_AUTHORITY
+        ensures match result {
+            RequestHeaderAdded(next) => next.fields == fields and next.bytes == bytes
+                and prior.regular_started == false and next.regular_started == false
+                and next.method <= OPTIONS_METHOD and next.path <= ASTERISK_PATH and next.authority <= PORT_AUTHORITY
+                and (if prior.method != NO_VALUE { next.method == prior.method } else { true })
+                and (if prior.scheme { next.scheme } else { true })
+                and (if prior.path != NO_VALUE { next.path == prior.path } else { true })
+                and (if prior.authority != NO_VALUE { next.authority == prior.authority } else { true }),
+            RequestPseudoDuplicate => prior.regular_started == false,
+            RequestPseudoAfterRegular => prior.regular_started,
+            RequestPseudoValueInvalid => prior.regular_started == false,
+            RequestPseudoUnknown => true,
+            RequestExtendedConnectUnsupported => name.len == 9,
+            RequestHeaderBudget => false,
+            RequestFieldNameInvalid => false,
+            RequestFieldValueInvalid => false,
+            RequestConnectionField => false,
+            RequestInvalidTE => false,
+        }
+        terminates
+    {
+        let kind = pseudo_type(name)
+        if kind == PSEUDO_PROTOCOL { return RequestExtendedConnectUnsupported }
+        if prior.regular_started { return RequestPseudoAfterRegular }
+        let mutable next = spent(prior, fields, bytes)
+        if kind == PSEUDO_METHOD {
+            if prior.method != NO_VALUE { return RequestPseudoDuplicate }
+            if token(value, false) == false { return RequestPseudoValueInvalid }
+            next.method = method_type(value)
+        } else if kind == PSEUDO_SCHEME {
+            if prior.scheme { return RequestPseudoDuplicate }
+            if scheme_valid(value) == false { return RequestPseudoValueInvalid }
+            next.scheme = true
+        } else if kind == PSEUDO_PATH {
+            if prior.path != NO_VALUE { return RequestPseudoDuplicate }
+            let path = path_type(value)
+            if path == NO_VALUE { return RequestPseudoValueInvalid }
+            next.path = path
+        } else if kind == PSEUDO_AUTHORITY {
+            if prior.authority != NO_VALUE { return RequestPseudoDuplicate }
+            let authority = authority_type(value)
+            if authority == NO_VALUE { return RequestPseudoValueInvalid }
+            next.authority = authority
+        } else { return RequestPseudoUnknown }
+        RequestHeaderAdded(next)
+    }
+
+    private function forbidden(name: &Slice<UInt8>) -> Bool effects { read(name) } terminates {
+        exact(name, &"connection") or exact(name, &"proxy-connection") or exact(name, &"keep-alive")
+            or exact(name, &"transfer-encoding") or exact(name, &"upgrade")
+    }
+
+    private function skip_spaces(value: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(value) }
+        requires start <= value.len
+        ensures result >= start and result <= value.len
+        terminates
+    {
+        let mutable at = start
+        while at < value.len and whitespace(value[at])
+            invariant start <= at and at <= value.len
+            decreases value.len - at
+        { at = at + 1 }
+        at
+    }
+
+    private function trailers_at(value: &Slice<UInt8>, start: UnsignedWord) -> Bool
+        effects { read(value) }
+        requires to_natural(start) + 8 <= to_natural(value.len)
+        terminates
+    {
+        let expected = "trailers"
+        let mutable at: UnsignedWord = 0
+        while at < 8
+            invariant at <= 8
+            decreases 8 - at
+        {
+            let byte = value[start + at]
+            let lower = if byte >= 'A' and byte <= 'Z' { byte + 32 } else { byte }
+            if lower != expected[at] { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function trailers_only(value: &Slice<UInt8>) -> Bool effects { read(value) } terminates {
+        let mutable at: UnsignedWord = 0
+        while at < value.len
+            invariant at <= value.len
+            decreases value.len - at
+        {
+            if value.len - at < 8 or trailers_at(value, at) == false { return false }
+            let after = skip_spaces(value, at + 8)
+            if after == value.len { return true }
+            if value[after] != ',' { return false }
+            at = skip_spaces(value, after + 1)
+        }
+        false
+    }
+
+    function begin() -> RequestHeaderState {
+        RequestHeaderState { fields: 0, bytes: 0, regular_started: false,
+            method: NO_VALUE, scheme: false, path: NO_VALUE, authority: NO_VALUE }
+    }
+
+    private function add_regular(prior: &RequestHeaderState, name: &Slice<UInt8>, value: &Slice<UInt8>,
+        fields: UnsignedWord, bytes: UnsignedWord) -> RequestHeaderStep effects { read(prior), read(name), read(value) }
+        requires prior.method <= OPTIONS_METHOD and prior.path <= ASTERISK_PATH and prior.authority <= PORT_AUTHORITY
+        ensures match result {
+            RequestHeaderAdded(next) => next.fields == fields and next.bytes == bytes and next.regular_started
+                and next.method <= OPTIONS_METHOD and next.path <= ASTERISK_PATH and next.authority <= PORT_AUTHORITY,
+            RequestFieldNameInvalid => true,
+            RequestHeaderBudget => false,
+            RequestFieldValueInvalid => false,
+            RequestPseudoUnknown => false,
+            RequestPseudoDuplicate => false,
+            RequestPseudoAfterRegular => false,
+            RequestPseudoValueInvalid => false,
+            RequestConnectionField => true,
+            RequestInvalidTE => true,
+            RequestExtendedConnectUnsupported => false,
+        }
+        terminates
+    {
+        if token(name, true) == false { return RequestFieldNameInvalid }
+        if forbidden(name) { return RequestConnectionField }
+        if exact(name, &"te") and trailers_only(value) == false { return RequestInvalidTE }
+        let mutable next = spent(prior, fields, bytes)
+        next.regular_started = true
+        RequestHeaderAdded(next)
+    }
+
+    function add(prior: &RequestHeaderState, name: &Slice<UInt8>, value: &Slice<UInt8>, limits: &RequestHeaderLimits)
+        -> RequestHeaderStep
+    {
+        let space = limits.max_bytes - prior.bytes
+        if prior.fields == limits.max_fields or space < 32 or name.len > space - 32
+            or value.len > space - 32 - name.len { return RequestHeaderBudget }
+        if name.len == 0 { return RequestFieldNameInvalid }
+        if field_value(value) == false { return RequestFieldValueInvalid }
+        let fields = prior.fields + 1
+        let bytes = prior.bytes + 32 + name.len + value.len
+        if name[0] == ':' { return add_pseudo(prior, name, value, fields, bytes) }
+        add_regular(prior, name, value, fields, bytes)
+    }
+
+    function finish(prior: &RequestHeaderState) -> RequestHeaderOutcome {
+        if prior.method == NO_VALUE { return RequestMissingPseudo }
+        if prior.method == CONNECT_METHOD {
+            if prior.scheme or prior.path != NO_VALUE or prior.authority != PORT_AUTHORITY { return RequestBadConnect }
+            return RequestConnect
+        }
+        if prior.scheme == false or prior.path == NO_VALUE { return RequestMissingPseudo }
+        if prior.path == ASTERISK_PATH and prior.method != OPTIONS_METHOD { return RequestBadAsterisk }
+        RequestOrdinary
+    }
+}

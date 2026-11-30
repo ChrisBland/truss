@@ -1,0 +1,187 @@
+// Replay the stock update on an opaque state against two erased byte windows.
+private function advance_joined(state: &mutable State, input: &Slice<UInt8>, total: UnsignedWord,
+    seed: &Slice<UInt32>, earlier: &Slice<UInt8>, prior: UInt64, following: UInt64) -> ()
+    effects { read(state), write(state), read(input), read(seed), read(earlier) }
+    requires seed.len == 8
+    requires total == earlier.len and total + input.len <= MAX_MESSAGE_BYTES
+    requires BLOCK_BYTES * prior <= total and total - BLOCK_BYTES * prior < BLOCK_BYTES
+    requires BLOCK_BYTES * following <= total + input.len and total + input.len - BLOCK_BYTES * following < BLOCK_BYTES
+    requires block_history(compress, state.workspace, seed, earlier, prior, BLOCK_BYTES, COUNT_BYTES)
+    requires same_bytes(state.workspace, PENDING, earlier, BLOCK_BYTES * prior, total - BLOCK_BYTES * prior)
+    requires radix_fold(state.workspace, 0, COUNT_BYTES, 0, 256, 0, total)
+    ensures block_history(compress, state.workspace, seed,
+        byte_concat(byte_window(earlier, 0, earlier.len), byte_window(input, 0, input.len)), following, BLOCK_BYTES, COUNT_BYTES)
+    and radix_fold(state.workspace, 0, COUNT_BYTES, 0, 256, 0, total + input.len)
+    and (if following == prior {
+        same_bytes(state.workspace, PENDING, earlier, BLOCK_BYTES * prior, total - BLOCK_BYTES * prior)
+            and same_bytes(state.workspace, PENDING + total - BLOCK_BYTES * prior, input, 0, input.len)
+    } else {
+        same_bytes(state.workspace, PENDING, input, BLOCK_BYTES * following - total, total + input.len - BLOCK_BYTES * following)
+    })
+    terminates
+{
+    let buffered = total modulo BLOCK_BYTES
+    proof { assert buffered == total - BLOCK_BYTES * prior }
+    let room = BLOCK_BYTES - buffered
+    if input.len < room {
+        copy_pending(&mutable state.workspace, buffered, input)
+        proof {
+            assert following == prior
+            assert same_bytes(state.workspace, PENDING, earlier, BLOCK_BYTES * prior, buffered)
+            assert same_bytes(state.workspace, PENDING + buffered, input, 0, input.len)
+            assert block_history(compress, state.workspace, seed, byte_concat(byte_window(earlier, 0, earlier.len), byte_window(input, 0, input.len)), following, BLOCK_BYTES, COUNT_BYTES)
+        }
+        store_count(&mutable state.workspace, 0, total + input.len)
+        return
+    }
+
+    let mutable chain: [UInt32; 8] = [0; 8]
+    load_chain(&state.workspace, &mutable chain)
+    proof { assert block_history(compress, chain, seed, byte_concat(byte_window(earlier, 0, earlier.len), byte_window(input, 0, input.len)), prior, BLOCK_BYTES, 0) }
+    let mutable cursor: UnsignedWord = 0
+    let mutable completed = prior
+    if buffered != 0 {
+        copy_pending(&mutable state.workspace, buffered, &input[0..room])
+        proof {
+            assert same_bytes(state.workspace, PENDING, earlier, BLOCK_BYTES * prior, buffered)
+            assert same_bytes(state.workspace, PENDING + buffered, input, 0, room)
+        }
+        compress(&mutable chain, &state.workspace[PENDING..WORKSPACE_BYTES])
+        completed = prior + 1
+        proof { assert block_history(compress, chain, seed, byte_concat(byte_window(earlier, 0, earlier.len), byte_window(input, 0, input.len)), completed, BLOCK_BYTES, 0) }
+        cursor = room
+    }
+    while input.len - cursor >= BLOCK_BYTES
+        invariant cursor <= input.len
+        invariant total + cursor == BLOCK_BYTES * completed
+        invariant block_history(compress, chain, seed, byte_concat(byte_window(earlier, 0, earlier.len), byte_window(input, 0, input.len)), completed, BLOCK_BYTES, 0)
+        decreases to_natural(input.len) - to_natural(cursor)
+    {
+        compress(&mutable chain, &input[cursor..cursor + BLOCK_BYTES])
+        completed = completed + 1
+        proof { assert block_history(compress, chain, seed, byte_concat(byte_window(earlier, 0, earlier.len), byte_window(input, 0, input.len)), completed, BLOCK_BYTES, 0) }
+        cursor = cursor + BLOCK_BYTES
+    }
+    copy_pending(&mutable state.workspace, 0, &input[cursor..input.len])
+    proof {
+        assert following == completed
+        assert prior < following
+        assert total + cursor == BLOCK_BYTES * following
+        assert same_bytes(state.workspace, PENDING, input, cursor, input.len - cursor)
+    }
+    store_chain(&mutable state.workspace, COUNT_BYTES, &chain)
+    proof {
+        assert block_history(compress, state.workspace, seed, byte_concat(byte_window(earlier, 0, earlier.len), byte_window(input, 0, input.len)), following, BLOCK_BYTES, COUNT_BYTES)
+        assert same_bytes(state.workspace, PENDING, input, cursor, input.len - cursor)
+    }
+    store_count(&mutable state.workspace, 0, total + input.len)
+}
+
+private function joined_history(earlier: &Slice<UInt8>, input: &Slice<UInt8>, digest: &mutable Slice<UInt8>) -> Bool
+    imports Raw = Sha256 effects { read(earlier), read(input), write(digest) }
+    requires earlier.len == 77 and input.len == 114 and digest.len == 36
+    terminates
+{
+    let seed: [UInt32; 8] = [1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225]
+    let mutable initial = State { workspace: [255; 104] }
+    let initialized = Raw.begin(&mutable initial.workspace)
+    proof {
+        assert initialized
+        assert block_history(compress, initial.workspace, seed, earlier, 0, BLOCK_BYTES, COUNT_BYTES)
+    }
+    if advance_state(&mutable initial, earlier, 0, &seed, earlier, 0, 1) == false { return false }
+    let mutable continued = initial
+    advance_joined(&mutable continued, input, 77, &seed, earlier, 1, 2)
+    proof {
+        assert block_history(compress, continued.workspace, seed,
+            byte_concat(byte_window(earlier, 0, earlier.len), byte_window(input, 0, input.len)), 2, BLOCK_BYTES, COUNT_BYTES)
+        assert radix_fold(continued.workspace, 0, COUNT_BYTES, 0, 256, 0, 191)
+        assert same_bytes(continued.workspace, PENDING, input, 51, 63)
+    }
+    Raw.finish(&continued.workspace, digest)
+}
+
+function check_joined(earlier: &Slice<UInt8>, input: &Slice<UInt8>, digest: &mutable Slice<UInt8>) -> Bool {
+    joined_history(earlier, input, digest)
+}
+
+private function fill_earlier(state: &mutable State, earlier: &Slice<UInt8>, cut: UInt64, seed: &Slice<UInt32>) -> ()
+    effects { read(state), write(state), read(earlier), read(seed) }
+    requires earlier.len == 77 and cut < 64
+    requires seed.len == 8
+    requires block_history(compress, state.workspace, seed, earlier, 0, BLOCK_BYTES, COUNT_BYTES)
+    requires radix_fold(state.workspace, 0, COUNT_BYTES, 0, 256, 0, 0)
+    ensures block_history(compress, state.workspace, seed, earlier, 1, BLOCK_BYTES, COUNT_BYTES)
+        and radix_fold(state.workspace, 0, COUNT_BYTES, 0, 256, 0, 77)
+        and same_bytes(state.workspace, PENDING, earlier, 64, 13)
+    terminates
+{
+    if cut == 0 {
+        let left = advance_state(state, earlier, 0, seed, earlier, 0, 1)
+        proof { assert left }
+    } else {
+        let right = advance_state(state, &earlier[0..cut], 0, seed, earlier, 0, 0)
+        proof { assert right }
+        let tail = advance_state(state, &earlier[cut..earlier.len], cut, seed, earlier, 0, 1)
+        proof { assert tail }
+    }
+}
+
+private function joined_at(state: &mutable State, earlier: &Slice<UInt8>, input: &Slice<UInt8>, cut: UInt64, seed: &Slice<UInt32>) -> ()
+    effects { read(state), write(state), read(earlier), read(input), read(seed) }
+    requires earlier.len == 77 and input.len == 114 and cut < 64
+    requires seed.len == 8
+    requires block_history(compress, state.workspace, seed, earlier, 0, BLOCK_BYTES, COUNT_BYTES)
+    requires radix_fold(state.workspace, 0, COUNT_BYTES, 0, 256, 0, 0)
+    ensures block_history(compress, state.workspace, seed,
+        byte_concat(byte_window(earlier, 0, earlier.len), byte_window(input, 0, input.len)), 2, BLOCK_BYTES, COUNT_BYTES)
+    and radix_fold(state.workspace, 0, COUNT_BYTES, 0, 256, 0, 191)
+    and same_bytes(state.workspace, PENDING, input, 51, 63)
+    terminates
+{
+    fill_earlier(state, earlier, cut, seed)
+    advance_joined(state, input, 77, seed, earlier, 1, 2)
+}
+
+private function join_and_finalize(
+    earlier: &Slice<UInt8>, input: &Slice<UInt8>, cut: UInt64,
+    first_digest: &mutable Slice<UInt8>, second_digest: &mutable Slice<UInt8>
+) -> ()
+    imports Raw = Sha256
+    effects { read(earlier), read(input), write(first_digest), write(second_digest) }
+    requires earlier.len == 77 and input.len == 114 and cut < 64
+    requires first_digest.len >= 32 and second_digest.len >= 32
+    ensures same_bytes(first_digest, 0, second_digest, 0, 32)
+        and same_bytes(first_digest, 32, old(first_digest), 32, first_digest.len - 32)
+        and same_bytes(second_digest, 32, old(second_digest), 32, second_digest.len - 32)
+    terminates
+{
+    let seed: [UInt32; 8] = [1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225]
+    let mutable first = State { workspace: [17; 104] }
+    let mutable second = State { workspace: [255; 104] }
+    let started = Raw.begin(&mutable first.workspace)
+    let restarted = Raw.begin(&mutable second.workspace)
+    proof {
+        assert started and restarted
+        assert block_history(compress, first.workspace, seed, earlier, 0, BLOCK_BYTES, COUNT_BYTES)
+        assert block_history(compress, second.workspace, seed, earlier, 0, BLOCK_BYTES, COUNT_BYTES)
+    }
+    let mutable continued = first
+    joined_at(&mutable continued, earlier, input, 0, &seed)
+    joined_at(&mutable second, earlier, input, cut, &seed)
+    proof {
+        assert same_bytes(continued.workspace, COUNT_BYTES, second.workspace, COUNT_BYTES, DIGEST_BYTES)
+        assert same_bytes(continued.workspace, PENDING, second.workspace, PENDING, 63)
+    }
+    let mutable first_chain: [UInt32; 8] = [0; 8]
+    let mutable second_chain: [UInt32; 8] = [0; 8]
+    finalize_pair(&continued.workspace, &second.workspace, &mutable first_chain, &mutable second_chain,
+        first_digest, second_digest, 191, 2)
+}
+
+function check_joined_agreement(earlier: &Slice<UInt8>, input: &Slice<UInt8>, cut: UInt64,
+    first_digest: &mutable Slice<UInt8>, second_digest: &mutable Slice<UInt8>) -> () {
+    join_and_finalize(earlier, input, cut, first_digest, second_digest)
+}

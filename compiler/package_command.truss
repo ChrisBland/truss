@@ -1,0 +1,1282 @@
+// Copyright Bret Taylor
+
+const PACKAGE_LOCK: UnsignedWord = 1
+const PACKAGE_CHECK: UnsignedWord = 2
+const PACKAGE_BUILD: UnsignedWord = 3
+const PACKAGE_RUN: UnsignedWord = 4
+const PACKAGE_CALLER_OBJECT: UnsignedWord = 5
+const PACKAGE_TEST: UnsignedWord = 6
+const PACKAGE_BATCH: UnsignedWord = 7
+const PACKAGE_PORTABLE_JUDGMENT: UnsignedWord = 8
+const PACKAGE_PORTABLE_PROGRAM: UnsignedWord = 9
+const PACKAGE_PROBE_AUDIT: UnsignedWord = 10
+const PACKAGE_PROOF_UPDATE: UnsignedWord = 17
+const PACKAGE_PROOF_CHECK: UnsignedWord = 18
+const PACKAGE_PROOF_INSPECT: UnsignedWord = 19
+const PACKAGE_PROOF_BUILD: UnsignedWord = 20
+const PACKAGE_PROOF_AUTHOR_CHECK: UnsignedWord = 21
+
+function package_proof_action(action: UnsignedWord) -> Bool {
+    (action >= PACKAGE_PROOF_UPDATE and action <= PACKAGE_PROOF_BUILD) or action == PACKAGE_PROOF_AUTHOR_CHECK
+}
+
+function argument_count() -> UnsignedWord imports ProcessOps = Process effects { host_io } {
+    ProcessOps.argument_count()
+}
+
+function copy_argument(index: UnsignedWord, output: &mutable Slice<UInt8>) -> UnsignedWord
+    imports ProcessOps = Process effects { host_io, write(output) }
+{
+    match ProcessOps.copy_argument(index, output) {
+        Present(count) => count,
+        Missing => 0,
+        Truncated => FILE_FAILURE,
+    }
+}
+
+function compiler_command(argc: UnsignedWord) -> UInt8 imports Storage = Memory effects { host_io, write_stderr } {
+    let mutable argument: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let size = copy_argument(1, &mutable argument)
+    if size == 0 or size > argument.len { return compiler_usage() }
+    if source_path_matches(&argument, 0, size - 1, &"--version") {
+        if argc != 2 {
+            compiler_error_text(&"truss: --version takes no arguments\n")
+            return 1
+        }
+        let version_text = "truss 1.0.0\n"
+        return if filesystem_write_descriptor(1, &version_text, version_text.len) { 0 } else { 1 }
+    }
+    if package_help_option(&argument, size - 1)
+        or source_path_matches(&argument, 0, size - 1, &"help")
+    { return compiler_help() }
+    if source_path_matches(&argument, 0, size - 1, &"prove-portable") {
+        return portable_logic_command(argc, false)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"replay-portable") {
+        return portable_logic_command(argc, true)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"portable-judgment") {
+        return portable_source_command(argc, PACKAGE_PORTABLE_JUDGMENT)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"portable-program") {
+        return portable_source_command(argc, PACKAGE_PORTABLE_PROGRAM)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"proof") {
+        return package_proof_command(argc)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"verify-core") {
+        return probe_audit_command(argc)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"format") {
+        return format_command(argc)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"native-candidate") {
+        return native_candidate_command(argc, DarwinNativeCandidate)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"linux-sqlite-candidate") {
+        return native_candidate_command(argc, LinuxSqliteCandidate)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"linux-sqlite-lifecycle-candidate") {
+        return native_candidate_command(argc, LinuxSqliteLifecycleCandidate)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"linux-sqlite-query-candidate") {
+        return native_candidate_command(argc, LinuxSqliteQueryCandidate)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"linux-sqlite-shared-candidate") {
+        return native_candidate_command(argc, LinuxSqliteSharedCandidate)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"linux-sqlite-tool-candidate") {
+        return native_candidate_command(argc, LinuxSqliteToolCandidate)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"linux-amd64-native-candidate") {
+        return amd64_native_candidate_command(argc)
+    }
+    if source_path_matches(&argument, 0, size - 1, &"linux-tls-engine-candidate") {
+        return native_candidate_command(argc, LinuxTlsEngineCandidate)
+    }
+    let action = package_action(&argument, size - 1)
+    if action == 0 { return compiler_usage() }
+    if action == PACKAGE_BATCH { return compiler_batch(argc) }
+    if action == PACKAGE_TEST { return compiler_tests(argc) }
+    let mutable root: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable destination: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable stub_providers: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable overrides: [UInt8; 4096] = [0; 4096]
+    let mutable override_length: UnsignedWord = 0
+    let mutable locked = false
+    let mutable has_root = false
+    let mutable has_target = false
+    let mutable triple = Arm64DarwinTarget
+    let mutable first_forwarded = argc
+    let mutable replay_only = false
+    let mutable diagnostic_json = false
+    let mutable debug_traps = false
+    root[0] = '.'
+    let mutable index: UnsignedWord = 2
+    while index < argc {
+        let used = copy_argument(index, &mutable argument)
+        if used <= 1 or used > argument.len { return compiler_usage() }
+        let length = used - 1
+        if index == 2 and package_help_option(&argument, length) { return compiler_help() }
+        if action == PACKAGE_RUN and source_path_matches(&argument, 0, length, &"--") {
+            first_forwarded = index + 1
+            index = argc
+        } else if source_path_matches(&argument, 0, length, &"--target") {
+            if has_target { return compiler_usage() }
+            index = index + 1
+            let value = copy_argument(index, &mutable argument)
+            if value == 0 or value > argument.len { return compiler_usage() }
+            triple = match package_parse_target(&argument, value - 1) {
+                Some(target) => target,
+                None => { return compiler_usage() },
+            }
+            if triple != Arm64DarwinTarget
+                and action != PACKAGE_LOCK and action != PACKAGE_CHECK and action != PACKAGE_BUILD and action != PACKAGE_RUN {
+                return compiler_usage()
+            }
+            has_target = true
+        } else if source_path_matches(&argument, 0, length, &"-o")
+            or source_path_matches(&argument, 0, length, &"--output")
+        {
+            if action != PACKAGE_BUILD and action != PACKAGE_CALLER_OBJECT or destination[0] != 0 {
+                return compiler_usage()
+            }
+            index = index + 1
+            let value = copy_argument(index, &mutable destination)
+            if value <= 1 or value > destination.len { return compiler_usage() }
+        } else if source_path_matches(&argument, 0, length, &"--stub-providers") {
+            if action != PACKAGE_CALLER_OBJECT or stub_providers[0] != 0 { return compiler_usage() }
+            index = index + 1
+            let value = copy_argument(index, &mutable stub_providers)
+            if value <= 1 or value > stub_providers.len { return compiler_usage() }
+        } else if source_path_matches(&argument, 0, length, &"--override") {
+            if action == PACKAGE_CALLER_OBJECT { return compiler_usage() }
+            index = index + 1
+            let value = copy_argument(index, &mutable overrides[override_length..overrides.len])
+            if value <= 1 or value > overrides.len - override_length { return compiler_usage() }
+            override_length = override_length + value
+        } else if source_path_matches(&argument, 0, length, &"--locked") {
+            if locked or action == PACKAGE_LOCK { return compiler_usage() }
+            locked = true
+        } else if source_path_matches(&argument, 0, length, &"--offline") {
+            if action == PACKAGE_CALLER_OBJECT { return compiler_usage() }
+        } else if source_path_matches(&argument, 0, length, &"--replay-only") {
+            if action != PACKAGE_CHECK and action != PACKAGE_BUILD { return compiler_usage() }
+            replay_only = true
+        } else if source_path_matches(&argument, 0, length, &"--debug-traps") {
+            if action != PACKAGE_BUILD or debug_traps { return compiler_usage() }
+            debug_traps = true
+        } else if source_path_matches(&argument, 0, length, &"--diagnostic-format=json") {
+            if action != PACKAGE_CHECK and action != PACKAGE_BUILD or diagnostic_json { return compiler_usage() }
+            diagnostic_json = true
+        } else {
+            if argument[0] == '-' or has_root { return compiler_usage() }
+            filesystem_append(&mutable root, 0, &argument, 0, used);
+            has_root = true
+        };
+        index = index + 1
+    }
+    if action == PACKAGE_CALLER_OBJECT and destination[0] == 0 { return compiler_usage() }
+    if triple != Arm64DarwinTarget and debug_traps {
+        compiler_error_text(&"truss: Linux packages do not support --debug-traps\n")
+        return 1
+    }
+    let target = package_target_mode(triple, locked)
+    let invocation = PackageInvocation { first_forwarded: first_forwarded, replay_only: replay_only,
+        diagnostic_json: diagnostic_json, debug_traps: debug_traps, target: target }
+    if stub_providers[0] == 0 {
+        return package_command_selected(action, &root, &destination, &"", &invocation, &overrides[0..override_length])
+    }
+    let selection = match package_read_bytes(&stub_providers) {
+        Success(bytes) => bytes,
+        Error(_) => {
+            compiler_error_text(&"truss: could not read provider stub selection\n")
+            return 1
+        },
+    }
+    defer Storage.release(selection)
+    if selection.len == 0 {
+        compiler_error_text(&"truss: provider stub selection must not be empty\n")
+        return 1
+    }
+    package_command_selected(action, &root, &destination, &selection, &invocation, &overrides[0..override_length])
+}
+
+function compiler_usage() -> UInt8 effects { write_stderr } {
+    compiler_error_text(&"Usage: truss lock|check|build [package] [--target <target>]\n")
+    compiler_error_text(&"       truss lock|check|build|run [package] [--override <id>@<version>=<path>]\n")
+    compiler_error_text(&"       truss build [package] [-o <path>]\n")
+    compiler_error_text(&"       truss check|build [package] [--diagnostic-format=json]\n")
+    compiler_error_text(&"       truss batch check|build [--target <target>] [--replay-only] [--package-work-stats] [--diagnostic-format=json] <package>...\n")
+    compiler_error_text(&"       truss caller-object [package] [--stub-providers <path>] -o <path>\n")
+    compiler_error_text(&"       truss portable-program <package> <function>\n")
+    compiler_error_text(&"       truss proof update|check|inspect [package] [--target <target>]\n")
+    compiler_error_text(&"       truss verify-core [package] --function <name> --no-probe-rules [--replay-only]\n")
+    compiler_error_text(&"       truss run [package] [--target <target>] [-- <args>...]\n")
+    compiler_error_text(&"       truss test [package] [--target <target>] [--list [--paths]] [--affected | --case <name>...]\n")
+    compiler_error_text(&"       truss format [--check | --stdout] [--] <file.truss>...\n")
+    1
+}
+
+function package_help_option(argument: &Slice<UInt8>, length: UnsignedWord) -> Bool
+    effects { read(argument) }
+{
+    source_path_matches(argument, 0, length, &"--help")
+        or source_path_matches(argument, 0, length, &"-h")
+}
+
+function compiler_help() -> UInt8 effects { host_io } {
+    let usage = "Usage: truss --version\n       truss lock [package] [--offline] [--target <target>]\n       truss fetch [--locked] [--offline] [--target <target>] [package ...]\n       truss outdated [--package <path>]\n       truss update [<id>[@<version>] ...] [--patch] [--dry-run] [--package <path>]\n       truss check [package] [--target <target>] [--locked] [--replay-only] [--diagnostic-format=json]\n       truss build [package] [--target <target>] [--offline] [--locked] [--replay-only] [--debug-traps] [--diagnostic-format=json] [-o <path>]\n       truss lock|check|build|run [package] [--override <id>@<version>=<path>]\n       truss batch check|build [--target <target>] [--replay-only] [--package-work-stats] [--diagnostic-format=json] <package>...\n       truss caller-object [package] [--stub-providers <path>] -o <path>\n       truss build-native [--self-hosted] PACKAGE BUNDLE_DIRECTORY IMAGE_NAME\n       truss build-native LINUX_PROFILE --target <target> [--replay-only] PACKAGE BUNDLE_DIRECTORY IMAGE_NAME\n       truss build-native --self-hosted LINUX_PROFILE [--target <target>] [--replay-only] PACKAGE BUNDLE_DIRECTORY IMAGE_NAME\n       truss verify-native [--compiler COMPILER] LINUX_PROFILE [--target <target>] [--replay-only] PACKAGE BUNDLE_DIRECTORY IMAGE_NAME\n       truss stage-native PACKAGE PREBUILT_DIRECTORY BUNDLE_DIRECTORY\n       truss verify-native [--package PACKAGE] BUNDLE_DIRECTORY [IMAGE_NAME]\n       truss portable-program <package> <function>\n       truss proof update|check|inspect [package] [--target <target>]\n       truss verify-core [package] --function <name> --no-probe-rules [--replay-only]\n       truss run [package] [--target <target>] [--offline] [-- <args>...]\n       truss test [package] [--target <target>] [--list [--paths]] [--affected | --case <name>...]\n       truss format [--check | --stdout] [--] <file.truss>...\n\nThe package defaults to the current directory.\nThe supported targets are aarch64-apple-darwin, aarch64-unknown-linux-gnu, and x86_64-unknown-linux-gnu.\n"
+    if filesystem_write_descriptor(1, &usage, usage.len) { 0 } else { 1 }
+}
+
+function package_action(input: &Slice<UInt8>, length: UnsignedWord) -> UnsignedWord
+    effects { read(input) }
+{
+    if source_path_matches(input, 0, length, &"lock") { return PACKAGE_LOCK }
+    if source_path_matches(input, 0, length, &"check") { return PACKAGE_CHECK }
+    if source_path_matches(input, 0, length, &"build") { return PACKAGE_BUILD }
+    if source_path_matches(input, 0, length, &"run") { return PACKAGE_RUN }
+    if source_path_matches(input, 0, length, &"test") { return PACKAGE_TEST }
+    if source_path_matches(input, 0, length, &"batch") { return PACKAGE_BATCH }
+    if source_path_matches(input, 0, length, &"caller-object") { return PACKAGE_CALLER_OBJECT }
+    0
+}
+
+// Capacity values are initial reservations, never language limits. Discovery
+// retries only the independently exhausted slab and releases the entire failed
+// attempt before allocating another. No pointer or borrow survives an attempt.
+enum PackageTargetMode {
+    DarwinArm64, DarwinArm64Locked, LinuxArm64, LinuxArm64Locked,
+    DarwinNativeCandidate, LinuxSqliteCandidate, LinuxSqliteLifecycleCandidate, LinuxSqliteQueryCandidate,
+    LinuxSqliteSharedCandidate, LinuxSqliteToolCandidate,
+    LinuxAmd64, LinuxAmd64Locked,
+    LinuxAmd64SqliteVersionCandidate, LinuxAmd64SqliteLifecycleCandidate, LinuxAmd64SqliteQueryCandidate,
+    LinuxAmd64SqliteSharedCandidate, LinuxAmd64SqliteToolCandidate,
+    LinuxAmd64TlsEngineCandidate, LinuxTlsEngineCandidate,
+}
+
+function package_target_locked(target: PackageTargetMode) -> Bool {
+    target == DarwinArm64Locked or target == LinuxArm64Locked or target == LinuxAmd64Locked
+        or amd64_native_candidate_mode(target)
+        or target == DarwinNativeCandidate or target == LinuxSqliteCandidate
+        or target == LinuxSqliteLifecycleCandidate or target == LinuxSqliteQueryCandidate
+        or target == LinuxSqliteSharedCandidate or target == LinuxSqliteToolCandidate
+        or target == LinuxTlsEngineCandidate
+}
+
+record PackageRequest {
+    action: UnsignedWord,
+    first_forwarded: UnsignedWord,
+    replay_only: Bool,
+    diagnostic_json: Bool,
+    target: PackageTargetMode,
+    capture_error: Bool,
+    retain_run_proof: Bool,
+    source_overlay: Bool,
+    debug_traps: Bool,
+    source_error: UnsignedWord,
+    packages: UnsignedWord,
+    bindings: UnsignedWord,
+    files: UnsignedWord,
+    coordinates: UnsignedWord,
+    retry: UnsignedWord,
+}
+
+record PackageInvocation {
+    first_forwarded: UnsignedWord,
+    replay_only: Bool,
+    diagnostic_json: Bool,
+    debug_traps: Bool,
+    target: PackageTargetMode,
+}
+
+record PackageOutcome { status: UInt8, source_error: UnsignedWord }
+record PackageActionOptions {
+    replay_only: Bool, diagnostic_json: Bool, capture_error: Bool, retain_run_proof: Bool, source_overlay: Bool, debug_traps: Bool,
+}
+
+// Ordinary package actions can ignore oversized receipts and search instead.
+const PACKAGE_OPTIONAL_RECEIPT_LIMIT: UnsignedWord = 128 * 1024 * 1024
+
+function package_resolution_layout(request: &PackageRequest, descriptor: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(request), write(descriptor) }
+{
+    if request.packages == 0 or request.packages > STORAGE_MAP_LIMIT / RESOLUTION_PACKAGE_DIGEST_BYTES
+        or request.bindings > STORAGE_MAP_LIMIT / RESOLUTION_BINDING_WORDS
+        or request.files > STORAGE_MAP_LIMIT / PATH_CAPACITY
+    { return false }
+    let binding_start = package_size_add(RESOLUTION_HEADER_WORDS, request.packages * RESOLUTION_PACKAGE_WORDS)
+    let file_start = package_size_add(binding_start, request.bindings * RESOLUTION_BINDING_WORDS)
+    let index_start = package_size_add(file_start, request.files * 2)
+    let words = package_size_add(index_start, request.packages * 2)
+    let lock_start = request.packages * RESOLUTION_PACKAGE_DIGEST_BYTES
+    let names_start = package_size_add(lock_start, 32)
+    let coordinates_start = package_size_add(names_start, request.files * PATH_CAPACITY)
+    let bytes = package_size_add(coordinates_start, request.coordinates)
+    if words == FILE_FAILURE or words > STORAGE_MAP_LIMIT / 8 or bytes == FILE_FAILURE { return false }
+    descriptor[RESOLUTION_PACKAGES] = request.packages
+    descriptor[RESOLUTION_BINDINGS] = request.bindings
+    descriptor[RESOLUTION_FILES] = request.files
+    descriptor[RESOLUTION_BINDING_START] = binding_start
+    descriptor[RESOLUTION_FILE_START] = file_start
+    descriptor[RESOLUTION_LOCK_START] = lock_start
+    descriptor[RESOLUTION_NAMES_START] = names_start
+    descriptor[RESOLUTION_COORDINATES_START] = coordinates_start
+    descriptor[RESOLUTION_INDEX_START] = index_start
+    descriptor[RESOLUTION_STATE_WORDS] = words
+    descriptor[RESOLUTION_DATA_BYTES] = bytes
+    true
+}
+
+function package_resolution_grow(request: &mutable PackageRequest) -> Bool
+    effects { read(request), write(request) }
+{
+    if request.retry == 1 { request.packages = package_grow_size(request.packages); return request.packages != 0 }
+    if request.retry == 2 { request.bindings = package_grow_size(request.bindings); return request.bindings != 0 }
+    if request.retry == 3 { request.files = package_grow_size(request.files); return request.files != 0 }
+    if request.retry == 4 { request.coordinates = package_grow_size(request.coordinates); return request.coordinates != 0 }
+    false
+}
+
+function package_command(
+    action: UnsignedWord, root: &Slice<UInt8>, destination: &Slice<UInt8>, first_forwarded: UnsignedWord,
+    replay_only: Bool, diagnostic_json: Bool, selection: &Slice<UInt8>, debug_traps: Bool,
+) -> UInt8 effects { host_io, read(root), read(destination), read(selection), write_stderr } {
+    let invocation = PackageInvocation { first_forwarded: first_forwarded, replay_only: replay_only,
+        diagnostic_json: diagnostic_json, debug_traps: debug_traps, target: DarwinArm64 }
+    package_command_selected(action, root, destination, selection, &invocation, &"")
+}
+
+function package_command_selected(
+    action: UnsignedWord, root: &Slice<UInt8>, destination: &Slice<UInt8>, selection: &Slice<UInt8>,
+    invocation: &PackageInvocation, overrides: &Slice<UInt8>,
+) -> UInt8 effects { host_io, read(root), read(destination), read(selection), read(invocation), read(overrides), write_stderr } {
+    let mutable unused: [UnsignedWord; 1] = [0]
+    let options = PackageActionOptions { replay_only: invocation.replay_only, diagnostic_json: invocation.diagnostic_json,
+        capture_error: false, retain_run_proof: false, source_overlay: false, debug_traps: invocation.debug_traps }
+    let mutable test_inputs: [UInt8; 1] = [0]
+    let request = package_new_request(action, invocation.first_forwarded, &options, invocation.target)
+    package_command_scoped(root, destination, selection, &mutable unused[0..0], request, &mutable test_inputs[0..0], overrides).status
+}
+
+function package_command_with_modules(
+    action: UnsignedWord, root: &Slice<UInt8>, destination: &Slice<UInt8>, first_forwarded: UnsignedWord,
+    replay_only: Bool, diagnostic_json: Bool, target: PackageTargetMode, package_cache: &mutable Slice<UnsignedWord>,
+) -> UInt8 effects { host_io, read(root), read(destination), read(package_cache), write(package_cache), write_stderr } {
+    let options = PackageActionOptions {
+        replay_only: replay_only, diagnostic_json: diagnostic_json, capture_error: false, retain_run_proof: false, source_overlay: false, debug_traps: false,
+    }
+    let mutable unused: [UInt8; 1] = [0]
+    let request = package_new_request(action, first_forwarded, &options, target)
+    package_command_scoped(root, destination, &"", package_cache, request, &mutable unused[0..0], &"").status
+}
+
+function package_new_request(action: UnsignedWord, first_forwarded: UnsignedWord, options: &PackageActionOptions, target: PackageTargetMode)
+    -> PackageRequest effects { read(options) }
+{
+    PackageRequest {
+        action: action, first_forwarded: first_forwarded, replay_only: options.replay_only,
+        diagnostic_json: options.diagnostic_json, target: target,
+        capture_error: options.capture_error, retain_run_proof: options.retain_run_proof,
+        source_overlay: options.source_overlay, debug_traps: options.debug_traps, source_error: 0,
+        packages: 8, bindings: 16, files: 32, coordinates: 4096, retry: 0,
+    }
+}
+
+function package_command_scoped(
+    root: &Slice<UInt8>, destination: &Slice<UInt8>, selection: &Slice<UInt8>,
+    package_cache: &mutable Slice<UnsignedWord>, initial: PackageRequest,
+    test_inputs: &mutable Slice<UInt8>, overrides: &Slice<UInt8>,
+) -> PackageOutcome effects { host_io, read(root), read(destination), read(selection), read(package_cache), write(package_cache),
+    read(test_inputs), write(test_inputs), read(overrides), write_stderr } {
+    let mutable request = initial
+    let mutable receipt_capacity = PROOF_CACHE_MAX_BYTES
+    while true {
+        request.retry = 0
+        request.source_error = 0
+        if test_inputs.len == TEST_PACKAGE_INPUT_BYTES { test_inputs[TEST_INPUT_RESULT] = 0 }
+        let status = package_command_attempt(root, destination, &mutable request, receipt_capacity,
+            selection, package_cache, test_inputs, overrides)
+        if request.retry == 0 { return PackageOutcome { status: status, source_error: request.source_error } }
+        if request.retry == 5 {
+            receipt_capacity = package_grow_size(receipt_capacity)
+            if receipt_capacity == 0 {
+                compiler_error_text(&"truss: proof receipt exceeds representable allocation size\n")
+                return PackageOutcome { status: 1, source_error: 0 }
+            }
+        } else if package_resolution_grow(&mutable request) == false {
+            compiler_error_text(&"truss: package graph exceeds representable allocation size\n")
+            return PackageOutcome { status: 1, source_error: 0 }
+        }
+    }
+    PackageOutcome { status: 1, source_error: 0 }
+}
+
+function package_command_attempt(
+    root: &Slice<UInt8>, destination: &Slice<UInt8>, request: &mutable PackageRequest,
+    receipt_capacity: UnsignedWord, selection: &Slice<UInt8>, package_cache: &mutable Slice<UnsignedWord>,
+    test_inputs: &mutable Slice<UInt8>, overrides: &Slice<UInt8>,
+) -> UInt8 imports Storage = Memory
+    effects { host_io, read(root), read(destination), read(request), write(request), read(selection), read(package_cache), write(package_cache),
+        read(test_inputs), write(test_inputs), read(overrides), write_stderr } {
+    let mutable descriptor: [UnsignedWord; RESOLUTION_HEADER_WORDS] = [0; RESOLUTION_HEADER_WORDS]
+    if package_resolution_layout(&request, &mutable descriptor) == false {
+        compiler_error_text(&"truss: package graph exceeds representable allocation size\n")
+        return 1
+    }
+    let mutable state = match workspace_words(descriptor[RESOLUTION_STATE_WORDS]) {
+        Success(words) => words,
+        Error(_) => { compiler_error_text(&"truss: could not allocate package graph workspace\n"); return 1 },
+    }
+    defer release_storage(state)
+    let mutable index: UnsignedWord = 0
+    while index < RESOLUTION_HEADER_WORDS { state[index] = descriptor[index]; index = index + 1 }
+    let mutable data = Storage.reserve(descriptor[RESOLUTION_DATA_BYTES])
+    defer Storage.release(data)
+    if data.len != descriptor[RESOLUTION_DATA_BYTES] {
+        compiler_error_text(&"truss: could not allocate package graph bytes\n")
+        return 1
+    }
+    let mutable source = Storage.reserve(STANDALONE_SOURCE_INITIAL_CAPACITY)
+    if source.len != STANDALONE_SOURCE_INITIAL_CAPACITY {
+        compiler_error_text(&"truss: could not reserve package source storage\n")
+        return package_source_result(source, 1)
+    }
+    let triple = package_target_triple(request.target)
+    state[RESOLUTION_NATIVE_OPTIONS] = package_resolution_option(request.target, triple, request.debug_traps)
+    source = resolve_package_graph(root, overrides, &mutable state, &mutable data, source)
+    if state[RESOLUTION_FAILED] != 0 {
+        request.retry = state[RESOLUTION_RETRY]
+        return package_source_result(source, 1)
+    }
+    state[6] = request.action
+    state[7] = request.first_forwarded
+    state[RESOLUTION_DIAGNOSTIC_JSON] = if request.diagnostic_json { 1 } else { 0 }
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let lock_capacity = resolution_lock_size(&state)
+    if lock_capacity == FILE_FAILURE { return package_source_result(source, 1) }
+    let mutable lock = Storage.reserve(lock_capacity)
+    defer Storage.release(lock)
+    if lock.len != lock_capacity {
+        compiler_error_text(&"truss: could not allocate package lock storage\n")
+        return package_source_result(source, 1)
+    }
+    let lock_size = resolution_lock(&state, &data, &mutable lock)
+    if lock_size == 0 {
+        compiler_error_text(&"truss: package lock exceeds capacity\n")
+        return package_source_result(source, 1)
+    }
+    let development = state[RESOLUTION_DEVELOPMENT] != 0
+    let lock_path = package_target_lock_path(&mutable path, root, development, triple)
+    if lock_path == false {
+        return package_source_result(source, package_path_error())
+    }
+    if request.action == PACKAGE_LOCK {
+        let mutable sources_name: [UInt8; 64] = [0; 64]
+        let length = package_target_sources_lock_name(&mutable sources_name, triple)
+        if length == FILE_FAILURE { return package_source_result(source, package_path_error()) }
+        if filesystem_find_entry(root, &".truss-package-transaction", true).present
+            or (development == false and filesystem_find_entry(root, &sources_name[0..length], true).present) {
+            compiler_error_text(&"truss: use the installed truss lock command for Git package locks\n")
+            return package_source_result(source, 1)
+        }
+        if filesystem_publish_file(&path, &lock, lock_size, false) { return package_source_result(source, 0) }
+        compiler_error_text(&"truss: could not publish package.lock\n")
+        return package_source_result(source, 1)
+    }
+    let approved = if development and package_target_locked(request.target) == false {
+        workspace_release_pins(root, &state, &data)
+    }
+    else { package_check_lock(&path, &lock, lock_size) }
+    if approved == false {
+        if triple == Amd64LinuxTarget {
+            compiler_error_text(&"truss: missing or stale Linux package lock. Run truss lock --target x86_64-unknown-linux-gnu.\n")
+        } else if triple == Arm64LinuxTarget {
+            compiler_error_text(&"truss: missing or stale Linux package lock. Run truss lock --target aarch64-unknown-linux-gnu.\n")
+        } else if package_proof_required_import(&state) or package_has_dependency_evidence(&state) {
+            compiler_error_text(&"truss: missing or stale package.lock, or dependency package.proof pin mismatch. Run truss lock.\n")
+        } else {
+            compiler_error_text(&"truss: missing or stale package.lock. Run truss lock.\n")
+        };
+        return package_source_result(source, 1)
+    }
+    let lock_start = state[RESOLUTION_LOCK_START]
+    if lock_start > data.len or data.len - lock_start < 32
+        or sha256(&lock, 0, lock_size, &mutable data, lock_start) == false {
+        return package_source_result(source, 1)
+    }
+    let mutable root_sources: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if resolution_release_path(root, &state, &data, 0, &mutable root_sources) == false {
+        return package_source_result(source, package_path_error())
+    }
+    source = if request.source_overlay {
+        resolution_test_sources(&root_sources, selection, &mutable state, &mutable data, source)
+    } else {
+        resolution_sources(&root_sources, &mutable state, &mutable data, source)
+    }
+    if state[RESOLUTION_FAILED] != 0 {
+        request.retry = state[RESOLUTION_RETRY]
+        if request.retry == 0 { compiler_error_text(&"truss: could not read package sources or allocate source storage\n") }
+        return package_source_result(source, 1)
+    }
+    let author_check = request.action == PACKAGE_CHECK and package_proof_owned_binding(&state) != 0
+    let strict_package_proof = request.replay_only and (author_check
+            or (request.action == PACKAGE_CHECK or request.action == PACKAGE_BUILD)
+            and filesystem_find_entry(&root_sources, &"package.proof", true).present)
+    if request.replay_only and request.action == PACKAGE_CHECK and state[1] == 0 and strict_package_proof == false
+        and package_proof_root_has_contract(&source, &state, &data, package_cache) {
+        compiler_error_text(&"truss: missing package.proof\n")
+        return package_source_result(source, 1)
+    }
+    if package_proof_action(request.action) or strict_package_proof or author_check {
+        let interface_status = package_proof_check_imported_interfaces(root, &mutable source, &mutable state, &data,
+            &mutable package_cache[0..0])
+        if interface_status != 0 { return package_source_result(source, interface_status) }
+        if strict_package_proof {
+            state[6] = if request.action == PACKAGE_BUILD { PACKAGE_PROOF_BUILD } else { PACKAGE_PROOF_CHECK }
+        } else if author_check {
+            state[6] = PACKAGE_PROOF_AUTHOR_CHECK
+        }
+        let admitted: Result<PackageProofImports, UInt8> = if state[1] == 0 {
+            Success(PackageProofImports { bytes: Storage.reserve(0), length: 0 })
+        } else { package_proof_import_frame(root, &state, &data, true) }
+        let imported = match admitted {
+            Success(value) => value, Error(status) => { return package_source_result(source, status) },
+        }
+        let evidence_length = imported.length
+        let evidence = imported.bytes
+        defer Storage.release(evidence)
+        state[RESOLUTION_PACKAGE_FRAME_LENGTH] = evidence_length
+        let needed = package_size_add(package_receipt_start(&state), PROOF_RECEIPT_HEADER_BYTES)
+        if needed == FILE_FAILURE { return package_source_result(source, 1) }
+        if needed > source.len { source = Storage.grow(source, state[4], needed) }
+        if evidence_length != 0 and filesystem_append(&mutable source, state[4], &evidence, 0, evidence_length) == FILE_FAILURE {
+            return package_source_result(source, 1)
+        }
+        let status = package_proof_loaded(root, &mutable source, &state, &data, package_cache, destination, receipt_capacity / 64, request)
+        return package_source_result(source, status)
+    }
+    let optional_check = request.action == PACKAGE_CHECK and request.replay_only == false
+    let ordinary = request.action == PACKAGE_CHECK or request.action == PACKAGE_BUILD or request.action == PACKAGE_RUN
+    if request.replay_only == false {
+        let status = test_package_status(test_inputs, &state, &data, &"", false)
+        if status != TEST_COMPILE_NEEDED { return package_source_result(source, status) }
+    }
+    let pinned = if ordinary and package_proof_required_import(&state) {
+        package_proof_import_frame(root, &state, &data, false)
+    } else { Success(PackageProofImports { bytes: Storage.reserve(0), length: 0 }) }
+    let admitted_frame = match pinned {
+        Success(value) => value, Error(status) => { return package_source_result(source, status) },
+    }
+    state[RESOLUTION_PACKAGE_FRAME_LENGTH] = admitted_frame.length
+    let frame = admitted_frame.bytes
+    defer Storage.release(frame)
+    let root_proof = if ordinary and request.replay_only == false and request.source_overlay == false {
+        package_proof_read_root_candidate(&root_sources)
+    } else { Storage.reserve(0) }
+    defer Storage.release(root_proof)
+    state[RESOLUTION_ROOT_PROOF_LENGTH] = root_proof.len
+    let mutable build: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let build_directory = if development {
+        package_target_build_path(&mutable build, root, triple, &"/workspace")
+    } else { package_target_build_path(&mutable build, root, triple, &"") }
+    if build_directory == false {
+        return package_source_result(source, package_path_error())
+    }
+    let native_receipt = candidate_uses_native_receipt(request.target)
+    let publish = (request.action == PACKAGE_BUILD or request.retain_run_proof)
+        and (destination[0] == 0 or native_receipt) and request.replay_only == false
+    let receipt_body = package_size_add(package_receipt_start(&state), PROOF_RECEIPT_HEADER_BYTES)
+    state[10] = if publish { 1 } else { 0 }
+    let mutable snapshot: [UInt8; WARM_PROOF_SNAPSHOT_BYTES] = [0; WARM_PROOF_SNAPSHOT_BYTES]
+    let saved = if (publish and native_receipt == false) or optional_check {
+        package_read_proof_snapshot(&build, &state, &data, &mutable snapshot)
+    } else { SavedProofSnapshot { available: false, exact: false } }
+    let seed_check = optional_check and request.capture_error == false and saved.exact == false
+    let retained = saved.available and (publish or saved.exact or seed_check)
+    let ordinary_cache = ".proof-cache"
+    let native_cache = ".proof-native-cache"
+    let mutable cache_basename: [UInt8; 19] = [0; 19]
+    let cache_length = if native_receipt {
+        filesystem_append(&mutable cache_basename, 0, &native_cache, 0, native_cache.len)
+    } else {
+        filesystem_append(&mutable cache_basename, 0, &ordinary_cache, 0, ordinary_cache.len)
+    }
+    let cache = if request.replay_only or retained {
+        if filesystem_join(&mutable path, &build, &cache_basename, 0, cache_length) == false {
+            return package_source_result(source, package_path_error())
+        }
+        let maximum = if request.replay_only { STORAGE_MAP_LIMIT } else { PACKAGE_OPTIONAL_RECEIPT_LIMIT }
+        match package_read_bounded_bytes(&path, maximum) {
+            Success(bytes) => bytes,
+            Error(_) => {
+                if request.replay_only and admitted_frame.length != 0
+                    and package_has_unpublished_providers(&state, &data) == false
+                    and filesystem_find_entry(&build, &cache_basename[0..cache_length], true).present == false {
+                    // Strict caller checking can start with zero witnesses.
+                    let mutable empty = Storage.reserve(PROOF_CACHE_HEADER)
+                    if proof_cache_initialize(&mutable empty) == 0 {
+                        Storage.release(empty)
+                        return package_source_result(source, 1)
+                    }
+                    empty
+                } else if request.replay_only {
+                    if request.diagnostic_json {
+                        compiler_error_text(&"{\"code\":\"proof.missing-evidence\",\"message\":\"could not read retained proof cache\",\"primary\":null,\"related\":[],\"goal\":null}\n")
+                    } else { compiler_error_text(&"truss: could not read retained proof cache\n") }
+                    return package_source_result(source, 1)
+                } else {
+                    Storage.reserve(0)
+                }
+            },
+        }
+    } else { Storage.reserve(0) }
+    defer Storage.release(cache)
+    if request.replay_only {
+        let status = test_package_status(test_inputs, &state, &data, &cache, true)
+        if status != TEST_COMPILE_NEEDED { return package_source_result(source, status) }
+    }
+    // A matching test baseline already covers the pinned graph. Preview and
+    // unchanged-case selection finish before reconstructing interface proofs.
+    let session_length = if ordinary and request.replay_only == false and request.capture_error == false {
+        package_cache.len
+    } else { 0 }
+    let interface_status = package_proof_check_imported_interfaces(root, &mutable source, &mutable state, &data,
+        &mutable package_cache[0..session_length])
+    if interface_status != 0 { return package_source_result(source, interface_status) }
+    let reusable = retained and package_proof_receipt_matches(&snapshot, &cache)
+    let mutable warm = reusable and saved.exact
+    let mutable seeded = publish and reusable and warm == false
+    let mutable seeded_check = reusable and seed_check
+    let cache_bytes = if request.replay_only { cache.len }
+        else if publish { receipt_capacity } else { 0 }
+    let needed = package_size_add(receipt_body, cache_bytes)
+    if needed == FILE_FAILURE {
+        compiler_error_text(&"truss: package source and proof data exceed representable allocation size\n")
+        return package_source_result(source, 1)
+    }
+    if needed > source.len {
+        source = Storage.grow(source, state[4], needed)
+        if source.len != needed {
+            compiler_error_text(&"truss: could not reserve package binding and proof storage\n")
+            return package_source_result(source, 1)
+        }
+    }
+    // Reserve space for a retained input independently of the fresh output
+    // reservation, which may start below the prior receipt's size.
+    if warm or seeded or seeded_check {
+        let with_receipt = package_size_add(receipt_body, cache.len)
+        if with_receipt != FILE_FAILURE and with_receipt > source.len {
+            source = Storage.grow(source, state[4], with_receipt)
+        }
+        if with_receipt > source.len {
+            warm = false
+            seeded = false
+            seeded_check = false
+        }
+    }
+    state[8] = if request.replay_only { PROOF_REQUEST_STRICT_REPLAY }
+    else if warm { PROOF_ENGINE_CACHE_REPLAY_ONLY }
+    else if seeded { PROOF_ENGINE_CACHE_SEEDED }
+    else if seeded_check { PROOF_ENGINE_CACHE_SEEDED_CHECK }
+    else if publish { PROOF_ENGINE_CACHE_COLLECT } else { 0 }
+    if request.replay_only or warm or seeded or seeded_check {
+        if filesystem_append(&mutable source, receipt_body, &cache, 0, cache.len) == FILE_FAILURE {
+            return package_source_result(source, 1)
+        }
+        state[9] = cache.len
+    }
+    if publish and state[8] == PROOF_ENGINE_CACHE_COLLECT {
+        let length = session_proof_length(&package_cache)
+        let end = package_size_add(receipt_body, length)
+        if length != 0 and end != FILE_FAILURE {
+            if end > source.len { source = Storage.grow(source, state[4], end) }
+            if end <= source.len {
+                proof_store_copy_out(&package_cache, PACKAGE_TOKEN_LIMIT, &mutable source[receipt_body..end])
+                state[8] = PROOF_ENGINE_CACHE_SEEDED
+                state[9] = length
+            }
+        }
+    }
+    let mutable hints: [UInt8; PROOF_TRAVERSAL_BYTES] = [0; PROOF_TRAVERSAL_BYTES]
+    if request.source_overlay == false {
+        if optional_check and warm {
+            package_read_proof_traversal(&build, &snapshot[WARM_PROOF_IDENTITIES_AT..WARM_PROOF_DIGEST_AT],
+                &cache, &snapshot[WARM_PROOF_DIGEST_AT..WARM_PROOF_SNAPSHOT_BYTES], &mutable hints)
+        } else if request.replay_only and (request.action == PACKAGE_CHECK or request.action == PACKAGE_PROBE_AUDIT) {
+            let mutable identities: [UInt8; 64] = [0; 64]
+            if package_fill_identities(&mutable identities, &state, &data) {
+                package_read_proof_traversal(&build, &identities, &cache, &"", &mutable hints)
+            };
+        }
+    };
+    // From here on the buffer will not be grown. Keep the immutable evidence
+    // before the nominal names and the source checker's writable receipts.
+    let evidence_start = state[4]
+    let evidence_length = state[RESOLUTION_PACKAGE_FRAME_LENGTH]
+    if evidence_length != 0 and filesystem_append(&mutable source, evidence_start, &frame, 0, evidence_length) == FILE_FAILURE {
+        return package_source_result(source, 1)
+    }
+    if root_proof.len != 0
+        and filesystem_append(&mutable source, evidence_start + evidence_length, &root_proof, 0, root_proof.len) == FILE_FAILURE {
+        return package_source_result(source, 1)
+    }
+    if request.action == PACKAGE_CHECK or request.action == PACKAGE_PORTABLE_JUDGMENT
+        or request.action == PACKAGE_PORTABLE_PROGRAM or request.action == PACKAGE_PROBE_AUDIT or destination[0] != 0 {
+        if filesystem_append(&mutable path, 0, destination, 0, destination.len) != destination.len {
+            return package_source_result(source, package_path_error())
+        }
+    } else {
+        let row = resolution_package_row(0)
+        if filesystem_join(&mutable path, &build, &data, state[row], state[row + 1]) == false {
+            return package_source_result(source, package_path_error())
+        }
+    };
+    let status = if request.action == PACKAGE_CHECK {
+        package_compile(&root_sources, &mutable state, &data, &mutable source, selection, package_cache, &mutable hints, request)
+    } else {
+        package_compile(&path, &mutable state, &data, &mutable source, selection, package_cache, &mutable hints, request)
+    }
+    if status == 0 and native_receipt and state[10] == 1 {
+        let at = package_receipt_start(&state)
+        let length = package_receipt_length(&source[at..source.len])
+        let body = at + PROOF_RECEIPT_HEADER_BYTES
+        if length != 0 and (filesystem_join(&mutable path, &build, &cache_basename, 0, cache_length) == false
+                or filesystem_publish_file(&path, &source[body..body + length], length, false) == false) {
+            compiler_error_text(&"truss: warning: could not publish native proof receipt\n")
+        }
+    };
+    request.retry = state[RESOLUTION_RETRY]
+    package_source_result(source, status)
+}
+
+function package_source_result(source: ByteRegion, status: UInt8) -> UInt8
+    imports Storage = Memory effects { host_io }
+{
+    Storage.release(source)
+    status
+}
+
+function package_receipt_start(state: &Slice<UnsignedWord>) -> UnsignedWord effects { read(state) } {
+    let frame_end = package_size_add(state[4], state[RESOLUTION_PACKAGE_FRAME_LENGTH])
+    let mutable needed = package_size_add(frame_end, state[RESOLUTION_ROOT_PROOF_LENGTH])
+    let mutable binding: UnsignedWord = 0
+    if state[1] != 0 {
+        needed = package_size_add(needed, 40 + state[resolution_package_row(0) + 1])
+    }
+    while binding < state[1] {
+        let row = resolution_binding_row(binding, state)
+        let contract_row = resolution_package_row(state[row + 3])
+        let provider_row = resolution_package_row(state[row + 4])
+        let names = state[row + 2] + package_nominal_coordinate_size(state, contract_row)
+            + package_nominal_coordinate_size(state, provider_row)
+        needed = package_size_add(needed, names)
+        if needed == FILE_FAILURE { return FILE_FAILURE }
+        binding = binding + 1
+    }
+    needed
+}
+
+function package_nominal_coordinate_size(state: &Slice<UnsignedWord>, row: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    16 + state[row + 1] + state[row + 3]
+}
+
+function package_nominal_field(
+    source: &mutable Slice<UInt8>, at: UnsignedWord, data: &Slice<UInt8>, start: UnsignedWord, size: UnsignedWord,
+) -> UnsignedWord effects { write(source), read(data) } {
+    if at > source.len or source.len - at < 8 { return FILE_FAILURE }
+    macho_le64(source, at, size)
+    filesystem_append(source, at + 8, data, start, size)
+}
+
+function package_nominal_coordinate(
+    source: &mutable Slice<UInt8>, at: UnsignedWord, state: &Slice<UnsignedWord>, data: &Slice<UInt8>, scope: UnsignedWord,
+) -> UnsignedWord effects { write(source), read(state), read(data) } {
+    let row = resolution_package_row(scope)
+    let release = package_nominal_field(source, at, data, state[row], state[row + 1])
+    if release == FILE_FAILURE { return FILE_FAILURE }
+    package_nominal_field(source, release, data, state[row + 2], state[row + 3])
+}
+
+function package_path_error() -> UInt8 effects { write_stderr } {
+    compiler_error_text(&"truss: package path exceeds capacity\n")
+    1
+}
+
+function package_lock_digest(output: &mutable Slice<UInt8>, start: UnsignedWord, digest: &Slice<UInt8>)
+    -> UnsignedWord effects { write(output), read(digest) }
+{
+    if start > output.len or digest.len > (output.len - start) / 2 { return FILE_FAILURE }
+    let digits = "0123456789abcdef"
+    let mutable i: UnsignedWord = 0
+    while i < digest.len {
+        output[start + 2 * i] = digits[UnsignedWord(digest[i] / 16)]
+        output[start + 2 * i + 1] = digits[UnsignedWord(digest[i] modulo 16)]
+        i = i + 1
+    }
+    start + 2 * digest.len
+}
+
+function package_check_lock(path: &Slice<UInt8>, expected: &Slice<UInt8>, length: UnsignedWord)
+    -> Bool imports Storage = Memory effects { host_io, read(path), read(expected) }
+{
+    let actual = match package_read_bytes(path) {
+        Success(bytes) => bytes,
+        Error(_) => { return false },
+    }
+    defer Storage.release(actual)
+    if actual.len != length { return false }
+    let mutable i: UnsignedWord = 0
+    while i < length {
+        if actual[i] != expected[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+function compile_resolved_source(
+    source: &mutable Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+    selection: &Slice<UInt8>, package_cache: &mutable Slice<UnsignedWord>,
+    hints: &mutable Slice<UInt8>, destination: &Slice<UInt8>,
+) -> Result<CompiledProgram, UInt8> imports Ends = WordVector, Storage = Memory
+    effects { host_io, read(source), write(source), read(state), read(data), read(selection), read(package_cache), write(package_cache),
+        read(hints), write(hints), read(destination), write_stderr }
+{
+    let files = state[2]
+    let bindings = state[1]
+    let length = state[4]
+    let mutable ends = match workspace_words(files) {
+        Success(values) => values,
+        Error(_) => { return Error(UInt8(2)) },
+    }
+    defer release_storage(ends)
+    let base_metadata = package_size_add(3 + COMPILE_METADATA_TRAILER_WORDS + files, bindings * COMPILE_BINDING_WORDS)
+    let select_providers = state[6] == PACKAGE_CALLER_OBJECT and selection.len != 0
+    let metadata_count = package_size_add(base_metadata, if select_providers { bindings } else { 0 })
+    if metadata_count == FILE_FAILURE { return Error(UInt8(2)) }
+    let mutable metadata = match workspace_words(metadata_count) {
+        Success(values) => values,
+        Error(_) => { return Error(UInt8(2)) },
+    }
+    defer release_storage(metadata)
+    metadata[1] = files
+    metadata[2] = bindings
+    let mutable end_count: UnsignedWord = 0
+    while end_count < files {
+        let row = resolution_file_row(end_count, state)
+        let added = Ends.append(&mutable ends, end_count, state[row])
+        if added.ok == false {
+            compiler_error_text(&"truss: package source file limit exceeded\n")
+            return Error(UInt8(2))
+        }
+        metadata[3 + end_count] = state[row + 1]
+        end_count = added.length
+    }
+    let cache = 3 + files + bindings * COMPILE_BINDING_WORDS
+    let evidence = state[RESOLUTION_PACKAGE_FRAME_LENGTH]
+    let mutable at = package_size_add(length, evidence)
+    if at == FILE_FAILURE { return Error(UInt8(2)) }
+    metadata[cache + 8] = length
+    metadata[cache + 9] = evidence
+    let root_proof = state[RESOLUTION_ROOT_PROOF_LENGTH]
+    if root_proof != 0 {
+        metadata[cache + 10] = at
+        metadata[cache + 11] = root_proof
+        at = package_size_add(at, root_proof)
+        if at == FILE_FAILURE { return Error(UInt8(2)) }
+    }
+    if bindings != 0 {
+        let root = resolution_package_row(0)
+        let identity = package_nominal_field(source, at, data, state[root], state[root + 1])
+        if identity == FILE_FAILURE { return Error(UInt8(2)) }
+        let end = filesystem_append(source, identity, data, 32, 32)
+        if end == FILE_FAILURE { return Error(UInt8(2)) }
+        metadata[cache + 6] = at
+        metadata[cache + 7] = end - at
+        at = end
+    }
+    let mutable i: UnsignedWord = 0
+    while i < bindings {
+        let from_row = resolution_binding_row(i, state)
+        let to_row = 3 + files + i * COMPILE_BINDING_WORDS
+        let name_length = state[from_row + 2]
+        metadata[to_row] = state[from_row]
+        metadata[to_row + 1] = at
+        metadata[to_row + 2] = name_length
+        metadata[to_row + 3] = state[from_row + 3]
+        let iface = resolution_package_row(state[from_row + 3])
+        metadata[to_row + 13] = if state[iface + RESOLUTION_PACKAGE_PROOF_PRESENT] == RESOLUTION_INTERFACE_ADMITTED { 1 } else { 0 }
+        let definition_scope = state[from_row + 4]
+        metadata[to_row + 4] = definition_scope
+        let mutable definition_id: [UInt8; 32] = [0; 32]
+        let mutable identity_parts: [UInt8; 128] = [0; 128]
+        macho_copy(&mutable identity_parts, 0, data, state[from_row + 3] * RESOLUTION_PACKAGE_DIGEST_BYTES, 64)
+        macho_copy(&mutable identity_parts, 64, data, definition_scope * RESOLUTION_PACKAGE_DIGEST_BYTES, 64)
+        if sha256(&identity_parts, 0, 128, &mutable definition_id, 0) == false { return Error(UInt8(2)) }
+        let mutable word: UnsignedWord = 0
+        while word < 4 {
+            metadata[to_row + 5 + word] = proof_cache_read_word(&definition_id, 8 * word, 8)
+            word = word + 1
+        }
+        at = filesystem_append(source, at, data, state[from_row + 1], name_length)
+        if at == FILE_FAILURE { return Error(UInt8(2)) }
+        let mutable role: UnsignedWord = 0
+        while role < 2 {
+            let end = package_nominal_coordinate(source, at, state, data, state[from_row + 3 + role])
+            if end == FILE_FAILURE { return Error(UInt8(2)) }
+            metadata[to_row + 9 + 2 * role] = at
+            metadata[to_row + 10 + 2 * role] = end - at
+            at = end
+            role = role + 1
+        }
+        i = i + 1
+    }
+    let caller_mode = compile_metadata_caller_mode(files, bindings)
+    if select_providers {
+        if resolution_stub_bindings(selection, state, data, &mutable metadata[base_metadata..metadata_count]) == false {
+            compiler_error_text(&"truss: invalid provider stub selection, expected distinct bound package IDs and versions\n")
+            return Error(UInt8(2))
+        }
+        metadata[caller_mode] = CALLER_STUB_SELECTED
+    } else if state[6] == PACKAGE_CALLER_OBJECT { metadata[caller_mode] = CALLER_STUB_ALL };
+    let native = state[RESOLUTION_NATIVE_OPTIONS]
+    let symbols = if native == RESOLUTION_DARWIN_DEBUG { 2 }
+        else if state[6] == PACKAGE_BUILD or state[6] == PACKAGE_RUN or state[6] == PACKAGE_PROOF_BUILD { 1 } else { 0 }
+    metadata[cache + 5] = symbols + package_elf_profile(native)
+    metadata[cache] = state[8]
+    metadata[cache + 1] = at
+    metadata[cache + 4] = state[10]
+    if at > source.len or PROOF_RECEIPT_HEADER_BYTES > source.len - at {
+        return Error(UInt8(2))
+    }
+    proof_cache_write_word(source, at, PROOF_RECEIPT_WORD_BYTES, 0)
+    proof_cache_write_word(source, at + PROOF_RECEIPT_WORD_BYTES, PROOF_RECEIPT_WORD_BYTES, 0)
+    metadata[cache + 2] = state[9]
+    let tokens = try package_tokens(&source, &ends[0..end_count], state, data, package_cache)
+    defer release_storage(tokens)
+    metadata[0] = tokens.len / 3
+    if state[6] == PACKAGE_CHECK and bindings == 0 and package_interface_capacity(&source, &tokens, metadata[0]) != 0 {
+        let mutable identities: [UInt8; 64] = [0; 64]
+        if package_fill_identities(&mutable identities, state, data) == false { return Error(UInt8(2)) }
+        return package_proof_check_editable_interface(destination, source, &tokens, &metadata, &identities,
+            state[8] == PROOF_REQUEST_STRICT_REPLAY)
+    }
+    if package_proof_action(state[6]) {
+        let mutable identities: [UInt8; 96] = [0; 96]
+        if package_proof_fill_identities(&mutable identities, state, data) == false { return Error(UInt8(2)) }
+        return compile_growing_mode(source, &tokens, &metadata, &"", &identities, hints, COMPILE_PROOF_PACKAGE)
+    }
+    if state[6] == PACKAGE_PORTABLE_PROGRAM {
+        let mutable identities: [UInt8; 64] = [0; 64]
+        if package_fill_identities(&mutable identities, state, data) == false { return Error(UInt8(2)) }
+        return compile_growing_selected(source, &tokens, &metadata, selection, &identities, hints, false)
+    }
+    if state[6] == PACKAGE_PORTABLE_JUDGMENT or state[6] == PACKAGE_PROBE_AUDIT {
+        return compile_growing_selected(source, &tokens, &metadata, selection, &"", hints, state[6] == PACKAGE_PROBE_AUDIT)
+    }
+    if root_proof != 0 {
+        let mutable identities: [UInt8; 96] = [0; 96]
+        if package_proof_fill_identities(&mutable identities, state, data) {
+            return compile_growing_mode(source, &tokens, &metadata, &"", &identities, hints, COMPILE_PROOF_ORDINARY)
+        };
+    }
+    compile_growing_selected(source, &tokens, &metadata, &"", &"", hints, false)
+}
+
+function package_source_with_warm_proof(
+    source: &mutable Slice<UInt8>, state: &mutable Slice<UnsignedWord>, data: &Slice<UInt8>,
+    selection: &Slice<UInt8>, package_cache: &mutable Slice<UnsignedWord>,
+    hints: &mutable Slice<UInt8>, destination: &Slice<UInt8>,
+) -> Result<CompiledProgram, UInt8>
+    effects { host_io, read(source), write(source), read(state), write(state), read(data),
+        read(selection), read(package_cache), write(package_cache), read(hints), write(hints), read(destination), write_stderr }
+{
+    let warm = state[8] == PROOF_ENGINE_CACHE_REPLAY_ONLY
+    let seed_check = state[8] == PROOF_ENGINE_CACHE_SEEDED_CHECK
+    if warm or state[8] == PROOF_ENGINE_CACHE_SEEDED or seed_check {
+        // A failed optional check reports the diagnostic from ordinary checking.
+        match compile_resolved_source(source, &state, data, selection, package_cache, hints, destination) {
+            Success(compiled) => {
+                if compiled.status == 0 {
+                    if warm { state[10] = 0 }
+                    return Success(compiled)
+                }
+                let failure_status = compiled.status
+                let failure_length = compiled.length
+                let failure = compiled.words
+                if failure[0] >= PACKAGE_PROOF_UNSUPPORTED and failure[0] <= PACKAGE_PROOF_WRONG_RESULT {
+                    return Success(CompiledProgram { status: failure_status, words: failure, length: failure_length })
+                }
+                if seed_check {
+                    let at = package_receipt_start(&state)
+                    let progress = proof_cache_read_word(&source, at, PROOF_RECEIPT_WORD_BYTES)
+                    let reused = proof_cache_read_word(&source, at + PROOF_RECEIPT_WORD_BYTES, PROOF_RECEIPT_WORD_BYTES)
+                    if progress != PROOF_CHECK_SEED_LOADING and reused == 0 {
+                        return Success(CompiledProgram { status: failure_status, words: failure, length: failure_length })
+                    }
+                }
+                release_storage(failure)
+            },
+            Error(status) => { if seed_check == false { return Error(status) } },
+        };
+        state[8] = if state[10] != 0 { PROOF_ENGINE_CACHE_COLLECT } else { 0 }
+        state[9] = 0
+    }
+    compile_resolved_source(source, &state, data, selection, package_cache, hints, destination)
+}
+
+function package_compile(
+    destination: &Slice<UInt8>, state: &mutable Slice<UnsignedWord>, data: &Slice<UInt8>,
+    source: &mutable Slice<UInt8>, selection: &Slice<UInt8>, package_cache: &mutable Slice<UnsignedWord>,
+    hints: &mutable Slice<UInt8>, request: &mutable PackageRequest,
+) -> UInt8 imports Storage = Memory
+    effects { host_io, read(destination), read(state), write(state), read(data), read(source), write(source),
+        read(selection), read(package_cache), write(package_cache), read(hints), write(hints), read(request), write(request), write_stderr } {
+    let compiled = match package_source_with_warm_proof(source, state, data, selection, package_cache, hints, destination) {
+        Success(program) => program,
+        Error(status) => { return status },
+    }
+    let compile_status = compiled.status
+    let length = compiled.length
+    let words = compiled.words
+    defer release_storage(words)
+    if compile_status != 0 {
+        if words[0] >= PACKAGE_PROOF_UNSUPPORTED and words[0] <= PACKAGE_PROOF_WRONG_RESULT {
+            return package_proof_error(words[0])
+        }
+        if state[6] == PACKAGE_PORTABLE_PROGRAM {
+            if words[0] == PORTABLE_STORE_BAD_BODY {
+                return portable_fail(&"truss: function is outside the portable straight-line store fragment\n")
+            }
+            if words[0] == PORTABLE_STORE_BAD_RESULT {
+                return portable_fail(&"truss: portable program result differs from its contract\n")
+            }
+            if words[0] == PORTABLE_STORE_BAD_FRAME {
+                return portable_fail(&"truss: portable program write frame differs from its contract\n")
+            }
+            if words[0] == PORTABLE_LOOP_BAD_BODY {
+                return portable_fail(&"truss: function is outside the portable ranked prefix loop fragment\n")
+            }
+            if words[0] == PORTABLE_LOOP_BAD_FRAME {
+                return portable_fail(&"truss: portable ranked loop result or write frame differs from its contract\n")
+            }
+        }
+        if words.len >= 1 and words[0] == 43 {
+            state[RESOLUTION_RETRY] = 5
+            return compile_status
+        }
+        if words.len >= 2 {
+            if request.capture_error { request.source_error = words[0] }
+            else { package_error_at(&source, &state, data, &words) };
+        };
+        return compile_status
+    }
+    if (state[6] == PACKAGE_CHECK or state[6] == PACKAGE_BUILD) and package_cache.len == PACKAGE_TOKEN_WORKSPACE {
+        let at = package_receipt_start(&state) + PROOF_RECEIPT_WORD_BYTES
+        package_cache[PACKAGE_TOKEN_PROOF_REUSED] = proof_cache_read_word(&source, at, PROOF_RECEIPT_WORD_BYTES)
+    };
+    // Declaration-only checks have no four-word native operation stream.
+    if state[6] == PACKAGE_CHECK and length >= 4 and package_target_triple(request.target) == Amd64LinuxTarget {
+        if amd64_measure(&words, length).code == 0 { return amd64_unsupported_core() }
+    }
+    if state[6] == PACKAGE_CHECK or state[6] == PACKAGE_PORTABLE_JUDGMENT
+        or state[6] == PACKAGE_PORTABLE_PROGRAM or state[6] == PACKAGE_PROBE_AUDIT { return 0 }
+    let action = state[6]
+    let mutable identities: [UInt8; 64] = [0; 64]
+    if package_fill_identities(&mutable identities, &state, data) == false { return 5 }
+    let source_extent = if action == PACKAGE_CALLER_OBJECT { 0 } else { state[4] }
+    let native = state[RESOLUTION_NATIVE_OPTIONS]
+    let candidate = package_build_is_candidate(native)
+    let built = package_build_image(&words, length, &identities, &source[0..source_extent], native)
+    let image = built.image
+    defer Storage.release(image)
+    if built.length == 0 { return 5 }
+    if action != PACKAGE_RUN
+        and filesystem_publish_file(destination, &image, built.length, action != PACKAGE_CALLER_OBJECT and candidate == false) == false
+    {
+        compiler_error_text(&"truss: could not publish executable\n")
+        return 1
+    }
+    if state[10] == 1 and candidate_uses_native_receipt(request.target) == false {
+        let at = package_receipt_start(&state)
+        if package_receipt_length(&source[at..source.len]) != 0
+            and package_write_proof_cache(destination, &source[at..source.len], &identities, hints) == false {
+            compiler_error_text(&"truss: warning: could not publish proof receipt\n")
+        }
+    }
+    let status = if action == PACKAGE_RUN { package_run(destination, &image, built.length, state[7]) } else { UInt8(0) }
+    if status == 0 and (action == PACKAGE_BUILD or request.retain_run_proof) {
+        package_session_proof_remember(&source, &state, package_cache)
+    }
+    status
+}
+
+// Both normal compilation and explicit receipt replay use the same checked
+// native profile to select the backend and its publication permission.
+function package_elf_profile(option: UnsignedWord) -> UnsignedWord {
+    let native = resolution_native_profile(option)
+    if native == RESOLUTION_LINUX_TLS_ENGINE { return NATIVE_ELF_TLS_ENGINE }
+    if native == RESOLUTION_LINUX_SQLITE_TOOL { return NATIVE_ELF_SQLITE_TOOL }
+    if native == RESOLUTION_LINUX_SQLITE_SHARED { return NATIVE_ELF_SQLITE_SHARED }
+    if native == RESOLUTION_LINUX_SQLITE_QUERY { return NATIVE_ELF_SQLITE_QUERY }
+    if native == RESOLUTION_LINUX_SQLITE_LIFECYCLE { return NATIVE_ELF_SQLITE_LIFECYCLE }
+    if native == RESOLUTION_LINUX_SQLITE_CANDIDATE { return NATIVE_ELF_SQLITE_CANDIDATE }
+    if native == RESOLUTION_LINUX_ELF { return NATIVE_ELF_TARGET }
+    0
+}
+
+function package_build_is_candidate(native: UnsignedWord) -> Bool {
+    native == RESOLUTION_DARWIN_CANDIDATE or package_elf_profile(native) > NATIVE_ELF_TARGET
+}
+
+function package_build_image(words: &Slice<UnsignedWord>, length: UnsignedWord, identities: &Slice<UInt8>,
+    source: &Slice<UInt8>, native: UnsignedWord) -> BuiltExecutable
+    effects { host_io, read(words), read(identities), read(source), write_stderr } {
+    let triple = resolution_target_triple(native)
+    let profile = package_elf_profile(native)
+    if triple == Amd64LinuxTarget {
+        if native_elf_tls_profile(profile) { return build_sized_amd64_tls(words, length, identities, profile) }
+        if profile != 0 {
+            let mutable pins: [UInt8; AMD64_SQLITE_PROBE_PINS] = [0; AMD64_SQLITE_PROBE_PINS]
+            amd64_native_candidate_pins(&mutable pins, identities)
+            if profile == NATIVE_ELF_SQLITE_CANDIDATE { return build_sized_amd64_profile(words, length, profile, &pins) }
+            return build_sized_amd64_sqlite_scoped(words, length, &pins, profile)
+        }
+        return build_sized_amd64(words, length)
+    }
+    if triple == Arm64LinuxTarget {
+        if native_elf_tls_profile(profile) or profile == NATIVE_ELF_SQLITE_TOOL or profile == NATIVE_ELF_SQLITE_SHARED {
+            return build_sized_elf_entry_profile(words, length, identities, profile)
+        }
+        if profile != NATIVE_ELF_TARGET { return build_sized_elf_sqlite_candidate(words, length, identities, profile) }
+        return build_sized_elf(words, length)
+    }
+    build_sized_executable(words, length, identities, source, native == RESOLUTION_DARWIN_DEBUG,
+        native == RESOLUTION_DARWIN_CANDIDATE)
+}
+
+function package_session_proof_remember(
+    source: &Slice<UInt8>, state: &Slice<UnsignedWord>, package_cache: &mutable Slice<UnsignedWord>,
+) -> () effects { read(source), read(state), read(package_cache), write(package_cache) } {
+    if package_cache.len != PACKAGE_TOKEN_WORKSPACE { return }
+    let start = package_receipt_start(state)
+    if start > source.len or PROOF_RECEIPT_HEADER_BYTES > source.len - start { return }
+    let body = start + PROOF_RECEIPT_HEADER_BYTES
+    let length = if state[10] != 0 { package_receipt_length(&source[start..source.len]) }
+        else if state[8] == PROOF_ENGINE_CACHE_REPLAY_ONLY { state[9] } else { 0 }
+    if length != 0 and length <= source.len - body {
+        session_proof_remember(package_cache, &source[body..body + length])
+    }
+}
+
+function package_fill_identities(
+    output: &mutable Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+) -> Bool effects { write(output), read(state), read(data) }
+{
+    let middle: UnsignedWord = 32
+    let end: UnsignedWord = 64
+    let lock = state[RESOLUTION_LOCK_START]
+    if output.len < end or data.len < end or lock > data.len or 32 > data.len - lock { return false }
+    package_copy_identities(&mutable output[0..middle], &mutable output[middle..end], data, lock)
+    true
+}
+
+function package_copy_identities(
+    lock: &mutable Slice<UInt8>, source: &mutable Slice<UInt8>, data: &Slice<UInt8>, at: UnsignedWord,
+) -> () effects { write(lock), write(source), read(data) }
+    requires lock.len == 32 and source.len == 32 and data.len >= 64
+        and at <= data.len and 32 <= data.len - at
+{
+    macho_copy(lock, 0, data, at, 32)
+    macho_copy(source, 0, data, 32, 32)
+}
+
+function package_write_proof_cache(
+    destination: &Slice<UInt8>, receipt: &Slice<UInt8>, identities: &Slice<UInt8>,
+    hints: &mutable Slice<UInt8>,
+) -> Bool effects { host_io, read(destination), read(receipt), read(identities), read(hints), write(hints) } {
+    let length = package_receipt_length(receipt)
+    if length == 0 { return false }
+    let length_of_path = filesystem_string_length(destination)
+    if length_of_path == FILE_FAILURE { return false }
+    let parent = filesystem_last_separator(destination, length_of_path)
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let name = ".proof-cache"
+    let end = filesystem_append(&mutable path, 0, destination, 0, parent)
+    let used = filesystem_append(&mutable path, end, &name, 0, name.len)
+    if used >= path.len { return false }
+    let at = PROOF_RECEIPT_HEADER_BYTES
+    let receipt_end = at + length
+    if filesystem_publish_file(&path, &receipt[at..receipt_end], length, false) == false { return false }
+    package_write_proof_snapshot(destination, parent, identities, &receipt[at..receipt_end])
+    package_write_proof_traversal(destination, parent, identities, &receipt[at..receipt_end], hints)
+    true
+}
+
+// Validate the in-memory length and wire header before publishing the receipt.
+function package_receipt_length(receipt: &Slice<UInt8>) -> UnsignedWord
+    effects { read(receipt) }
+{
+    if receipt.len < PROOF_RECEIPT_HEADER_BYTES + PROOF_RECEIPT_WORD_BYTES { return 0 }
+    let header = PROOF_RECEIPT_HEADER_BYTES
+    if source_path_matches(receipt, header, 5, &"TRAFP") == false
+        or (receipt[header + 5] != 1 and receipt[header + 5] != 2)
+        or receipt[header + 6] != 0 or receipt[header + 7] != 0 { return 0 }
+    let length = proof_cache_read_word(receipt, 0, PROOF_RECEIPT_WORD_BYTES)
+    if length < PROOF_CACHE_HEADER or length > receipt.len - PROOF_RECEIPT_HEADER_BYTES
+    { return 0 }
+    length
+}
+
+function package_run(
+    destination: &Slice<UInt8>, image: &Slice<UInt8>, length: UnsignedWord, first: UnsignedWord,
+) -> UInt8 imports Storage = Memory
+    effects { host_io, read(destination), read(image), write_stderr } {
+    let argc = argument_count()
+    let mutable arguments = Storage.reserve(256)
+    if arguments.len != 256 { return package_source_result(arguments, 1) }
+    let mutable at: UnsignedWord = 0
+    let mutable index = first
+    while index < argc {
+        let size = copy_argument(index, &mutable arguments[at..arguments.len])
+        if size == FILE_FAILURE {
+            let capacity = package_grow_size(arguments.len)
+            if capacity == 0 { return package_source_result(arguments, 1) }
+            arguments = Storage.grow(arguments, at, capacity)
+            if arguments.len != capacity {
+                compiler_error_text(&"truss: could not allocate forwarded argument storage\n")
+                return package_source_result(arguments, 1)
+            }
+        } else {
+            if size == 0 or size > arguments.len - at { return package_source_result(arguments, 1) }
+            at = at + size
+            index = index + 1
+        };
+    }
+    let status = package_run_ready(destination, image, length, &arguments[0..at])
+    package_source_result(arguments, status)
+}
+
+function package_run_ready(
+    destination: &Slice<UInt8>, image: &Slice<UInt8>, length: UnsignedWord, arguments: &Slice<UInt8>,
+) -> UInt8 imports ProcessOps = Process effects { host_io, read(destination), read(image), read(arguments), write_stderr } {
+    let mutable temporary: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if filesystem_write_temporary(destination, image, length, Some(true), &mutable temporary) == false {
+        compiler_error_text(&"truss: could not stage executable\n")
+        return 1
+    }
+    let status = ProcessOps.run(&temporary, arguments)
+    if filesystem_remove(&temporary) == false {
+        compiler_error_text(&"truss: could not run or clean up executable\n")
+        return 1
+    }
+    match status {
+        Status(code) => code,
+        RunFailed => {
+            compiler_error_text(&"truss: could not run or clean up executable\n")
+            1
+        },
+    }
+}

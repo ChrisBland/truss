@@ -1,0 +1,389 @@
+implementation TcpTls of Tls {
+    const PEM_BYTES: UnsignedWord = 65536
+    const CONFIGURATION_BYTES: UnsignedWord = 65801
+    const WINDOW: UnsignedWord = 4096
+    const OK: UInt32 = 0
+    const WOULD_BLOCK: UInt32 = 1
+    const INVALID: UInt32 = 2
+    const IO_FAILURE: UInt32 = 3
+    const CLOSED: UInt32 = 8
+    const TIMED_OUT: UInt32 = 11
+    const WAIT_INPUT: UInt32 = 12
+    const WAIT_OUTPUT: UInt32 = 13
+
+    representation Stream { engine: TlsBackend.Session, socket: TcpTurn.Stream, status: UInt32, transfer_status: UInt32 }
+
+    private function valid_name(peer: &Slice<UInt8>) -> Bool effects { read(peer) } {
+        let mutable at: UnsignedWord = 0
+        let mutable named = false
+        while at < peer.len {
+            let ch = peer[at]
+            let digit = ch >= '0' and ch <= '9'
+            let letter = ch >= 'A' and ch <= 'Z' or ch >= 'a' and ch <= 'z'
+            if letter or ch == '-' { named = true }
+            if letter == false and digit == false {
+                if at == 0 or at + 1 == peer.len or (ch != '-' and ch != '.') { return false }
+            }
+            at = at + 1
+        }
+        named
+    }
+
+    private function peer_kind(peer: &Slice<UInt8>) -> UInt32
+        imports Ip = IpAddress, B = Bytes effects { read(peer) }
+    {
+        if peer.len == 0 or peer.len > 253 { return 0 }
+        let literal = Ip.parse(peer)
+        if literal.kind == Ipv4Literal { return 4 }
+        if literal.kind == Ipv6Literal {
+            if literal.scope != 0 { return 0 }
+            match B.find_byte(peer, '%') { Some(_) => { return 0 }, None => {} }
+            return 6
+        }
+        if valid_name(peer) { 1 } else { 0 }
+    }
+
+    private function valid_trust_path(path: &Slice<UInt8>) -> Bool imports B = Bytes effects { read(path) } {
+        if path.len >= 4096 { return false }
+        match B.find_byte(path, 0) { Some(_) => false, None => true }
+    }
+
+    private function deadline_after(timeout: UInt32) -> UInt64 imports C = Clock effects { host_io } {
+        match C.monotonic_nanoseconds() {
+            Reading(now) => {
+                let duration = UnsignedWord(timeout) * 1000000
+                if duration > 18446744073709551615 - now { 18446744073709551615 } else { now + duration }
+            },
+            ClockUnavailable => 0,
+        }
+    }
+
+    private function time_status(deadline: UInt64) -> UInt32 imports C = Clock effects { host_io } {
+        match C.monotonic_nanoseconds() {
+            Reading(now) => if now >= deadline { TIMED_OUT } else { OK },
+            ClockUnavailable => IO_FAILURE,
+        }
+    }
+
+    private function open_engine(peer: &Slice<UInt8>, trust_path: &Slice<UInt8>) -> E.Session
+        imports E = TlsBackend, C = TlsEngineConfiguration, K = TlsCredentials
+        effects { host_io, read(peer), read(trust_path) }
+    {
+        let mutable roots: [UInt8; PEM_BYTES] = [0; PEM_BYTES]
+        let count = if trust_path.len == 0 { 0 } else {
+            match K.load(trust_path, &mutable roots) {
+                CredentialLoaded(count) => count,
+                CredentialInvalidPath => { return E.open(&"") },
+                CredentialEmpty => { return E.open(&"") },
+                CredentialTooLarge => { return E.open(&"") },
+                CredentialUnavailable => { return E.open(&"") },
+            }
+        }
+        let mutable configuration: [UInt8; CONFIGURATION_BYTES] = [0; CONFIGURATION_BYTES]
+        let length = C.encode(EngineHttpClient, EngineHttpOne, peer, &roots[0..count], &mutable configuration)
+        E.open(&configuration[0..length])
+    }
+
+    private function transport_address(peer: &Slice<UInt8>, kind: UInt32, fallback: Bool) -> N.TcpTurnAddress
+        imports N = TcpTurn, Ip = IpAddress, D = Dns effects { host_io, read(peer) }
+    {
+        let invalid = N.TcpTurnAddress { family: 0, high: 0, low: 0, scope: 0 }
+        if kind == 4 or kind == 6 {
+            let address = Ip.parse(peer)
+            return N.TcpTurnAddress { family: UInt8(kind), high: address.high, low: address.low, scope: 0 }
+        }
+        if fallback {
+            return match D.resolve_ipv6(peer) {
+                Success(address) => N.TcpTurnAddress { family: 6, high: address.high, low: address.low, scope: address.scope },
+                Error(_) => invalid,
+            }
+        }
+        match D.resolve_ipv4(peer) {
+            Success(address) => {
+                let packed = UnsignedWord(address.first) * 16777216 + UnsignedWord(address.second) * 65536
+                    + UnsignedWord(address.third) * 256 + UnsignedWord(address.fourth)
+                N.TcpTurnAddress { family: 4, high: 0, low: packed, scope: 0 }
+            },
+            Error(_) => invalid,
+        }
+    }
+
+    private function start_socket(peer: &Slice<UInt8>, kind: UInt32, port: UInt16, deadline: UInt64, fallback: Bool)
+        -> N.Stream imports N = TcpTurn effects { host_io, read(peer) }
+    {
+        if time_status(deadline) != OK { return N.idle() }
+        let address = transport_address(peer, kind, fallback)
+        if address.family == 0 or time_status(deadline) != OK { return N.idle() }
+        N.start(address, port)
+    }
+
+    private function wait_socket(socket: &N.Stream, deadline: UInt64, writable: Bool) -> UInt32
+        imports N = TcpTurn, C = Clock effects { host_io, read(socket) }
+    {
+        let now = match C.monotonic_nanoseconds() {
+            Reading(now) => now, ClockUnavailable => { return IO_FAILURE },
+        }
+        if now >= deadline { return TIMED_OUT }
+        let rounded = (deadline - now - 1) / 1000000 + 1
+        let milliseconds: UInt32 = if rounded > 50 { 50 } else { UInt32(rounded) }
+        let interest = N.TcpTurnInterest { readable: writable == false, writable: writable }
+        match N.wait_stream(socket, interest, milliseconds) {
+            TurnReady(_) => OK, TurnWaitTimeout => OK, TurnWaitInterrupted => OK, TurnWaitFailed(_) => IO_FAILURE,
+        }
+    }
+
+    private function finish_dial(socket: &mutable N.Stream, deadline: UInt64) -> UInt32
+        imports N = TcpTurn effects { host_io, read(socket), write(socket) }
+    {
+        while true {
+            let before = time_status(deadline)
+            if before != OK { return before }
+            match N.advance(socket) {
+                TurnConnected => { return OK },
+                TurnConnecting => {},
+                TurnIdle => { return IO_FAILURE },
+                TurnAcceptWouldBlock => { return IO_FAILURE },
+                TurnAcceptInterrupted => { return IO_FAILURE },
+                TurnFailed(_) => { return IO_FAILURE },
+            }
+            let wait = wait_socket(&socket, deadline, true)
+            if wait != OK { return wait }
+        }
+        IO_FAILURE
+    }
+
+    private function state_bits(engine: &mutable E.Session) -> E.TlsBackendReport
+        imports E = TlsBackend effects { host_io, read(engine), write(engine) }
+    {
+        let mutable empty: [UInt8; 1] = [0; 1]
+        E.call(engine, 5, &mutable empty[0..0])
+    }
+
+    private function flush(engine: &mutable E.Session, socket: &mutable N.Stream) -> UInt32
+        imports E = TlsBackend, N = TcpTurn, P = TlsClientPump
+        effects { host_io, read(engine), write(engine), read(socket), write(socket) }
+    {
+        let mutable outgoing: [UInt8; WINDOW] = [0; WINDOW]
+        let report = E.call(engine, 8, &mutable outgoing)
+        if report.status != OK { return report.status }
+        let length = UnsignedWord(report.value)
+        if length == 0 or length > WINDOW { return IO_FAILURE }
+        match N.send(socket, &outgoing[0..length]) {
+            TurnProgress(count) => {
+                let acknowledged = match P.acknowledge(0, length, outgoing.len, count) {
+                    Some(next) => next, None => { return IO_FAILURE },
+                }
+                let ack = E.call(engine, 9, &mutable outgoing[0..acknowledged])
+                ack.status
+            },
+            TurnWouldBlock => WAIT_OUTPUT, TurnInterrupted => WAIT_OUTPUT,
+            TurnTransferIdle => IO_FAILURE, TurnEnd => IO_FAILURE, TurnTransferFailed(_) => IO_FAILURE,
+        }
+    }
+
+    private function feed(engine: &mutable E.Session, socket: &mutable N.Stream) -> UInt32
+        imports E = TlsBackend, N = TcpTurn effects { host_io, read(engine), write(engine), read(socket), write(socket) }
+    {
+        let mutable incoming: [UInt8; WINDOW] = [0; WINDOW]
+        match N.receive(socket, &mutable incoming) {
+            TurnProgress(count) => {
+                if count == 0 or count > WINDOW { return IO_FAILURE }
+                let report = E.call(engine, 1, &mutable incoming[0..count])
+                if report.status == OK and UnsignedWord(report.value) != count { return IO_FAILURE }
+                report.status
+            },
+            TurnEnd => E.call(engine, 6, &mutable incoming[0..0]).status,
+            TurnWouldBlock => WAIT_INPUT, TurnInterrupted => WAIT_INPUT,
+            TurnTransferIdle => IO_FAILURE, TurnTransferFailed(_) => IO_FAILURE,
+        }
+    }
+
+    private function handshake(engine: &mutable E.Session, socket: &mutable N.Stream, deadline: UInt64) -> UInt32
+        imports E = TlsBackend, N = TcpTurn, P = TlsClientPump, C = Clock
+        effects { host_io, read(engine), write(engine), read(socket), write(socket) }
+    {
+        while true {
+            let now = match C.monotonic_nanoseconds() {
+                Reading(now) => now, ClockUnavailable => { return IO_FAILURE },
+            }
+            if now >= deadline { return TIMED_OUT }
+            let report = state_bits(engine)
+            if report.status != OK { return report.status }
+            if report.value > 63 { return IO_FAILURE }
+            let state = P.ClientPumpState { wants_input: report.value modulo 2 == 1,
+                pending_output: report.value / 2 modulo 2 == 1, authenticated: report.value / 4 modulo 2 == 1,
+                close_notify: report.value / 16 modulo 2 == 1, transport_eof: report.value / 32 modulo 2 == 1 }
+            let step = match P.next(&state, now, deadline) {
+                ClientPumpEmit => flush(engine, socket), ClientPumpRead => feed(engine, socket),
+                ClientPumpAuthenticated => { return OK }, ClientPumpClosed => { return 8 },
+                ClientPumpTruncated => { return 9 }, ClientPumpExpired => { return TIMED_OUT },
+                ClientPumpFailed => { return IO_FAILURE },
+            }
+            if step == WAIT_INPUT or step == WAIT_OUTPUT {
+                let waited = wait_socket(&socket, deadline, step == WAIT_OUTPUT)
+                if waited != OK { return waited }
+            } else if step != OK { return step };
+        }
+        IO_FAILURE
+    }
+
+    function connect(peer: &Slice<UInt8>, port: UInt16, trust_path: &Slice<UInt8>, timeout_ms: UInt32) -> Stream
+        imports E = TlsBackend, N = TcpTurn
+    {
+        if timeout_ms == 0 {
+            return Stream { engine: E.open(&""), socket: N.idle(), status: TIMED_OUT, transfer_status: IO_FAILURE }
+        }
+        let kind = peer_kind(peer)
+        if port == 0 or kind == 0 or valid_trust_path(trust_path) == false {
+            return Stream { engine: E.open(&""), socket: N.idle(), status: INVALID, transfer_status: IO_FAILURE }
+        }
+        let deadline = deadline_after(timeout_ms)
+        if deadline == 0 {
+            return Stream { engine: E.open(&""), socket: N.idle(), status: IO_FAILURE, transfer_status: IO_FAILURE }
+        }
+        let mutable engine = open_engine(peer, trust_path)
+        if E.configured(&engine) == false {
+            let status = if trust_path.len == 0 { INVALID } else { IO_FAILURE }
+            return Stream { engine: engine, socket: N.idle(), status: status, transfer_status: IO_FAILURE }
+        }
+        let mutable socket = start_socket(peer, kind, port, deadline, false)
+        let mutable dial = finish_dial(&mutable socket, deadline)
+        if kind == 1 and dial == IO_FAILURE {
+            N.close_stream(socket);
+            socket = start_socket(peer, kind, port, deadline, true)
+            dial = finish_dial(&mutable socket, deadline)
+        };
+        let status = if dial == OK { handshake(&mutable engine, &mutable socket, deadline) } else { dial }
+        if status != OK {
+            N.abort_stream(&mutable socket);
+            E.abort(&mutable engine);
+        };
+        Stream { engine: engine, socket: socket, status: status, transfer_status: if status == OK { OK } else { IO_FAILURE } }
+    }
+
+    function connect_status(stream: &Stream) -> TlsConnect {
+        let status = stream.status
+        if status == OK { return TlsEstablished }
+        if status == INVALID { return TlsInvalidEndpoint }
+        if status == 4 or status == 5 { return TlsPeerRejected }
+        if status == TIMED_OUT { return TlsConnectTimedOut }
+        TlsConnectFailed(status)
+    }
+
+    private function flush_until(engine: &mutable E.Session, socket: &mutable N.Stream, deadline: UInt64) -> UInt32
+        imports E = TlsBackend, N = TcpTurn effects { host_io, read(engine), write(engine), read(socket), write(socket) }
+    {
+        while true {
+            let before = time_status(deadline)
+            if before != OK { return before }
+            let state = state_bits(engine)
+            if state.status != OK { return state.status }
+            if state.value / 2 modulo 2 == 0 { return OK }
+            let step = flush(engine, socket)
+            if step == WAIT_OUTPUT {
+                let waited = wait_socket(&socket, deadline, true)
+                if waited != OK { return waited }
+            } else if step != OK { return step };
+        }
+        IO_FAILURE
+    }
+
+    private function transfer_failure(status: UInt32) -> TlsTransfer
+        ensures result.count == 0
+    {
+        if status == TIMED_OUT { return TlsTransfer { status: TlsTransferTimedOut, count: 0, error: 0 } }
+        TlsTransfer { status: TlsTransferFailed, count: 0, error: status }
+    }
+
+    private function retire(stream: &mutable Stream, status: UInt32) -> ()
+        imports E = TlsBackend, N = TcpTurn effects { host_io, read(stream), write(stream) }
+    {
+        N.abort_stream(&mutable stream.socket);
+        E.abort(&mutable stream.engine);
+        stream.transfer_status = status
+    }
+
+    private function send_plaintext(engine: &mutable E.Session, socket: &mutable N.Stream, input: &Slice<UInt8>,
+        deadline: UInt64) -> TlsTransfer imports E = TlsBackend, N = TcpTurn, B = Bytes
+        effects { host_io, read(input), read(engine), write(engine), read(socket), write(socket) }
+        ensures result.count <= input.len
+    {
+        let count = if input.len < WINDOW { input.len } else { WINDOW }
+        let mutable scratch: [UInt8; WINDOW] = [0; WINDOW]
+        while true {
+            let flushed = flush_until(engine, socket, deadline)
+            if flushed != OK { return transfer_failure(flushed) }
+            B.copy(&mutable scratch, 0, input, 0, count);
+            let report = E.call(engine, 3, &mutable scratch[0..count])
+            if report.status == OK {
+                let accepted = UnsignedWord(report.value)
+                if accepted == 0 or accepted > count { return transfer_failure(IO_FAILURE) }
+                let written = flush_until(engine, socket, deadline)
+                if written != OK { return transfer_failure(written) }
+                return TlsTransfer { status: TlsProgress, count: accepted, error: 0 }
+            }
+            if report.status != WOULD_BLOCK { return transfer_failure(report.status) }
+        }
+        transfer_failure(IO_FAILURE)
+    }
+
+    function send_until(stream: &mutable Stream, input: &Slice<UInt8>, deadline: UInt64) -> TlsTransfer {
+        if stream.transfer_status != OK { return transfer_failure(IO_FAILURE) }
+        if input.len == 0 { return TlsTransfer { status: TlsProgress, count: 0, error: 0 } }
+        let sent = send_plaintext(&mutable stream.engine, &mutable stream.socket, input, deadline)
+        if sent.status != TlsProgress { retire(stream, IO_FAILURE); };
+        sent
+    }
+
+    private function receive_plaintext(engine: &mutable E.Session, socket: &mutable N.Stream, output: &mutable Slice<UInt8>,
+        deadline: UInt64) -> TlsTransfer imports E = TlsBackend, N = TcpTurn, B = Bytes
+        effects { host_io, read(engine), write(engine), read(socket), write(socket), write(output) }
+        ensures result.count <= output.len
+    {
+        let limit = if output.len < WINDOW { output.len } else { WINDOW }
+        let mutable scratch: [UInt8; WINDOW] = [0; WINDOW]
+        while true {
+            let before = time_status(deadline)
+            if before != OK { return transfer_failure(before) }
+            let report = E.call(engine, 4, &mutable scratch[0..limit])
+            if report.status == OK {
+                let count = UnsignedWord(report.value)
+                if count == 0 or count > limit { return transfer_failure(IO_FAILURE) }
+                B.copy(output, 0, &scratch, 0, count);
+                return TlsTransfer { status: TlsProgress, count: count, error: 0 }
+            }
+            if report.status == CLOSED { return TlsTransfer { status: TlsPeerClosed, count: 0, error: 0 } }
+            if report.status != WOULD_BLOCK { return transfer_failure(report.status) }
+            let flushed = flush_until(engine, socket, deadline)
+            if flushed != OK { return transfer_failure(flushed) }
+            let step = feed(engine, socket)
+            if step == WAIT_INPUT {
+                let waited = wait_socket(&socket, deadline, false)
+                if waited != OK { return transfer_failure(waited) }
+            } else if step != OK { return transfer_failure(step) };
+        }
+        transfer_failure(IO_FAILURE)
+    }
+
+    function receive_until(stream: &mutable Stream, output: &mutable Slice<UInt8>, deadline: UInt64) -> TlsTransfer {
+        if stream.transfer_status == CLOSED { return TlsTransfer { status: TlsPeerClosed, count: 0, error: 0 } }
+        if stream.transfer_status != OK { return transfer_failure(IO_FAILURE) }
+        if output.len == 0 { return TlsTransfer { status: TlsProgress, count: 0, error: 0 } }
+        let received = receive_plaintext(&mutable stream.engine, &mutable stream.socket, output, deadline)
+        if received.status == TlsPeerClosed { retire(stream, CLOSED); };
+        if received.status == TlsTransferFailed { retire(stream, IO_FAILURE); };
+        received
+    }
+
+    function close(stream: Stream) -> () imports E = TlsBackend, N = TcpTurn {
+        let mutable owner = stream
+        if owner.transfer_status == OK {
+            let mutable empty: [UInt8; 1] = [0; 1]
+            if E.call(&mutable owner.engine, 7, &mutable empty[0..0]).status == OK {
+                flush(&mutable owner.engine, &mutable owner.socket);
+            }
+        };
+        E.close(owner.engine);
+        N.close_stream(owner.socket);
+    }
+}

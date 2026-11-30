@@ -1,0 +1,170 @@
+record ReadContiguousBody<Stream> {
+    connection: Stream, status: FetchStatus,
+    committed: UnsignedWord, published: UnsignedWord, acknowledged: UnsignedWord,
+}
+
+function fixed_offer(available: UnsignedWord, remaining: UnsignedWord) -> UnsignedWord
+    ensures result <= available and result <= remaining and (result == available or result == remaining)
+    terminates
+{
+    if available <= remaining { available } else { remaining }
+}
+
+function commit_fixed_offer(window: &mutable B.BufferWindow, count: UnsignedWord, remaining: UnsignedWord)
+    -> UnsignedWord imports B = BufferedBytes effects { read(window), write(window) }
+    requires window.first <= window.last and count <= window.last - window.first and count <= remaining
+    ensures window.last == old(window.last) and window.first == to_natural(old(window.first)) + to_natural(count)
+        and window.first <= window.last and to_natural(result) + to_natural(count) == to_natural(remaining)
+    terminates
+{
+    B.discard(window, count)
+    remaining - count
+}
+
+function read_contiguous_body(
+    connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>, window: &mutable B.BufferWindow,
+    declared: UnsignedWord, until_eof: Bool, deadline: UInt64,
+) -> ReadContiguousBody<Result<Net.Stream, Secure.Stream>> imports Net = Tcp, Secure = Tls, B = BufferedBytes
+    effects { host_io, read(input), write(input), read(window), write(window) }
+    requires window.first <= window.last and window.last <= input.len and input.len <= READ_BYTES
+    requires if until_eof { declared <= DECODED_LIMIT } else { true }
+    ensures erased_byte_result(transcript, to_natural(result.published) + result.acknowledged,
+        window.first <= window.last and window.last <= input.len
+            and old(window.last) - old(window.first) <= result.published
+            and result.committed <= result.acknowledged and result.acknowledged <= result.published
+            and result.acknowledged == sum_returns(emit_body) and result.acknowledged <= declared
+            and to_natural(result.committed) + window.last == to_natural(result.published) + window.first
+            and same_sequence(byte_window(captured_bytes(transcript), 0, old(window.last) - old(window.first)),
+                byte_window(old(input), old(window.first), old(window.last) - old(window.first)))
+            and same_sequence(byte_window(captured_bytes(transcript), result.committed, window.last - window.first),
+                byte_window(input, window.first, window.last - window.first))
+            and same_sequence(byte_window(captured_bytes(transcript), result.published, result.acknowledged),
+                byte_window(captured_bytes(transcript), 0, result.acknowledged))
+            and match result.status {
+                FetchComplete => declared <= DECODED_LIMIT and result.committed == result.acknowledged
+                    and (if until_eof { window.first == window.last } else { result.acknowledged == declared }),
+                ResponseLimit => if until_eof {
+                    result.committed == declared and result.acknowledged == declared and window.first < window.last
+                } else {
+                    declared > DECODED_LIMIT and result.committed == 0 and result.acknowledged == 0
+                        and window.first == old(window.first) and window.last == old(window.last)
+                },
+                TruncatedResponse => until_eof == false and declared <= DECODED_LIMIT and result.acknowledged < declared
+                    and result.committed == result.acknowledged and window.first == window.last,
+                ExchangeTimedOut => declared <= DECODED_LIMIT and (until_eof or result.acknowledged < declared)
+                    and result.committed == result.acknowledged and window.first == window.last,
+                NetworkFailure => declared <= DECODED_LIMIT and (until_eof or result.acknowledged < declared)
+                    and result.committed == result.acknowledged and window.first == window.last,
+                OutputFailure => declared <= DECODED_LIMIT and result.acknowledged < declared,
+                InvalidArguments => false,
+                InvalidResponse => false,
+                HttpFailure => false,
+                NameResolutionFailure => false,
+                PeerAuthenticationFailure => false,
+    })
+{
+    let initial = window.last - window.first
+    let mutable published = initial
+    proof {
+        assert capture_bytes(history, byte_window(input, window.first, published))
+        assert capture_bytes(stdout, arbitrary_bytes(0))
+    }
+    if declared > DECODED_LIMIT {
+        proof { assert capture_bytes(transcript, captured_bytes(history)) }
+        return ReadContiguousBody { connection: connection, status: ResponseLimit,
+            committed: 0, published: published, acknowledged: 0 }
+    }
+    let mutable stream = connection
+    let mutable remaining = declared
+    let mutable committed: UnsignedWord = 0
+    while true
+        invariant window.first <= window.last and window.last <= input.len
+        invariant to_natural(remaining) + sum_returns(emit_body) == to_natural(declared)
+        invariant committed == sum_returns(emit_body)
+        invariant to_natural(committed) + window.last == to_natural(published) + window.first
+        invariant capture_extent(history, published)
+        invariant initial <= published
+        invariant same_sequence(byte_window(captured_bytes(history), 0, initial),
+            byte_window(old(input), old(window.first), initial))
+        invariant same_sequence(byte_window(captured_bytes(history), committed, window.last - window.first),
+            byte_window(input, window.first, window.last - window.first))
+        invariant capture_extent(stdout, committed)
+        invariant same_sequence(byte_window(captured_bytes(stdout), 0, committed),
+            byte_window(captured_bytes(history), 0, committed))
+    {
+        if remaining == 0 and until_eof == false {
+            proof {
+                assert capture_bytes(transcript, byte_concat(
+                    byte_window(captured_bytes(history), 0, published), byte_window(captured_bytes(stdout), 0, committed)))
+            }
+            return ReadContiguousBody { connection: stream, status: FetchComplete,
+                committed: committed, published: published, acknowledged: committed }
+        }
+        if window.first == window.last {
+            let received = refill(stream, input, window, deadline)
+            stream = received.connection
+            if received.state == WireProgress {
+                proof {
+                    assert capture_bytes(history, byte_concat(
+                        byte_window(captured_bytes(history), 0, published), byte_window(input, 0, received.count)))
+                    assert committed == published
+                    assert same_sequence(byte_window(captured_bytes(history), committed, received.count),
+                        byte_window(input, 0, received.count))
+                }
+                published = published + UnsignedWord(received.count)
+            } else {
+                proof {
+                    assert capture_bytes(transcript, byte_concat(
+                        byte_window(captured_bytes(history), 0, published), byte_window(captured_bytes(stdout), 0, committed)))
+                }
+                let status = match received.state {
+                    WireEnded => if until_eof { FetchComplete } else { TruncatedResponse },
+                    WireTimeout => ExchangeTimedOut,
+                    WireFailed => NetworkFailure,
+                    WireProgress => InvalidResponse,
+                }
+                return ReadContiguousBody { connection: stream, status: status,
+                    committed: committed, published: published, acknowledged: committed }
+            }
+        }
+        if remaining == 0 {
+            proof {
+                assert capture_bytes(transcript, byte_concat(
+                    byte_window(captured_bytes(history), 0, published), byte_window(captured_bytes(stdout), 0, committed)))
+            }
+            return ReadContiguousBody { connection: stream, status: ResponseLimit,
+                committed: committed, published: published, acknowledged: committed }
+        }
+        let first = window.first
+        let last = window.last
+        let count = fixed_offer(last - first, remaining)
+        let acknowledged = emit_body(&input, first, count)
+        proof {
+            assert capture_bytes(stdout, byte_concat(
+                byte_window(captured_bytes(stdout), 0, committed), byte_window(input, first, acknowledged)))
+            assert same_sequence(byte_window(captured_bytes(stdout), 0, committed + acknowledged),
+                byte_window(captured_bytes(history), 0, committed + acknowledged))
+        }
+        if acknowledged < count {
+            proof {
+                assert capture_bytes(transcript, byte_concat(
+                    byte_window(captured_bytes(history), 0, published),
+                    byte_window(captured_bytes(stdout), 0, committed + acknowledged)))
+            }
+            return ReadContiguousBody { connection: stream, status: OutputFailure,
+                committed: committed, published: published, acknowledged: committed + acknowledged }
+        }
+        proof {
+            assert same_sequence(byte_window(captured_bytes(history), committed + count, last - first - count),
+                byte_window(input, first + count, last - first - count))
+        }
+        remaining = commit_fixed_offer(window, count, remaining)
+        committed = committed + count
+    }
+    proof {
+        assert capture_bytes(transcript, byte_concat(
+            byte_window(captured_bytes(history), 0, published), byte_window(captured_bytes(stdout), 0, committed)))
+    }
+    ReadContiguousBody { connection: stream, status: InvalidResponse,
+        committed: committed, published: published, acknowledged: committed }
+}

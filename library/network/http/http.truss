@@ -1,0 +1,530 @@
+enum HttpHeadKind {
+    MalformedHead, NoBody, FixedLength, Chunked, UnsupportedTransfer,
+    UnsupportedExpectation, UnsupportedVersion, ContentLengthOverflow,
+}
+
+record RequestHead {
+    kind: HttpHeadKind,
+    method: UInt8,
+    target_start: UnsignedWord,
+    target_end: UnsignedWord,
+    content_length: UnsignedWord,
+    minor: UInt8,
+    keep_alive: Bool,
+    expect_continue: Bool,
+}
+
+// Status zero admits the parsed head to application routing. The three
+// option fields are one when the corresponding behavior is selected.
+record RequestFraming {
+    status: UInt16,
+    method: UInt8,
+    target_start: UnsignedWord,
+    target_end: UnsignedWord,
+    content_length: UnsignedWord,
+    minor: UInt8,
+    chunked: UInt8,
+    keep_alive: UInt8,
+    expect_continue: UInt8,
+}
+
+// At most one condition can be selected. An ordinary target uses its path span.
+record RequestRoute {
+    malformed: UInt8,
+    asterisk: UInt8,
+    implicit_root: UInt8,
+    path_start: UnsignedWord,
+    path_end: UnsignedWord,
+}
+
+enum HttpHeaderKind { MalformedHeader, HeaderField, HeaderEnd }
+
+record HttpHeader {
+    kind: HttpHeaderKind,
+    next: UnsignedWord,
+    name_start: UnsignedWord,
+    name_end: UnsignedWord,
+    value_start: UnsignedWord,
+    value_end: UnsignedWord,
+}
+
+enum HttpTargetKind { MalformedTarget, OriginTarget, AbsoluteTarget, AsteriskTarget }
+
+record RequestTarget {
+    kind: HttpTargetKind,
+    authority_start: UnsignedWord,
+    authority_end: UnsignedWord,
+    path_start: UnsignedWord,
+    path_end: UnsignedWord,
+    query_start: UnsignedWord,
+    query_end: UnsignedWord,
+}
+
+enum HttpChunkKind { MalformedChunk, DataChunk, LastChunk, ChunkSizeOverflow }
+record ChunkHead { kind: HttpChunkKind, length: UnsignedWord }
+enum HttpTrailerKind { MalformedTrailer, TrailerField, TrailersDone }
+record HttpDelimiterScan { consumed: UnsignedWord, matched: UInt8, complete: Bool }
+record HttpPayloadSpan { consumed: UnsignedWord, remaining: UnsignedWord }
+
+enum HttpResponseFraming {
+    ResponseNoBody, ResponseFixedLength, ResponseChunked, ResponseCloseDelimited,
+}
+
+record ResponseHead {
+    minor: UInt8,
+    status: UInt16,
+    framing: HttpResponseFraming,
+    content_length: UnsignedWord,
+    keep_alive: Bool,
+}
+
+record ChunkFraming { status: UInt16, last: UInt8, length: UnsignedWord }
+record TrailerFraming { status: UInt16, last: UInt8 }
+
+record FramingStep { consumed: UnsignedWord, complete: Bool }
+
+contract Http {
+    // The caller sets the scan limit by passing a bounded view. Return the
+    // end of the first delimiter at or after start, or zero if absent.
+    function request_head_end(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        ensures if result == 0 { true } else {
+            if to_natural(start) + 4 <= to_natural(result) and result <= input.len {
+                input[result - 4] == '\r' and input[result - 3] == '\n'
+                    and input[result - 2] == '\r' and input[result - 1] == '\n'
+            } else { false }
+        }
+        terminates
+
+    // Input is exactly the request line, fields, and final empty line.
+    // The method codes are GET (1), POST (2), HEAD (3), and any other token (4).
+    // The original method token ends one byte before target_start.
+    function parse_request_head(input: &Slice<UInt8>) -> RequestHead
+        effects { read(input) }
+        ensures result.target_start <= result.target_end and result.target_end <= input.len
+        terminates
+
+    function parse_request_framing(input: &Slice<UInt8>) -> RequestFraming
+        effects { read(input) }
+        ensures result.target_start <= result.target_end and result.target_end <= input.len
+            and result.minor <= 1 and result.chunked <= 1 and result.keep_alive <= 1
+            and result.expect_continue <= 1
+        terminates
+        deterministic_bytes
+
+    function parse_request_route(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+        -> RequestRoute effects { read(input) }
+        ensures result.path_start <= result.path_end and result.path_end <= input.len
+            and to_natural(result.malformed) + result.asterisk + result.implicit_root <= 1
+        terminates
+        deterministic_bytes
+
+    // Start at zero to skip the request line. Continue with the returned next
+    // offset until HeaderEnd. The original name and trimmed value are views.
+    function next_header(input: &Slice<UInt8>, start: UnsignedWord) -> HttpHeader
+        effects { read(input) }
+        ensures result.name_start <= result.name_end and result.name_end <= result.value_start
+            and result.value_start <= result.value_end and result.value_end <= result.next
+            and result.next <= input.len
+        terminates
+        deterministic_bytes
+
+    // The path excludes the query. A plain HTTP absolute URI with no path
+    // returns an empty path span, which an origin can route as slash.
+    // An absolute target supplies its own authority instead of the Host value.
+    function parse_request_target(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+        -> RequestTarget effects { read(input) }
+        ensures result.authority_start <= result.authority_end and result.authority_end <= input.len
+            and result.path_start <= result.path_end and result.path_end <= result.query_start
+            and result.query_start <= result.query_end and result.query_end <= input.len
+        terminates
+
+    // Return the offset after CRLF or zero when no complete line is present.
+    // Resume a split line at the previous input length minus one.
+    function framing_line_end(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        ensures if result == 0 { true } else {
+            if to_natural(start) + 2 <= to_natural(result) and result <= input.len {
+                input[result - 2] == '\r' and input[result - 1] == '\n'
+            } else { false }
+        }
+        terminates
+        deterministic_bytes
+
+    // Pass matched from the preceding incomplete scan, or zero to start.
+    // An invalid prefix starts a fresh scan. A complete scan leaves all
+    // following bytes in input[consumed..input.len].
+    function scan_head_delimiter(input: &Slice<UInt8>, prefix: UInt8) -> HttpDelimiterScan
+        effects { read(input) }
+        ensures result.consumed <= input.len and result.matched < 4
+            and (if result.complete {
+                result.consumed > 0 and result.matched == 0
+                    and to_natural(result.consumed) + to_natural(prefix) >= 4
+            } else { result.consumed == input.len })
+            and (if result.complete == false and result.consumed > 0 and result.matched == 0 { input[result.consumed - 1] != '\r' } else { true })
+            and (if result.complete == false and result.consumed >= 2 and result.matched == 0 and input[result.consumed - 1] == '\n' {
+                input[result.consumed - 2] != '\r'
+            } else { true })
+            and (if result.complete == false and result.consumed > 0 and result.matched == 1 { input[result.consumed - 1] == '\r' } else { true })
+            and (if result.complete == false and result.consumed >= 3 and result.matched == 1 and input[result.consumed - 2] == '\n' {
+                input[result.consumed - 3] != '\r'
+            } else { true })
+            and (if result.complete == false and result.consumed > 0 and result.matched == 2 {
+                input[result.consumed - 1] == '\n' and (if result.consumed >= 2 { input[result.consumed - 2] == '\r' } else { prefix == 1 })
+            } else { true })
+            and (if result.complete == false and result.consumed > 0 and result.matched == 3 {
+                input[result.consumed - 1] == '\r' and (if result.consumed >= 3 {
+                    input[result.consumed - 2] == '\n' and input[result.consumed - 3] == '\r'
+                } else {
+                    if result.consumed == 1 { prefix == 2 }
+                    else { prefix == 1 and input[result.consumed - 2] == '\n' }
+                })
+            } else { true })
+            and (if result.consumed == 0 {
+                if prefix < 4 { result.matched == prefix } else { result.matched == 0 }
+            } else { true })
+            and (if result.complete == false and result.consumed == 1 and result.matched == 0
+                and input[result.consumed - 1] == '\n' { prefix != 1 } else { true })
+            and (if result.complete == false and result.consumed == 1 and result.matched == 1 { prefix != 2 } else { true })
+            and (if result.complete == false and result.consumed == 2 and result.matched == 1
+                and input[result.consumed - 2] == '\n' { prefix != 1 } else { true })
+            and (if result.complete and result.consumed >= 1 {
+                input[result.consumed - 1] == '\n'
+            } else { true })
+            and (if result.complete and result.consumed >= 2 {
+                input[result.consumed - 2] == '\r'
+            } else { true })
+            and (if result.complete and result.consumed >= 3 {
+                input[result.consumed - 3] == '\n'
+            } else { true })
+            and (if result.complete and result.consumed >= 4 {
+                input[result.consumed - 4] == '\r'
+            } else { true })
+            and (if result.complete and result.consumed == 1 { prefix == 3 } else { true })
+            and (if result.complete and result.consumed == 2 { prefix == 2 } else { true })
+            and (if result.complete and result.consumed == 3 { prefix == 1 } else { true })
+        terminates
+
+    model lemma next_head_state_two(input: &Slice<UInt8>, end: UnsignedWord, matched: UInt8, next: UInt8, byte: UInt8, prefix: UInt8) {
+        requires end > 0 and end <= input.len
+        requires byte == input[end - 1]
+        requires if next == 2 { byte == '\n' } else { true }
+        requires if end >= 2 and matched == 1 { input[end - 2] == '\r' } else { true }
+        requires if next == 2 { matched == 1 } else { true }
+        requires if end == 1 { matched == prefix } else { true }
+        ensures if end > 0 and next == 2 {
+            input[end - 1] == '\n' and (if end >= 2 { input[end - 2] == '\r' } else { prefix == 1 })
+        } else { true }
+        decreases 0
+        proof {
+            if next == 2 {
+                proof { assert matched == 1 }
+                proof { assert input[end - 1] == '\n' }
+                if end >= 2 {
+                    proof { assert input[end - 2] == '\r' }
+                } else {
+                    proof { assert end == 1; assert matched == prefix; assert prefix == 1 }
+                }
+            }
+        }
+    }
+
+    model lemma no_next_head_tail_two(input: &Slice<UInt8>, at: UnsignedWord, matched: UInt8, next: UInt8, byte: UInt8) {
+        requires at < input.len
+        requires if at > 0 { matched < 4 } else { true }
+        requires if byte == '\n' and next != 2 { matched != 1 } else { true }
+        requires if byte == '\n' { matched != 3 } else { true }
+        requires if at > 0 and matched == 0 { input[at - 1] != '\r' } else { true }
+        requires if at > 0 and matched == 2 { input[at - 1] == '\n' } else { true }
+        ensures if at > 0 and byte == '\n' and next != 2 { input[at - 1] != '\r' } else { true }
+        decreases 0
+        proof {
+            if at > 0 and byte == '\n' and next != 2 {
+                proof { assert at > 0; assert matched < 4 }
+                proof { assert matched != 1 and matched != 3 }
+                if matched == 0 {
+                    proof { assert input[at - 1] != '\r' }
+                } else {
+                    proof {
+                        assert matched == 2
+                        assert input[at - 1] == '\n'
+                        assert input[at - 1] != '\r'
+                    }
+                }
+            }
+        }
+    }
+
+    model lemma next_head_state_three(input: &Slice<UInt8>, end: UnsignedWord, matched: UInt8, next: UInt8, prefix: UInt8) {
+        requires end > 0 and end <= input.len
+        requires if next == 3 { input[end - 1] == '\r' } else { true }
+        requires if end >= 3 and matched == 2 { input[end - 2] == '\n' } else { true }
+        requires if end >= 3 and matched == 2 { input[end - 3] == '\r' } else { true }
+        requires if next == 3 { matched == 2 } else { true }
+        requires if end == 1 { matched == prefix } else { true }
+        requires if end == 2 and matched == 2 { prefix == 1 } else { true }
+        requires if end == 2 and matched == 2 { input[end - 2] == '\n' } else { true }
+        ensures if end > 0 and next == 3 {
+            input[end - 1] == '\r' and (if end >= 3 {
+                input[end - 2] == '\n' and input[end - 3] == '\r'
+            } else {
+                if end == 1 { prefix == 2 } else { prefix == 1 and input[end - 2] == '\n' }
+            })
+        } else { true }
+        decreases 0
+        proof {
+            if next == 3 {
+                proof { assert matched == 2 }
+                proof { assert input[end - 1] == '\r' }
+                if end >= 3 {
+                    proof {
+                        assert input[end - 2] == '\n'
+                        assert input[end - 3] == '\r'
+                    }
+                } else if end == 1 {
+                    proof { assert matched == prefix; assert prefix == 2 }
+                } else if end == 2 {
+                    proof {
+                        assert prefix == 1
+                        assert input[end - 2] == '\n'
+                    }
+                }
+            }
+        }
+    }
+
+    model lemma no_next_head_tail_three(input: &Slice<UInt8>, at: UnsignedWord, matched: UInt8,
+        next: UInt8) {
+        requires at < input.len
+        requires if at > 0 { matched < 4 } else { true }
+        requires if next == 1 { matched != 2 } else { true }
+        requires if at >= 2 and matched == 0 and input[at - 1] == '\n' {
+            input[at - 2] != '\r'
+        } else { true }
+        requires if at > 0 and matched == 1 { input[at - 1] == '\r' } else { true }
+        requires if at > 0 and matched == 3 { input[at - 1] == '\r' } else { true }
+        ensures if at >= 2 and next == 1 and input[at - 1] == '\n' {
+            input[at - 2] != '\r'
+        } else { true }
+        decreases 0
+        proof {
+            if at >= 2 and next == 1 {
+                proof { assert at > 0; assert matched < 4 }
+                proof { assert matched != 2 }
+                if matched == 0 {
+                    proof {
+                        assert if input[at - 1] == '\n' { input[at - 2] != '\r' } else { true }
+                    }
+                } else if matched == 1 {
+                    proof { assert input[at - 1] == '\r' }
+                } else if matched == 3 {
+                    proof { assert input[at - 1] == '\r' }
+                }
+            }
+        }
+    }
+
+    model lemma first_head_misses(at: UnsignedWord, matched: UInt8, next: UInt8, byte: UInt8,
+        prefix: UInt8) {
+        requires if at == 0 { matched == prefix } else { true }
+        requires if byte == '\n' and next != 2 { matched != 1 } else { true }
+        requires if next == 1 { matched != 2 } else { true }
+        ensures (if at == 0 and next == 0 and byte == '\n' { prefix != 1 } else { true })
+            and (if at == 0 and next == 1 { prefix != 2 } else { true })
+        decreases 0
+        proof {
+            if at == 0 {
+                proof { assert matched == prefix }
+                if next == 0 and byte == '\n' {
+                    proof { assert matched != 1; assert prefix != 1 }
+                }
+                if next == 1 {
+                    proof { assert matched != 2; assert prefix != 2 }
+                }
+            }
+        }
+    }
+
+    model lemma no_second_head_tail_three(input: &Slice<UInt8>, at: UnsignedWord,
+        matched: UInt8, next: UInt8, prefix: UInt8) {
+        requires at < input.len
+        requires if at > 0 { matched < 4 } else { true }
+        requires if next == 1 { matched != 2 } else { true }
+        requires if at == 1 and matched == 0 and input[at - 1] == '\n' { prefix != 1 } else { true }
+        requires if at > 0 and matched == 1 { input[at - 1] == '\r' } else { true }
+        requires if at > 0 and matched == 3 { input[at - 1] == '\r' } else { true }
+        ensures if at == 1 and next == 1 and input[at - 1] == '\n' { prefix != 1 } else { true }
+        decreases 0
+        proof {
+            if at == 1 and next == 1 {
+                proof { assert at > 0; assert matched < 4; assert matched != 2 }
+                if matched == 0 {
+                    proof { assert if input[at - 1] == '\n' { prefix != 1 } else { true } }
+                } else if matched == 1 {
+                    proof { assert input[at - 1] == '\r' }
+                } else if matched == 3 {
+                    proof { assert input[at - 1] == '\r' }
+                }
+            }
+        }
+    }
+
+    // Return the offset after CRLFCRLF, or zero if no complete head is present.
+    function framing_head_end(input: &Slice<UInt8>) -> UnsignedWord
+        effects { read(input) }
+        ensures if result == 0 { true } else {
+            if 4 <= result and result <= input.len {
+                input[result - 4] == '\r' and input[result - 3] == '\n'
+                    and input[result - 2] == '\r' and input[result - 1] == '\n'
+            } else { false }
+        }
+        terminates
+
+    function scan_line_delimiter(input: &Slice<UInt8>, prefix: UInt8) -> HttpDelimiterScan
+        effects { read(input) }
+        ensures result.consumed <= input.len and result.matched < 2
+            and (if result.complete {
+                result.consumed > 0 and result.matched == 0
+                    and to_natural(result.consumed) + to_natural(prefix) >= 2
+            } else { result.consumed == input.len })
+        terminates
+
+    // Take a fixed-length body prefix without advancing into another frame.
+    function take_payload(available: UnsignedWord, remaining: UnsignedWord) -> HttpPayloadSpan
+        ensures result.consumed <= available and result.consumed <= remaining
+            and (result.consumed == available or result.remaining == 0)
+            and to_natural(result.consumed) + to_natural(result.remaining) == to_natural(remaining)
+        terminates
+
+    // The input is one complete CRLF-terminated line, without following data.
+    function parse_chunk_head(line: &Slice<UInt8>) -> ChunkHead effects { read(line) }
+        ensures if result.length == 0 { true } else {
+            if line.len >= 3 {
+                line[line.len - 2] == '\r' and line[line.len - 1] == '\n'
+            } else { false }
+        }
+        terminates
+        deterministic_bytes
+
+    function parse_trailer_line(line: &Slice<UInt8>) -> HttpTrailerKind
+        effects { read(line) }
+        terminates
+        deterministic_bytes
+
+    function parse_chunk_framing(line: &Slice<UInt8>) -> ChunkFraming effects { read(line) }
+        ensures result.last <= 1
+        terminates
+        deterministic_bytes
+
+    function parse_trailer_framing(line: &Slice<UInt8>) -> TrailerFraming effects { read(line) }
+        ensures result.last <= 1
+        terminates
+        deterministic_bytes
+
+    function response_head(
+        minor: UInt8, status: UInt16, framing: HttpResponseFraming,
+        content_length: UnsignedWord, keep_alive: Bool,
+    ) -> ResponseHead
+        ensures result.minor == minor and result.status == status
+            and result.content_length == content_length and result.keep_alive == keep_alive
+        terminates
+
+    // An empty content_type omits the field. A failed write returns zero
+    // and preserves output. The caller sends any corresponding content.
+    function write_response_head(
+        output: &mutable Slice<UInt8>, response: &ResponseHead, content_type: &Slice<UInt8>,
+    ) -> UnsignedWord effects { write(output), read(response), read(content_type) }
+        ensures result <= output.len and (if result == 0 { unchanged(output) } else { true })
+        terminates
+
+    // Additional fields end in CRLF and omit the final empty line. Framing
+    // and connection fields belong to response; media type has its own input.
+    function write_response_head_with_fields(
+        output: &mutable Slice<UInt8>, response: &ResponseHead,
+        content_type: &Slice<UInt8>, fields: &Slice<UInt8>,
+    ) -> UnsignedWord effects { write(output), read(response), read(content_type), read(fields) }
+        ensures if result == 0 { unchanged(output) } else {
+            to_natural(fields.len) + 2 <= to_natural(result) and result <= output.len
+                and same_bytes(output, result - fields.len - 2, old(fields), 0, fields.len)
+        }
+        terminates
+
+    // Writes the hexadecimal size and CRLF. Send a separate CRLF after a
+    // nonzero chunk's content, or the trailer section after a zero chunk.
+    function write_chunk_head(output: &mutable Slice<UInt8>, length: UnsignedWord)
+        -> UnsignedWord effects { write(output) }
+        ensures if result == 0 { output.len < 18 and unchanged(output) }
+            else { 3 <= result and result <= 18 and result <= output.len }
+        terminates
+
+    // Append through the earliest complete CRLFCRLF or the available capacity.
+    // Pass the prefix already retained in storage and offer only unread bytes.
+    function append_first_head(
+        storage: &mutable Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>, used: UnsignedWord,
+    ) -> FramingStep effects { read(storage), write(storage), read(input), read(delimiter) }
+        requires used <= storage.len
+        requires delimiter.len == 4
+            and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+        requires byte_pattern_absent(byte_window(storage, 0, used), 13, 10, 13, 10)
+        ensures result.consumed <= input.len and to_natural(used) + to_natural(result.consumed) <= to_natural(storage.len)
+            and same_bytes(storage, 0, old(storage), 0, used)
+            and same_bytes(storage, used, input, 0, result.consumed)
+            and same_bytes(storage, used + result.consumed, old(storage), used + result.consumed,
+                storage.len - (used + result.consumed))
+            and (if result.complete == false and to_natural(used) + to_natural(result.consumed) < to_natural(storage.len) {
+                result.consumed == input.len
+            } else { true })
+            and (if result.complete {
+                result.consumed > 0 and to_natural(used) + to_natural(result.consumed) >= 4
+                    and byte_pattern_absent(byte_window(storage, 0, used + result.consumed - 1), 13, 10, 13, 10)
+                    and same_bytes(storage, used + result.consumed - 4, delimiter, 0, 4)
+            } else {
+                byte_pattern_absent(byte_window(storage, 0, used + result.consumed), 13, 10, 13, 10)
+            })
+        terminates
+
+    model lemma join_completed_head(storage: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+        end: UnsignedWord, count: UnsignedWord, complete: Bool) {
+        requires delimiter.len == 4
+        requires if complete { end >= 4 and end <= storage.len } else { true }
+        requires if complete and count < 4 {
+            same_bytes(storage, end - 4, delimiter, 0, 4 - count)
+                and same_bytes(storage, end - count, delimiter, 4 - count, count)
+        } else { true }
+        requires if complete and count >= 4 {
+            same_bytes(storage, end - 4, delimiter, 0, 4)
+        } else { true }
+        ensures if complete { same_bytes(storage, end - 4, delimiter, 0, 4) } else { true }
+        decreases 0
+        proof {
+            if complete {
+                if count < 4 {
+                    proof { assert same_bytes(storage, end - 4, delimiter, 0, 4) }
+                } else {
+                    proof { assert same_bytes(storage, end - 4, delimiter, 0, 4) }
+                }
+            }
+        }
+    }
+
+    function append_first_line(storage: &mutable Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+        used: UnsignedWord) -> FramingStep
+        effects { read(storage), write(storage), read(input), read(delimiter) }
+        requires to_natural(used) + to_natural(input.len) <= to_natural(storage.len)
+        requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+        requires byte_pattern_absent(byte_window(storage, 0, used), 13, 10)
+        ensures result.consumed <= input.len
+            and to_natural(used) + to_natural(result.consumed) <= to_natural(storage.len)
+            and same_bytes(storage, 0, old(storage), 0, used)
+            and same_bytes(storage, used, input, 0, result.consumed)
+            and same_bytes(storage, used + result.consumed, old(storage), used + result.consumed,
+                storage.len - (used + result.consumed))
+            and (if result.complete {
+                result.consumed > 0 and to_natural(used) + to_natural(result.consumed) >= 2
+                    and same_bytes(storage, used + result.consumed - 2, delimiter, 0, 2)
+                    and byte_pattern_absent(byte_window(storage, 0, used + result.consumed - 1), 13, 10)
+            } else {
+                result.consumed == input.len and byte_pattern_absent(byte_window(storage, 0, used + result.consumed), 13, 10)
+            })
+        terminates
+}

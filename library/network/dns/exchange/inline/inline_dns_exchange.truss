@@ -1,0 +1,445 @@
+implementation InlineDnsExchange of DnsExchange {
+    const MAX_PACKET: UnsignedWord = 4096
+    const MAX_RECORDS: UnsignedWord = 64
+    const MAX_ADDRESSES: UnsignedWord = 32
+    const VALID: UInt8 = 0
+    const MALFORMED: UInt8 = 1
+    const LIMIT: UInt8 = 2
+    const UNMATCHED: UInt8 = 1
+    const INVALID_QUERY: UInt8 = 2
+    const CYCLE: UInt8 = 3
+    const DEPTH: UInt8 = 4
+
+    private record QueryView { valid: Bool, id: UInt16, kind: UInt16, recursion: Bool, name_end: UnsignedWord }
+    private record Section { status: UInt8, end: UnsignedWord }
+    private record NameLabel { start: UnsignedWord, end: UnsignedWord, bound: UnsignedWord }
+    private record OwnerRecords { status: UInt8, alias: UnsignedWord, count: UnsignedWord, ttl: UInt32 }
+    private record AliasTarget {
+        status: UInt8, owner: UnsignedWord, count: UnsignedWord, hops: UInt8, minimum_ttl: UInt32,
+    }
+    private record ResponseView {
+        status: UInt8, start: UnsignedWord, answers: UnsignedWord, other: UnsignedWord, kind: UInt16, flags: UInt16, id: UInt16,
+    }
+
+    private function lower(byte: UInt8) -> UInt8 effects {} terminates {
+        if 'A' <= byte and byte <= 'Z' { byte + 32 } else { byte }
+    }
+
+    private function label_equal(expected: &Slice<UInt8>, candidate: &Slice<UInt8>) -> Bool
+        effects { read(expected), read(candidate) } terminates {
+        if expected.len != candidate.len { return false }
+        let mutable at: UnsignedWord = 0
+        while at < expected.len
+            invariant at <= expected.len and expected.len == candidate.len
+            decreases expected.len - at
+        {
+            if lower(expected[at]) != lower(candidate[at]) { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function uncompressed_name(name: &Slice<UInt8>) -> Bool effects { read(name) } terminates {
+        let mutable at: UnsignedWord = 0
+        while at < name.len invariant at <= name.len decreases name.len - at {
+            let label = UnsignedWord(name[at])
+            if label == 0 { return at + 1 == name.len }
+            if label > 63 or label + 1 > name.len - at { return false }
+            at = at + label + 1
+        }
+        false
+    }
+
+    private function read_label(packet: &Slice<UInt8>, start: UnsignedWord, bound: UnsignedWord) -> Option<NameLabel>
+        effects { read(packet) }
+        requires 12 <= start and start <= bound and bound <= packet.len
+        ensures match result {
+            Some(label) => 12 <= label.start and label.start <= label.end and label.end <= label.bound
+                and label.bound <= bound,
+            None => true,
+        }
+        terminates {
+        let mutable at = start
+        let mutable ceiling = bound
+        while at < ceiling invariant 12 <= at and at <= ceiling and ceiling <= bound decreases ceiling {
+            let width = UnsignedWord(packet[at])
+            if width <= 63 {
+                if width + 1 > ceiling - at { return None }
+                let content = at + 1
+                return Some(NameLabel { start: content, end: content + width, bound: ceiling })
+            }
+            if width < 192 or ceiling - at < 2 { return None }
+            let target = 256 * (width - 192) + UnsignedWord(packet[at + 1])
+            if target < 12 or target >= at { return None }
+            ceiling = at
+            at = target
+        }
+        None
+    }
+
+    // Both names are encoded in the same immutable message. Equality checks
+    // label lengths and ASCII case, including names that use different pointers.
+    private function name_equal(packet: &Slice<UInt8>, left: UnsignedWord, right: UnsignedWord) -> Bool
+        effects { read(packet) } terminates {
+        if left < 12 or left > packet.len or right < 12 or right > packet.len { return false }
+        let mutable a = left
+        let mutable b = right
+        let mutable a_bound = packet.len
+        let mutable b_bound = packet.len
+        let mutable labels: UnsignedWord = 128
+        while labels > 0
+            invariant 12 <= a and a <= a_bound and a_bound <= packet.len
+            invariant 12 <= b and b <= b_bound and b_bound <= packet.len
+            decreases labels
+        {
+            let lhs = match read_label(packet, a, a_bound) { Some(value) => value, None => { return false } }
+            let rhs = match read_label(packet, b, b_bound) { Some(value) => value, None => { return false } }
+            if lhs.start == lhs.end { return rhs.start == rhs.end }
+            if label_equal(&packet[lhs.start..lhs.end], &packet[rhs.start..rhs.end]) == false { return false }
+            a = lhs.end
+            b = rhs.end
+            a_bound = lhs.bound
+            b_bound = rhs.bound
+            labels = labels - 1
+        }
+        false
+    }
+
+    private function request_view(query: &Slice<UInt8>) -> QueryView
+        imports W = DnsWire effects { read(query) }
+        ensures if result.valid {
+            12 < result.name_end and result.name_end <= query.len
+                and (result.kind == 1 or result.kind == 28)
+        } else { true }
+        terminates {
+        let invalid = QueryView { valid: false, id: 0, kind: 0, recursion: false, name_end: 0 }
+        if query.len < 17 or query.len > 271 { return invalid }
+        let header = match W.header(query) { Some(value) => value, None => { return invalid } }
+        if (header.flags != 0 and header.flags != 256) or header.question_count != 1
+            or header.answer_count != 0 or header.authority_count != 0 or header.additional_count != 0 {
+            return invalid
+        }
+        let query_question = match W.question(query, 12) {
+            Some(value) => value, None => { return invalid },
+        }
+        if query_question.next != query.len or query_question.class != 1
+            or (query_question.kind != 1 and query_question.kind != 28) {
+            return invalid
+        }
+        let end = query.len - 4
+        if uncompressed_name(&query[12..end]) == false { return invalid }
+        QueryView { valid: true, id: header.id, kind: query_question.kind, recursion: header.flags == 256, name_end: end }
+    }
+
+    private function flags_match(flags: UInt16, recursion: Bool) -> Bool effects {} terminates {
+        // QR must be set, OPCODE and the reserved Z bit must be zero, and RD echoes the query.
+        flags / 2048 == 16 and flags / 64 modulo 2 == 0
+            and (flags / 256 modulo 2 == 1) == recursion
+    }
+
+    private function address_width(kind: UInt16) -> UnsignedWord effects {} terminates
+        ensures if kind == 1 { result == 4 } else { result == 16 }
+    {
+        if kind == 1 { 4 } else { 16 }
+    }
+
+    private function search_owner(packet: &Slice<UInt8>, owner: UnsignedWord, start: UnsignedWord,
+        end: UnsignedWord, kind: UInt16, maximum: UnsignedWord) -> OwnerRecords
+        imports W = DnsWire effects { read(packet) }
+        requires 12 <= start and start <= end and end <= packet.len
+        ensures if result.status == VALID {
+            result.count <= maximum and (if result.alias != 0 { 12 <= result.alias and result.alias < packet.len } else { true })
+        } else { true }
+        terminates {
+        let invalid = OwnerRecords { status: MALFORMED, alias: 0, count: 0, ttl: 0 }
+        let mutable at = start
+        let mutable found: UnsignedWord = 0
+        let mutable alias: UnsignedWord = 0
+        let mutable ttl: UInt32 = 0
+        while at < end
+            invariant start <= at and at <= end and found <= maximum
+            invariant if alias != 0 { 12 <= alias and alias < packet.len } else { true }
+            decreases end - at
+        {
+            let item = match W.resource_record(packet, at) {
+                Some(value) => value, None => { return invalid },
+            }
+            if item.next <= at or item.next > end { return invalid }
+            if item.class == 1 and (item.kind == 5 or item.kind == kind) and name_equal(packet, owner, at) {
+                if item.kind == 5 {
+                    if alias != 0 or item.data >= item.next { return invalid }
+                    match W.name_end(packet, item.data) {
+                        Some(after) => { if after != item.next { return invalid } },
+                        None => { return invalid },
+                    };
+                    alias = item.data
+                    ttl = item.ttl
+                } else {
+                    if item.next - item.data != address_width(kind) { return invalid }
+                    if found == maximum { return OwnerRecords { status: LIMIT, alias: 0, count: 0, ttl: 0 } }
+                    found = found + 1
+                }
+            }
+            at = item.next
+        }
+        if alias != 0 and found != 0 { return invalid }
+        OwnerRecords { status: VALID, alias: alias, count: found, ttl: ttl }
+    }
+
+    private function seen(packet: &Slice<UInt8>, aliases: &Slice<UnsignedWord>, target: UnsignedWord) -> Bool
+        effects { read(packet), read(aliases) } terminates {
+        let mutable at: UnsignedWord = 0
+        while at < aliases.len invariant at <= aliases.len decreases aliases.len - at {
+            if name_equal(packet, aliases[at], target) { return true }
+            at = at + 1
+        }
+        false
+    }
+
+    private function failed_chain(status: UInt8) -> AliasTarget
+        ensures result.status == status
+        terminates
+    {
+        AliasTarget { status: status, owner: 0, count: 0, hops: 0, minimum_ttl: 0 }
+    }
+
+    private function chase(packet: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord,
+        kind: UInt16, maximum: UnsignedWord) -> AliasTarget
+        effects { read(packet) }
+        requires 17 <= start and start <= end and end <= packet.len
+        ensures if result.status == VALID { 12 <= result.owner and result.owner < packet.len
+                and result.count <= maximum and result.hops <= 8 }
+    else { true }
+        terminates {
+        let mutable visited: [UnsignedWord; 9] = [0; 9]
+        let mutable owner: UnsignedWord = 12
+        let mutable hops: UnsignedWord = 0
+        let mutable ttl: UInt32 = 4294967295
+        while hops < 9 invariant hops <= 9 and 12 <= owner and owner < packet.len decreases 9 - hops {
+            visited[hops] = owner
+            let found = search_owner(packet, owner, start, end, kind, maximum)
+            if found.status != VALID { return failed_chain(found.status) }
+            if found.alias == 0 {
+                return AliasTarget { status: VALID, owner: owner, count: found.count, hops: UInt8(hops), minimum_ttl: ttl }
+            }
+            if seen(packet, &visited[0..hops + 1], found.alias) {
+                return failed_chain(CYCLE)
+            }
+            if hops == 8 { return failed_chain(DEPTH) }
+            if found.ttl < ttl { ttl = found.ttl }
+            owner = found.alias
+            hops = hops + 1
+        }
+        failed_chain(DEPTH)
+    }
+
+    private function skip_records(packet: &Slice<UInt8>, start: UnsignedWord, records: UnsignedWord) -> UnsignedWord
+        imports W = DnsWire effects { read(packet) }
+        requires start <= packet.len
+        ensures result <= packet.len
+        terminates {
+        let mutable at = start
+        let mutable remaining = records
+        while remaining > 0 invariant at <= packet.len decreases remaining {
+            let item = match W.resource_record(packet, at) {
+                Some(value) => value, None => { return 0 },
+            }
+            at = item.next
+            remaining = remaining - 1
+        }
+        at
+    }
+
+    private function complete_sections(packet: &Slice<UInt8>, records: UnsignedWord, other: UnsignedWord,
+        start: UnsignedWord) -> Section
+        imports W = DnsWire effects { read(packet) }
+        ensures if result.status == VALID { start <= result.end and result.end <= packet.len } else { true }
+        terminates {
+        let invalid = Section { status: MALFORMED, end: start }
+        if start < 17 or start > packet.len { return invalid }
+        if packet.len > MAX_PACKET or records > MAX_RECORDS or other > MAX_RECORDS - records {
+            return Section { status: LIMIT, end: start }
+        }
+        let answers = skip_records(packet, start, records)
+        if answers < start or skip_records(packet, answers, other) != packet.len { return invalid }
+        Section { status: VALID, end: answers }
+    }
+
+    private function response_view(query: &Slice<UInt8>, packet: &Slice<UInt8>) -> ResponseView
+        imports W = DnsWire effects { read(query), read(packet) }
+        ensures if result.status == VALID {
+            17 <= result.start and result.start <= packet.len and (result.kind == 1 or result.kind == 28)
+        } else { true }
+        terminates {
+        let ignored = ResponseView { status: UNMATCHED, start: 0, answers: 0, other: 0, kind: 0, flags: 0, id: 0 }
+        let request = request_view(query)
+        if request.valid == false {
+            return ResponseView { status: INVALID_QUERY, start: 0, answers: 0, other: 0, kind: 0, flags: 0, id: 0 }
+        }
+        let header = match W.header(packet) { Some(value) => value, None => { return ignored } }
+        if header.id != request.id or header.question_count != 1 or flags_match(header.flags, request.recursion) == false {
+            return ignored
+        }
+        let question = match W.question(packet, 12) { Some(value) => value, None => { return ignored } }
+        if question.kind != request.kind or question.class != 1
+            or label_equal(&query[12..request.name_end], &packet[12..question.next - 4]) == false {
+            return ignored
+        }
+        let other = UnsignedWord(header.authority_count) + UnsignedWord(header.additional_count)
+        ResponseView { status: VALID, start: question.next, answers: UnsignedWord(header.answer_count),
+            other: other, kind: request.kind, flags: header.flags, id: header.id }
+    }
+
+    function match_response(query: &Slice<UInt8>, packet: &Slice<UInt8>,
+        transport_truncated: Bool, maximum_addresses: UnsignedWord) -> DnsResponse {
+        let view = response_view(query, packet)
+        if view.status == INVALID_QUERY { return InvalidDnsQuery }
+        if view.status != VALID { return UnmatchedDnsResponse }
+        if transport_truncated or view.flags / 512 modulo 2 == 1 { return DnsResponseTruncated }
+        let sections = complete_sections(packet, view.answers, view.other, view.start)
+        if sections.status == LIMIT { return DnsResponseLimit }
+        if sections.status != VALID { return MalformedDnsResponse }
+        let code = UInt8(view.flags modulo 16)
+        if code == 3 { return DnsNameError }
+        if code != 0 { return DnsServerError(code) }
+        let limit = if maximum_addresses < MAX_ADDRESSES { maximum_addresses } else { MAX_ADDRESSES }
+        let target = chase(packet, view.start, sections.end, view.kind, limit)
+        if target.status == CYCLE { return DnsAliasCycle }
+        if target.status == DEPTH { return DnsAliasDepth }
+        if target.status == LIMIT { return DnsResponseLimit }
+        if target.status != VALID { return MalformedDnsResponse }
+        if target.count == 0 {
+            if target.hops == 0 { return DnsNoAddress }
+            return DnsFollowAlias(DnsAliasWindow {
+                owner: target.owner, kind: view.kind, hops: target.hops, minimum_ttl: target.minimum_ttl,
+                previous_id: view.id, recursive: view.flags / 256 modulo 2 == 1,
+            })
+        }
+        if sections.end <= view.start { return MalformedDnsResponse }
+        DnsAnswers(DnsAnswerWindow {
+            start: view.start, end: sections.end, count: target.count, kind: view.kind, owner: target.owner,
+            alias_hops: target.hops, minimum_alias_ttl: target.minimum_ttl,
+        })
+    }
+
+    private function expand_alias(packet: &Slice<UInt8>, start: UnsignedWord, name: &mutable Slice<UInt8>)
+        -> UnsignedWord imports B = Bytes effects { read(packet), write(name) }
+        requires 12 <= start and start < packet.len and name.len == 255
+        ensures result <= name.len
+        terminates
+    {
+        let mutable at = start
+        let mutable bound = packet.len
+        let mutable used: UnsignedWord = 0
+        let mutable left: UnsignedWord = 128
+        while left > 0
+            invariant 12 <= at and at <= bound and bound <= packet.len and used <= 254
+            decreases left
+        {
+            let label = match read_label(packet, at, bound) {
+                Some(next) => next, None => { return 0 },
+            }
+            let width = label.end - label.start
+            if width == 0 {
+                name[used] = 0
+                return used + 1
+            }
+            if width > 63 or width + 1 > 254 - used { return 0 }
+            let content = used + 1
+            let count = content + width
+            name[used] = UInt8(width)
+            if B.copy(&mutable name[content..count], 0, packet, label.start, width).ok == false { return 0 }
+            used = count
+            at = label.end
+            bound = label.bound
+            left = left - 1
+        }
+        0
+    }
+
+    private function write_alias_type(output: &mutable Slice<UInt8>, kind: UInt16) -> ()
+        imports E = ByteOrder effects { write(output) }
+        requires output.len == 4
+        terminates
+    {
+        E.write_big_16(&mutable output[0..2], kind)
+        output[2] = 0
+        output[3] = 1
+    }
+
+    function alias_query(packet: &Slice<UInt8>, alias: &DnsAliasWindow, id: UInt16, output: &mutable Slice<UInt8>)
+        -> DnsAliasQuery imports W = DnsWire, B = Bytes
+    {
+        if alias.owner < 12 or alias.owner >= packet.len or packet.len > MAX_PACKET
+            or (alias.kind != 1 and alias.kind != 28) or alias.hops == 0 or alias.hops > 8
+            or id == alias.previous_id { return DnsAliasQueryInvalid }
+        let mutable query: [UInt8; 271] = [0; 271]
+        match W.query(&".", id, alias.recursive, alias.kind, &mutable query[0..17]) {
+            DnsQueryWritten(_) => {},
+            DnsInvalidHost => { return DnsAliasQueryInvalid },
+            DnsQueryNoSpace(_) => { return DnsAliasQueryInvalid },
+        };
+        let width = expand_alias(packet, alias.owner, &mutable query[12..267])
+        if width == 0 { return DnsAliasQueryInvalid }
+        let tail = 12 + width
+        let count = tail + 4
+        if count > output.len { return DnsAliasQueryNoSpace(count) }
+        write_alias_type(&mutable query[tail..count], alias.kind)
+        proof { assert same_bytes(output, count, old(output), count, output.len - count) }
+        if B.copy(&mutable output[0..count], 0, &query, 0, count).ok { DnsAliasQueryWritten(count) }
+        else { DnsAliasQueryInvalid }
+    }
+
+    private function address(bytes: &Slice<UInt8>, ttl: UInt32) -> Option<DnsAddress>
+        imports E = ByteOrder effects { read(bytes) }
+        ensures match result { Some(value) => value.family == 4 or value.family == 6, None => true }
+        terminates {
+        if bytes.len == 4 {
+            return Some(DnsAddress { family: 4, high: 0, low: UInt64(E.read_big_32(bytes)), ttl: ttl })
+        }
+        if bytes.len == 16 {
+            return Some(DnsAddress {
+                family: 6, high: E.read_big_64(&bytes[0..8]), low: E.read_big_64(&bytes[8..16]), ttl: ttl,
+            })
+        }
+        None
+    }
+
+    private function next_matching(packet: &Slice<UInt8>, owner: UnsignedWord, cursor: UnsignedWord,
+        end: UnsignedWord, kind: UInt16) -> Option<DnsAddressAt>
+        imports W = DnsWire effects { read(packet) }
+        requires 12 <= cursor and cursor <= end and end <= packet.len
+        ensures match result {
+            Some(item) => cursor < item.next and item.next <= end and (item.address.family == 4 or item.address.family == 6),
+            None => true,
+        }
+        terminates {
+        let mutable at = cursor
+        let mutable left = MAX_RECORDS
+        while at < end and left > 0 invariant cursor <= at and at <= end decreases left {
+            let item = match W.resource_record(packet, at) {
+                Some(value) => value, None => { return None },
+            }
+            if item.next <= at or item.next > end { return None }
+            if item.kind == kind and item.class == 1 and name_equal(packet, owner, at) {
+                if item.next - item.data != address_width(kind) { return None }
+                return match address(&packet[item.data..item.next], item.ttl) {
+                    Some(value) => Some(DnsAddressAt { next: item.next, address: value }), None => None,
+                }
+            }
+            left = left - 1
+            at = item.next
+        }
+        None
+    }
+
+    function next_address(packet: &Slice<UInt8>, window: &DnsAnswerWindow, cursor: UnsignedWord)
+        -> Option<DnsAddressAt> {
+        if window.start < 12 or cursor < window.start or cursor > window.end or window.end > packet.len
+            or window.owner < 12 or window.owner >= packet.len or packet.len > MAX_PACKET
+            or (window.kind != 1 and window.kind != 28) {
+            return None
+        }
+        next_matching(packet, window.owner, cursor, window.end, window.kind)
+    }
+}

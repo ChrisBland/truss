@@ -1,0 +1,113 @@
+// Resume after the admitted data prefix. Each trailer field uses the
+// same checked metadata-line partition as the chunk size lines.
+
+function trailer_sequence_end(input: &Slice<UInt8>, start: UnsignedWord,
+    left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>) -> UnsignedWord
+    imports H = Http effects { read(input), read(left), read(right) }
+    requires start <= input.len
+    ensures result == 0 or (start < result and result <= input.len)
+    terminates
+{
+    let mutable at = start
+    while at < input.len
+        invariant start <= at and at <= input.len
+        decreases to_natural(input.len) - to_natural(at)
+    {
+        let length = paired_header_end(&input[at..input.len], left, right)
+        if length == 0 { return 0 }
+        let end = at + length
+        let kind = H.parse_trailer_line(&input[at..end])
+        if kind == TrailersDone { return terminal_end(input, at) }
+        if kind != TrailerField { return 0 }
+        proof { assert at < end }
+        at = end
+    }
+    0
+}
+
+function resume_trailers(input: &Slice<UInt8>, at: UnsignedWord,
+    left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>) -> UnsignedWord
+    imports H = Http effects { read(input), read(left), read(right) }
+    requires at <= input.len
+    ensures result == 0 or (at < result and result <= input.len)
+    terminates
+{
+    let length = paired_header_end(&input[at..input.len], left, right)
+    if length == 0 { return 0 }
+    let start = at + length
+    let head = H.parse_chunk_head(&input[at..start])
+    if head.kind != LastChunk { return 0 }
+    trailer_sequence_end(input, start, left, right)
+}
+
+function paired_trailer_body(
+    output: &mutable Slice<UInt8>, other: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>,
+) -> PairedBody effects { read(output), write(output), read(other), write(other), read(wire),
+    read(left), read(right) }
+    ensures result.consumed <= wire.len and result.delivered <= output.len and result.delivered <= other.len
+        and same_bytes(output, 0, other, 0, result.delivered)
+        and same_bytes(wire, result.consumed, old(wire), result.consumed, wire.len - result.consumed)
+    terminates
+{
+    let prefix = paired_body(output, other, wire, left, right)
+    if prefix.done { return prefix }
+    let end = resume_trailers(wire, prefix.consumed, left, right)
+    if end == 0 { return prefix }
+    PairedBody { consumed: end, delivered: prefix.delivered, done: true }
+}
+
+function same_trailer_witness(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>) -> Bool
+    imports B = Bytes effects { read(wire), read(widths) }
+{
+    if wire.len <= 31 { return false }
+    let mutable one: [UInt8; 8] = [165; 8]
+    let mutable two: [UInt8; 8] = [25; 8]
+    let mutable native: [UInt8; 8] = [170; 8]
+    let model = paired_trailer_body(&mutable one[0..8], &mutable two[0..8], wire,
+        &widths[0..0], widths)
+    let actual = actual_body(&mutable native[0..8], wire, widths)
+    if model.done == false or actual.done == false or model.delivered != 5 or actual.delivered != 5 {
+        return false
+    }
+    if model.consumed != 31 or actual.consumed != 31 { return false }
+    if B.matching_prefix(&one[0..5], 0, &two[0..5]) != 5
+        or B.matching_prefix(&one[0..5], 0, &native[0..5]) != 5
+        or B.matching_prefix(&native[0..5], 0, &"\r\nxyz") != 5
+    { return false }
+    wire[31] == 'H' and one[5] == 165 and two[5] == 25 and native[5] == 170
+}
+
+function rejects_forbidden_trailer() -> Bool imports C = HttpClient {
+    let response = read_head(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let mutable cursor = C.begin_body(response, 5, 64)
+    let mutable line: [UInt8; 64] = [165; 64]
+    let zero = C.step_body(&mutable cursor, &mutable line[0..64], &"0\r\n", false)
+    if zero.status != ClientBodyProgress or zero.consumed != 3 or zero.payload != 0 { return false }
+    let first = C.step_body(&mutable cursor, &mutable line[0..64], &"Content-Len", false)
+    if first.status != ClientBodyProgress or first.consumed != 11 or first.payload != 0 { return false }
+    let rest = "gth: 0\r\nnext"
+    let rejected = C.step_body(&mutable cursor, &mutable line[0..64], &rest, false)
+    if rejected.status != ClientBodyMalformed or rejected.consumed != 8 or rejected.payload != 0 { return false }
+    if rest[rejected.consumed] != 'n' or cursor.framing_left != 42 or cursor.body_left != 5 { return false }
+    let after = C.step_body(&mutable cursor, &mutable line[0..64], &rest[8..rest.len], true)
+    after.status == ClientBodyMalformed and after.consumed == 0 and after.payload == 0
+}
+
+function check_trailer_sequence() -> UInt8 {
+    let wire = "2\r\n\r\n\r\n3\r\nxyz\r\n0\r\nX: a\r\nY:b\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"
+    let widths: [UnsignedWord; 7] = [0, 2, 4, 11, 9, 2, 100]
+    if same_trailer_witness(&wire, &widths[0..7]) == false { return 20 }
+    let mutable first: UnsignedWord = 0
+    while first <= wire.len {
+        let mutable second = first
+        while second <= wire.len {
+            let splits: [UnsignedWord; 2] = [first, second - first]
+            if same_trailer_witness(&wire, &splits[0..2]) == false { return 21 }
+            second = second + 1
+        }
+        first = first + 1
+    }
+    if rejects_forbidden_trailer() == false { return 22 }
+    0
+}

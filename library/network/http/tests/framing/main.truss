@@ -1,0 +1,180 @@
+record PayloadBoundary {
+    first: UInt64, second: UInt64, unread: UInt64,
+}
+
+record SplitPayload { left: UInt64, right: UInt64 }
+record Schedule { consumed: UInt64, valid: Bool }
+
+function take_partitioned(available: UInt64, split: UInt64, declared: UInt64) -> SplitPayload
+    imports H = Http
+    requires split <= available
+    ensures result.left <= split and result.right <= available - split
+        and to_natural(result.left) + to_natural(result.right) <= to_natural(declared)
+        and (to_natural(result.left) + to_natural(result.right) == to_natural(available)
+                or to_natural(result.left) + to_natural(result.right) == to_natural(declared))
+    terminates
+{
+    let first = H.take_payload(split, declared)
+    let second = H.take_payload(available - split, first.remaining)
+    SplitPayload { left: first.consumed, right: second.consumed }
+}
+
+// Before another accepted head is parsed, payload consumption stops exactly
+// at the declared boundary. The caller may then start the next fixed body.
+function take_two(available: UInt64, first: UInt64, second: UInt64) -> PayloadBoundary
+    imports H = Http
+    ensures result.first <= first and result.second <= second
+        and to_natural(result.first) + to_natural(result.second) + to_natural(result.unread) == to_natural(available)
+        and (result.first == available or result.first == first)
+        and (result.unread == 0 or result.second == second)
+    terminates
+{
+    let left = H.take_payload(available, first)
+    let pending = available - left.consumed
+    let right = H.take_payload(pending, second)
+    PayloadBoundary { first: left.consumed, second: right.consumed, unread: pending - right.consumed }
+}
+
+function two_payload_fragments(available: UInt64, split: UInt64, first: UInt64, second: UInt64) -> PayloadBoundary
+    requires split <= available
+    ensures result.first <= first and result.second <= second
+        and to_natural(result.first) + to_natural(result.second) + to_natural(result.unread) == to_natural(available)
+        and (result.first == available or result.first == first)
+        and (result.unread == 0 or result.second == second)
+    terminates
+{
+    let left = take_partitioned(available, split, first)
+    let pending_left = split - left.left
+    let pending_right = available - split - left.right
+    let pending = pending_left + pending_right
+    let right = take_partitioned(pending, pending_left, second)
+    PayloadBoundary {
+        first: left.left + left.right, second: right.left + right.right, unread: pending - right.left - right.right,
+    }
+}
+
+// The cumulative endpoints may repeat. Clip them below the selected origin
+// to count a second fixed body without treating the first as its payload.
+function take_schedule(ends: &Slice<UInt64>, origin: UInt64, terminal: UInt64, declared: UInt64) -> Schedule
+    imports H = Http effects { read(ends) }
+    requires origin <= terminal
+    ensures if result.valid {
+        result.consumed <= declared and result.consumed <= terminal - origin
+            and (result.consumed == declared or result.consumed == terminal - origin)
+    } else { true }
+    terminates
+{
+    let mutable at: UInt64 = 0
+    let mutable delivered: UInt64 = 0
+    let mutable taken: UInt64 = 0
+    while at < ends.len
+        invariant at <= ends.len and taken <= delivered and taken <= declared
+            and (taken == delivered or taken == declared)
+        decreases to_natural(ends.len) - to_natural(at)
+    {
+        let offset = ends[at]
+        let next = if offset > origin { offset - origin } else { 0 }
+        if next < delivered { return Schedule { consumed: taken, valid: false } }
+        let added = H.take_payload(next - delivered, declared - taken)
+        taken = taken + added.consumed
+        delivered = next
+        at = at + 1
+    }
+    Schedule { consumed: taken, valid: delivered == terminal - origin }
+}
+
+function following_boundary(ends: &Slice<UInt64>, terminal: UInt64, first: UInt64, second: UInt64)
+    -> Option<PayloadBoundary> effects { read(ends) }
+    requires first <= terminal
+    ensures match result {
+        Some(boundary) => boundary.first == first and boundary.second <= second
+            and to_natural(boundary.first) + to_natural(boundary.second) + to_natural(boundary.unread) == to_natural(terminal)
+            and (boundary.unread == 0 or boundary.second == second),
+        None => true,
+    }
+    terminates
+{
+    let following = take_schedule(ends, first, terminal, second)
+    if following.valid == false { return None }
+    Some(PayloadBoundary {
+        first: first, second: following.consumed, unread: terminal - first - following.consumed,
+    })
+}
+
+function schedule_boundaries(ends: &Slice<UInt64>, terminal: UInt64, first: UInt64, second: UInt64)
+    -> Option<PayloadBoundary> effects { read(ends) }
+    terminates
+{
+    let initial = take_schedule(ends, 0, terminal, first)
+    if initial.valid == false { return None }
+    following_boundary(ends, terminal, initial.consumed, second)
+}
+
+function delimiter_byte(index: UInt64) -> UInt8 {
+    if index modulo 2 == 0 { '\r' } else { '\n' }
+}
+
+// The model compares suffixes of the pending delimiter and the newest byte.
+function expected_projection(size: UInt64, prefix: UInt64, byte: UInt8) -> UInt8 {
+    let used = if prefix < size { prefix } else { 0 }
+    let mutable length = used + 1
+    while length > 0 {
+        let mutable offset: UInt64 = 0
+        let mutable matched = true
+        while offset < length and matched {
+            let index = used + 1 - length + offset
+            let actual = if index == used { byte } else { delimiter_byte(index) }
+            matched = actual == delimiter_byte(offset)
+            offset = offset + 1
+        }
+        if matched { return if length == size { 4 } else { UInt8(length) } }
+        length = length - 1
+    }
+    0
+}
+
+function check_projection(size: UInt64, emit: Bool) -> Bool imports H = Http effects { write_stdout } {
+    let mutable prefix: UInt64 = 0
+    while prefix < 256 {
+        let mutable byte: UInt64 = 0
+        while byte < 256 {
+            let input: [UInt8; 1] = [UInt8(byte)]
+            let scanned = if size == 2 {
+                H.scan_line_delimiter(&input, UInt8(prefix))
+            } else {
+                H.scan_head_delimiter(&input, UInt8(prefix))
+            }
+            if scanned.consumed != 1 { return false }
+            let actual: UInt8 = if scanned.complete { 4 } else { scanned.matched }
+            if actual != expected_projection(size, prefix, UInt8(byte)) { return false }
+            if emit { write_byte(actual) }
+            byte = byte + 1
+        }
+        prefix = prefix + 1
+    }
+    true
+}
+
+function fixed_boundary(result: PayloadBoundary) -> Bool {
+    result.first == 4 and result.second == 6 and result.unread == 5
+}
+
+function check_two_fragments() -> Bool {
+    fixed_boundary(two_payload_fragments(15, 5, 4, 6))
+}
+
+function check_schedule() -> Bool {
+    let ends: [UInt64; 6] = [0, 2, 2, 5, 8, 15]
+    match schedule_boundaries(&ends, 15, 4, 6) {
+        Some(boundary) => fixed_boundary(boundary),
+        None => false,
+    }
+}
+
+function main() -> UInt8 imports P = Process effects { host_io, write_stdout } {
+    if fixed_boundary(take_two(15, 4, 6)) == false or check_two_fragments() == false { return 1 }
+    if check_schedule() == false { return 3 }
+    let emit = P.argument_count() == 2
+    if check_projection(2, emit) == false or check_projection(4, emit) == false { return 2 }
+    0
+}

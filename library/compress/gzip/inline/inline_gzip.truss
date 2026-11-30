@@ -1,0 +1,181 @@
+implementation InlineGzip of Gzip {
+    const HEADER_BYTES: UnsignedWord = 10
+    const TRAILER_BYTES: UnsignedWord = 8
+    const HEADER_OK: UInt8 = 0
+    const HEADER_END: UInt8 = 1
+    const HEADER_LIMIT: UInt8 = 2
+    const HEADER_INVALID: UInt8 = 3
+    const HEADER_CHECKSUM: UInt8 = 4
+
+    private record Header { status: UInt8, payload: UnsignedWord }
+
+    private function after_string(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord effects { read(input) }
+        requires start <= input.len
+        ensures if result == 0 { true } else { start < result and result <= input.len }
+        terminates {
+        let mutable at = start
+        while at < input.len invariant start <= at and at <= input.len decreases input.len - at {
+            if input[at] == 0 { return at + 1 }
+            at = at + 1
+        }
+        0
+    }
+
+    private function optional_fields(input: &Slice<UInt8>, flags: UInt8) -> UnsignedWord
+        imports E = ByteOrder effects { read(input) }
+        requires input.len >= HEADER_BYTES
+        ensures if result == 0 { true } else { HEADER_BYTES <= result and result <= input.len }
+        terminates {
+        let mutable at = HEADER_BYTES
+        if flags / 4 modulo 2 == 1 {
+            if input.len < 12 { return 0 }
+            let count = UnsignedWord(E.read_little_16(&input[10..12]))
+            if count > input.len - 12 { return 0 }
+            at = 12 + count
+        }
+        if flags / 8 modulo 2 == 1 {
+            at = after_string(input, at)
+            if at == 0 { return 0 }
+        }
+        if flags / 16 modulo 2 == 1 {
+            at = after_string(input, at)
+            if at == 0 { return 0 }
+        }
+        at
+    }
+
+    private function short_header(input: &Slice<UInt8>, end: UnsignedWord) -> Header
+        effects { read(input) }
+        ensures result.status != HEADER_OK
+        terminates {
+        Header { status: if end < input.len { HEADER_LIMIT } else { HEADER_END }, payload: 0 }
+    }
+
+    private function check_header(input: &Slice<UInt8>, maximum: UnsignedWord) -> Header
+        imports E = ByteOrder, C = Crc32 effects { read(input) }
+        ensures if result.status == HEADER_OK {
+            HEADER_BYTES <= result.payload and result.payload <= input.len and result.payload <= maximum
+        } else { true }
+        terminates {
+        if input.len < HEADER_BYTES { return Header { status: HEADER_END, payload: 0 } }
+        if maximum < HEADER_BYTES { return Header { status: HEADER_LIMIT, payload: 0 } }
+        let limit = if maximum < input.len { maximum } else { input.len }
+        let flags = input[3]
+        if input[0] != 31 or input[1] != 139 or input[2] != 8 or flags >= 32 {
+            return Header { status: HEADER_INVALID, payload: 0 }
+        }
+        let fields = optional_fields(&input[0..limit], flags)
+        if fields == 0 { return short_header(input, limit) }
+        if flags / 2 modulo 2 == 0 { return Header { status: HEADER_OK, payload: fields } }
+        if limit - fields < 2 { return short_header(input, limit) }
+        let expected = E.read_little_16(&input[fields..fields + 2])
+        let actual = C.update(0, &input[0..fields], Crc32Ieee)
+        if UInt32(expected) != actual modulo 65536 { return Header { status: HEADER_CHECKSUM, payload: 0 } }
+        Header { status: HEADER_OK, payload: fields + 2 }
+    }
+
+    function inspect_header(input: &Slice<UInt8>, maximum: UnsignedWord) -> GzipHeaderProbe {
+        let header = check_header(input, maximum)
+        if header.status == HEADER_OK { return GzipHeaderReady(header.payload) }
+        if header.status == HEADER_LIMIT { return GzipHeaderTooLong }
+        if header.status == HEADER_CHECKSUM { return GzipHeaderCrc }
+        if header.status == HEADER_END { return GzipHeaderPartial }
+        GzipHeaderInvalid
+    }
+
+    function verify_trailer(input: &Slice<UInt8>, crc: UInt32, size: UInt32) -> GzipTrailerCheck imports E = ByteOrder {
+        if input.len < TRAILER_BYTES { return GzipTrailerPartial }
+        if E.read_little_32(&input[0..4]) != crc { return GzipTrailerCrc }
+        if E.read_little_32(&input[4..8]) != size { return GzipTrailerSize }
+        GzipTrailerValid
+    }
+
+    // The two checksums are independent and precede publication to output.
+    private function publish(footer: &Slice<UInt8>, bytes: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+        consumed: UnsignedWord) -> GzipRead
+        imports C = Crc32, B = Bytes effects { read(footer), read(bytes), write(output) }
+        requires footer.len == TRAILER_BYTES and bytes.len <= output.len and consumed >= 20
+        ensures match result {
+            GzipMember(extent) => extent.consumed == consumed and extent.written == bytes.len,
+            GzipInputEnd => unchanged(output), GzipHeaderLimit => unchanged(output), GzipBadHeader => unchanged(output),
+            GzipBadHeaderChecksum => unchanged(output), GzipBadDeflate => unchanged(output), GzipOutputLimit => unchanged(output),
+            GzipBadChecksum => unchanged(output), GzipBadSize => unchanged(output),
+        }
+        terminates {
+        match verify_trailer(footer, C.update(0, bytes, Crc32Ieee), UInt32(bytes.len modulo 4294967296)) {
+            GzipTrailerValid => {},
+            GzipTrailerPartial => { return GzipInputEnd },
+            GzipTrailerCrc => { return GzipBadChecksum },
+            GzipTrailerSize => { return GzipBadSize },
+        };
+        let wrote = B.copy(output, 0, bytes, 0, bytes.len)
+        if wrote.ok == false { return GzipOutputLimit }
+        GzipMember(GzipExtent { consumed: consumed, written: bytes.len })
+    }
+
+    private function read_body(input: &Slice<UInt8>, start: UnsignedWord,
+        scratch: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>) -> GzipRead
+        imports D = Deflate effects { read(input), read(scratch), write(scratch), write(output) }
+        requires HEADER_BYTES <= start and start <= input.len
+        ensures match result {
+            GzipMember(extent) => 20 <= extent.consumed and extent.consumed <= input.len
+                and extent.written <= scratch.len and extent.written <= output.len,
+            GzipInputEnd => unchanged(output), GzipHeaderLimit => unchanged(output), GzipBadHeader => unchanged(output),
+            GzipBadHeaderChecksum => unchanged(output), GzipBadDeflate => unchanged(output), GzipOutputLimit => unchanged(output),
+            GzipBadChecksum => unchanged(output), GzipBadSize => unchanged(output),
+        }
+        terminates {
+        if input.len - start < TRAILER_BYTES { return GzipInputEnd }
+        let capacity = if scratch.len < output.len { scratch.len } else { output.len }
+        let extent = match D.inflate(&input[start..input.len - TRAILER_BYTES], &mutable scratch[0..capacity]) {
+            DeflateDecoded(value) => value,
+            DeflateInputEnd(_) => { return GzipInputEnd },
+            DeflateMalformed(_) => { return GzipBadDeflate },
+            DeflateOutputLimit(_) => { return GzipOutputLimit },
+        }
+        if extent.consumed < 2 { return GzipBadDeflate }
+        let footer = start + extent.consumed
+        let end = footer + TRAILER_BYTES
+        publish(&input[footer..end], &scratch[0..extent.written], output, end)
+    }
+
+    function read_member(input: &Slice<UInt8>, header_limit: UnsignedWord,
+        scratch: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>) -> GzipRead {
+        let header = check_header(input, header_limit)
+        if header.status == HEADER_END { return GzipInputEnd }
+        if header.status == HEADER_LIMIT { return GzipHeaderLimit }
+        if header.status == HEADER_CHECKSUM { return GzipBadHeaderChecksum }
+        if header.status != HEADER_OK { return GzipBadHeader }
+        read_body(input, header.payload, scratch, output)
+    }
+
+    private function write_header(output: &mutable Slice<UInt8>) -> ()
+        imports B = Bytes effects { write(output) }
+        requires output.len == HEADER_BYTES
+        terminates {
+        let canonical: [UInt8; 10] = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255]
+        B.copy(output, 0, &canonical, 0, canonical.len);
+    }
+
+    private function write_trailer(input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> ()
+        imports E = ByteOrder, C = Crc32 effects { read(input), write(output) }
+        requires output.len == TRAILER_BYTES
+        terminates {
+        E.write_little_32(&mutable output[0..4], C.update(0, input, Crc32Ieee))
+        E.write_little_32(&mutable output[4..8], UInt32(input.len modulo 4294967296))
+    }
+
+    function write_member(input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> GzipStore imports D = Deflate {
+        if output.len < HEADER_BYTES + TRAILER_BYTES { return GzipStoreNoSpace }
+        match D.encode_stored_window(input, output, HEADER_BYTES, output.len - TRAILER_BYTES) {
+            DeflateStored(count, blocks) => {
+                let footer = HEADER_BYTES + count
+                let end = footer + TRAILER_BYTES
+                write_header(&mutable output[0..HEADER_BYTES])
+                write_trailer(input, &mutable output[footer..end])
+                GzipStored(end, blocks)
+            },
+            DeflateStoreNoSpace => GzipStoreNoSpace,
+        }
+    }
+}

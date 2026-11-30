@@ -1,0 +1,589 @@
+// Copyright Bret Taylor
+
+// Package metadata is supplied by the package resolver after pin validation.
+// Words 0 through 2 hold token count, file count and binding count. A scope ID
+// for each lexed file follows. Binding rows hold declaring scope, contract
+// name offset and length, contract scope, and provider scope. Scope zero is
+// the root package. Name spans refer to the same input buffer as source text.
+
+const SCOPE_CONTRACT_ENUM: UnsignedWord = 1
+const SCOPE_PRIVATE_LAYOUT: UnsignedWord = 3
+const SCOPE_BINDING_WORDS: UnsignedWord = 21
+const SCOPE_CHECK_DEFINITION: UnsignedWord = 14
+const SCOPE_DEFINITION_ID: UnsignedWord = 10
+const SCOPE_NOMINAL_COORDINATES: UnsignedWord = 15
+const SCOPE_PUBLISHED_PROVIDER: UnsignedWord = 19
+const SCOPE_PUBLISHED_INTERFACE: UnsignedWord = 20
+const COMPILE_BINDING_WORDS: UnsignedWord = 14
+const COMPILE_METADATA_TRAILER_WORDS: UnsignedWord = 12
+const SCOPE_STUB_PROVIDER: UnsignedWord = 9
+const SCOPE_UNBOUND_INTERFACE: UnsignedWord = 18446744073709551615
+const CALLER_STUB_ALL: UnsignedWord = 1
+const CALLER_STUB_SELECTED: UnsignedWord = 2
+
+function scope_file(state: &Slice<UnsignedWord>, file: UnsignedWord) -> UnsignedWord
+    effects { read(state) }
+{
+    if state[SCOPE_FILE_COUNT] == 0 { return 0 }
+    state[state[PARSER_FILE_OFFSET] + file]
+}
+
+function scope_binding_row(state: &Slice<UnsignedWord>, binding: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    state[PARSER_BINDING_OFFSET] + SCOPE_BINDING_WORDS * (binding - 1)
+}
+
+// Context zero is ordinary root code. Each binding has an odd interface
+// context and an even provider context. Its type identity is the binding ID.
+function scope_binding(context: UnsignedWord) -> UnsignedWord { (context + 1) / 2 }
+function scope_provider(binding: UnsignedWord) -> UnsignedWord { 2 * binding }
+function scope_interface(binding: UnsignedWord) -> UnsignedWord { 2 * binding - 1 }
+
+function scope_has_provider(state: &Slice<UnsignedWord>, binding: UnsignedWord) -> Bool effects { read(state) } {
+    state[scope_binding_row(state, binding) + 4] != SCOPE_UNBOUND_INTERFACE
+}
+
+// Set only after replay has covered every provider body in this binding.
+function scope_provider_published(state: &Slice<UnsignedWord>, context: UnsignedWord) -> Bool effects { read(state) } {
+    context != 0 and context modulo 2 == 0
+        and state[scope_binding_row(state, scope_binding(context)) + SCOPE_PUBLISHED_PROVIDER] != 0
+}
+
+function scope_interface_published(state: &Slice<UnsignedWord>, context: UnsignedWord) -> Bool effects { read(state) } {
+    context modulo 2 != 0 and state[scope_binding_row(state, scope_binding(context)) + SCOPE_PUBLISHED_INTERFACE] != 0
+}
+
+function scope_provider_lemma(state: &Slice<UnsignedWord>, id: UnsignedWord) -> Bool effects { read(state) } {
+    id >= state[PARSER_LEMMA_FIRST_FUNCTION] and id < state[PARSER_FUNCTION_COUNT]
+        and state[proof_function_row(state, id) + PROOF_PUBLIC_MODEL_BODY] == PROOF_MODEL_PROVIDER_BODY
+}
+
+// Model bodies are admitted by the complete inventory of the scope that
+// supplies their proof. Abstract interface declarations supply no proof.
+function scope_model_body_published(state: &Slice<UnsignedWord>, id: UnsignedWord) -> Bool effects { read(state) } {
+    if id < state[PARSER_LEMMA_FIRST_FUNCTION] or id >= state[PARSER_FUNCTION_COUNT] { return false }
+    let context = state[function_record(id) + 7]
+    if scope_provider_lemma(state, id) { return scope_provider_published(state, context) }
+    state[proof_function_row(state, id) + PROOF_PUBLIC_MODEL_BODY] != 0 and scope_interface_published(state, context)
+}
+
+function scope_replays_root_interface(state: &Slice<UnsignedWord>, context: UnsignedWord) -> Bool
+    effects { read(state) } {
+    if context == 0 or context modulo 2 == 0 { return false }
+    let binding = scope_binding(context)
+    binding <= state[SCOPE_BINDING_COUNT] and scope_has_provider(state, binding) == false
+        and state[scope_binding_row(state, binding) + 3] == 0
+}
+
+function scope_is_contract_root(state: &Slice<UnsignedWord>) -> Bool effects { read(state) } {
+    let last = state[SCOPE_BINDING_COUNT]
+    last != 0 and scope_replays_root_interface(state, scope_interface(last))
+}
+
+function scope_requests_stub(state: &Slice<UnsignedWord>, context: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    if context == 0 or context modulo 2 != 0 { return false }
+    let mode = state[PARSER_CALLER_ONLY]
+    mode == CALLER_STUB_ALL or mode == CALLER_STUB_SELECTED
+        and state[scope_binding_row(state, scope_binding(context)) + SCOPE_STUB_PROVIDER] != 0
+}
+
+function scope_checks_definition(state: &Slice<UnsignedWord>, context: UnsignedWord) -> Bool effects { read(state) } {
+    context != 0 and context modulo 2 == 0
+        and state[scope_binding_row(state, scope_binding(context)) + SCOPE_CHECK_DEFINITION] != 0
+}
+
+function scope_stubs_provider(state: &Slice<UnsignedWord>, context: UnsignedWord) -> Bool effects { read(state) } {
+    scope_requests_stub(state, context) and scope_checks_definition(state, context) == false
+}
+
+function scope_owner(state: &Slice<UnsignedWord>, context: UnsignedWord) -> UnsignedWord
+    effects { read(state) }
+{
+    if context == 0 { return 0 }
+    let row = scope_binding_row(state, scope_binding(context))
+    if context modulo 2 == 0 { state[row + 4] } else { state[row + 3] }
+}
+
+function load_compile_metadata(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, metadata: &Slice<UnsignedWord>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state), read(metadata) } {
+    if metadata.len < 3 { return false }
+    let count = metadata[0]
+    let files = metadata[1]
+    let bindings = metadata[2]
+    if count == 0 or count > tokens.len / 3 or raw_token_kind(tokens, count, count - 1) != 0
+        or metadata.len < 3 + files + COMPILE_BINDING_WORDS * bindings or (files == 0 and bindings != 0)
+    { return false }
+    let caller = compile_metadata_caller_mode(files, bindings)
+    let mode = if caller < metadata.len { metadata[caller] } else { 0 }
+    let root = caller + 3 // after proof publication and symbol flags
+    let evidence = root + 2
+    let root_proof = evidence + 2
+    let stubs = root_proof + 2
+    if root + 1 < metadata.len {
+        let start = metadata[root]
+        let size = metadata[root + 1]
+        if start > input.len or size > input.len - start { return false }
+        state[PARSER_NOMINAL_ROOT_START] = start
+        state[PARSER_NOMINAL_ROOT_LENGTH] = size
+    }
+    if evidence + 1 < metadata.len {
+        let start = metadata[evidence]
+        let size = metadata[evidence + 1]
+        if start > input.len or size > input.len - start { return false }
+        state[PARSER_PACKAGE_FRAME_START] = start
+        state[PARSER_PACKAGE_FRAME_LENGTH] = size
+    }
+    if root_proof + 1 < metadata.len {
+        let start = metadata[root_proof]
+        let size = metadata[root_proof + 1]
+        if start > input.len or size > input.len - start { return false }
+        state[PARSER_ROOT_PROOF_START] = start
+        state[PARSER_ROOT_PROOF_LENGTH] = size
+    }
+    if caller + 2 < metadata.len and metadata[caller + 2] == 2 { state[PARSER_DEBUG_TRAPS] = 1 }
+    if mode > CALLER_STUB_SELECTED or mode == CALLER_STUB_SELECTED
+        and (stubs > metadata.len or bindings != metadata.len - stubs) { return false }
+    let mutable file: UnsignedWord = 0
+    while file < files {
+        state[state[PARSER_FILE_OFFSET] + file] = metadata[3 + file]
+        file = file + 1
+    }
+    if files > 0 {
+        file = 1
+        let mutable at: UnsignedWord = 0
+        while at + 1 < count {
+            let kind = raw_token_kind(tokens, count, at)
+            if kind == 0 { return false }
+            if kind == FILE_FENCE { file = file + 1 }
+            at = at + 1
+        }
+        if file != files { return false }
+    }
+    let mutable binding: UnsignedWord = 0
+    while binding < bindings {
+        let source = 3 + files + COMPILE_BINDING_WORDS * binding
+        let destination = scope_binding_row(&state, binding + 1)
+        let start = metadata[source + 1]
+        let length = metadata[source + 2]
+        if start > input.len or length == 0 or length > input.len - start or metadata[source + 3] == 0
+            or metadata[source + 4] == 0 and metadata[source] != 0
+        { return false }
+        let mutable part: UnsignedWord = 0
+        while part < 5 {
+            state[destination + part] = metadata[source + part]
+            part = part + 1
+        }
+        let mutable word: UnsignedWord = 0
+        while word < 4 {
+            state[destination + SCOPE_DEFINITION_ID + word] = metadata[source + 5 + word]
+            word = word + 1
+        }
+        let mutable coordinate: UnsignedWord = 0
+        while coordinate < 4 {
+            let offset = metadata[source + 9 + coordinate]
+            let size = metadata[source + 10 + coordinate]
+            if offset > input.len or size == 0 or size > input.len - offset { return false }
+            state[destination + SCOPE_NOMINAL_COORDINATES + coordinate] = offset
+            state[destination + SCOPE_NOMINAL_COORDINATES + coordinate + 1] = size
+            coordinate = coordinate + 2
+        }
+        let admitted = metadata[source + 13]
+        if admitted > 1 { return false }
+        state[destination + SCOPE_PUBLISHED_INTERFACE] = admitted
+        if mode == CALLER_STUB_SELECTED {
+            let stub = metadata[stubs + binding]
+            if stub > 1 { return false }
+            state[destination + SCOPE_STUB_PROVIDER] = stub
+        }
+        binding = binding + 1
+    }
+    state[1] = count
+    state[SCOPE_FILE_COUNT] = files
+    state[SCOPE_BINDING_COUNT] = bindings
+    true
+}
+
+function skip_source_file(tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>) -> ()
+    effects { read(tokens), read(state), write(state) }
+{
+    while current_token(tokens, &state) != 0 { state[0] = state[0] + 1 }
+}
+
+function scope_binding_name(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    binding: UnsignedWord, token: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state) } {
+    let row = scope_binding_row(state, binding)
+    let start = tokens[3 * token + 1]
+    let length = state[row + 2]
+    if tokens[3 * token + 2] - start != length { return false }
+    let name = state[row + 1]
+    let mutable i: UnsignedWord = 0
+    while i < length {
+        if input[name + i] != input[start + i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+function find_scope_binding(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    owner: UnsignedWord, name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let mutable binding: UnsignedWord = 1
+    while binding <= state[SCOPE_BINDING_COUNT] {
+        if state[scope_binding_row(state, binding)] == owner and scope_binding_name(input, tokens, state, binding, name) {
+            return binding
+        }
+        binding = binding + 1
+    }
+    0
+}
+
+function index_package_module(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    owner: UnsignedWord, is_interface: Bool,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let declaration = state[0]
+    state[0] = state[0] + 1
+    let unbound = owner == 0 and is_interface and state[PARSER_UNBOUND_INTERFACE_CAPACITY] != 0
+    if owner == 0 and is_interface and unbound == false
+        or identifier_token(input, tokens, state[0]) == false or accept(tokens, state, 1) == false {
+        parse_error_at(state, 16, declaration);
+        return false
+    }
+    let mutable name = state[0] - 1
+    if is_interface == false {
+        if token_is(input, tokens, state[0], &"of") == false { return false }
+        name = state[0] + 1
+        state[0] = name
+        if identifier_token(input, tokens, name) == false or accept(tokens, state, 1) == false {
+            return false
+        }
+    }
+    let begin = state[0] + 1
+    if skip_braced(tokens, state) == false { return false }
+    let end = state[0] - 1
+    if unbound {
+        let count = state[SCOPE_BINDING_COUNT]
+        if count == state[PARSER_UNBOUND_INTERFACE_CAPACITY]
+            or find_scope_binding(input, tokens, &state, 0, name) != 0 { return false }
+        let row = scope_binding_row(&state, count + 1)
+        state[row + 1] = tokens[3 * name + 1]
+        state[row + 2] = tokens[3 * name + 2] - state[row + 1]
+        state[row + 4] = SCOPE_UNBOUND_INTERFACE
+        state[row + 5] = begin
+        state[row + 6] = end
+        state[SCOPE_BINDING_COUNT] = count + 1
+        return true
+    }
+    let mutable binding: UnsignedWord = 1
+    let mutable matched = false
+    while binding <= state[SCOPE_BINDING_COUNT] {
+        let row = scope_binding_row(&state, binding)
+        let scope = if is_interface { state[row + 3] } else { state[row + 4] }
+        if scope == owner and scope_binding_name(input, tokens, &state, binding, name) {
+            let span = if is_interface { row + 5 } else { row + 7 }
+            if state[span] != 0 {
+                parse_error_at(state, 16, declaration);
+                return false
+            }
+            state[span] = begin
+            state[span + 1] = end
+            matched = true
+        }
+        binding = binding + 1
+    }
+    owner != 0 or matched
+}
+
+function index_package_modules(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let mutable file: UnsignedWord = 0
+    while raw_token_kind(tokens, state[1], state[0]) != 0 {
+        let kind = raw_token_kind(tokens, state[1], state[0])
+        if kind == FILE_FENCE {
+            file = file + 1
+            state[0] = state[0] + 1
+        } else if token_is(input, tokens, state[0], &"contract") {
+            if index_package_module(input, tokens, state, scope_file(&state, file), true) == false { return false }
+        } else if token_is(input, tokens, state[0], &"implementation") {
+            if index_package_module(input, tokens, state, scope_file(&state, file), false) == false { return false }
+        } else if kind == '{' {
+            if skip_braced(tokens, state) == false { return false }
+        } else {
+            state[0] = state[0] + 1
+        };
+    }
+    let mutable binding: UnsignedWord = 1
+    while binding <= state[SCOPE_BINDING_COUNT] {
+        let row = scope_binding_row(&state, binding)
+        if state[row + 5] == 0 or scope_has_provider(&state, binding) and state[row + 7] == 0 {
+            parse_error_at(state, 16, 0);
+            return false
+        }
+        binding = binding + 1
+    }
+    state[0] = 0
+    true
+}
+
+// Records, tagged enums, and constants alongside a contract declaration are
+// part of its interface package and share the binding's type identity.
+function collect_contract_companions(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    owner: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    state[0] = 0
+    let mutable file: UnsignedWord = 0
+    while raw_token_kind(tokens, state[1], state[0]) != 0 {
+        let at = state[0]
+        let kind = raw_token_kind(tokens, state[1], at)
+        if kind == FILE_FENCE {
+            state[0] = at + 1
+            file = file + 1
+        } else if scope_file(&state, file) != owner {
+            skip_source_file(tokens, state)
+        } else if token_is(input, tokens, at, &"const") {
+            if collect_constant(input, tokens, state) == false { return false }
+        } else if token_is(input, tokens, at, &"record") or token_is(input, tokens, at, &"enum") {
+            let tagged = token_is(input, tokens, at, &"enum")
+            if collect_layout_declaration(input, tokens, state, tagged) == false { return false }
+        } else if kind == '{' {
+            if skip_braced(tokens, state) == false { return false }
+        } else {
+            state[0] = at + 1
+        };
+    }
+    true
+}
+
+function scope_alias_row(state: &Slice<UnsignedWord>, index: UnsignedWord) -> UnsignedWord effects { read(state) } { state[PARSER_ALIAS_OFFSET] + 3 * index }
+
+function find_scope_alias(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    id: UnsignedWord, name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let mutable index: UnsignedWord = 0
+    while index < state[SCOPE_ALIAS_COUNT] {
+        let row = scope_alias_row(state, index)
+        if state[row] == id and same_name(input, tokens, state[row + 1], name) {
+            return state[row + 2]
+        }
+        index = index + 1
+    }
+    0
+}
+
+function collect_scope_imports(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    id: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let owner = scope_owner(&state, state[SCOPE_CONTEXT])
+    state[0] = state[0] + 1
+    let mutable more = true
+    while more {
+        let alias = state[0]
+        if identifier_token(input, tokens, alias) == false or accept(tokens, state, 1) == false
+            or accept(tokens, state, '=') == false or find_scope_alias(input, tokens, &state, id, alias) != 0
+        { return false }
+        let name = state[0]
+        if identifier_token(input, tokens, name) == false or accept(tokens, state, 1) == false { return false }
+        let binding = find_scope_binding(input, tokens, &state, owner, name)
+        let index = state[SCOPE_ALIAS_COUNT]
+        if index == state[PARSER_ALIAS_CAPACITY] { parser_capacity_error(state, 9); return false }
+        if binding == 0 or state[scope_binding_row(&state, binding) + 4] == owner {
+            parse_error_at(state, 16, name);
+            return false
+        }
+        let row = scope_alias_row(&state, index)
+        state[row] = id
+        state[row + 1] = alias
+        state[row + 2] = binding
+        state[SCOPE_ALIAS_COUNT] = index + 1
+        more = accept(tokens, state, ',')
+    }
+    true
+}
+
+// Associated types can appear before the imports clause that names them.
+// Index that clause from the function header, then parse the header normally.
+// Return the end of the clause, zero when absent, or one on failure.
+function index_scope_imports(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    id: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let saved = state[0]
+    let mutable pending_blocks: UnsignedWord = 0
+    let mutable kind = current_token(tokens, &state)
+    while kind != 0 and kind != '}' {
+        if kind == '{' {
+            if pending_blocks == 0 {
+                state[0] = saved
+                return 0
+            }
+            pending_blocks = pending_blocks - 1
+            if skip_braced(tokens, state) == false { return 1 }
+        } else if token_is(input, tokens, state[0], &"imports") {
+            if collect_scope_imports(input, tokens, state, id) == false { return 1 }
+            let end = state[0]
+            state[0] = saved
+            return end
+        } else if token_is(input, tokens, state[0], &"effects") {
+            state[0] = state[0] + 1
+            if skip_braced(tokens, state) == false { return 1 }
+        } else if token_is(input, tokens, state[0], &"function") {
+            state[0] = saved
+            return 0
+        } else {
+            if token_is(input, tokens, state[0], &"if") or token_is(input, tokens, state[0], &"else")
+                or token_is(input, tokens, state[0], &"match")
+            {
+                pending_blocks = pending_blocks + 1
+            }
+            state[0] = state[0] + 1
+        };
+        kind = current_token(tokens, &state)
+    }
+    state[0] = saved
+    0
+}
+
+function associated_layout(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    alias: UnsignedWord, name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let owner = state[SCOPE_SIGNATURE_OWNER]
+    if owner == 0 or token_kind(tokens, state[1], name) != 1 { return 0 }
+    let binding = find_scope_alias(input, tokens, state, owner - 1, alias)
+    bound_associated_layout(input, tokens, state, binding, name)
+}
+
+function declared_resource_layout(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    alias: UnsignedWord, name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let context = state[SCOPE_CONTEXT]
+    if context modulo 2 != 0 or token_kind(tokens, state[1], name) != 1 { return 0 }
+    let binding = find_scope_binding(input, tokens, state, scope_owner(state, context), alias)
+    if binding == 0 or scope_has_provider(state, binding) == false { return 0 }
+    let id = bound_associated_layout(input, tokens, state, binding, name)
+    if id == 0 or state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id - 1] != SCOPE_RESOURCE_LAYOUT { return 0 }
+    id
+}
+
+function bound_associated_layout(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    binding: UnsignedWord, name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    if binding == 0 { return 0 }
+    let context = scope_interface(binding)
+    let mutable id: UnsignedWord = 0
+    while id < state[17] {
+        if state[state[PARSER_LAYOUT_SCOPE_OFFSET] + id] == context
+            and same_name(input, tokens, state[aggregate_layout(state, id)], name)
+        { return id + 1 }
+        id = id + 1
+    }
+    0
+}
+
+function check_provider_signatures(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    binding: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let interface_context = scope_interface(binding)
+    let provider_context = scope_provider(binding)
+    let mutable id: UnsignedWord = 0
+    while id < state[3] {
+        let row = function_record(id)
+        let context = state[row + 7]
+        if context == interface_context {
+            let target = find_function_in(input, tokens, &state, state[row], provider_context)
+            if target == 0 { parse_error_at(state, 16, state[row]); return false }
+            if match_provider_signature(state, id, target - 1) == false { return false }
+        } else if context == provider_context and state[row + 6] == 0
+            and state[state[PARSER_PRIVATE_OFFSET] + id] == 0
+        {
+            if find_function_in(input, tokens, &state, state[row], interface_context) == 0 {
+                parse_error_at(state, 16, state[row]);
+                return false
+            }
+        };
+        id = id + 1
+    }
+    true
+}
+
+function match_provider_signature(state: &mutable Slice<UnsignedWord>, id: UnsignedWord, target: UnsignedWord)
+    -> Bool effects { read(state), write(state) }
+{
+    let row = function_record(id)
+    let implementation_row = function_record(target)
+    if state[implementation_row + 6] != 0 or state[state[PARSER_PRIVATE_OFFSET] + target] != 0
+        or state[row + 1] != state[implementation_row + 1]
+        or state[row + 2] != state[implementation_row + 2]
+    {
+        parse_error_at(state, 16, state[implementation_row]);
+        return false
+    }
+    let mutable parameter: UnsignedWord = 0
+    while parameter < state[row + 1] {
+        if state[row + 8 + parameter] != state[implementation_row + 8 + parameter] {
+            parse_error_at(state, 16, state[implementation_row + 16 + parameter]);
+            return false
+        }
+        state[implementation_row + 24 + parameter] = state[row + 24 + parameter]
+        parameter = parameter + 1
+    }
+    state[implementation_row + 5] = state[row + 5]
+    let interface_proof = proof_function_row(&state, id)
+    let provider_proof = proof_function_row(&state, target)
+    state[provider_proof] = state[interface_proof]
+    state[provider_proof + PROOF_FIRST_REQUIREMENT] = state[interface_proof + PROOF_FIRST_REQUIREMENT]
+    state[provider_proof + PROOF_COUNTED_OPERATION] = state[interface_proof + PROOF_COUNTED_OPERATION]
+    state[provider_proof + PROOF_STABLE_FILE_REQUIREMENT] = state[interface_proof + PROOF_STABLE_FILE_REQUIREMENT]
+    state[provider_proof + PROOF_ERASED_ARGUMENT] = state[interface_proof + PROOF_ERASED_ARGUMENT]
+    state[provider_proof + PROOF_ERASED_RESULT] = state[interface_proof + PROOF_ERASED_RESULT]
+    state[provider_proof + PROOF_CAPTURE_NAMES] = state[interface_proof + PROOF_CAPTURE_NAMES]
+    if state[provider_proof + PROOF_ERASED_ARGUMENT] != 0 or state[provider_proof + PROOF_ERASED_RESULT] != 0 {
+        state[provider_proof + PROOF_USES_BYTES] = state[interface_proof + PROOF_USES_BYTES]
+    }
+    state[provider_proof + PROOF_ENSURES_START] = state[interface_proof + PROOF_ENSURES_START]
+    state[provider_proof + PROOF_ENSURES_END] = state[interface_proof + PROOF_ENSURES_END]
+    state[provider_proof + PROOF_ENSURES_CONJUNCTS] = state[interface_proof + PROOF_ENSURES_CONJUNCTS]
+    state[provider_proof + 1] = state[interface_proof + 1]
+    state[provider_proof + 2] = state[interface_proof + 2]
+    state[provider_proof + 3] = 1
+    state[provider_proof + 5] = 1
+    if state[interface_proof + PROOF_DETERMINISTIC_BYTES] != 0 {
+        state[provider_proof + PROOF_DETERMINISTIC_BYTES] = 1
+        let context = state[implementation_row + 7]
+        state[scope_binding_row(&state, scope_binding(context)) + SCOPE_CHECK_DEFINITION] = 1
+    }
+    state[provider_proof + PROOF_ENSURES_UNCHANGED] = state[interface_proof + PROOF_ENSURES_UNCHANGED]
+    if state[interface_proof + PROOF_USES_STORED_ELEMENTS] != 0 {
+        state[provider_proof + PROOF_USES_STORED_ELEMENTS] = 1
+    }
+    if state[interface_proof + PROOF_USES_ELEMENTS] != 0 {
+        state[provider_proof + PROOF_USES_ELEMENTS] = 1
+    }
+    // Indexed contract reads must remain visible to the provider's callers.
+    if state[interface_proof + PROOF_INDEXED_READS] > state[provider_proof + PROOF_INDEXED_READS] {
+        state[provider_proof + PROOF_INDEXED_READS] = state[interface_proof + PROOF_INDEXED_READS]
+    }
+    if state[interface_proof + PROOF_RECORD_READS] > state[provider_proof + PROOF_RECORD_READS] {
+        state[provider_proof + PROOF_RECORD_READS] = state[interface_proof + PROOF_RECORD_READS]
+    }
+    if state[interface_proof + PROOF_ALLOCATION_ORIGINS] != 0 {
+        state[provider_proof + PROOF_ALLOCATION_ORIGINS] = 1
+    }
+    state[provider_proof + PROOF_RESULT_STORAGE_SLOTS] = bitwise_or(
+        state[provider_proof + PROOF_RESULT_STORAGE_SLOTS], state[interface_proof + PROOF_RESULT_STORAGE_SLOTS],
+    )
+    true
+}

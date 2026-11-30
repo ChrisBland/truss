@@ -1,0 +1,82 @@
+function selects_range(request: &Slice<UInt8>, body: &Slice<UInt8>) -> Bool
+    imports S = HttpStaticResponse, B = Bytes effects { read(request), read(body) }
+{
+    match S.choose(request, 256, body.len, &"\"rooted-binary\"") {
+        StaticSelected(plan) => {
+            if plan.status != 206 or plan.send_body == false or plan.end - plan.start != 2 { return false }
+            let mutable head: [UInt8; 256] = [0; 256]
+            let written = S.write_head(&plan, &"\"rooted-binary\"", &"application/octet-stream", &mutable head)
+            if written == 0 { return false }
+            B.starts_with(&head[0..written], 0, &"HTTP/1.1 206")
+                and B.starts_with(&body[plan.start..plan.end], 0, &"\0B")
+        },
+        StaticRequestError(_) => false,
+        StaticMetadataInvalid => false,
+    }
+}
+
+function serve_file(root: &R.Directory, name: &Slice<UInt8>, request: &Slice<UInt8>) -> Bool
+    imports R = RootedDirectories effects { host_io, read(root), read(name), read(request) }
+{
+    let file = R.open_file(root, name)
+    if R.file_error(&file) != 0 { R.close_file(file); return false }
+    let mutable body: [UInt8; 4] = [91; 4]
+    let snapshot = match R.read_at(&file, 0, &mutable body) {
+        ReadProgress(count) => count == 3,
+        ReadEnd => false, ReadIdle => false, ReadInterrupted => false, ReadFailed(_) => false,
+    }
+    let eof = match R.read_at(&file, 3, &mutable body[3..4]) {
+        ReadEnd => true,
+        ReadProgress(_) => false, ReadIdle => false, ReadInterrupted => false, ReadFailed(_) => false,
+    }
+    let closed = R.close_file(file) == 0
+    snapshot and eof and closed and body[0] == 'A' and body[1] == 0
+        and body[2] == 'B' and body[3] == 91 and selects_range(request, &body[0..3])
+}
+
+function open_target(request: &Slice<UInt8>, target: &Slice<UInt8>) -> Bool
+    imports S = HttpStaticPath, R = RootedDirectories effects { host_io, read(request), read(target) }
+{
+    let end = match S.select(target, 64) {
+        StaticPath(value) => value,
+        StaticRoot => { return false }, StaticTargetInvalid => { return false }, StaticTargetTooLong => { return false },
+    }
+    let mutable name: [UInt8; 255] = [0; 255]
+    let count = match S.component(&target[1..end], &mutable name) {
+        StaticLeaf(value) => value,
+        StaticDirectory(_, _) => { return false }, StaticComponentInvalid => { return false },
+        StaticComponentTooLong => { return false }, StaticComponentNoSpace => { return false },
+    }
+    let root = R.open_root(&"/private/tmp\0")
+    let read = R.open_error(&root) == 0 and serve_file(&root, &name[0..count], request)
+    let closed = R.close(root) == 0
+    read and closed
+}
+
+function inspect(request: &Slice<UInt8>) -> Bool
+    imports H = Http effects { host_io, read(request) }
+{
+    let framing = H.parse_request_framing(request)
+    if framing.status != 0 or framing.method != 1 { return false }
+    open_target(request, &request[framing.target_start..framing.target_end])
+}
+
+function main() -> UInt8 imports F = Files effects { host_io } {
+    let mutable host_path = "/private/tmp/truss-static response-XXXXXX\0"
+    let output = F.create_temporary(&mutable host_path)
+    let opened = F.open_error(&output) == 0
+    let written = opened and F.write_all(&output, &"A\0B")
+    let closed = F.close(output)
+    if opened == false { return 1 }
+    if written == false or closed == false { F.remove(&host_path); return 2 }
+    let prefix = "GET /truss-static%20response-"
+    let mutable request = "GET /truss-static%20response-000000?download=1 HTTP/1.1\r\nHost: x\r\nRange: bytes=1-2\r\n\r\n"
+    let mutable at: UnsignedWord = 0
+    while at < 6 invariant at <= 6 {
+        request[prefix.len + at] = host_path[host_path.len - 7 + at]
+        at = at + 1
+    }
+    let served = inspect(&request)
+    let removed = F.remove(&host_path)
+    if served == false or removed == false { 3 } else { 0 }
+}

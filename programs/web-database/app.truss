@@ -1,0 +1,99 @@
+record Exchange<C> {
+    connection: Option<C>,
+    status: UInt16,
+    consumed: UnsignedWord,
+    head_end: UnsignedWord,
+    written: UnsignedWord,
+}
+
+function respond(connection: Option<DB.Connection>, output: &mutable Slice<UInt8>, consumed: UnsignedWord,
+    minor: UInt8, status: UInt16, head_only: Bool, kind: &Slice<UInt8>, body: &Slice<UInt8>)
+    -> Exchange<DB.Connection> imports DB = Sql, H = HttpTest
+    effects { write(output), read(kind), read(body) }
+    ensures result.written <= output.len and result.head_end <= result.written and result.consumed == consumed
+    terminates
+{
+    let response = write_reply(output, minor, status, head_only, kind, body)
+    Exchange { connection: connection, status: status, consumed: consumed, head_end: response.head_end,
+        written: response.end }
+}
+
+function reply_counter(connection: DB.Connection, output: &mutable Slice<UInt8>, request: H.RequestSpan,
+    value: UInt64, html: Bool) -> Exchange<DB.Connection> imports DB = Sql, H = HttpTest
+    effects { write(output) }
+    ensures result.written <= output.len and result.consumed == request.body_end
+    terminates
+{
+    let response = write_counter_reply(output, request, value, html)
+    Exchange { connection: Some(connection), status: 200, consumed: request.body_end,
+        head_end: response.head_end, written: response.end }
+}
+
+function database_error(output: &mutable Slice<UInt8>, request: H.RequestSpan, status: UInt16)
+    -> Exchange<DB.Connection> imports DB = Sql, H = HttpTest
+    effects { write(output) }
+    ensures result.written <= output.len and result.consumed == request.body_end
+    terminates
+{
+    let response = write_database_failure(output, request, status)
+    Exchange { connection: None, status: status, consumed: request.body_end,
+        head_end: response.head_end, written: response.end }
+}
+
+function handle_counter(connection: DB.Connection, request: H.RequestSpan, path: &Slice<UInt8>,
+    head: &Slice<UInt8>, body: &Slice<UInt8>, output: &mutable Slice<UInt8>)
+    -> Exchange<DB.Connection> imports DB = Sql, H = HttpTest
+    effects { host_io, read(path), read(head), read(body), write(output) }
+    ensures result.written <= output.len and result.consumed == request.body_end
+{
+    let route = counter_route(request.method, path)
+    if route == WriteCounter {
+        let value = match request_counter_value(head, body) {
+            Some(value) => value,
+            None => {
+                return respond(Some(connection), output, request.body_end, request.minor, 400, false,
+                    &"text/plain", &"invalid counter\n")
+            },
+        }
+        return match update_counter(connection, value) {
+            Success(owner) => reply_counter(owner, output, request, UInt64(value), false),
+            Error(status) => database_error(output, request, status),
+        }
+    }
+    if route == Home or route == ReadCounter {
+        return match read_counter(connection) {
+            Success(read) => reply_counter(read.connection, output, request, read.value, route == Home),
+            Error(status) => database_error(output, request, status),
+        }
+    }
+    respond(Some(connection), output, request.body_end, request.minor, 404, request.method == 3,
+        &"text/plain", &"not found\n")
+}
+
+function reject_request(connection: DB.Connection, output: &mutable Slice<UInt8>, status: UInt16)
+    -> Exchange<DB.Connection> imports DB = Sql effects { host_io, write(output) }
+    ensures result.written <= output.len and result.consumed == 0
+{
+    DB.close(connection)
+    respond(None, output, 0, 1, status, false, &"text/plain", &"invalid HTTP request\n")
+}
+
+function exchange(connection: DB.Connection, input: &Slice<UInt8>, output: &mutable Slice<UInt8>)
+    -> Exchange<DB.Connection> imports DB = Sql, H = HttpTest
+    effects { host_io, read(input), write(output) }
+    ensures result.written <= output.len and result.consumed <= input.len
+{
+    if output.len < 512 {
+        return Exchange { connection: Some(connection), status: 0, consumed: 0, head_end: 0, written: 0 }
+    }
+    match counter_request(input, true) {
+        RequestReady(request) => handle_counter(connection, request, &input[request.path_start..request.path_end],
+            &input[0..request.head_end], &input[request.head_end..request.body_end], output),
+        RequestEnd => Exchange { connection: Some(connection), status: 0, consumed: 0, head_end: 0, written: 0 },
+        RequestHeadPending => reject_request(connection, output, 400),
+        RequestBodyPending => reject_request(connection, output, 400),
+        RequestTruncated => reject_request(connection, output, 400),
+        RequestRejected(status) => reject_request(connection, output, status),
+        RequestChunked => reject_request(connection, output, 501),
+    }
+}

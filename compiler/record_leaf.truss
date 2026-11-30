@@ -1,0 +1,258 @@
+// Copyright Bret Taylor
+
+// These fusions consume complete record-index and branch sequences whose
+// intermediate values otherwise have to cross operand-stack joins.
+const A64_RECORD_LEAF_LOAD: UnsignedWord = 1
+const A64_RECORD_LEAF_STORE: UnsignedWord = 2
+const A64_RECORD_LEAF_SHORTCUT: UnsignedWord = 3
+const A64_RECORD_LEAF_SELECT: UnsignedWord = 4
+
+record A64RecordLeafFusion { kind: UnsignedWord, end: UnsignedWord }
+
+function a64_record_leaf_body(words: &Slice<UnsignedWord>, body: UnsignedWord, end: UnsignedWord)
+    -> Bool effects { read(words) } {
+    let mutable at = body
+    while at < end {
+        if words[at] == RECORD_INDEX_LOAD or words[at] == RECORD_INDEX_STORE {
+            if record_storage_width(words[at + 1]) == 2 { return true }
+        }
+        at = at + 4
+    }
+    false
+}
+
+// A fused label has only its matched predecessor. Additional typed jumps
+// need the original label and continue through the stack lowering.
+function a64_record_leaf_private_label(
+    words: &Slice<UnsignedWord>, body: UnsignedWord, end: UnsignedWord,
+    label: UnsignedWord, predecessor: UnsignedWord,
+) -> Bool effects { read(words) } {
+    let mutable at = body
+    while at < end {
+        let operation = words[at]
+        if at != predecessor and (operation == 8 or operation == 9 or operation == 14)
+            and words[at + 1] == label { return false }
+        at = at + 4
+    }
+    true
+}
+
+function a64_record_leaf_field_end(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, end: UnsignedWord,
+) -> UnsignedWord effects { read(words) } {
+    if end - cursor < 8 or a64_frame_scalar_operand(words[cursor]) == false { return cursor }
+    if words[cursor + 4] == 5 { return cursor + 8 }
+    if end - cursor < 16 or words[cursor + 4] != 3 or words[cursor + 5] >= 4096
+        or words[cursor + 6] != 0 or words[cursor + 9] != 64 or words[cursor + 12] != 5 { return cursor }
+    if words[cursor + 8] == 20 or words[cursor + 8] == 21 { cursor + 16 } else { cursor }
+}
+
+function a64_record_leaf_index(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, end: UnsignedWord,
+) -> A64RecordLeafFusion effects { read(words) } {
+    let absent = A64RecordLeafFusion { kind: 0, end: cursor }
+    if end - cursor < 24 or words[cursor] != 4 or words[cursor + 4] != 4 or words[cursor + 8] != 4 {
+        return absent
+    }
+    let operation = words[cursor + 12]
+    if operation == RECORD_INDEX_LOAD and record_storage_width(words[cursor + 13]) == 2
+        and words[cursor + 16] == 5 and words[cursor + 20] == 5
+        and words[cursor + 17] != words[cursor + 21] {
+        return A64RecordLeafFusion { kind: A64_RECORD_LEAF_LOAD, end: cursor + 24 }
+    }
+    if operation != INDEXED_STORE_GUARD { return absent }
+    let fields = cursor + 16
+    let first = a64_record_leaf_field_end(words, fields, end)
+    if first == fields { return absent }
+    let second = a64_record_leaf_field_end(words, first, end)
+    if second == first or end - second < 12 or words[second] != 4 or words[second + 4] != 4
+        or words[second + 8] != RECORD_INDEX_STORE or record_storage_width(words[second + 9]) != 2 {
+        return absent
+    }
+    let first_slot = words[first - 3]
+    let second_slot = words[second - 3]
+    let base = words[cursor + 1]
+    let length = words[cursor + 5]
+    let index = words[cursor + 9]
+    if first_slot == base or first_slot == length or first_slot == index
+        or second_slot == base or second_slot == length or second_slot == index {
+        return absent
+    }
+    A64RecordLeafFusion { kind: A64_RECORD_LEAF_STORE, end: second + 12 }
+}
+
+function a64_record_leaf_compare(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord,
+) -> Bool effects { read(words) } {
+    let operation = words[cursor + 8]
+    a64_frame_scalar_operand(words[cursor]) and a64_frame_scalar_operand(words[cursor + 4])
+        and operation >= 30 and operation <= 35 and signed_integer_type(words[cursor + 9]) == false
+}
+
+function a64_record_leaf_select_value(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, comparison: UnsignedWord,
+) -> Bool effects { read(words) } {
+    if words[cursor] == 3 { return true }
+    if words[cursor] != 4 { return false }
+    let slot = words[cursor + 1]
+    // Only speculate reads that the original comparison has already made.
+    words[comparison] == 4 and slot == words[comparison + 1]
+        or words[comparison + 4] == 4 and slot == words[comparison + 5]
+}
+
+function a64_record_leaf_control(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, body: UnsignedWord, end: UnsignedWord,
+) -> A64RecordLeafFusion effects { read(words) } {
+    let absent = A64RecordLeafFusion { kind: 0, end: cursor }
+    if end - cursor < 40 or a64_record_leaf_compare(words, cursor) == false { return absent }
+    let branch = words[cursor + 12]
+    if end - cursor >= 44 and branch == 15 and (words[cursor + 16] == 9 or words[cursor + 16] == 14)
+        and words[cursor + 20] == 6 and a64_record_leaf_compare(words, cursor + 24)
+        and words[cursor + 36] == 7 and words[cursor + 37] == words[cursor + 17]
+        and (words[cursor + 40] == 9 or words[cursor + 40] == 14)
+        and a64_record_leaf_private_label(words, body, end, words[cursor + 37], cursor + 16) {
+        return A64RecordLeafFusion { kind: A64_RECORD_LEAF_SHORTCUT, end: cursor + 44 }
+    }
+    if (branch == 9 or branch == 14) and a64_record_leaf_select_value(words, cursor + 16, cursor)
+        and words[cursor + 20] == 8 and words[cursor + 24] == 7
+        and words[cursor + 25] == words[cursor + 13]
+        and a64_record_leaf_select_value(words, cursor + 28, cursor)
+        and words[cursor + 32] == 7 and words[cursor + 33] == words[cursor + 21]
+        and words[cursor + 36] == 5
+        and a64_record_leaf_private_label(words, body, end, words[cursor + 25], cursor + 12)
+        and a64_record_leaf_private_label(words, body, end, words[cursor + 33], cursor + 20) {
+        return A64RecordLeafFusion { kind: A64_RECORD_LEAF_SELECT, end: cursor + 40 }
+    }
+    absent
+}
+
+function a64_record_leaf_fusion(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, body: UnsignedWord, end: UnsignedWord,
+) -> A64RecordLeafFusion effects { read(words) } {
+    let index = a64_record_leaf_index(words, cursor, end)
+    if index.kind != 0 { return index }
+    a64_record_leaf_control(words, cursor, body, end)
+}
+
+function a64_record_leaf_operand(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, temporary: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), write(code), read(state), write(state) } {
+    let value = words[cursor + 1]
+    if words[cursor] == 4 { return a64_register_local(value) }
+    if value == 0 { return 31 }
+    a64_move_immediate(code, state, temporary, value)
+    temporary
+}
+
+function a64_record_leaf_flags(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), write(code), read(state), write(state) } {
+    let left = a64_record_leaf_operand(words, cursor, 0, code, state)
+    let right = a64_record_leaf_operand(words, cursor + 4, 1, code, state)
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, left, right))
+    a64_inverse_compare(words[cursor + 8])
+}
+
+function a64_record_leaf_field(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, end: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> () effects { read(words), write(code), read(state), write(state) } {
+    let source = a64_record_leaf_operand(words, cursor, 0, code, state)
+    let destination = a64_register_local(words[end - 3])
+    if end - cursor == 8 {
+        a64_register_move(code, state, destination, source)
+    } else {
+        let addition = words[cursor + 8] == 20
+        let opcode = if addition { A64_ADDS_IMMEDIATE } else { A64_SUBS_IMMEDIATE }
+        if source == 31 { a64_move_immediate(code, state, 0, 0) }
+        let operand: UnsignedWord = if source == 31 { 0 } else { source }
+        a64_write(code, state, a64_immediate(opcode, destination, operand, words[cursor + 5]))
+        a64_check(code, state, if addition { 3 } else { 2 })
+    };
+}
+
+function a64_record_leaf_emit_index(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, fusion: &A64RecordLeafFusion,
+    reuse_address: Bool, code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> () effects { read(words), read(fusion), write(code), read(state), write(state) } {
+    if reuse_address == false {
+        let base = a64_register_local(words[cursor + 1])
+        let length = a64_register_local(words[cursor + 5])
+        let index = a64_register_local(words[cursor + 9])
+        a64_register_index_guard(code, state, index, length)
+        a64_write(code, state, a64_three_registers(A64_ADD, 10, base, index) + 4096)
+    }
+    if fusion.kind == A64_RECORD_LEAF_LOAD {
+        a64_write(code, state, a64_immediate(A64_LOAD, a64_register_local(words[cursor + 21]), 10, 0))
+        a64_write(code, state, a64_immediate(A64_LOAD, a64_register_local(words[cursor + 17]), 10, 1))
+    } else {
+        let fields = cursor + 16
+        let first = a64_record_leaf_field_end(words, fields, fusion.end)
+        let second = fusion.end - 12
+        a64_record_leaf_field(words, fields, first, code, state)
+        a64_record_leaf_field(words, first, second, code, state)
+        a64_write(code, state, a64_immediate(A64_STORE, a64_register_local(words[second + 5]), 10, 1))
+        a64_write(code, state, a64_immediate(A64_STORE, a64_register_local(words[second + 1]), 10, 0))
+    };
+}
+
+function a64_record_leaf_emit(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, fusion: &A64RecordLeafFusion,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> () effects { read(words), read(fusion), write(code), read(state), write(state) } {
+    if fusion.kind == A64_RECORD_LEAF_LOAD or fusion.kind == A64_RECORD_LEAF_STORE {
+        a64_record_leaf_emit_index(words, cursor, fusion, false, code, state)
+    } else {
+        let inverted = a64_record_leaf_flags(words, cursor, code, state)
+        if fusion.kind == A64_RECORD_LEAF_SELECT {
+            let then_value = a64_record_leaf_operand(words, cursor + 16, 0, code, state)
+            let else_value = a64_record_leaf_operand(words, cursor + 28, 1, code, state)
+            let condition = a64_compare_continue(words[cursor + 12], inverted)
+            let destination = a64_register_local(words[cursor + 37])
+            a64_write(code, state, a64_signed_select(destination, then_value, else_value, condition))
+        } else {
+            let shortcut = words[cursor + 16]
+            let branch = words[cursor + 40]
+            let condition = bitwise_xor(a64_compare_continue(shortcut, inverted), UnsignedWord(1))
+            let target = words[cursor + 41]
+            let jump = state.position
+            if shortcut == branch { a64_write(code, state, A64_PENDING_CONDITIONAL + 16 * target + condition) }
+            else { a64_write(code, state, A64_CONDITIONAL) };
+            let other = a64_record_leaf_flags(words, cursor + 24, code, state)
+            let exit_condition = bitwise_xor(a64_compare_continue(branch, other), UnsignedWord(1))
+            a64_write(code, state, A64_PENDING_CONDITIONAL + 16 * target + exit_condition)
+            if shortcut != branch and state.counting == false and state.exhausted == false {
+                code[jump] = A64_CONDITIONAL + 32 * (state.position - jump) + condition
+            }
+        };
+    };
+}
+
+// The load has checked this exact descriptor and index and left its address
+// in X10. The optional short-circuit comparison has only its private join
+// and writes neither the descriptor slots nor X10.
+function a64_record_leaf_reuse_address(
+    words: &Slice<UnsignedWord>, load: UnsignedWord, after_load: UnsignedWord,
+    body: UnsignedWord, end: UnsignedWord, code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), write(code), read(state), write(state) } {
+    let condition = a64_record_leaf_control(words, after_load, body, end)
+    let guarded_store = if condition.kind == A64_RECORD_LEAF_SHORTCUT { condition.end } else { after_load }
+    let store = a64_record_leaf_index(words, guarded_store, end)
+    if store.kind != A64_RECORD_LEAF_STORE { return after_load }
+    let base = words[load + 1]
+    let length = words[load + 5]
+    let index = words[load + 9]
+    if words[guarded_store + 1] != base or words[guarded_store + 5] != length
+        or words[guarded_store + 9] != index { return after_load }
+    let first = words[load + 17]
+    let second = words[load + 21]
+    if first == base or first == length or first == index
+        or second == base or second == length or second == index { return after_load }
+    if condition.kind == A64_RECORD_LEAF_SHORTCUT {
+        a64_record_leaf_emit(words, after_load, &condition, code, state)
+    }
+    a64_record_leaf_emit_index(words, guarded_store, &store, true, code, state)
+    store.end
+}

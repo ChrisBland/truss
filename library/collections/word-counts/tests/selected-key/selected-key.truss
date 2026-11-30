@@ -1,0 +1,416 @@
+// Follow an arbitrary immutable query through unrelated and matching observations.
+function observe_unrelated(table: W.Counts, offered: &Slice<UInt8>, query: &Slice<UInt8>, bound: UInt64, witness: UInt64)
+    -> Result<W.Counts, UInt8> imports W = WordCounts effects { host_io, read(offered), read(query) }
+    requires bound < 18446744073709551615
+    requires if offered.len == query.len {
+        witness < offered.len and witness < query.len and offered[witness] != query[witness]
+    } else { true }
+    requires W.rows_unique(snapshot(table.rows), snapshot(table.bytes))
+    requires W.optional_index(snapshot(table.rows), snapshot(table.bytes), snapshot(table.buckets), table.rows.len)
+    requires W.key_absent(snapshot(table.rows), snapshot(table.bytes), snapshot(query))
+    requires forall(row, table.rows.len, table.rows[row].count <= bound)
+    ensures match result {
+        Success(next) => W.key_absent(snapshot(next.rows), snapshot(next.bytes), snapshot(query))
+            and W.rows_unique(snapshot(next.rows), snapshot(next.bytes))
+            and (W.optional_index(snapshot(next.rows), snapshot(next.bytes), snapshot(next.buckets), next.rows.len))
+            and forall(row, next.rows.len, next.rows[row].count <= to_natural(bound) + 1),
+        Error(_) => true,
+    }
+{
+    let original = table.rows
+    let arena = table.bytes
+    let seen = original.len
+    let previous_bytes = arena.len
+    match W.observe_bounded_entry(original, arena, table.buckets, offered, bound) {
+        BoundedAppended(change) => {
+            let index = change.index
+            let at = change.offset
+            let next = change.table
+            let rows = next.rows
+            let bytes = next.bytes
+            let buckets = next.buckets
+            if index != seen or index >= rows.len or bytes.len < previous_bytes {
+                W.close(W.Counts { rows: rows, bytes: bytes, buckets: buckets })
+                return Error(4)
+            }
+            let appended = rows[seen]
+            if appended.length != offered.len or appended.offset != at or rows.len != seen + 1
+                or at > bytes.len or offered.len > bytes.len - at {
+                W.close(W.Counts { rows: rows, bytes: bytes, buckets: buckets })
+                return Error(5)
+            }
+            proof {
+                assert seen == old(table.rows.len)
+                assert old(table.bytes.len) <= bytes.len
+                assert same_elements_range(rows, old(table.rows), 0, seen)
+                assert same_elements_range(bytes, old(table.bytes), 0, old(table.bytes.len))
+                assert W.preserved_key_fields(old(snapshot(table.rows)), snapshot(rows), seen)
+                assert W.preserved_bytes(old(snapshot(table.bytes)), snapshot(bytes))
+                apply W.retain_key_absence_prefix(old(snapshot(table.rows)), snapshot(rows),
+                    old(snapshot(table.bytes)), snapshot(bytes), snapshot(query))
+                assert index == seen
+                assert seen < rows.len
+                assert same_bytes(bytes, at, offered, 0, offered.len)
+            }
+            if offered.len != query.len {
+                proof { assert W.rejected_row(snapshot(rows), snapshot(bytes), snapshot(query), seen) }
+            } else {
+                proof {
+                    assert witness < offered.len
+                    assert witness < query.len
+                    assert bytes[to_natural(at) + witness] == offered[witness]
+                    assert bytes[to_natural(at) + witness] != query[witness]
+                    assert rows[seen].offset == at
+                    assert rows[seen].length == query.len
+                    assert witness(byte, query.len,
+                        slice(snapshot(bytes), rows[seen].offset,
+                            to_natural(rows[seen].offset) + rows[seen].length)[byte] != snapshot(query)[byte], witness)
+                    assert W.rejected_row(snapshot(rows), snapshot(bytes), snapshot(query), seen)
+                }
+            }
+            proof {
+                apply W.append_key_absence(snapshot(rows), snapshot(bytes), snapshot(query), seen)
+                assert W.key_absent(snapshot(rows), snapshot(bytes), snapshot(query))
+            }
+            Success(W.Counts { rows: rows, bytes: bytes, buckets: buckets })
+        },
+        BoundedIncremented(change) => {
+            let index = change.index
+            let next = change.table
+            let rows = next.rows
+            let bytes = next.bytes
+            let buckets = next.buckets
+            if index >= rows.len or rows.len != seen {
+                W.close(W.Counts { rows: rows, bytes: bytes, buckets: buckets })
+                return Error(4)
+            }
+            proof {
+                assert same_elements(bytes, old(table.bytes))
+                assert same_elements_range(rows, old(table.rows), 0, index)
+                assert same_elements_range(rows, old(table.rows), to_natural(index) + 1,
+                    to_natural(seen) - index - 1)
+                assert W.preserved_key_fields(old(snapshot(table.rows)), snapshot(rows), seen)
+                assert W.preserved_bytes(old(snapshot(table.bytes)), snapshot(bytes))
+                apply W.retain_key_absence_prefix(old(snapshot(table.rows)), snapshot(rows),
+                    old(snapshot(table.bytes)), snapshot(bytes), snapshot(query))
+                assert W.key_absent(snapshot(rows), snapshot(bytes), snapshot(query))
+            }
+            Success(W.Counts { rows: rows, bytes: bytes, buckets: buckets })
+        },
+        BoundedFailed(failure) => { W.close(failure.original); Error(2) },
+    }
+}
+
+function exercise_missing() -> UInt8 imports W = WordCounts effects { host_io } {
+    let query = "q"
+    let first = "p"
+    let second = "x"
+    if first[0] == query[0] or second[0] == query[0] { return 6 }
+    let table = match W.start() { Success(next) => next, Error(_) => { return 3 } }
+    let one = match observe_unrelated(table, &first, &query, 0, 0) {
+        Success(next) => next,
+        Error(reason) => { return reason },
+    }
+    let two = match observe_unrelated(one, &second, &query, 1, 0) {
+        Success(next) => next,
+        Error(reason) => { return reason },
+    }
+    let three = match observe_unrelated(two, &first, &query, 2, 0) {
+        Success(next) => next,
+        Error(reason) => { return reason },
+    }
+    let four = match observe_unrelated(three, &second, &query, 3, 0) {
+        Success(next) => next,
+        Error(reason) => { return reason },
+    }
+    count_first_query(four.rows, four.bytes, four.buckets, &query, 4)
+}
+
+function count_first_query(input: Storage<W.CountEntry>, arena: Storage<UInt8>,
+    old_buckets: Storage<UInt64>, query: &Slice<UInt8>, bound: UInt64) -> UInt8
+    imports W = WordCounts effects { host_io, read(query) }
+    requires bound < 18446744073709551615
+    requires W.rows_unique(snapshot(input), snapshot(arena))
+    requires W.optional_index(snapshot(input), snapshot(arena), snapshot(old_buckets), input.len)
+    requires W.key_absent(snapshot(input), snapshot(arena), snapshot(query))
+    requires forall(row, input.len, input[row].count <= bound)
+{
+    let original = input
+    let seen = original.len
+    match W.observe_bounded_entry(original, arena, old_buckets, query, bound) {
+        BoundedAppended(change) => {
+            let index = change.index
+            let at = change.offset
+            let next = change.table
+            let rows = next.rows
+            let bytes = next.bytes
+            let buckets = next.buckets
+            if index != seen or index >= rows.len {
+                W.close(W.Counts { rows: rows, bytes: bytes, buckets: buckets })
+                return 4
+            }
+            proof {
+                assert same_bytes(bytes, at, query, 0, query.len)
+                assert rows[index].count == 1
+            }
+            let count = rows[index].count
+            W.close(W.Counts { rows: rows, bytes: bytes, buckets: buckets })
+            if count == 1 { 0 } else { 4 }
+        },
+        BoundedIncremented(change) => {
+            let index = change.index
+            let at = change.offset
+            let next = change.table
+            let rows = next.rows
+            let bytes = next.bytes
+            let buckets = next.buckets
+            if index >= rows.len or rows.len != seen {
+                W.close(W.Counts { rows: rows, bytes: bytes, buckets: buckets })
+                return 4
+            }
+            proof {
+                assert same_elements(bytes, old(arena))
+                assert same_elements_range(rows, old(input), 0, index)
+                assert same_elements_range(rows, old(input), to_natural(index) + 1,
+                    to_natural(seen) - index - 1)
+                apply W.retain_key_absence_prefix(old(snapshot(input)), snapshot(rows),
+                    old(snapshot(arena)), snapshot(bytes), snapshot(query))
+                assert W.key_absent(snapshot(rows), snapshot(bytes), snapshot(query))
+                assert rows[index].offset == at
+                assert rows[index].length == query.len
+                assert same_bytes(bytes, at, query, 0, query.len)
+                assert W.key_matches(snapshot(rows), snapshot(bytes), index, snapshot(query))
+                assert instantiate(candidate, rows.len,
+                    if W.key_matches(snapshot(rows), snapshot(bytes), candidate, snapshot(query)) { false } else { true }, index)
+                assert false
+            }
+            W.close(W.Counts { rows: rows, bytes: bytes, buckets: buckets })
+            4
+        },
+        BoundedFailed(failure) => { W.close(failure.original); 2 },
+    }
+}
+
+// A positive query carries its exact matched row through insertion,
+// increments at other rows, and another observation of its own key.
+record CountedQuery<Table> { table: Table, count: UInt64, changed: UInt64, changed_at: UInt64 }
+
+function update_query(table: W.Counts, key: &Slice<UInt8>, query: &Slice<UInt8>, selected: UInt64,
+    at: UInt64, prior: UInt64, bound: UInt64) -> Result<CountedQuery<W.Counts>, UInt8>
+    imports W = WordCounts effects { host_io, read(key), read(query) }
+    requires W.rows_unique(snapshot(table.rows), snapshot(table.bytes))
+    requires W.optional_index(snapshot(table.rows), snapshot(table.bytes), snapshot(table.buckets), table.rows.len)
+    requires prior <= bound and bound < 18446744073709551615
+    requires forall(i, table.rows.len, table.rows[i].count <= bound)
+    requires selected < table.rows.len and table.rows[selected].count == prior
+    requires table.rows[selected].offset == at and table.rows[selected].length == query.len
+    requires at <= table.bytes.len and query.len <= table.bytes.len - at
+    requires same_bytes(table.bytes, at, query, 0, query.len)
+    ensures match result {
+        Success(next) => if selected < next.table.rows.len and next.changed < next.table.rows.len {
+            next.count == next.table.rows[selected].count
+                and next.table.rows[selected].offset == at and next.table.rows[selected].length == query.len
+                and same_bytes(next.table.bytes, at, query, 0, query.len)
+                and next.table.rows[next.changed].offset == next.changed_at
+                and next.table.rows[next.changed].length == key.len
+                and same_bytes(next.table.bytes, next.changed_at, key, 0, key.len)
+                and W.rows_unique(snapshot(next.table.rows), snapshot(next.table.bytes))
+                and (W.optional_index(snapshot(next.table.rows), snapshot(next.table.bytes), snapshot(next.table.buckets), next.table.rows.len))
+                and forall(i, next.table.rows.len, next.table.rows[i].count <= to_natural(bound) + 1)
+                and if selected == next.changed { to_natural(next.count) == to_natural(prior) + 1 }
+            else { next.count == prior }
+        } else { false },
+        Error(_) => true,
+    }
+{
+    let original = table.rows
+    let arena = table.bytes
+    let seen = original.len
+    let extent = arena.len
+    let previous = original[selected]
+    proof {
+        assert previous.count == prior
+        assert old(table.rows[selected].count) == prior
+        assert old(table.rows[selected].offset) == at
+        assert old(table.rows[selected].length) == query.len
+    }
+    match W.observe_bounded_entry(original, arena, table.buckets, key, bound) {
+        BoundedAppended(change) => {
+            let changed = change.index
+            let changed_at = change.offset
+            let updated = change.table
+            let rows = updated.rows
+            let bytes = updated.bytes
+            let buckets = updated.buckets
+            if changed != seen or changed >= rows.len or bytes.len < extent {
+                W.close(W.Counts { rows: rows, bytes: bytes, buckets: buckets })
+                return Error(2)
+            }
+            proof {
+                assert selected < seen
+                assert seen <= rows.len
+                assert same_elements_range(rows, old(table.rows), 0, seen)
+                assert rows[selected].count == prior
+                assert rows[selected].offset == at
+                assert rows[selected].length == query.len
+                assert at <= extent
+                assert query.len <= extent - at
+                assert same_elements_range(bytes, old(table.bytes), 0, extent)
+                assert same_elements_range(bytes, old(table.bytes), at, query.len)
+                assert same_bytes(bytes, at, query, 0, query.len)
+            }
+            proof {
+                assert rows[changed].offset == changed_at
+                assert rows[changed].length == key.len
+                assert same_bytes(bytes, changed_at, key, 0, key.len)
+            }
+            let next = W.Counts { rows: rows, bytes: bytes, buckets: buckets }
+            Success(CountedQuery { table: next, count: prior, changed: changed, changed_at: changed_at })
+        },
+        BoundedIncremented(change) => {
+            let changed = change.index
+            let changed_at = change.offset
+            let earlier = change.previous
+            let updated = change.table
+            let rows = updated.rows
+            let bytes = updated.bytes
+            let buckets = updated.buckets
+            if changed >= rows.len or rows.len != seen {
+                W.close(W.Counts { rows: rows, bytes: bytes, buckets: buckets })
+                return Error(2)
+            }
+            proof {
+                assert same_elements(bytes, old(table.bytes))
+                assert at <= old(table.bytes.len)
+                assert to_natural(at) + query.len <= old(table.bytes.len)
+                assert same_elements_range(bytes, old(table.bytes), at, query.len)
+                assert same_bytes(bytes, at, query, 0, query.len)
+            }
+            let count = if changed != selected {
+                if selected < changed {
+                    proof {
+                        assert same_elements_range(rows, old(table.rows), 0, changed)
+                        assert same_elements_range(rows, old(table.rows), selected, 1)
+                        assert rows[selected].count == prior
+                        assert rows[selected].offset == at
+                        assert rows[selected].length == query.len
+                    }
+                } else {
+                    proof {
+                        assert changed < selected
+                        assert same_elements_range(rows, old(table.rows), to_natural(changed) + 1,
+                            seen - to_natural(changed) - 1)
+                        assert same_elements_range(rows, old(table.rows), selected, 1)
+                        assert rows[selected].count == prior
+                        assert rows[selected].offset == at
+                        assert rows[selected].length == query.len
+                    }
+                }
+                prior
+            } else {
+                proof {
+                    assert earlier == prior
+                    assert rows[selected].count == to_natural(prior) + 1
+                    assert rows[selected].offset == at
+                    assert rows[selected].length == query.len
+                }
+                prior + 1
+            }
+            proof {
+                assert rows[changed].offset == changed_at
+                assert rows[changed].length == key.len
+                assert same_bytes(bytes, changed_at, key, 0, key.len)
+            }
+            let next = W.Counts { rows: rows, bytes: bytes, buckets: buckets }
+            Success(CountedQuery { table: next, count: count, changed: changed, changed_at: changed_at })
+        },
+        BoundedFailed(failure) => { W.close(failure.original); Error(1) },
+    }
+}
+
+function finish_query_count(table: W.Counts, query: &Slice<UInt8>, index: UInt64, at: UInt64, prior: UInt64)
+    -> UInt8 imports W = WordCounts effects { host_io, read(query) }
+    requires W.rows_unique(snapshot(table.rows), snapshot(table.bytes))
+    requires W.optional_index(snapshot(table.rows), snapshot(table.bytes), snapshot(table.buckets), table.rows.len)
+    requires prior == 1
+    requires forall(i, table.rows.len, table.rows[i].count <= 2)
+    requires index < table.rows.len and table.rows[index].count == prior
+    requires table.rows[index].offset == at and table.rows[index].length == query.len
+    requires at <= table.bytes.len and query.len <= table.bytes.len - at
+    requires same_bytes(table.bytes, at, query, 0, query.len)
+{
+    let shifted = match update_query(table, query, query, index, at, prior, 2) {
+        Success(next) => next,
+        Error(reason) => { return reason },
+    }
+    let count_after = shifted.count
+    let changed = shifted.changed
+    let changed_at = shifted.changed_at
+    let finished = shifted.table
+    let counted_rows = finished.rows
+    let counted_bytes = finished.bytes
+    let counted_buckets = finished.buckets
+    if index >= counted_rows.len or changed >= counted_rows.len {
+        W.close(W.Counts { rows: counted_rows, bytes: counted_bytes, buckets: counted_buckets })
+        return 5
+    }
+    proof {
+        assert counted_rows[index].offset == at
+        assert counted_rows[index].length == query.len
+        assert counted_rows[changed].offset == changed_at
+        assert counted_rows[changed].length == query.len
+        assert same_bytes(counted_bytes, at, query, 0, query.len)
+        assert same_bytes(counted_bytes, changed_at, query, 0, query.len)
+        assert W.key_matches(snapshot(counted_rows), snapshot(counted_bytes), index, snapshot(query))
+        assert W.key_matches(snapshot(counted_rows), snapshot(counted_bytes), changed, snapshot(query))
+        apply W.unique_match(snapshot(counted_rows), snapshot(counted_bytes), snapshot(query), index, changed)
+        assert index == changed
+        assert count_after == to_natural(prior) + 1
+    }
+    W.close(W.Counts { rows: counted_rows, bytes: counted_bytes, buckets: counted_buckets })
+    if count_after != 2 { 5 } else { 0 }
+}
+
+function exercise_present(query: &Slice<UInt8>) -> UInt8 imports W = WordCounts effects { host_io, read(query) } {
+    let table = match W.start() { Success(next) => next, Error(_) => { return 3 } }
+    match W.observe_bounded_entry(table.rows, table.bytes, table.buckets, query, 0) {
+        BoundedAppended(seeded) => {
+            let index = seeded.index
+            let at = seeded.offset
+            let start = seeded.table
+            let rows = start.rows
+            let bytes = start.bytes
+            let buckets = start.buckets
+            if index != 0 or at != 0 or rows.len != 1 or query.len > bytes.len {
+                W.close(W.Counts { rows: rows, bytes: bytes, buckets: buckets })
+                return 3
+            }
+            proof {
+                assert rows[0].count == 1
+                assert rows[0].offset == at
+                assert rows[0].length == query.len
+                assert same_bytes(bytes, at, query, 0, query.len)
+                assert forall(i, rows.len, rows[i].count <= 1)
+                assert W.rows_unique(snapshot(rows), snapshot(bytes))
+                assert W.optional_index(snapshot(rows), snapshot(bytes), snapshot(buckets), rows.len)
+            }
+            let inserted = W.Counts { rows: rows, bytes: bytes, buckets: buckets }
+            let other = "y"
+            let unaltered = match update_query(inserted, &other, query, index, at, 1, 1) {
+                Success(next) => next,
+                Error(reason) => { return reason },
+            }
+            let count_before = unaltered.count
+            if count_before != 1 { W.close(unaltered.table); return 4 }
+            finish_query_count(unaltered.table, query, index, at, count_before)
+        },
+        BoundedIncremented(change) => { W.close(change.table); 3 },
+        BoundedFailed(failure) => { W.close(failure.original); 3 },
+    }
+}
+
+function run_selected_query() -> UInt8 effects { host_io } {
+    let missing = exercise_missing()
+    if missing != 0 { return missing }
+    exercise_present(&"x")
+}

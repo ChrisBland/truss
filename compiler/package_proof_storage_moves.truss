@@ -1,0 +1,222 @@
+// Copyright Bret Taylor
+
+// Exact source moves of typed Storage fields. Each slot tracks the original
+// incoming owner. A returned field may satisfy frame clauses for that owner.
+record PackageStorageMovePlace { slot: UnsignedWord, ty: UnsignedWord, next: UnsignedWord }
+
+function package_storage_moves_shape(state: &Slice<UnsignedWord>, ty: UnsignedWord)
+    -> Bool effects { read(state) } {
+    if valid_storage_type(state, ty) { return storage_stride(ty) != 0 }
+    if aggregate_type(ty) == false or opaque_type(state, ty) { return false }
+    let row = aggregate_layout(state, aggregate_id(ty))
+    if state[row + 6] != 0 or state[row + 5] == 0 or state[row + 3] != value_words(ty) { return false }
+    let mutable field: UnsignedWord = 0
+    let mutable end: UnsignedWord = 0
+    while field < state[row + 5] {
+        let item = row + LAYOUT_HEADER_WORDS + 3 * field
+        let cell = state[item + 1]
+        if state[item + 2] != end or valid_storage_type(state, cell) == false or storage_stride(cell) == 0 {
+            return false
+        }
+        end = end + value_words(cell)
+        field = field + 1
+    }
+    end == state[row + 3]
+}
+
+function package_storage_moves_input(state: &Slice<UnsignedWord>, signature: UnsignedWord, live: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(state), read(live), write(live) } {
+    let mutable parameter: UnsignedWord = 0
+    let mutable slot: UnsignedWord = 0
+    while parameter < state[signature + 1] {
+        let ty = state[signature + 8 + parameter]
+        if state[signature + 24 + parameter] != 0 or package_storage_moves_shape(state, ty) == false
+            or slot > live.len or value_words(ty) > live.len - slot { return false }
+        if storage_type(ty) { live[slot] = ty }
+        else {
+            let row = aggregate_layout(state, aggregate_id(ty))
+            let mutable field: UnsignedWord = 0
+            while field < state[row + 5] {
+                let item = row + LAYOUT_HEADER_WORDS + 3 * field
+                live[slot + state[item + 2]] = state[item + 1]
+                field = field + 1
+            }
+        };
+        slot = slot + value_words(ty)
+        parameter = parameter + 1
+    }
+    slot != 0
+}
+
+function package_storage_moves_place(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    signature: UnsignedWord, first: UnsignedWord, end: UnsignedWord)
+    -> PackageStorageMovePlace effects { read(input), read(tokens), read(state) } {
+    let invalid = PackageStorageMovePlace { slot: 0, ty: 0, next: 0 }
+    if first >= end or identifier_token(input, tokens, first) == false { return invalid }
+    let mutable slot: UnsignedWord = 0
+    let mutable parameter: UnsignedWord = 0
+    let count = tokens.len / 3
+    while parameter < state[signature + 1] {
+        let ty = state[signature + 8 + parameter]
+        if same_name(input, tokens, first, state[signature + 16 + parameter]) {
+            if storage_type(ty) { return PackageStorageMovePlace { slot: slot, ty: ty, next: first + 1 } }
+            if end - first < 3 or raw_token_kind(tokens, count, first + 1) != '.' { return invalid }
+            let field = find_record_field(input, tokens, state, ty, first + 2)
+            if field == 0 or storage_type(state[field + 1]) == false { return invalid }
+            return PackageStorageMovePlace { slot: slot + state[field + 2], ty: state[field + 1], next: first + 3 }
+        }
+        slot = slot + value_words(ty)
+        parameter = parameter + 1
+    }
+    invalid
+}
+
+function package_storage_moves_operand(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    signature: UnsignedWord, first: UnsignedWord, end: UnsignedWord)
+    -> PackageStorageMovePlace effects { read(input), read(tokens), read(state) } {
+    let input_range = PackageAllocationRange { first: first, end: end }
+    let range = package_allocation_unwrap(input, tokens, input_range)
+    let place = package_storage_moves_place(input, tokens, state, signature, range.first, range.end)
+    if place.next != range.end { return PackageStorageMovePlace { slot: 0, ty: 0, next: 0 } }
+    PackageStorageMovePlace { slot: place.slot, ty: place.ty, next: end }
+}
+
+function package_storage_moves_take(live: &mutable Slice<UnsignedWord>, place: PackageStorageMovePlace)
+    -> Bool effects { read(live), write(live) } {
+    if place.next == 0 or place.slot >= live.len or place.ty == 0 or live[place.slot] != place.ty { return false }
+    live[place.slot] = 0
+    true
+}
+
+record PackageStorageMoveReturn { signature: UnsignedWord, first: UnsignedWord, end: UnsignedWord }
+
+function package_storage_moves_result(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    range: PackageStorageMoveReturn, live: &mutable Slice<UnsignedWord>, returned: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(input), read(tokens), read(state), read(live), write(live), read(returned), write(returned) } {
+    let ty = state[range.signature + 2]
+    let count = tokens.len / 3
+    let after_return = if range.first < range.end and token_is(input, tokens, range.first, &"return") {
+        range.first + 1
+    } else { range.first }
+    let unwrapped = package_allocation_unwrap(input, tokens, PackageAllocationRange { first: after_return, end: range.end })
+    let first = unwrapped.first
+    let end = unwrapped.end
+    if ty == 1 { return first == end }
+    if package_storage_moves_shape(state, ty) == false or first >= end { return false }
+    if storage_type(ty) {
+        let value = package_storage_moves_place(input, tokens, state, range.signature, first, end)
+        if returned.len == 0 or value.ty != ty or value.next != end
+            or package_storage_moves_take(live, value) == false { return false }
+        returned[0] = value.slot + 1
+        return true
+    }
+    let row = aggregate_layout(state, aggregate_id(ty))
+    if end - first < 4 or same_name(input, tokens, first, state[row]) == false
+        or raw_token_kind(tokens, count, first + 1) != '{' or raw_token_kind(tokens, count, end - 1) != '}' {
+        return false
+    }
+    let mutable at = first + 2
+    let mutable moved: UnsignedWord = 0
+    while at < end - 1 {
+        if end - at < 4 or raw_token_kind(tokens, count, at + 1) != ':' { return false }
+        let field = find_record_field(input, tokens, state, ty, at)
+        if field == 0 { return false }
+        let offset = state[field + 2]
+        if offset >= returned.len or returned[offset] != 0 { return false }
+        let operand = PackageAllocationRange { first: at + 2, end: end - 1 }
+        let edge = package_allocation_delimiter(input, tokens, operand, ',', &"")
+        let value = package_storage_moves_operand(input, tokens, state, range.signature, at + 2, edge)
+        if value.ty != state[field + 1] or package_storage_moves_take(live, value) == false { return false }
+        returned[offset] = value.slot + 1
+        moved = moved + 1
+        at = value.next
+        if at < end - 1 {
+            if raw_token_kind(tokens, count, at) != ',' { return false }
+            at = at + 1
+        };
+    }
+    moved == state[row + 5]
+}
+
+function package_storage_moves_origin(state: &Slice<UnsignedWord>, node: UnsignedWord,
+    entry: &Slice<UnsignedWord>, returned: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(state), read(entry), read(returned) } {
+    if node == 0 or node > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+    let row = proof_node_row(state, node)
+    let slot = state[row + 1]
+    let mode = state[row + 2]
+    let ty = state[row + 3]
+    if state[row] != PROOF_BYTES_OPERAND or storage_type(ty) == false { return 0 }
+    if mode == 1 {
+        return if slot < entry.len and entry[slot] == ty { slot + 1 } else { 0 }
+    }
+    if mode != 2 or slot >= returned.len or returned[slot] == 0 { return 0 }
+    let origin = returned[slot] - 1
+    if origin < entry.len and entry[origin] == ty { origin + 1 } else { 0 }
+}
+
+function package_storage_moves_frame(state: &Slice<UnsignedWord>, node: UnsignedWord,
+    entry: &Slice<UnsignedWord>, returned: &Slice<UnsignedWord>, depth: UnsignedWord)
+    -> Bool effects { read(state), read(entry), read(returned) } {
+    if node == 0 or node > state[PARSER_PROOF_NODE_COUNT] or depth == 0 { return false }
+    let row = proof_node_row(state, node)
+    let kind = state[row]
+    if kind == PROOF_TRUTH { return state[row + 1] == 1 }
+    if kind == 40 or kind == PROOF_BYTES_AND {
+        return package_storage_moves_frame(state, state[row + 1], entry, returned, depth - 1)
+            and package_storage_moves_frame(state, state[row + 2], entry, returned, depth - 1)
+    }
+    if kind != PROOF_ELEMENTS_EQUAL and kind != PROOF_ALLOCATION_EQUAL { return false }
+    let left = package_storage_moves_origin(state, state[row + 1], entry, returned)
+    left != 0 and left == package_storage_moves_origin(state, state[row + 2], entry, returned)
+}
+
+function package_storage_moves(state: &Slice<UnsignedWord>, input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, id: UnsignedWord)
+    -> Bool effects { read(state), read(input), read(tokens) } {
+    let signature = function_record(id)
+    let obligation = proof_function_row(state, id)
+    let first = state[signature + 3]
+    let after = state[signature + 4]
+    let count = tokens.len / 3
+    if state[signature + 5] != 8 or state[signature + 6] != 0 or state[signature + FUNCTION_BORROW_PARAMETER] != 0
+        or state[obligation] != 0 or state[obligation + 2] != 0 or state[obligation + 5] == 0
+        or state[obligation + PROOF_DETERMINISTIC_BYTES] != 0 or state[obligation + PROOF_ERASED_ARGUMENT] != 0
+        or state[obligation + PROOF_ERASED_RESULT] != 0 or state[generic_instance_row(state, id)] != 0
+        or first >= after or after > count or raw_token_kind(tokens, count, first) != '{'
+        or raw_token_kind(tokens, count, after - 1) != '}' { return false }
+    let mutable entry: [UnsignedWord; MAX_CALL_ARGUMENT_WORDS] = [0; MAX_CALL_ARGUMENT_WORDS]
+    if package_storage_moves_input(state, signature, &mutable entry) == false { return false }
+    let mutable live: [UnsignedWord; MAX_CALL_ARGUMENT_WORDS] = [0; MAX_CALL_ARGUMENT_WORDS]
+    proof_copy_flow(&mutable live, &entry)
+    let mutable at = first + 1
+    let mut_end = after - 1
+    let mutable released = false
+    while at < mut_end and (token_is(input, tokens, at, &"release_storage")
+            or token_is(input, tokens, at, &"return") and at + 1 < mut_end and token_is(input, tokens, at + 1, &"release_storage")) {
+        let returning = token_is(input, tokens, at, &"return")
+        let call = if returning { at + 1 } else { at }
+        if mut_end - call < 4 or raw_token_kind(tokens, count, call + 1) != '(' { return false }
+        let argument = PackageAllocationRange { first: call + 2, end: mut_end }
+        let close = package_allocation_delimiter(input, tokens, argument, ')', &"")
+        if close >= mut_end { return false }
+        let end = if raw_token_kind(tokens, count, close - 1) == ',' { close - 1 } else { close }
+        let owner = package_storage_moves_operand(input, tokens, state, signature, argument.first, end)
+        if owner.ty == 0 or heap_owned_element(state, storage_element(owner.ty))
+            or package_storage_moves_take(&mutable live, owner) == false { return false }
+        at = close + 1
+        if at < mut_end and raw_token_kind(tokens, count, at) == ';' { at = at + 1 };
+        if returning and (at != mut_end or state[signature + 2] != 1) { return false }
+        released = true
+    }
+    if released == false { return false }
+    let range = PackageStorageMoveReturn { signature: signature, first: at, end: mut_end }
+    let mutable returned: [UnsignedWord; MAX_AGGREGATE_WORDS] = [0; MAX_AGGREGATE_WORDS]
+    if package_storage_moves_result(input, tokens, state, range, &mutable live, &mutable returned) == false { return false }
+    let mutable slot: UnsignedWord = 0
+    while slot < live.len {
+        if live[slot] != 0 { return false }
+        slot = slot + 1
+    }
+    let postcondition = state[obligation + 1]
+    postcondition == 0 or package_storage_moves_frame(state, postcondition, &entry, &returned, 64)
+}

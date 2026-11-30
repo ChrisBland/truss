@@ -1,0 +1,73 @@
+// Preserve the pending metadata suffix across explicit decoder steps.
+function step_captured_chunk_metadata(body: &mutable H.ClientBodyCursor, line: &mutable Slice<UInt8>,
+    input: &Slice<UInt8>, committed: UnsignedWord, delimiter: &Slice<UInt8>) -> H.ClientBodyStep imports H = HttpClient
+    effects { read(body), write(body), read(line), write(line), read(input), read(delimiter) }
+    requires erased_byte_argument(history)
+    requires body.line_used < line.len and body.line_used <= committed
+    requires (body.phase == 3 or body.phase == 7) and body.framing_left > 0 and input.len > 0
+    requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+    requires to_natural(committed) + input.len <= captured_length(history)
+    requires byte_pattern_absent(byte_window(line, 0, body.line_used), 13, 10)
+    requires same_sequence(byte_window(line, 0, body.line_used),
+        byte_window(captured_bytes(history), committed - body.line_used, body.line_used))
+    requires same_sequence(byte_window(input, 0, input.len), byte_window(captured_bytes(history), committed, input.len))
+    ensures result.payload <= result.consumed and result.consumed <= input.len
+        and to_natural(body.body_left) + result.payload == old(body.body_left)
+        and to_natural(body.framing_left) + result.consumed == to_natural(old(body.framing_left)) + result.payload
+        and body.line_used <= line.len
+        and byte_pattern_absent(byte_window(line, 0, body.line_used), 13, 10)
+        and body.line_used <= to_natural(committed) + result.consumed
+        and same_sequence(byte_window(line, 0, body.line_used),
+            byte_window(captured_bytes(history), to_natural(committed) + result.consumed - body.line_used, body.line_used))
+    terminates
+{
+    let retained = body.line_used
+    let line_start = committed - retained
+    let step = H.append_chunk_metadata_offer(line, input, delimiter, retained, body.framing_left)
+    let consumed = step.consumed
+    let end = retained + consumed
+    body.framing_left = body.framing_left - consumed
+    if step.complete {
+        let decision = H.decide_chunk_metadata(&line[0..end], body.body_left, body.phase)
+        body.line_used = 0
+        body.line_match = 0
+        let action = H.apply_chunk_metadata(body, decision)
+        let status: H.ClientBodyStatus = if action == 0 { ClientBodyProgress } else {
+            if action == 1 { ClientBodyFinished } else {
+                if action == 2 { ClientBodyMalformed } else { ClientBodyLimit }
+            }
+        }
+        return H.ClientBodyStep { status: status, consumed: consumed, payload: 0, line_copied: true }
+    }
+    body.line_used = end
+    body.line_match = if line[end - 1] == '\r' { 1 } else { 0 }
+    let status: H.ClientBodyStatus = if end == line.len or body.framing_left == 0 {
+        body.phase = 8
+        ClientBodyLimit
+    } else { ClientBodyProgress }
+    proof {
+        assert same_sequence(byte_window(line, 0, retained),
+            byte_window(captured_bytes(history), line_start, retained))
+        assert same_sequence(byte_window(line, retained, consumed),
+            byte_window(captured_bytes(history), committed, consumed))
+        assert same_sequence(byte_window(line, 0, end), byte_window(captured_bytes(history), line_start, end))
+    }
+    H.ClientBodyStep { status: status, consumed: consumed, payload: 0, line_copied: true }
+}
+
+function check_captured_metadata_offer() -> Bool imports H = HttpClient {
+    let wire = "3\r\nabc"
+    let delimiter = "\r\n"
+    let mutable line: [UInt8; 8] = [47; 8]
+    let mutable cursor = H.ClientBodyCursor { phase: 3, remaining: 0, body_left: 8,
+        framing_left: 6, line_used: 0, line_match: 0 }
+    proof { assert capture_bytes(history, byte_window(wire, 0, wire.len)) }
+    let first = with_erased(step_captured_chunk_metadata(&mutable cursor, &mutable line,
+        &wire[0..2], 0, &delimiter), erased_in(history))
+    if first.consumed != 2 or first.status != ClientBodyProgress or cursor.phase != 3
+        or cursor.framing_left == 0 or cursor.line_used >= line.len { return false }
+    let second = with_erased(step_captured_chunk_metadata(&mutable cursor, &mutable line,
+        &wire[2..wire.len], 2, &delimiter), erased_in(history))
+    second.consumed == 1 and second.status == ClientBodyProgress and cursor.phase == 4
+        and cursor.remaining == 3 and cursor.line_used == 0 and line[3] == 47
+}

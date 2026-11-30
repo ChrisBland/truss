@@ -1,0 +1,2862 @@
+// Copyright Bret Taylor
+
+// The parser consumes lexer spans, collects signatures, then lowers bodies.
+// Header word ownership is authoritative in parser_state.truss; runtime slab
+// descriptors and checked reservations live in parser_workspace.truss.
+// Function rows contain 32 words; parameter types, names and effects use the
+// private ABI's eight-word lanes at offsets 8, 16 and 24. Locals, layouts and
+// constants have runtime-sized tables, rather than fixed record counts.
+// Aggregate fields and variants start at LAYOUT_HEADER_WORDS in variable rows.
+// Executable type words use disjoint tags from emit.truss and interned array
+// and aggregate identities. See docs/compiler/front-end.md for the
+// executable parser's frame, scratch and capture protocols.
+
+const ARITHMETIC_ERROR_LAYOUT: UnsignedWord = 3
+const CHECKED_ARITHMETIC_BASE: UnsignedWord = 64
+const INVALID_ENTRY_POINT: UnsignedWord = 51
+
+record RecordPlace {
+    local: UnsignedWord,
+    ty: UnsignedWord,
+    offset: UnsignedWord,
+    after: UnsignedWord,
+}
+
+record ConstantValue {
+    ty: UnsignedWord,
+    value: UnsignedWord,
+}
+
+record CallRange {
+    start_kind: UnsignedWord,
+    start: UnsignedWord,
+    end_kind: UnsignedWord,
+    end: UnsignedWord,
+}
+
+record CallBoundary {
+    kind: UnsignedWord,
+    value: UnsignedWord,
+    after: UnsignedWord,
+}
+
+record ArgumentSpan {
+    start: UnsignedWord,
+    end: UnsignedWord,
+}
+
+const CALL_LITERAL_BOUNDARY: UnsignedWord = 1
+const CALL_LOCAL_BOUNDARY: UnsignedWord = 2
+const CALL_LOAN_WORDS: UnsignedWord = 10
+const CALL_LOAN_CAPACITY: UnsignedWord = 8 * CALL_LOAN_WORDS
+
+function raw_token_kind(tokens: &Slice<UnsignedWord>, count: UnsignedWord, at: UnsignedWord) -> UnsignedWord
+    effects { read(tokens) }
+{
+    if at >= count { return 0 }
+    tokens[3 * at]
+}
+
+function token_kind(tokens: &Slice<UnsignedWord>, count: UnsignedWord, at: UnsignedWord) -> UnsignedWord
+    effects { read(tokens) }
+{
+    let kind = raw_token_kind(tokens, count, at)
+    if kind == FILE_FENCE { 0 } else { kind }
+}
+
+function token_is(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord, name: &Slice<UInt8>
+) -> Bool effects { read(input), read(tokens), read(name) } {
+    if at >= tokens.len / 3 or tokens[3 * at] != 1 { return false }
+    let start = tokens[3 * at + 1]
+    let end = tokens[3 * at + 2]
+    if end < start or end > input.len or end - start != name.len { return false }
+    let mutable i: UnsignedWord = 0
+    while i < name.len {
+        if input[start + i] != name[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+function same_name(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, a: UnsignedWord, b: UnsignedWord
+) -> Bool effects { read(input), read(tokens) } {
+    let start = tokens[3 * a + 1]
+    let end = tokens[3 * a + 2]
+    let other = tokens[3 * b + 1]
+    let other_end = tokens[3 * b + 2]
+    if end < start or other_end < other or end > input.len or other_end > input.len { return false }
+    if end - start != other_end - other { return false }
+    let mutable i: UnsignedWord = 0
+    while i < end - start {
+        if input[start + i] != input[other + i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+function accept(tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, kind: UnsignedWord) -> Bool
+    effects { read(tokens), read(state), write(state) }
+{
+    if token_kind(tokens, state[1], state[0]) != kind { return false }
+    state[0] = state[0] + 1
+    true
+}
+
+function current_token(tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(tokens), read(state) }
+{
+    token_kind(tokens, state[1], state[0])
+}
+
+function function_record(id: UnsignedWord) -> UnsignedWord { PARSER_FUNCTION_BASE + FUNCTION_ROW_WORDS * id }
+function local_record(state: &Slice<UnsignedWord>, id: UnsignedWord) -> UnsignedWord effects { read(state) } { state[PARSER_LOCAL_OFFSET] + 4 * id }
+
+function scalar_type(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord) -> UnsignedWord
+    effects { read(input), read(tokens) }
+{
+    if token_is(input, tokens, at, &"UInt8") { return 8 }
+    if token_is(input, tokens, at, &"UInt16") { return 16 }
+    if token_is(input, tokens, at, &"UInt32") { return 32 }
+    if token_is(input, tokens, at, &"UInt64") or token_is(input, tokens, at, &"UnsignedWord") { return 64 }
+    if token_is(input, tokens, at, &"Int8") { return SIGNED_INTEGER_BASE + 8 }
+    if token_is(input, tokens, at, &"Int16") { return SIGNED_INTEGER_BASE + 16 }
+    if token_is(input, tokens, at, &"Int32") { return SIGNED_INTEGER_BASE + 32 }
+    if token_is(input, tokens, at, &"Int64") or token_is(input, tokens, at, &"SignedWord") {
+        return SIGNED_INTEGER_BASE + 64
+    }
+    if token_is(input, tokens, at, &"Bool") { return 2 }
+    0
+}
+
+function parse_type(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let scratch = parser_allocate_scratch(state, 0)
+    if scratch == 0 { return 0 }
+    let result = type_parse_walk(input, tokens, state)
+    parser_release_scratch(state, scratch)
+    result
+}
+
+function find_function_in(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    name: UnsignedWord, context: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    if name >= state[1] { return 0 }
+    function_index_candidate(input, tokens, state, name, context)
+}
+
+function find_function(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>, name: UnsignedWord
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    find_function_in(input, tokens, state, name, state[SCOPE_CONTEXT])
+}
+
+function find_public_provider_function(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    binding: UnsignedWord, method: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let target = find_function_in(input, tokens, state, method, scope_provider(binding))
+    if target == 0 or state[function_record(target - 1) + 6] != 0
+        or state[state[PARSER_PRIVATE_OFFSET] + target - 1] != 0 { return 0 }
+    target
+}
+
+function find_parameter(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    function_id: UnsignedWord, name: UnsignedWord
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let base = function_record(function_id)
+    let mutable i: UnsignedWord = 0
+    while i < state[base + 1] {
+        if same_name(input, tokens, state[base + 16 + i], name) { return i + 1 }
+        i = i + 1
+    }
+    0
+}
+
+function parse_effects(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    id: UnsignedWord
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    if token_is(input, tokens, state[0], &"effects") == false { return true }
+    state[0] = state[0] + 1
+    if accept(tokens, state, '{') == false { return false }
+    let base = function_record(id)
+    while current_token(tokens, &state) != '}' {
+        let at = state[0]
+        state[0] = at + 1
+        if token_is(input, tokens, at, &"read_stdin") {
+            if state[base + 5] modulo 2 != 0 { return false }
+            state[base + 5] = state[base + 5] + 1
+        } else if token_is(input, tokens, at, &"write_stdout") {
+            if state[base + 5] / 2 modulo 2 != 0 { return false }
+            state[base + 5] = state[base + 5] + 2
+        } else if token_is(input, tokens, at, &"write_stderr") {
+            if state[base + 5] / 4 modulo 2 != 0 { return false }
+            state[base + 5] = state[base + 5] + 4
+        } else if token_is(input, tokens, at, &"host_io") {
+            if state[base + 5] / 8 modulo 2 != 0 { return false }
+            state[base + 5] = state[base + 5] + 8
+        } else if token_is(input, tokens, at, &"preserves_stdout") {
+            if state[base + 5] / PRESERVES_STDOUT_EFFECT modulo 2 != 0 { return false }
+            state[base + 5] = state[base + 5] + PRESERVES_STDOUT_EFFECT
+        } else {
+            let mutable flag: UnsignedWord = 0
+            if token_is(input, tokens, at, &"read") { flag = 1 }
+            if token_is(input, tokens, at, &"write") { flag = 2 }
+            if flag == 0 or accept(tokens, state, '(') == false { return false }
+            let parameter = find_parameter(input, tokens, &state, id, state[0])
+            if parameter == 0 or accept(tokens, state, 1) == false or accept(tokens, state, ')') == false { return false }
+            let ty = state[base + 8 + parameter - 1]
+            if borrowed_type(ty) == false or flag == 2 and mutable_borrow(ty) == false { return false }
+            let effect = base + 24 + parameter - 1
+            if state[effect] / flag modulo 2 != 0 { return false }
+            state[effect] = state[effect] + flag
+        };
+        if accept(tokens, state, ',') == false and current_token(tokens, &state) != '}' { return false }
+    }
+    if state[base + 5] / 2 modulo 2 != 0
+        and state[base + 5] / PRESERVES_STDOUT_EFFECT modulo 2 != 0
+    { return false }
+    accept(tokens, state, '}')
+}
+
+function collect_signatures(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, require_entry: Bool,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    if collect_proof_models(input, tokens, state) == false { return false }
+    let contract_root = scope_is_contract_root(&state)
+    let mutable file: UnsignedWord = 0
+    while raw_token_kind(tokens, state[1], state[0]) != 0 {
+        if raw_token_kind(tokens, state[1], state[0]) == FILE_FENCE {
+            state[0] = state[0] + 1
+            file = file + 1
+        } else if scope_file(&state, file) != 0 {
+            skip_source_file(tokens, state)
+        } else if token_is(input, tokens, state[0], &"const") {
+            let named = find_constant(input, tokens, &state, state[0] + 1)
+            if named == 0 { return false }
+            state[0] = state[constant_row(&state, named - 1) + 3]
+            accept(tokens, state, ';');
+        } else if token_is(input, tokens, state[0], &"record") or token_is(input, tokens, state[0], &"enum") {
+            let named = find_layout(input, tokens, &state, state[0] + 1)
+            if named == 0 { return false }
+            state[0] = state[aggregate_layout(&state, named - 1) + 2] + 1
+        } else if contract_root {
+            if token_is(input, tokens, state[0], &"contract") == false { return false }
+            state[0] = state[0] + 2
+            if skip_braced(tokens, state) == false { return false }
+        } else if token_is(input, tokens, state[0], &"implementation") {
+            // Indexed against the root's implemented-contract requirement.
+            state[0] = state[0] + 4
+            if skip_braced(tokens, state) == false { return false }
+        } else {
+            if collect_signature(input, tokens, state) == false { return false }
+        };
+    }
+    let mutable binding: UnsignedWord = 1
+    while binding <= state[SCOPE_BINDING_COUNT] {
+        let row = scope_binding_row(&state, binding)
+        state[SCOPE_CONTEXT] = scope_interface(binding)
+        state[0] = state[row + 5]
+        if scope_has_provider(&state, binding) == false
+            and check_logical_record_declarations(input, tokens, state) == false { return false }
+        let before = state[PARSER_FUNCTION_COUNT]
+        if collect_binding_signatures(input, tokens, state, state[row + 6]) == false { return false }
+        if scope_has_provider(&state, binding) {
+            state[SCOPE_CONTEXT] = scope_provider(binding)
+            state[0] = state[row + 7]
+            if collect_binding_signatures(input, tokens, state, state[row + 8]) == false
+                or check_provider_signatures(input, tokens, state, binding) == false
+                or bind_generic_functions(input, tokens, state, binding) == false
+            { return false }
+        } else if state[PARSER_FUNCTION_COUNT] == before { return false };
+        binding = binding + 1
+    }
+    state[SCOPE_CONTEXT] = 0
+    if require_entry and state[PARSER_ENTRY_FUNCTION] == 0 {
+        parse_error(state, INVALID_ENTRY_POINT);
+        return false
+    }
+    true
+}
+
+function collect_binding_signatures(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    end: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let interface = state[SCOPE_CONTEXT] modulo 2 != 0
+    let declarations_only = interface and scope_has_provider(&state, scope_binding(state[SCOPE_CONTEXT])) == false
+    let mutable model_seen = false
+    while state[0] < end {
+        let model_definition = token_is(input, tokens, state[0], &"model")
+            and is_proof_model_declaration(input, tokens, state[0] + 1)
+        if declarations_only and token_is(input, tokens, state[0], &"function") == false
+            and token_is(input, tokens, state[0], &"opaque") == false and model_definition == false { return false }
+        if interface == false and token_is(input, tokens, state[0], &"layout") {
+            state[0] = state[0] + 1
+            if token_is(input, tokens, state[0], &"const") == false { return false }
+        }
+        if interface == false and token_is(input, tokens, state[0], &"const") {
+            let named = find_constant(input, tokens, &state, state[0] + 1)
+            if named == 0 { return false }
+            state[0] = state[constant_row(&state, named - 1) + 3]
+            accept(tokens, state, ';');
+        } else if interface and token_is(input, tokens, state[0], &"enum") {
+            let named = find_layout(input, tokens, &state, state[0] + 1)
+            if named == 0 { return false }
+            state[0] = state[aggregate_layout(&state, named - 1) + 2] + 1
+        } else if interface and token_is(input, tokens, state[0], &"opaque") {
+            state[0] = state[0] + 4
+            accept(tokens, state, ';');
+        } else if token_is(input, tokens, state[0], &"model") {
+            let declaration = state[0]
+            if model_definition {
+                let model = find_proof_model(input, tokens, &state, state[SCOPE_CONTEXT], declaration + 2)
+                if model == 0 { return false }
+                if declarations_only and scope_has_provider(&state, 1) == false
+                    and model_is_abstract(input, tokens, &state, model) {
+                    parse_error_at(state, PACKAGE_PROOF_UNSUPPORTED, declaration)
+                    return false
+                }
+                let header = proof_node_row(&state, state[model + 3])
+                state[0] = state[header + 1] + 1
+            } else {
+                if interface == false or model_seen or collect_buffer_model(input, tokens, state, end) == false {
+                    parse_error_at(state, 16, declaration);
+                    return false
+                }
+                model_seen = true
+            };
+        } else if interface == false and token_is(input, tokens, state[0], &"representation") {
+            let named = find_layout(input, tokens, &state, state[0] + 1)
+            if named == 0 { return false }
+            state[0] = state[aggregate_layout(&state, named - 1) + 2] + 1
+        } else if interface == false and token_is(input, tokens, state[0], &"private")
+            and token_is(input, tokens, state[0] + 1, &"record")
+        {
+            let named = find_layout(input, tokens, &state, state[0] + 2)
+            if named == 0 { return false }
+            state[0] = state[aggregate_layout(&state, named - 1) + 2] + 1
+        } else if collect_signature(input, tokens, state) == false { return false };
+    }
+    state[0] == end
+}
+
+// Admit the bounded declaration's syntax. Model checking is independent of
+// this compiler and does not contribute assumptions to its source proofs.
+function collect_buffer_model(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    end: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let declaration = state[0]
+    // model, buffer, (, a bound, five comma-name pairs, and ).
+    if declaration >= end or end - declaration < 15
+        or token_is(input, tokens, declaration + 1, &"buffer") == false
+    { return false }
+    state[0] = declaration + 2
+    if accept(tokens, state, '(') == false { return false }
+    let bound_token = state[0]
+    if accept(tokens, state, 2) == false { return false }
+    let mutable digit = tokens[3 * bound_token + 1]
+    let end_digits = tokens[3 * bound_token + 2]
+    let mutable bound: UnsignedWord = 0
+    while digit < end_digits {
+        bound = 10 * bound + UnsignedWord(input[digit] - '0')
+        if bound > 16 { return false }
+        digit = digit + 1
+    }
+    if bound == 0 { return false }
+
+    let mutable roles: [UnsignedWord; 5] = [0; 5]
+    let mutable role: UnsignedWord = 0
+    while role < roles.len {
+        if accept(tokens, state, ',') == false { return false }
+        let name = state[0]
+        if identifier_token(input, tokens, name) == false { return false }
+        let mutable previous: UnsignedWord = 0
+        while previous < role {
+            if same_name(input, tokens, roles[previous], name) { return false }
+            previous = previous + 1
+        }
+        roles[role] = name
+        state[0] = name + 1
+        role = role + 1
+    }
+    if accept(tokens, state, ')') == false { return false }
+    accept(tokens, state, ';');
+    true
+}
+
+function reserved_function_name(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, name: UnsignedWord)
+    -> Bool effects { read(input), read(tokens) } {
+    integer_type(scalar_type(input, tokens, name))
+        or token_is(input, tokens, name, &"read_byte")
+        or token_is(input, tokens, name, &"write_byte")
+        or token_is(input, tokens, name, &"write_error_byte")
+        or token_is(input, tokens, name, &"Success")
+        or token_is(input, tokens, name, &"Error")
+        or token_is(input, tokens, name, &"to_natural")
+        or token_is(input, tokens, name, &"consume")
+        or token_is(input, tokens, name, &"parallel_each")
+        or channel_intrinsic_name(input, tokens, name)
+        or token_is(input, tokens, name, &"mutex")
+        or token_is(input, tokens, name, &"share_mutex")
+        or token_is(input, tokens, name, &"try_update_mutex")
+        or token_is(input, tokens, name, &"snapshot_mutex")
+        or token_is(input, tokens, name, &"release_mutex")
+        or token_is(input, tokens, name, &"cancellation_requested")
+        or token_is(input, tokens, name, &"request_cancellation")
+        or token_is(input, tokens, name, &"allocate")
+        or token_is(input, tokens, name, &"initialize_next")
+        or token_is(input, tokens, name, &"try_initialize_next")
+        or token_is(input, tokens, name, &"pop_initialized")
+        or token_is(input, tokens, name, &"transfer_initialized")
+        or token_is(input, tokens, name, &"release_storage")
+        or token_is(input, tokens, name, &"release_empty_storage")
+        or bit_intrinsic(input, tokens, name) != 0
+}
+
+function collect_signature(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let id = state[3]
+    let context = state[SCOPE_CONTEXT]
+    let interface = context modulo 2 != 0
+    let foreign = token_is(input, tokens, state[0], &"external")
+    let private_helper = token_is(input, tokens, state[0], &"private")
+    if (interface and foreign) or (private_helper and (interface or context == 0)) { return false }
+    if foreign or private_helper { state[0] = state[0] + 1 }
+    if id == state[PARSER_FUNCTION_CAPACITY] { parser_capacity_error(state, 1); return false }
+    if token_is(input, tokens, state[0], &"function") == false { return false }
+    state[0] = state[0] + 1
+    let name = state[0]
+    if identifier_token(input, tokens, name) == false
+        or accept(tokens, state, 1) == false
+        or interface and find_proof_model(input, tokens, &state, context, name) != 0
+        or find_function_in(input, tokens, &state, name, context) != 0
+        or find_generic_function(input, tokens, &state, name, context) != 0
+        or find_constant(input, tokens, &state, name) != 0
+        or reserved_function_name(input, tokens, name)
+    { return false }
+    let main_name = token_is(input, tokens, name, &"main")
+    let entry = context == 0 and main_name
+    if foreign and main_name {
+        if entry { parse_error_at(state, INVALID_ENTRY_POINT, name); }
+        return false
+    }
+    if accept(tokens, state, '<') {
+        if entry { parse_error_at(state, INVALID_ENTRY_POINT, name); return false }
+        if foreign { return false }
+        let template = state[PARSER_GENERIC_TEMPLATE_COUNT]
+        if collect_generic_function(input, tokens, state, name, private_helper) == false { return false }
+        return scope_replays_root_interface(&state, context) == false
+            or check_generic_contract_declaration(input, tokens, state, template, id)
+    }
+    state[function_record(id)] = name
+    let flags = (if foreign { 1 } else { 0 }) + (if private_helper { 2 } else { 0 })
+    if collect_concrete_signature(input, tokens, state, id, flags) == false { return false }
+    index_function(input, tokens, state, id)
+}
+
+function collect_concrete_signature(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    id: UnsignedWord, flags: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let foreign = flags modulo 2 != 0
+    let private_helper = flags >= 2
+    let context = state[SCOPE_CONTEXT]
+    let interface = context modulo 2 != 0
+    let base = function_record(id)
+    let name = state[base]
+    state[base + 7] = context
+    state[proof_function_row(&state, id) + 6] = name
+    if private_helper {
+        state[state[PARSER_PRIVATE_OFFSET] + id] = 1
+        state[proof_function_row(&state, id) + 3] = 1
+        state[proof_function_row(&state, id) + 5] = 1
+    }
+    state[SCOPE_SIGNATURE_OWNER] = id + 1
+    let imports_end = if foreign or interface { 0 } else { index_scope_imports(input, tokens, state, id) }
+    if imports_end == 1 { return false }
+    if accept(tokens, state, '(') == false { return false }
+    let mutable arity: UnsignedWord = 0
+    let mutable argument_words: UnsignedWord = 0
+    while current_token(tokens, &state) != ')' {
+        let parameter = state[0]
+        if arity == MAX_FUNCTION_PARAMETERS or identifier_token(input, tokens, parameter) == false
+            or accept(tokens, state, 1) == false or find_parameter(input, tokens, &state, id, parameter) != 0
+            or accept(tokens, state, ':') == false
+        { return false }
+        let ty = parse_type(input, tokens, state)
+        if ty <= 1 or array_type(ty) { return false }
+        state[base + 8 + arity] = ty
+        state[base + 16 + arity] = parameter
+        arity = arity + 1
+        state[base + 1] = arity
+        argument_words = argument_words + value_words(ty)
+        if argument_words > MAX_CALL_ARGUMENT_WORDS
+            or argument_words > REGISTER_ABI_WORDS and foreign
+        { parse_error_at(state, 23, parameter); return false }
+        if accept(tokens, state, ',') == false and current_token(tokens, &state) != ')' { return false }
+    }
+    if accept(tokens, state, ')') == false or accept(tokens, state, 256) == false { return false }
+    let result = parse_type(input, tokens, state)
+    if result == 0 { return false }
+    let entry = context == 0 and token_is(input, tokens, name, &"main")
+    if entry {
+        if arity != 0 or result != 8 { parse_error_at(state, INVALID_ENTRY_POINT, name); return false }
+        state[PARSER_ENTRY_FUNCTION] = id + 1
+    }
+    if array_type(result) { return false }
+    let view_clause = token_is(input, tokens, state[0], &"borrows")
+    if view_clause or borrowed_type(result) {
+        let at = state[0]
+        if view_clause == false or slice_type(result) == false or mutable_borrow(result)
+            or foreign or context != 0
+        { parse_error_at(state, INVALID_VIEW_SIGNATURE, at); return false }
+        state[0] = at + 1
+        let parameter = find_parameter(input, tokens, &state, id, state[0])
+        if parameter == 0 or state[base + 7 + parameter] != result or accept(tokens, state, 1) == false {
+            parse_error_at(state, INVALID_VIEW_SIGNATURE, at); return false
+        }
+        state[base + FUNCTION_BORROW_PARAMETER] = parameter
+        state[PARSER_HAS_RETURNED_VIEWS] = 1
+    }
+    if value_words(result) > REGISTER_ABI_WORDS and foreign {
+        parse_error_at(state, 23, name); return false
+    }
+    state[base + 2] = result
+    let mutable imports_seen = false
+    let mutable effects_seen = false
+    let mutable clauses = true
+    while clauses {
+        if token_is(input, tokens, state[0], &"imports") {
+            if foreign or interface or imports_seen or imports_end <= state[0] {
+                return false
+            }
+            state[0] = imports_end
+            imports_seen = true
+        } else if token_is(input, tokens, state[0], &"effects") {
+            if (context != 0 and interface == false and foreign == false and private_helper == false)
+                or effects_seen
+                or parse_effects(input, tokens, state, id) == false
+            { return false }
+            effects_seen = true
+        } else if token_is(input, tokens, state[0], &"deterministic_bytes") {
+            let row = proof_function_row(&state, id)
+            if interface == false or foreign or state[row + PROOF_DETERMINISTIC_BYTES] != 0 {
+                return false
+            }
+            state[row + PROOF_DETERMINISTIC_BYTES] = 1
+            state[0] = state[0] + 1
+        } else if token_is(input, tokens, state[0], &"requires")
+            or token_is(input, tokens, state[0], &"ensures")
+            or token_is(input, tokens, state[0], &"terminates")
+        {
+            let requirement = token_is(input, tokens, state[0], &"requires")
+            if entry and requirement { parse_error(state, INVALID_ENTRY_POINT); return false }
+            let guarantee = token_is(input, tokens, state[0], &"ensures")
+            let clause = if requirement { 0 } else if guarantee { 1 } else { 2 }
+            if foreign or (context != 0 and interface == false and private_helper == false)
+                or collect_proof_clause(input, tokens, state, id, clause) == false
+            { return false }
+        } else {
+            clauses = false
+        };
+    }
+    if foreign {
+        if collect_external_binding(input, tokens, state, base) == false { return false }
+        state[3] = id + 1
+        return true
+    }
+    if interface {
+        state[3] = id + 1
+        return true
+    }
+    state[base + 3] = state[0]
+    if accept(tokens, state, '{') == false { return false }
+    let mutable nesting: UnsignedWord = 1
+    while nesting != 0 {
+        let kind = current_token(tokens, &state)
+        if kind == 0 { return false }
+        if kind == '{' { nesting = nesting + 1 }
+        if kind == '}' { nesting = nesting - 1 }
+        state[0] = state[0] + 1
+    }
+    state[base + 4] = state[0]
+    state[3] = id + 1
+    true
+}
+
+function external_symbol(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord, name: &Slice<UInt8>
+) -> Bool effects { read(input), read(tokens), read(name) } {
+    if at >= tokens.len / 3 or tokens[3 * at] != 3 { return false }
+    let start = tokens[3 * at + 1]
+    let end = tokens[3 * at + 2]
+    if end < start or end > input.len or end - start != name.len + 2 { return false }
+    let mutable i: UnsignedWord = 0
+    while i < name.len {
+        if input[start + 1 + i] != name[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+function worker_host_binding_id(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(tokens) }
+{
+    if external_symbol(input, tokens, at, &"socket_poll") { return HOST_SOCKET_POLL }
+    if external_symbol(input, tokens, at, &"set_socket_nonblocking") { return HOST_SOCKET_NONBLOCKING }
+    if external_symbol(input, tokens, at, &"socket_shutdown_write") { return HOST_SOCKET_SHUTDOWN_WRITE }
+    if external_symbol(input, tokens, at, &"process_fork") { return HOST_PROCESS_FORK }
+    if external_symbol(input, tokens, at, &"process_wait") { return HOST_PROCESS_WAIT }
+    if external_symbol(input, tokens, at, &"process_terminate") { return HOST_PROCESS_TERMINATE }
+    if external_symbol(input, tokens, at, &"process_exit") { return HOST_PROCESS_EXIT }
+    if external_symbol(input, tokens, at, &"process_identity") { return HOST_PROCESS_IDENTITY }
+    if external_symbol(input, tokens, at, &"process_parent") { return HOST_PROCESS_PARENT }
+    if external_symbol(input, tokens, at, &"process_pause") { return HOST_PROCESS_PAUSE }
+    if external_symbol(input, tokens, at, &"process_block_termination") { return HOST_PROCESS_BLOCK_TERMINATION }
+    if external_symbol(input, tokens, at, &"process_termination_pending") { return HOST_PROCESS_TERMINATION_PENDING }
+    0
+}
+
+function external_binding_id(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord
+) -> UnsignedWord effects { read(input), read(tokens) } {
+    if external_symbol(input, tokens, at, &"read") { return HOST_READ }
+    if external_symbol(input, tokens, at, &"write") { return HOST_WRITE }
+    if external_symbol(input, tokens, at, &"close") { return HOST_CLOSE }
+    if external_symbol(input, tokens, at, &"open") { return HOST_OPEN }
+    if external_symbol(input, tokens, at, &"mkstemp") { return HOST_MKSTEMP }
+    if external_symbol(input, tokens, at, &"rename") { return HOST_RENAME }
+    if external_symbol(input, tokens, at, &"unlink") { return HOST_UNLINK }
+    if external_symbol(input, tokens, at, &"mkdir") { return HOST_MKDIR }
+    if external_symbol(input, tokens, at, &"fchmod") { return HOST_FCHMOD }
+    if external_symbol(input, tokens, at, &"getattrlistbulk") { return HOST_GETATTRLISTBULK }
+    if external_symbol(input, tokens, at, &"process_argc") { return HOST_PROCESS_ARGC }
+    if external_symbol(input, tokens, at, &"process_copy_arg") { return HOST_PROCESS_COPY_ARG }
+    if external_symbol(input, tokens, at, &"process_run") { return HOST_PROCESS_RUN }
+    if external_symbol(input, tokens, at, &"process_image_uuid") { return HOST_PROCESS_IMAGE_UUID }
+    if external_symbol(input, tokens, at, &"store_descriptor_stat") { return HOST_STORE_STAT }
+    if external_symbol(input, tokens, at, &"store_descriptor_path") { return HOST_STORE_PATH }
+    if external_symbol(input, tokens, at, &"store_open_at") { return HOST_STORE_OPEN }
+    if external_symbol(input, tokens, at, &"store_rename_at") { return HOST_STORE_RENAME }
+    if external_symbol(input, tokens, at, &"store_unlink_at") { return HOST_STORE_UNLINK }
+    if external_symbol(input, tokens, at, &"store_effective_user") { return HOST_STORE_EFFECTIVE_USER }
+    if external_symbol(input, tokens, at, &"store_executable_path") { return HOST_STORE_EXECUTABLE }
+    if external_symbol(input, tokens, at, &"socket") { return HOST_SOCKET }
+    if external_symbol(input, tokens, at, &"bind_ipv4") { return HOST_BIND }
+    if external_symbol(input, tokens, at, &"bind_ipv6") { return HOST_BIND_IPV6 }
+    if external_symbol(input, tokens, at, &"bind_unix") { return HOST_BIND_UNIX }
+    if external_symbol(input, tokens, at, &"listen") { return HOST_LISTEN }
+    if external_symbol(input, tokens, at, &"accept") { return HOST_ACCEPT }
+    if external_symbol(input, tokens, at, &"getsockname_ipv4") { return HOST_GETSOCKNAME }
+    if external_symbol(input, tokens, at, &"getsockname_ipv6") { return HOST_GETSOCKNAME_IPV6 }
+    if external_symbol(input, tokens, at, &"recv") { return HOST_RECV }
+    if external_symbol(input, tokens, at, &"send_no_signal") { return HOST_SEND }
+    if external_symbol(input, tokens, at, &"set_socket_reuse") { return HOST_SETSOCKOPT }
+    if external_symbol(input, tokens, at, &"set_ipv6_only") { return HOST_SET_IPV6_ONLY }
+    if external_symbol(input, tokens, at, &"set_close_on_exec") { return HOST_FCNTL }
+    if external_symbol(input, tokens, at, &"host_errno") { return HOST_ERRNO_VALUE }
+    if external_symbol(input, tokens, at, &"monotonic_clock") { return HOST_CLOCK_MONOTONIC }
+    if external_symbol(input, tokens, at, &"regular_file_length") { return HOST_REGULAR_FILE_LENGTH }
+    if external_symbol(input, tokens, at, &"wall_clock_seconds") { return HOST_WALL_CLOCK_SECONDS }
+    if external_symbol(input, tokens, at, &"file_read_at") { return HOST_FILE_READ_AT }
+    if external_symbol(input, tokens, at, &"file_write_at") { return HOST_FILE_WRITE_AT }
+    if external_symbol(input, tokens, at, &"file_sync") { return HOST_FILE_SYNC }
+    if external_symbol(input, tokens, at, &"file_resize") { return HOST_FILE_RESIZE }
+    if external_symbol(input, tokens, at, &"connect_ipv4") { return HOST_SOCKET_CONNECT }
+    if external_symbol(input, tokens, at, &"connect_ipv6") { return HOST_SOCKET_CONNECT_IPV6 }
+    if external_symbol(input, tokens, at, &"connect_unix") { return HOST_SOCKET_CONNECT_UNIX }
+    if external_symbol(input, tokens, at, &"linux_unix_socket") { return HOST_LINUX_UNIX_SOCKET }
+    if external_symbol(input, tokens, at, &"dns_resolve_ipv4") { return HOST_DNS_IPV4 }
+    if external_symbol(input, tokens, at, &"dns_resolve_ipv6") { return HOST_DNS_IPV6 }
+    if external_symbol(input, tokens, at, &"socket_pending_error") { return HOST_SOCKET_PENDING_ERROR }
+    let security = security_binding_id(input, tokens, at)
+    if security != 0 { return security }
+    let sqlite = sqlite_binding_id(input, tokens, at)
+    if sqlite != 0 { return sqlite }
+    if external_symbol(input, tokens, at, &"pipe_create") { return HOST_PIPE_CREATE }
+    if external_symbol(input, tokens, at, &"getentropy") { return HOST_ENTROPY }
+    if external_symbol(input, tokens, at, &"truss_tls_engine_open") { return HOST_TLS_ENGINE_OPEN }
+    if external_symbol(input, tokens, at, &"truss_tls_engine_call") { return HOST_TLS_ENGINE_CALL }
+    if external_symbol(input, tokens, at, &"truss_tls_engine_close") { return HOST_TLS_ENGINE_CLOSE }
+    if external_symbol(input, tokens, at, &"linux_getdents64") { return HOST_LINUX_GETDENTS64 }
+    if external_symbol(input, tokens, at, &"linux_process_run") { return HOST_LINUX_PROCESS_RUN }
+    if external_symbol(input, tokens, at, &"linux_stable_read_at") { return HOST_LINUX_STABLE_READ_AT }
+    if external_symbol(input, tokens, at, &"linux_pipe_write") { return HOST_LINUX_PIPE_WRITE }
+    if external_symbol(input, tokens, at, &"linux_process_pause") { return HOST_LINUX_PROCESS_PAUSE }
+    if external_symbol(input, tokens, at, &"darwin_poll_batch") { return HOST_DARWIN_POLL_BATCH }
+    if external_symbol(input, tokens, at, &"linux_poll_batch") { return HOST_LINUX_POLL_BATCH }
+    if external_symbol(input, tokens, at, &"env_darwin_find") { return HOST_DARWIN_ENV_FIND }
+    if external_symbol(input, tokens, at, &"env_linux_find") { return HOST_LINUX_ENV_FIND }
+    if external_symbol(input, tokens, at, &"env_value_byte") { return HOST_ENV_VALUE_BYTE }
+    if external_symbol(input, tokens, at, &"darwin_subprocess_replace") { return HOST_DARWIN_SUBPROCESS_REPLACE }
+    if external_symbol(input, tokens, at, &"linux_subprocess_replace") { return HOST_LINUX_SUBPROCESS_REPLACE }
+    if external_symbol(input, tokens, at, &"darwin_subprocess_spawn_stdio") { return HOST_DARWIN_SUBPROCESS_SPAWN_STDIO }
+    if external_symbol(input, tokens, at, &"linux_subprocess_spawn_stdio") { return HOST_LINUX_SUBPROCESS_SPAWN_STDIO }
+    if external_symbol(input, tokens, at, &"linux_udp_socket") { return HOST_LINUX_UDP_SOCKET }
+    if external_symbol(input, tokens, at, &"darwin_udp_sendto") { return HOST_DARWIN_UDP_SENDTO }
+    if external_symbol(input, tokens, at, &"darwin_udp_recvmsg") { return HOST_DARWIN_UDP_RECVMSG }
+    if external_symbol(input, tokens, at, &"linux_udp_sendto") { return HOST_LINUX_UDP_SENDTO }
+    if external_symbol(input, tokens, at, &"linux_udp_recvmsg") { return HOST_LINUX_UDP_RECVMSG }
+    if external_symbol(input, tokens, at, &"signal_mask") { return HOST_SIGNAL_MASK }
+    if external_symbol(input, tokens, at, &"signal_take_pending") { return HOST_SIGNAL_TAKE_PENDING }
+    if external_symbol(input, tokens, at, &"linux_sqlite_version") { return HOST_LINUX_SQLITE_VERSION }
+    if external_symbol(input, tokens, at, &"pipe_no_signal") { return HOST_PIPE_NO_SIGNAL }
+    let worker = worker_host_binding_id(input, tokens, at)
+    if worker != 0 { return worker }
+    if external_symbol(input, tokens, at, &"open_checked") { return HOST_OPEN_CHECKED }
+    if external_symbol(input, tokens, at, &"mkstemp_checked") { return HOST_MKSTEMP_CHECKED }
+    if external_symbol(input, tokens, at, &"rename_checked") { return HOST_RENAME_CHECKED }
+    if external_symbol(input, tokens, at, &"unlink_checked") { return HOST_UNLINK_CHECKED }
+    if external_symbol(input, tokens, at, &"mkdir_checked") { return HOST_MKDIR_CHECKED }
+    if external_symbol(input, tokens, at, &"process_run_checked") { return HOST_PROCESS_RUN_CHECKED }
+    if external_symbol(input, tokens, at, &"memory_map") { return HOST_MEMORY_MAP }
+    if external_symbol(input, tokens, at, &"memory_unmap") { return HOST_MEMORY_UNMAP }
+    0
+}
+
+function collect_external_binding(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    base: UnsignedWord
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let at = state[0]
+    if accept(tokens, state, '=') == false {
+        parse_error_at(state, 15, at);
+        return false
+    }
+    let name = state[0]
+    let binding = external_binding_id(input, tokens, name)
+    let signature = native_host_signature(binding)
+    let provider_only = worker_host_binding(binding) or binding == HOST_REGULAR_FILE_LENGTH
+        or binding == HOST_WALL_CLOCK_SECONDS or binding == HOST_FILE_READ_AT
+        or binding == HOST_FILE_WRITE_AT or binding == HOST_FILE_SYNC
+        or binding == HOST_FILE_RESIZE or binding == HOST_SOCKET_CONNECT
+        or binding == HOST_SOCKET_PENDING_ERROR
+        or security_host_binding(binding) or sqlite_host_binding(binding)
+        or pipe_host_binding(binding) or binding == HOST_ENTROPY
+        or binding == HOST_LINUX_GETDENTS64
+        or binding == HOST_LINUX_PROCESS_RUN or binding == HOST_LINUX_STABLE_READ_AT or binding == HOST_LINUX_PIPE_WRITE
+        or binding == HOST_LINUX_PROCESS_PAUSE
+        or poll_batch_host_binding(binding)
+        or environment_host_binding(binding) or binding == HOST_LINUX_SQLITE_VERSION or subprocess_host_binding(binding) or stdio_spawn_binding(binding)
+        or darwin_udp_binding(binding) or linux_udp_binding(binding) or signal_host_binding(binding)
+        or native_host_socket_symbol(binding) != binding or dns_host_binding(binding)
+        or binding == HOST_LINUX_UNIX_SOCKET or binding == HOST_SET_IPV6_ONLY
+    if signature.result == 0 or provider_only and state[SCOPE_CONTEXT] == 0
+        or (binding >= HOST_TLS_ENGINE_OPEN and binding <= HOST_TLS_ENGINE_CLOSE)
+        and rustls_engine_provider(input, &state, state[SCOPE_CONTEXT]) == false
+        or state[base + 1] != signature.arity
+        or state[base + 2] != signature.result or state[base + 5] != 8
+    {
+        parse_error_at(state, 15, name);
+        return false
+    }
+    let mutable access = signature.access
+    let mutable parameter: UnsignedWord = 0
+    while parameter < signature.arity {
+        if state[base + 8 + parameter] != host_parameter(&signature, parameter)
+            or state[base + 24 + parameter] != access modulo 4
+        {
+            parse_error_at(state, 15, name);
+            return false
+        }
+        access = access / 4
+        parameter = parameter + 1
+    }
+    state[base + 6] = binding
+    state[0] = name + 1
+    accept(tokens, state, ';');
+    true
+}
+
+function instruction(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    operation: UnsignedWord, first: UnsignedWord, second: UnsignedWord, third: UnsignedWord
+) -> () effects { write(words), read(state), write(state) } {
+    let at = state[2]
+    if words.len - at < 4 {
+        state[13] = 1
+        return
+    }
+    words[at] = operation
+    words[at + 1] = first
+    words[at + 2] = second
+    words[at + 3] = third
+    state[2] = at + 4
+}
+
+function label_id(state: &mutable Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(state), write(state) }
+{
+    let next = state[12]
+    state[12] = next + 1
+    next
+}
+
+function value_words(ty: UnsignedWord) -> UnsignedWord {
+    if ty <= 1 or declaration_type_parameter(ty) { return 0 }
+    if aggregate_type(ty) { return record_storage_width(ty) }
+    if sequence_type(ty) or ty == BYTE_REGION_TYPE { return 2 }
+    if storage_type(ty) { return 3 }
+    if channel_endpoint(ty) { return 2 }
+    1
+}
+
+function borrowed_type(ty: UnsignedWord) -> Bool { slice_type(ty) or record_reference(ty) or ty == CANCELLATION_TOKEN_TYPE }
+
+function reference_code(ty: UnsignedWord, changeable: Bool) -> UnsignedWord {
+    let base = REFERENCE_TYPE_BASE + 2 * (ty - AGGREGATE_TYPE_BASE)
+    if changeable { return base + 1 }
+    base
+}
+
+function referent_type(ty: UnsignedWord) -> UnsignedWord {
+    AGGREGATE_TYPE_BASE + (ty - REFERENCE_TYPE_BASE) / 2
+}
+
+function sequence_type(ty: UnsignedWord) -> Bool { slice_type(ty) or array_type(ty) }
+function array_type(ty: UnsignedWord) -> Bool { ty >= ARRAY_TYPE_BASE and ty < ARRAY_TYPE_BASE + TYPE_TAG_SPAN }
+function record_array(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool effects { read(state) } {
+    array_type(ty) and aggregate_type(sequence_element(state, ty))
+}
+
+// Slice types retain their element identity directly. Array lengths and
+// elements are independent descriptor fields, so neither limits the other.
+function slice_element(ty: UnsignedWord) -> UnsignedWord {
+    if record_slice(ty) { return AGGREGATE_TYPE_BASE + (ty - RECORD_SLICE_BASE) / 2 }
+    let code = ty modulo 128
+    if code modulo 2 != 0 { return SIGNED_INTEGER_BASE + code - 1 }
+    code
+}
+
+function sequence_element(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    if array_type(ty) {
+        let id = ty - ARRAY_TYPE_BASE
+        if id >= state[PARSER_ARRAY_COUNT] { return 0 }
+        return state[array_type_record(state, id)]
+    }
+    slice_element(ty)
+}
+
+function scalar_sequence_code(element: UnsignedWord) -> UnsignedWord {
+    if signed_integer_type(element) { return integer_bits(element) + 1 }
+    element
+}
+
+function slice_code(element: UnsignedWord, changeable: Bool) -> UnsignedWord {
+    if aggregate_type(element) {
+        return RECORD_SLICE_BASE + 2 * (element - AGGREGATE_TYPE_BASE) + (if changeable { 1 } else { 0 })
+    }
+    (if changeable { 512 } else { 256 }) + scalar_sequence_code(element)
+}
+
+function array_type_hash(element: UnsignedWord, count: UnsignedWord) -> UnsignedWord {
+    let mutable value = wrapping_add(element, 11400714819323198485)
+    value = wrapping_multiply(bitwise_xor(value, shift_right(value, 30)), 13787848793156543929)
+    value = wrapping_multiply(bitwise_xor(value, shift_right(value, 27)), 10723151780598845931)
+    value = bitwise_xor(value, shift_right(value, 31))
+    value = wrapping_add(value, count)
+    value = wrapping_multiply(bitwise_xor(value, shift_right(value, 30)), 13787848793156543929)
+    value = wrapping_multiply(bitwise_xor(value, shift_right(value, 27)), 10723151780598845931)
+    bitwise_xor(value, shift_right(value, 31))
+}
+
+function array_code(state: &mutable Slice<UnsignedWord>, element: UnsignedWord, count: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(state) } {
+    let buckets = state[PARSER_ARRAY_INDEX_CAPACITY]
+    if buckets == 0 { return parser_capacity_error(state, 11) }
+    let mutable bucket = array_type_hash(element, count) modulo buckets
+    let mutable examined: UnsignedWord = 0
+    while examined < buckets {
+        let slot = state[PARSER_ARRAY_INDEX_BASE] + bucket
+        let selected = state[slot]
+        if selected == 0 {
+            let id = state[PARSER_ARRAY_COUNT]
+            if id >= state[PARSER_ARRAY_CAPACITY] { return parser_capacity_error(state, 11) }
+            let row = array_type_record(&state, id)
+            state[row] = element
+            state[row + 1] = count
+            state[slot] = id + 1
+            state[PARSER_ARRAY_COUNT] = id + 1
+            return ARRAY_TYPE_BASE + id
+        }
+        let id = selected - 1
+        if id >= state[PARSER_ARRAY_COUNT] { return parse_error(state, 23) }
+        let row = array_type_record(&state, id)
+        if state[row] == element and state[row + 1] == count { return ARRAY_TYPE_BASE + id }
+        bucket = if bucket + 1 == buckets { 0 } else { bucket + 1 }
+        examined = examined + 1
+    }
+    parser_capacity_error(state, 11)
+}
+
+function array_length(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    if array_type(ty) == false { return 0 }
+    let id = ty - ARRAY_TYPE_BASE
+    if id >= state[PARSER_ARRAY_COUNT] { return 0 }
+    state[array_type_record(state, id) + 1]
+}
+
+function record_sequence_element(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    if aggregate_type(ty) == false or owned_type(state, ty) { return false }
+    let id = aggregate_id(ty)
+    if id >= state[21] { return false }
+    let row = aggregate_layout(state, id)
+    let width = value_words(ty)
+    width > 0 and width <= MAX_RECORD_SEQUENCE_WORDS and state[row + 3] == width and state[row + 4] == 2
+        and state[row + 6] == 0 and state[row + LAYOUT_SEQUENCE_ELEMENT] != 0
+}
+
+function wire_function(id: UnsignedWord, entry: UnsignedWord) -> UnsignedWord {
+    if id + 1 == entry { return 0 }
+    id + 1
+}
+
+function literal_fits(value: UnsignedWord, ty: UnsignedWord) -> Bool {
+    if signed_integer_type(ty) { return value < integer_sign_bit(integer_bits(ty)) }
+    native_width(ty) and value <= integer_mask(ty)
+}
+
+function negative_literal_bits(magnitude: UnsignedWord, ty: UnsignedWord) -> UnsignedWord {
+    if magnitude == 0 { return 0 }
+    integer_mask(integer_bits(ty)) - magnitude + 1
+}
+
+function native_literal(words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    value: UnsignedWord, ty: UnsignedWord
+) -> () effects { write(words), read(state), write(state) } {
+    let signed_tag = if signed_integer_type(ty) { ty } else { 0 }
+    instruction(words, state, 3, value, signed_tag, 0)
+}
+
+function decimal_value(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord) -> UnsignedWord
+    effects { read(input), read(tokens) }
+{
+    let mutable i = tokens[3 * at + 1]
+    let end = tokens[3 * at + 2]
+    let mutable value: UnsignedWord = 0
+    while i < end {
+        value = 10 * value + UnsignedWord(input[i] - '0')
+        i = i + 1
+    }
+    value
+}
+
+function escaped_byte(byte: UInt8) -> UInt8 {
+    if byte == 'n' { return 10 }
+    if byte == 'r' { return 13 }
+    if byte == 't' { return 9 }
+    if byte == '0' { return 0 }
+    byte
+}
+
+function character_value(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord) -> UnsignedWord
+    effects { read(input), read(tokens) }
+{
+    let start = tokens[3 * at + 1]
+    if input[start + 1] == '\\' { return UnsignedWord(escaped_byte(input[start + 2])) }
+    UnsignedWord(input[start + 1])
+}
+
+function find_local(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    name: UnsignedWord
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let capacity = state[PARSER_LOCAL_INDEX_CAPACITY]
+    if capacity == 0 { return 0 }
+    let bucket = local_name_hash(input, tokens, name) modulo capacity
+    let mutable next = state[state[PARSER_LOCAL_INDEX_OFFSET] + bucket]
+    while next != 0 {
+        let id = next - 1
+        if id >= state[5] { return 0 }
+        if same_name(input, tokens, state[local_record(state, id)], name) { return next }
+        next = state[state[PARSER_LOCAL_LINK_OFFSET] + 2 * id]
+    }
+    0
+}
+
+function add_local(
+    state: &mutable Slice<UnsignedWord>, name: UnsignedWord, ty: UnsignedWord, changeable: Bool,
+    hash: UnsignedWord,
+) -> UnsignedWord effects { read(state), write(state) } {
+    let id = state[5]
+    let slot = state[6]
+    if id >= state[PARSER_LOCAL_CAPACITY] { return parser_capacity_error(state, 2) }
+    if slot > NATIVE_FRAME_WORD_CAPACITY - value_words(ty) { return 0 }
+    let row = local_record(&state, id)
+    state[row] = name
+    state[row + 1] = ty
+    state[row + 2] = slot
+    state[row + 3] = if changeable { 1 } else { 0 }
+    let bucket = hash modulo state[PARSER_LOCAL_INDEX_CAPACITY]
+    let head = state[PARSER_LOCAL_INDEX_OFFSET] + bucket
+    let link = state[PARSER_LOCAL_LINK_OFFSET] + 2 * id
+    state[link] = state[head]
+    state[link + 1] = bucket
+    state[head] = id + 1
+    state[5] = id + 1
+    state[6] = slot + value_words(ty)
+    id + 1
+}
+
+function load_value(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    slot: UnsignedWord, ty: UnsignedWord
+) -> () effects { write(words), read(state), write(state) } {
+    let width = value_words(ty)
+    let mutable i: UnsignedWord = 0
+    while i < width {
+        instruction(words, state, 4, slot + i, 0, 0)
+        i = i + 1
+    }
+}
+
+function store_value(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    slot: UnsignedWord, ty: UnsignedWord
+) -> () effects { write(words), read(state), write(state) } {
+    // Frame words are allocated once per function, even when lexical local
+    // IDs are reused. Keep the scalar type bound on the corresponding store.
+    let mutable remaining = value_words(ty)
+    while remaining > 0 {
+        remaining = remaining - 1
+        let cell = if package_affine_scalar(ty) { ty }
+            else { package_affine_record_field_type(&state, ty, remaining, 0) }
+        let bits = if cell == 2 { 1 } else if integer_type(cell) { cell } else { 0 }
+        instruction(words, state, 5, slot + remaining, bits, 0)
+    }
+}
+
+function operator_at(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let kind = current_token(tokens, state)
+    if kind == '+' { return 20 }
+    if kind == '-' { return 21 }
+    if kind == '*' { return 22 }
+    if kind == '/' { return 23 }
+    if kind == 258 { return 30 }
+    if kind == 259 { return 31 }
+    if kind == '<' { return 32 }
+    if kind == 260 { return 33 }
+    if kind == '>' { return 34 }
+    if kind == 261 { return 35 }
+    if kind == 1 {
+        if token_is(input, tokens, state[0], &"modulo") { return 24 }
+        if token_is(input, tokens, state[0], &"and") { return 40 }
+        if token_is(input, tokens, state[0], &"or") { return 41 }
+    }
+    0
+}
+
+function precedence(operation: UnsignedWord) -> UnsignedWord {
+    if operation == 41 { return 1 }
+    if operation == 40 { return 2 }
+    if operation == 30 or operation == 31 { return 3 }
+    if operation >= 32 and operation <= 35 { return 4 }
+    if operation == 20 or operation == 21 { return 5 }
+    if operation >= 22 and operation <= 24 { return 6 }
+    0
+}
+
+function parse_expression(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_EXPR
+    pm_run(input, tokens, words, state)
+}
+
+function parse_binary(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_EXPR
+    pm_run(input, tokens, words, state)
+}
+
+function read_allowed(state: &Slice<UnsignedWord>, id: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    let base = function_record(state[4])
+    if id >= state[base + 1] or borrowed_type(state[base + 8 + id]) == false { return true }
+    state[base + 24 + id] modulo 2 != 0
+}
+
+function write_allowed(state: &Slice<UnsignedWord>, id: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    let base = function_record(state[4])
+    if id >= state[base + 1] or borrowed_type(state[base + 8 + id]) == false { return true }
+    state[base + 24 + id] / 2 modulo 2 != 0
+}
+
+function parse_operand(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_OPERAND
+    pm_run(input, tokens, words, state)
+}
+
+function parse_local_projection(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let at = state[0]
+    let row = local_record(&state, find_local(input, tokens, &state, at) - 1)
+    let root_type = state[row + 1]
+    let reference = record_reference(root_type)
+    let record_type = if reference { referent_type(root_type) } else { root_type }
+    if opaque_visible(&state, record_type) == false { return parse_error_at(state, 19, at) }
+    let place = record_place(input, tokens, &state, at, state[1])
+    if place.local == 0 or place.after <= at + 1 { return parse_error_at(state, 6, at) }
+    let slot = state[row + 2]
+    if owning_record(&state, root_type) {
+        let moving = owned_type(&state, place.ty)
+        if moving and pending_cleanup(&state, place.local) { return parse_error_at(state, 33, at) }
+        if moving and state[state[PARSER_CAPTURE_OFFSET] + place.local - 1] != 0 {
+            return parse_error_at(state, SOURCE_LOAN_CONFLICT, at)
+        }
+        let operation = if moving { OWNED_MOVE_INSTRUCTION } else { OWNED_USE_INSTRUCTION }
+        owned_place_instruction(words, state, operation, place.ty, slot + place.offset, at)
+    } else {
+        owned_instruction(words, state, OWNED_USE_INSTRUCTION, root_type, slot, at)
+    };
+    state[0] = place.after
+    if array_type(place.ty) {
+        let next = current_token(tokens, &state)
+        if next != '[' and next != '.' { return parse_error_at(state, 7, at) }
+        inline_array_view(words, state, slot, if reference { 1 } else { 0 }, place.offset, place.ty, root_type)
+        return slice_code(sequence_element(&state, place.ty), false)
+    }
+    if reference {
+        if owned_type(&state, place.ty) { return parse_error_at(state, 29, at) }
+        if read_allowed(&state, place.local - 1) == false { return parse_error_at(state, SOURCE_UNDECLARED_EFFECT, at) }
+        let mutable i: UnsignedWord = 0
+        while i < value_words(place.ty) {
+            instruction(words, state, 4, slot, 0, 0)
+            instruction(words, state, 28, place.offset + i, 0, 0)
+            i = i + 1
+        }
+    } else {
+        load_value(words, state, slot + place.offset, place.ty)
+    };
+    place.ty
+}
+
+function parse_primary(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_PRIMARY
+    pm_run(input, tokens, words, state)
+}
+
+function parse_qualified_call(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, words: &mutable Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state), write(words) } {
+    state[PM_ENTRY] = PM_QUALIFIED_CALL
+    pm_run(input, tokens, words, state)
+}
+
+function bit_intrinsic(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, name: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(tokens) }
+{
+    if token_is(input, tokens, name, &"bitwise_and") { return BITWISE_AND }
+    if token_is(input, tokens, name, &"bitwise_or") { return BITWISE_OR }
+    if token_is(input, tokens, name, &"bitwise_xor") or token_is(input, tokens, name, &"bitwise_not") {
+        return BITWISE_XOR
+    }
+    if token_is(input, tokens, name, &"shift_left") { return SHIFT_LEFT }
+    if token_is(input, tokens, name, &"shift_right") { return SHIFT_RIGHT }
+    0
+}
+
+function parse_integer_conversion(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_ICONVERT
+    pm_run(input, tokens, words, state)
+}
+
+function arithmetic_intrinsic(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, name: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(tokens) }
+{
+    if token_is(input, tokens, name, &"checked_add") { return CHECKED_ARITHMETIC_BASE + 20 }
+    if token_is(input, tokens, name, &"checked_subtract") { return CHECKED_ARITHMETIC_BASE + 21 }
+    if token_is(input, tokens, name, &"checked_multiply") { return CHECKED_ARITHMETIC_BASE + 22 }
+    if token_is(input, tokens, name, &"checked_divide") { return CHECKED_ARITHMETIC_BASE + 23 }
+    if token_is(input, tokens, name, &"checked_modulo") { return CHECKED_ARITHMETIC_BASE + 24 }
+    if token_is(input, tokens, name, &"checked_negate") { return CHECKED_ARITHMETIC_BASE + NATIVE_NEGATE }
+    if token_is(input, tokens, name, &"wrapping_add") { return 20 }
+    if token_is(input, tokens, name, &"wrapping_subtract") { return 21 }
+    if token_is(input, tokens, name, &"wrapping_multiply") { return 22 }
+    if token_is(input, tokens, name, &"wrapping_negate") { return NATIVE_NEGATE }
+    0
+}
+
+function parse_arithmetic_intrinsic(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_IINTRINSIC
+    pm_run(input, tokens, words, state)
+}
+
+function parse_bit_intrinsic(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_BITINTRINSIC
+    pm_run(input, tokens, words, state)
+}
+
+function parse_call(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_CALL
+    pm_run(input, tokens, words, state)
+}
+
+function read_parallel_worker(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let name = state[0]
+    let target = find_function(input, tokens, &state, name)
+    if parallel_worker_type(&state, target) == 0
+        or accept(tokens, state, 1) == false or accept(tokens, state, ',') == false
+    { return parse_error_at(state, 42, name) }
+    target
+}
+
+function parallel_worker_type(state: &Slice<UnsignedWord>, target: UnsignedWord)
+    -> UnsignedWord effects { read(state) }
+{
+    if target == 0 or target > state[3] or target == state[11] { return 0 }
+    let row = function_record(target - 1)
+    let spec = proof_function_row(state, target - 1)
+    let view = state[row + 8]
+    let arity = state[row + 1]
+    let table = state[row + 9]
+    if (arity != 1 and arity != 2)
+        or (arity == 2 and (slice_type(table) == false or mutable_borrow(table)))
+        or state[row + 2] != 1 or state[row + 5] != 0 or state[row + 6] != 0
+        or state[row + 7] modulo 2 != 0 or slice_type(view) == false or mutable_borrow(view) == false
+        or state[spec] != 0 or state[spec + 2] == 0
+    { return 0 }
+    view
+}
+
+function parallel_shared_type(state: &Slice<UnsignedWord>, target: UnsignedWord)
+    -> UnsignedWord effects { read(state) }
+{
+    let row = function_record(target - 1)
+    if state[row + 1] == 2 { state[row + 9] } else { 0 }
+}
+
+function call_effects_allowed(host: UnsignedWord, needed: UnsignedWord) -> Bool {
+    needed modulo 2 <= host modulo 2 and needed / 2 modulo 2 <= host / 2 modulo 2
+        and needed / 4 modulo 2 <= host / 4 modulo 2 and needed / 8 modulo 2 <= host / 8 modulo 2
+}
+
+function emit_resolved_call(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    id: UnsignedWord, arguments: UnsignedWord, start: UnsignedWord, end: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    let row = function_record(id)
+    let width = value_words(state[row + 2])
+    let binding = state[row + 6]
+    if binding == 0 and (package_affine_constructor_signature(&state, row)
+            or package_affine_word_move_shape(&state, id).input != 0) {
+        let caller = proof_function_row(&state, state[PARSER_FUNCTION_ID])
+        state[caller + PROOF_STORAGE_EFFECTS] = bitwise_or(state[caller + PROOF_STORAGE_EFFECTS], PROOF_STORAGE_CALL_CREATES)
+    };
+    state[PARSER_LAST_PROOF_CALL] = 0
+    if binding == 0 {
+        let obligation = proof_function_row(&state, id)
+        if state[obligation] != 0 or state[obligation + PROOF_ERASED_RESULT] != 0 {
+            state[PARSER_LAST_PROOF_CALL] = state[PARSER_OUTPUT_USED] + 1
+            state[PARSER_LAST_PROOF_CALL_TOKEN] = start
+            instruction(words, state, PROOF_CALL_SITE_INSTRUCTION, start, end, 0)
+        }
+        instruction(words, state, 10, wire_function(id, state[11]), arguments, width)
+    } else {
+        instruction(words, state, 37, binding, arguments, width)
+    }
+}
+
+function ungroup_call_argument(tokens: &Slice<UnsignedWord>, stop: UnsignedWord, first: UnsignedWord, end: UnsignedWord)
+    -> ArgumentSpan effects { read(tokens) }
+{
+    let mutable start = first
+    let mutable last = end
+    while start + 1 < last and token_kind(tokens, stop, start) == '('
+        and token_kind(tokens, stop, last - 1) == ')'
+    {
+        start = start + 1
+        last = last - 1
+    }
+    ArgumentSpan { start: start, end: last }
+}
+
+function simple_scalar_token(kind: UnsignedWord) -> Bool {
+    kind == 1 or kind == 2 or kind == 4
+}
+
+function call_boundary(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>, first: UnsignedWord)
+    -> CallBoundary effects { read(input), read(tokens), read(state) }
+{
+    let stop = state[1]
+    let absent = CallBoundary { kind: 0, value: 0, after: 0 }
+    let mutable start = first
+    while token_kind(tokens, stop, start) == '(' { start = start + 1 }
+    let kind = token_kind(tokens, stop, start)
+    if simple_scalar_token(kind) == false { return absent }
+    let expected_end = start + 1 + (start - first)
+    let mutable after = start + 1
+    while after < expected_end {
+        if token_kind(tokens, stop, after) != ')' { return absent }
+        after = after + 1
+    }
+    if kind == 2 or kind == 4 {
+        let value = if kind == 2 { decimal_value(input, tokens, start) } else { character_value(input, tokens, start) }
+        return CallBoundary { kind: CALL_LITERAL_BOUNDARY, value: value, after: after }
+    }
+    let local = find_local(input, tokens, state, start)
+    if local != 0 { return CallBoundary { kind: CALL_LOCAL_BOUNDARY, value: local, after: after } }
+    let constant = find_executable_constant(input, tokens, state, start)
+    if constant == 0 { return absent }
+    CallBoundary { kind: CALL_LITERAL_BOUNDARY, value: state[constant_row(state, constant - 1) + 5], after: after }
+}
+
+// Recognize a direct named subslice with two pure scalar endpoints. The
+// expression parser already checked its type and emitted its bounds checks.
+function call_argument_range(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>, first: UnsignedWord, end: UnsignedWord)
+    -> CallRange effects { read(input), read(tokens), read(state) }
+{
+    let absent = CallRange { start_kind: 0, start: 0, end_kind: 0, end: 0 }
+    let stop = state[1]
+    if first >= end or token_kind(tokens, stop, first) != '[' {
+        return absent
+    }
+    let start = call_boundary(input, tokens, state, first + 1)
+    if start.kind == 0 or token_kind(tokens, stop, start.after) != 262 { return absent }
+    let last = call_boundary(input, tokens, state, start.after + 1)
+    if last.kind == 0 or last.after + 1 != end or token_kind(tokens, stop, last.after) != ']' { return absent }
+    CallRange { start_kind: start.kind, start: start.value, end_kind: last.kind, end: last.value }
+}
+
+function boundary_precedes(end_kind: UnsignedWord, end: UnsignedWord, start_kind: UnsignedWord, start: UnsignedWord)
+    -> Bool
+{
+    end_kind == start_kind and (if end_kind == CALL_LITERAL_BOUNDARY { end <= start } else { end == start })
+}
+
+function parse_if(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_IF
+    pm_run(input, tokens, words, state)
+}
+
+function parse_block(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_BLOCK
+    pm_run(input, tokens, words, state)
+}
+
+function assignment_ahead(tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>) -> Bool
+    effects { read(tokens), read(state) }
+{
+    let mutable at = state[0] + 1
+    let count = state[1]
+    while token_kind(tokens, count, at) == '.' {
+        if token_kind(tokens, count, at + 1) != 1 { return false }
+        at = at + 2
+    }
+    if token_kind(tokens, count, at) == '[' {
+        let mutable depth: UnsignedWord = 1
+        at = at + 1
+        while depth > 0 {
+            let kind = token_kind(tokens, count, at)
+            if kind == 0 { return false }
+            if kind == '[' { depth = depth + 1 }
+            if kind == ']' { depth = depth - 1 }
+            at = at + 1
+        }
+    }
+    token_kind(tokens, count, at) == '='
+}
+
+function newline_before(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord
+) -> Bool effects { read(input), read(tokens) } {
+    let mutable i = tokens[3 * (at - 1) + 2]
+    let end = tokens[3 * at + 1]
+    while i < end {
+        if input[i] == '\n' { return true }
+        i = i + 1
+    }
+    false
+}
+
+function parse_statement(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_STATEMENT
+    pm_run(input, tokens, words, state)
+}
+
+function parse_let(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_LET
+    pm_run(input, tokens, words, state)
+}
+
+function parse_assignment(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_ASSIGN
+    pm_run(input, tokens, words, state)
+}
+
+function parse_while(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_WHILE
+    pm_run(input, tokens, words, state)
+}
+
+function compile_function(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> Bool effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let id = state[4]
+    let base = function_record(id)
+    let context = state[base + 7]
+    if state[base + 6] != 0 or context modulo 2 != 0 { return true }
+    if scope_stubs_provider(&state, context) {
+        instruction(words, state, 1, wire_function(id, state[11]), 0, 0)
+        instruction(words, state, NATIVE_PROVIDER_STUB, 0, 0, 0)
+        return state[13] == 0
+    }
+    state[SCOPE_CONTEXT] = context
+    state[SCOPE_SIGNATURE_OWNER] = id + 1
+    state[PARSER_GENERIC_FUNCTION] = if state[generic_instance_row(&state, id)] == 0 { 0 } else { id + 1 }
+    state[0] = state[base + 3]
+    pop_locals(state, 0)
+    state[6] = 0
+    let mutable i: UnsignedWord = 0
+    while i < state[base + 1] {
+        if add_local(state, state[base + 16 + i], state[base + 8 + i], false, local_name_hash(input, tokens, state[base + 16 + i])) == 0 { return false }
+        i = i + 1
+    }
+    let header = state[2]
+    let proof_row = proof_function_row(&state, id)
+    state[proof_row + 4] = header
+    let result = state[base + 2]
+    let result_words = value_words(result)
+    let abi = state[6] + (if result_words > REGISTER_ABI_WORDS { NATIVE_INDIRECT_RESULT } else { 0 })
+    instruction(words, state, 1, wire_function(id, state[11]), 0, abi)
+    i = 0
+    while i < state[base + 1] {
+        let row = local_record(&state, i)
+        owned_instruction(words, state, OWNED_INIT_INSTRUCTION, state[row + 1], state[row + 2], state[row])
+        i = i + 1
+    }
+    state[7] = result
+    let ty = parse_block(input, tokens, words, state)
+    if ty == 0 or state[0] != state[base + 4] or state[13] != 0 { return false }
+    if ty != result and ty != 3 {
+        parse_error_at(state, 7, state[0] - 1);
+        return false
+    }
+    if ty != 3 {
+        if borrowed_type(result) and returns_declared_view(&state, base) == false {
+            parse_error_at(state, INVALID_VIEW_ORIGIN, state[0] - 1);
+            return false
+        }
+        proof_record_instruction_site(state, state[0] - 1, state[0])
+        instruction(words, state, 2, result_words, 0, 0)
+    }
+    words[header + 2] = state[6]
+    state[proof_row + 7] = state[2]
+    state[13] == 0
+}
+
+// On failure the output is not an instruction stream. If three output
+// words are available, it contains the error code, byte offset, and token.
+function compile_program(
+    input: &mutable Slice<UInt8>, tokens: &Slice<UnsignedWord>, count: UnsignedWord,
+    words: &mutable Slice<UnsignedWord>
+) -> UnsignedWord effects { host_io, read(input), write(input), read(tokens), read(words), write(words) } {
+    let metadata: [UnsignedWord; 3] = [count, 0, 0]
+    compile_package_program(input, tokens, words, &metadata)
+}
+
+function compile_package_program(
+    input: &mutable Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, metadata: &Slice<UnsignedWord>,
+) -> UnsignedWord effects { host_io, read(input), write(input), read(tokens), read(words), write(words), read(metadata) } {
+    let mutable hints: [UInt8; 1] = [0]
+    compile_package_selected(input, tokens, words, metadata, &"", &"", &mutable hints, COMPILE_PROOF_ORDINARY)
+}
+
+const COMPILE_PROOF_ORDINARY: UnsignedWord = 0
+const COMPILE_PROOF_AUDIT: UnsignedWord = 1
+const COMPILE_PROOF_PACKAGE: UnsignedWord = 10
+
+function package_interface_capacity(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, count: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(tokens) } {
+    let mutable at: UnsignedWord = 0
+    let mutable interfaces: UnsignedWord = 0
+    while at < count {
+        if token_is(input, tokens, at, &"contract") { interfaces = interfaces + 1 }
+        at = at + 1
+    }
+    interfaces
+}
+
+function package_unbound_interface_capacity(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    metadata: &Slice<UnsignedWord>) -> UnsignedWord effects { read(input), read(tokens), read(metadata) } {
+    if metadata[1] == 0 { return package_interface_capacity(input, tokens, metadata[0]) }
+    if metadata[1] > metadata.len - 3 { return 0 }
+    let mutable at: UnsignedWord = 0
+    let mutable file: UnsignedWord = 0
+    let mutable count: UnsignedWord = 0
+    while at < metadata[0] and file < metadata[1] {
+        let kind = raw_token_kind(tokens, metadata[0], at)
+        if kind == FILE_FENCE { file = file + 1 }
+        else if metadata[3 + file] == 0 and token_is(input, tokens, at, &"contract") { count = count + 1 };
+        at = at + 1
+    }
+    count
+}
+
+function compile_package_selected(
+    input: &mutable Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, metadata: &Slice<UnsignedWord>, selection: &Slice<UInt8>,
+    portable_identities: &Slice<UInt8>, hints: &mutable Slice<UInt8>, proof_mode: UnsignedWord,
+) -> UnsignedWord effects { host_io, read(input), write(input), read(tokens), read(words), write(words), read(metadata),
+    read(selection), read(portable_identities), read(hints), write(hints) } {
+    if metadata.len < 3 { return 0 }
+    let mutable plan: [UnsignedWord; PARSER_PLAN_WORDS] = [0; PARSER_PLAN_WORDS]
+    parser_initial_plan(&input, tokens, metadata[0], &mutable plan)
+    let unbound = if proof_mode == COMPILE_PROOF_PACKAGE {
+        package_unbound_interface_capacity(&input, tokens, metadata)
+    } else { 0 }
+    let scopes = metadata[2] + unbound
+    let mutable header: [UnsignedWord; PARSER_FUNCTION_BASE] = [0; PARSER_FUNCTION_BASE]
+    while true {
+        let size = parser_layout_workspace(&plan, metadata[1], scopes, &mutable header)
+        if size == 0 { save_compile_error(tokens, metadata[0], words, 41, 0, 0); return 0 }
+        let mutable state = match workspace_words(size) {
+            Success(region) => region,
+            Error(_) => { save_compile_error(tokens, metadata[0], words, 41, 0, 0); return 0 },
+        }
+        parser_layout_workspace(&plan, metadata[1], scopes, &mutable state);
+        if load_compile_metadata(&input, tokens, &mutable state, metadata) == false {
+            release_storage(state)
+            save_compile_error(tokens, 0, words, 1, 0, 0)
+            return 0
+        }
+        state[PARSER_UNBOUND_INTERFACE_CAPACITY] = if unbound != 0 { scopes } else { 0 }
+        let trailer = 3 + metadata[1] + COMPILE_BINDING_WORDS * metadata[2]
+        if metadata.len >= trailer + 3 {
+            parser_set_cache_metadata(&mutable state, metadata, trailer)
+        }
+        let caller_mode = compile_metadata_caller_mode(metadata[1], metadata[2])
+        if caller_mode < metadata.len { parser_set_caller_mode(&mutable state, metadata[caller_mode]) }
+        // A package proof checks the selected source and host signatures.
+        // Native proof builds must also meet the link profile's operation set.
+        let check_host_profile = proof_mode != COMPILE_PROOF_PACKAGE
+            or hints.len != 0 and hints[0] == PACKAGE_PROOF_MODE_NATIVE
+        let compiled = compile_package_attempt(input, tokens, words, &mutable state, selection, portable_identities,
+            hints, proof_mode)
+        let exhausted = state[PARSER_CAPACITY_ERROR]
+        let symbols_mode = caller_mode + 2 // after the proof cache publication flag
+        let symbols = if symbols_mode < metadata.len { metadata[symbols_mode] } else { 0 }
+        let unsupported_host = if compiled != 0 and exhausted == 0 and symbols >= NATIVE_ELF_TARGET and check_host_profile {
+            elf_unsupported_host(&words[0..compiled], &state, symbols)
+        } else { 0 }
+        let result = if unsupported_host != 0 {
+            save_compile_error(tokens, metadata[0], words, SOURCE_ELF_HOST_OPERATION, unsupported_host - 1, 0)
+            0
+        } else if compiled != 0 and exhausted == 0 and proof_mode == COMPILE_PROOF_ORDINARY
+            and selection.len != 0 and portable_identities.len == 0
+            and portable_export_subject(&state, &input, tokens, selection) == false
+        {
+            let text = "truss: no unique supported read-only contract for the portable judgment\n"
+            filesystem_write_descriptor(2, &text, text.len);
+            save_compile_error(tokens, metadata[0], words, 11, 0, 0)
+            0
+        } else if compiled != 0 and exhausted == 0
+            and (proof_mode == COMPILE_PROOF_ORDINARY or proof_mode == COMPILE_PROOF_PACKAGE)
+            and symbols modulo NATIVE_ELF_TARGET != 0
+            and retain_native_symbols(tokens, words, &state, compiled) == false
+        {
+            save_compile_error(tokens, metadata[0], words, 9, 0, 0)
+            0
+        } else { compiled }
+        release_storage(state)
+        if exhausted == 0 { return result }
+        if parser_grow_plan(&mutable plan, exhausted) == false {
+            save_compile_error(tokens, metadata[0], words, 41, 0, 0)
+            return 0
+        }
+    }
+    0
+}
+
+// Preserve the function name token extents in emitted range order, in the
+// workspace tail beyond the checked instruction stream. The ordinal suffix
+// distinguishes providers and generic instances with the same source name.
+const NATIVE_SYMBOL_WORDS: UnsignedWord = 3
+
+function retain_native_symbols(
+    tokens: &Slice<UnsignedWord>, words: &mutable Slice<UnsignedWord>,
+    state: &Slice<UnsignedWord>, length: UnsignedWord,
+) -> Bool effects { read(tokens), read(words), write(words), read(state) } {
+    if length >= words.len { return false }
+    let start = length + 1
+    let mutable end = start
+    let mutable at: UnsignedWord = 0
+    while at < length {
+        if words[at] == 1 {
+            if NATIVE_SYMBOL_WORDS > words.len - end { return false }
+            let id = words[at + 1]
+            let definition = if id == 0 { state[11] - 1 } else { id - 1 }
+            let row = function_record(definition)
+            let name = state[row] * 3
+            words[end] = tokens[name + 1]
+            words[end + 1] = tokens[name + 2]
+            words[end + 2] = if state[row + 7] != 0 or state[generic_instance_row(state, definition)] != 0 {
+                id
+            } else { 0 }
+            end = end + NATIVE_SYMBOL_WORDS
+        }
+        at = at + 4
+    }
+    words[length] = (end - start) / NATIVE_SYMBOL_WORDS
+    true
+}
+
+// Retained definition and block-history bodies stay available during
+// source checking. Replace them before assigning native code offsets.
+function seal_checked_definition_stubs(words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>) -> ()
+    effects { read(words), write(words), read(state), write(state) } {
+    if state[PARSER_CALLER_ONLY] == 0 { return }
+    let mutable binding: UnsignedWord = 1
+    let mutable retained = false
+    while binding <= state[SCOPE_BINDING_COUNT] and retained == false {
+        let context = scope_provider(binding)
+        retained = scope_requests_stub(&state, context) and scope_checks_definition(&state, context)
+        binding = binding + 1
+    }
+    if retained == false { return }
+    let length = state[2]
+    let mutable input_at: UnsignedWord = 0
+    let mutable output_at: UnsignedWord = 0
+    while input_at < length {
+        let opcode = words[input_at]
+        let wire = words[input_at + 1]
+        let id = if wire == 0 { state[11] - 1 } else { wire - 1 }
+        let stub = opcode == 1 and scope_requests_stub(&state, state[function_record(id) + 7])
+            and scope_checks_definition(&state, state[function_record(id) + 7])
+        words[output_at] = opcode
+        words[output_at + 1] = wire
+        words[output_at + 2] = if stub { 0 } else { words[input_at + 2] }
+        words[output_at + 3] = if stub { 0 } else { words[input_at + 3] }
+        input_at = input_at + 4
+        output_at = output_at + 4
+        if stub {
+            while input_at < length and words[input_at] != 1 { input_at = input_at + 4 }
+            words[output_at] = NATIVE_PROVIDER_STUB
+            words[output_at + 1] = 0
+            words[output_at + 2] = 0
+            words[output_at + 3] = 0
+            output_at = output_at + 4
+        };
+    }
+    state[2] = output_at
+}
+
+function compile_package_attempt(
+    input: &mutable Slice<UInt8>, tokens: &Slice<UnsignedWord>, words: &mutable Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, selection: &Slice<UInt8>, portable_identities: &Slice<UInt8>,
+    hints: &mutable Slice<UInt8>, proof_mode: UnsignedWord,
+) -> UnsignedWord effects { host_io, read(input), write(input), read(tokens), read(words), write(words), read(state),
+    write(state), read(selection), read(portable_identities), read(hints), write(hints) } {
+    let count = state[1]
+    let core_capacity = words.len
+    let require_entry = proof_mode != COMPILE_PROOF_PACKAGE
+        or hints.len != 0 and hints[0] == PACKAGE_PROOF_MODE_NATIVE
+    if parse_typed_core(&input, tokens, &mutable words[0..core_capacity], state, require_entry) == false
+        or resolve_proof_map_operations(&input, tokens, state) == false
+        or resolve_proof_call_counts(&input, tokens, state) == false
+        or resolve_proof_block_histories(&input, tokens, state) == false
+        or check_declared_computed_models(&input, tokens, state) == false
+        or resolve_computed_references(&input, tokens, state) == false
+        or check_typed_core(&words, state) == false
+        or check_owned_program(&words, state) == false
+        or check_stdout_frames(&words, state) == false
+    {
+        let error = if state[15] == 0 { 23 } else { state[15] }
+        save_compile_error(tokens, count, words, error, state[16], 0)
+        return 0
+    }
+    let evidence = state[PARSER_PACKAGE_FRAME_LENGTH]
+    if evidence != 0 and state[PARSER_PROOF_BLOCK_HISTORIES] != 0
+        and proof_check_block_history_callees(&words, state) == false {
+        let error = if state[15] == 0 { 23 } else { state[15] }
+        save_compile_error(tokens, count, words, error, state[16], 0)
+        return 0
+    }
+    if evidence != 0 and (proof_mode == COMPILE_PROOF_ORDINARY or proof_mode == COMPILE_PROOF_PACKAGE) {
+        if state[PARSER_CAPACITY_ERROR] != 0 { return 0 }
+        let first = state[PARSER_PACKAGE_FRAME_START]
+        let checked = package_proof_import_replay(state, &words, &input, tokens, &input[first..first + evidence])
+        if checked != 0 {
+            save_compile_error(tokens, count, words, checked, 0, 0)
+            return 0
+        }
+    }
+    if proof_mode == COMPILE_PROOF_PACKAGE {
+        if state[PARSER_CAPACITY_ERROR] != 0 { return 0 }
+        if proof_check_program_constraints(&words, state) == false {
+            let error = if state[15] == 0 { 23 } else { state[15] }
+            save_compile_error(tokens, count, words, error, state[16], 0)
+            return 0
+        }
+        let checked = package_proof_apply(state, &words, &input, tokens, portable_identities, hints)
+        if checked == 0 {
+            if hints.len != 0 and hints[0] == PACKAGE_PROOF_MODE_NATIVE {
+                if package_proof_apply_lowering(words, &state) == false {
+                    save_compile_error(tokens, count, words, PACKAGE_PROOF_INVALID, 0, 0)
+                    return 0
+                }
+                state[2] = state[PARSER_LEMMA_CODE_START]
+                state[3] = state[PARSER_LEMMA_FIRST_FUNCTION]
+                if lower_checked_core(words, state) == false {
+                    save_compile_error(tokens, count, words, state[15], state[16], 0)
+                    return 0
+                }
+            }
+            return if state[2] == 0 { 1 } else { state[2] }
+        }
+        let at = state[16]
+        save_compile_error(tokens, count, words, checked, at, if at == 0 { 0 } else { at + 1 })
+        return 0
+    }
+    let candidate = state[PARSER_ROOT_PROOF_LENGTH]
+    if portable_identities.len != 0 and candidate == 0 {
+        if state[PARSER_CAPACITY_ERROR] != 0 { return 0 }
+        let exported = portable_export_program(&state, &words, &input, tokens, selection, portable_identities)
+        if exported == 0 { return state[2] }
+        save_compile_error(tokens, count, words, exported, 0, 0)
+        return 0
+    }
+    let no_selection: [UnsignedWord; 1] = [0]
+    let proved = if proof_mode == COMPILE_PROOF_AUDIT {
+        check_probe_independent_source(input, tokens, words, state, hints, selection)
+    } else if proof_check_program_constraints(&words, state) == false { false }
+    else {
+        let start = state[PARSER_ROOT_PROOF_START]
+        if candidate != 0 and portable_identities.len == 96
+            and package_proof_replay_root_candidate(state, &words, &input, tokens, portable_identities, &input[start..start + candidate]) {
+            if package_proof_apply_lowering(words, &state) == false {
+                parse_error_at(state, PACKAGE_PROOF_INVALID, 0);
+                false
+            } else {
+                state[2] = state[PARSER_LEMMA_CODE_START]
+                state[3] = state[PARSER_LEMMA_FIRST_FUNCTION]
+                lower_checked_core(words, state)
+            }
+        } else { check_source_proofs(input, words, state, hints, &no_selection[0..0], proof_mode) }
+    }
+    if proved == false {
+        save_compile_error(tokens, count, words, state[15], state[16], state[PARSER_ERROR_END_TOKEN])
+        let context = state[PARSER_ERROR_PROOF_CONTEXT]
+        if context != 0 {
+            if state[15] == PROOF_CALL_PRECONDITION_FAILURE or state[15] == PROOF_POSTCONDITION_FAILURE {
+                save_compile_related(tokens, count, words, state[context + 2], state[context + 3])
+            } else if state[15] == PROOF_STALE_CALL_REPLAY_FAILURE {
+                // The replay check covered the complete requires conjunction.
+                // The last clause supplies the exclusive end token.
+                let mutable last = context
+                while state[last] != 0 { last = proof_node_row(&state, state[last]) }
+                save_compile_related(tokens, count, words, state[context + 2], state[last + 3])
+            } else {
+                save_compile_related(tokens, count, words,
+                    state[context + PROOF_LOOP_WHILE_TOKEN] + 1, state[context + PROOF_LOOP_GUARD_END])
+            }
+        }
+        return 0
+    }
+    if proof_mode == COMPILE_PROOF_ORDINARY {
+        seal_checked_definition_stubs(words, state)
+    }
+    state[2]
+}
+
+// The core retains source signatures, layouts, proof and ownership markers,
+// and executable operation records until the independent passes check them.
+function parse_typed_core(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    require_entry: Bool,
+) -> Bool effects { read(input), read(tokens), read(words), write(words), read(state), write(state) } {
+    state[23] = 1
+    if index_package_modules(input, tokens, state) == false
+        or collect_layouts(input, tokens, state) == false
+    {
+        parse_error(state, 2);
+        return false
+    }
+    if state[PARSER_LOGICAL_OPAQUE_ROOT] != 0 {
+        if require_entry or check_logical_opaque_contract(input, tokens, state) == false {
+            parse_error(state, 11)
+            return false
+        }
+        return true
+    }
+    if collect_signatures(input, tokens, state, require_entry) == false {
+        parse_error(state, 2)
+        return false
+    }
+    retain_block_history_bodies(state)
+    // Ordinary declarations are already finite. Generic first instances
+    // discover the template graph before repeated instances are processed.
+    let ordinary = state[3]
+    let mutable id: UnsignedWord = 0
+    while id < ordinary {
+        state[4] = id
+        if compile_function(input, tokens, words, state) == false {
+            parse_error(state, 5);
+            if state[13] != 0 { state[15] = 9 }
+            return false
+        }
+        id = id + 1
+    }
+    let schedule = state[PARSER_GENERIC_SCHEDULE_OFFSET]
+    let capacity = state[PARSER_FUNCTION_CAPACITY]
+    let mutable first: UnsignedWord = 0
+    let mutable repeated: UnsignedWord = 0
+    while true {
+        while first < state[schedule + GENERIC_SCHEDULE_FIRST] {
+            state[4] = state[schedule + GENERIC_SCHEDULE_HEADER_WORDS + first]
+            if compile_function(input, tokens, words, state) == false {
+                parse_error(state, 5);
+                if state[13] != 0 { state[15] = 9 }
+                return false
+            }
+            first = first + 1
+        }
+        if generic_validate_dependencies(state) == false { return false }
+        if repeated == state[schedule + GENERIC_SCHEDULE_REPEATED] {
+            if compile_proof_lemmas(input, tokens, words, state) { return true }
+            if state[PARSER_OUTPUT_EXHAUSTED] != 0 { state[PARSER_ERROR_KIND] = 9 }
+            return false
+        }
+        state[4] = state[schedule + GENERIC_SCHEDULE_HEADER_WORDS + capacity + repeated]
+        if compile_function(input, tokens, words, state) == false {
+            parse_error(state, 5);
+            if state[13] != 0 { state[15] = 9 }
+            return false
+        }
+        repeated = repeated + 1
+    }
+    false
+}
+
+function compile_metadata_caller_mode(files: UnsignedWord, bindings: UnsignedWord) -> UnsignedWord {
+    // The mode follows the cache mode, offset, and length.
+    3 + files + COMPILE_BINDING_WORDS * bindings + 3
+}
+
+function save_compile_error(
+    tokens: &Slice<UnsignedWord>, count: UnsignedWord, words: &mutable Slice<UnsignedWord>,
+    error: UnsignedWord, token: UnsignedWord, end_token: UnsignedWord,
+) -> () effects { read(tokens), write(words) } {
+    if words.len < 3 { return }
+    let mutable byte: UnsignedWord = 0
+    let mutable end: UnsignedWord = 0
+    let mutable at = token
+    if count != 0 and count <= tokens.len / 3 {
+        if at >= count { at = count - 1 }
+        byte = tokens[3 * at + 1]
+        if end_token > at and end_token <= count { end = tokens[3 * (end_token - 1) + 2] }
+    }
+    words[0] = error
+    words[1] = byte
+    words[2] = at
+    if words.len >= 4 { words[3] = end }
+    if words.len >= 6 { words[4] = 0; words[5] = 0 }
+}
+
+function save_compile_related(
+    tokens: &Slice<UnsignedWord>, count: UnsignedWord, words: &mutable Slice<UnsignedWord>,
+    token: UnsignedWord, end: UnsignedWord,
+) -> () effects { read(tokens), write(words) } {
+    if words.len < 6 or token >= end or end > count or count > tokens.len / 3 { return }
+    words[4] = tokens[3 * token + 1]
+    words[5] = tokens[3 * (end - 1) + 2]
+}
+
+function parse_error_at(
+    state: &mutable Slice<UnsignedWord>, error: UnsignedWord, at: UnsignedWord
+) -> UnsignedWord effects { read(state), write(state) } {
+    if state[15] == 0 {
+        state[15] = error
+        state[16] = at
+    }
+    0
+}
+
+function parse_error(
+    state: &mutable Slice<UnsignedWord>, error: UnsignedWord
+) -> UnsignedWord effects { read(state), write(state) } {
+    parse_error_at(state, error, state[0])
+}
+
+function argument_place(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>
+) -> RecordPlace effects { read(input), read(tokens), read(state) } {
+    let stop = state[1]
+    let mutable start = state[0]
+    while token_kind(tokens, stop, start) == '(' { start = start + 1 }
+    record_place(input, tokens, state, start, stop)
+}
+
+function record_place(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    start: UnsignedWord, stop: UnsignedWord
+) -> RecordPlace effects { read(input), read(tokens), read(state) } {
+    let absent = RecordPlace { local: 0, ty: 0, offset: 0, after: start }
+    let mutable name = start
+    let mutable opens: UnsignedWord = 0
+    let mutable borrowed = false
+    let mutable prefix = token_kind(tokens, stop, name)
+    while prefix == '(' or prefix == '&' and borrowed == false {
+        if prefix == '(' {
+            opens = opens + 1
+            name = name + 1
+        } else {
+            borrowed = true
+            name = name + 1
+            if token_is(input, tokens, name, &"mutable") { name = name + 1 }
+        };
+        prefix = token_kind(tokens, stop, name)
+    }
+    if prefix != 1 { return absent }
+    let local = find_local(input, tokens, state, name)
+    if local == 0 { return absent }
+    let mutable ty = state[local_record(state, local - 1) + 1]
+    if record_reference(ty) { ty = referent_type(ty) }
+    let mutable offset: UnsignedWord = 0
+    let mutable after = name + 1
+    let mutable next = token_kind(tokens, stop, after)
+    while next == '.' or next == ')' and opens != 0 {
+        if next == '.' {
+            if sequence_type(ty) {
+                return RecordPlace { local: local, ty: ty, offset: offset, after: after }
+            }
+            let member = after + 1
+            if aggregate_type(ty) == false or token_kind(tokens, stop, member) != 1 {
+                return absent
+            }
+            let field = find_record_field(input, tokens, state, ty, member)
+            if field == 0 { return absent }
+            offset = offset + state[field + 2]
+            ty = state[field + 1]
+            after = member + 1
+        } else {
+            opens = opens - 1
+            after = after + 1
+        };
+        next = token_kind(tokens, stop, after)
+    }
+    if opens != 0 { return absent }
+    RecordPlace { local: local, ty: ty, offset: offset, after: after }
+}
+
+function parse_borrow(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_BORROW
+    pm_run(input, tokens, words, state)
+}
+
+function split_call_slice(ty: UnsignedWord) -> Bool {
+    slice_type(ty)
+}
+
+function allocate_array(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    operation: UnsignedWord, count: UnsignedWord, element: UnsignedWord
+) -> UnsignedWord effects { write(words), read(state), write(state) } {
+    if count > WORKSPACE_MAX_WORDS { return 0 }
+    let first = state[6]
+    let record_storage = aggregate_type(element)
+    let used = if record_storage { count * value_words(element) } else { (count * (integer_bits(element) / 8) + 7) / 8 }
+    if first + used > NATIVE_FRAME_WORD_CAPACITY { return 0 }
+    state[6] = first + used
+    let opcode = if record_storage {
+        if operation == 16 { RECORD_ARRAY_REPEAT } else { RECORD_ARRAY_LITERAL }
+    } else { operation }
+    instruction(words, state, opcode, first, count, element)
+    array_code(state, element, count)
+}
+
+function parse_array(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_ARRAY
+    pm_run(input, tokens, words, state)
+}
+
+function parse_string(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let at = state[0] - 1
+    let mutable byte = tokens[3 * at + 1] + 1
+    let end = tokens[3 * at + 2] - 1
+    let mutable count: UnsignedWord = 0
+    while byte < end {
+        let mutable next = input[byte]
+        byte = byte + 1
+        if next == '\\' {
+            next = escaped_byte(input[byte])
+            byte = byte + 1
+        }
+        instruction(words, state, 3, UnsignedWord(next), 0, 0)
+        count = count + 1
+    }
+    allocate_array(words, state, 25, count, 8)
+}
+
+function identifier_token(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord
+) -> Bool effects { read(input), read(tokens) } {
+    if at >= tokens.len / 3 or tokens[3 * at] != 1 { return false }
+    if token_is(input, tokens, at, &"_")
+        or token_is(input, tokens, at, &"package")
+        or token_is(input, tokens, at, &"requires")
+        or token_is(input, tokens, at, &"from")
+        or token_is(input, tokens, at, &"version")
+        or token_is(input, tokens, at, &"bind")
+        or token_is(input, tokens, at, &"to")
+        or token_is(input, tokens, at, &"provider")
+        or token_is(input, tokens, at, &"contract")
+        or token_is(input, tokens, at, &"implementation")
+        or token_is(input, tokens, at, &"of")
+        or token_is(input, tokens, at, &"opaque")
+        or token_is(input, tokens, at, &"owned")
+        or token_is(input, tokens, at, &"resource")
+        or token_is(input, tokens, at, &"type")
+        or token_is(input, tokens, at, &"representation")
+        or token_is(input, tokens, at, &"layout")
+        or token_is(input, tokens, at, &"enum")
+        or token_is(input, tokens, at, &"record")
+        or token_is(input, tokens, at, &"const")
+        or token_is(input, tokens, at, &"function")
+        or token_is(input, tokens, at, &"external")
+        or token_is(input, tokens, at, &"imports")
+        or token_is(input, tokens, at, &"effects")
+        or token_is(input, tokens, at, &"ensures")
+        or token_is(input, tokens, at, &"terminates")
+        or token_is(input, tokens, at, &"let")
+        or token_is(input, tokens, at, &"mutable")
+        or token_is(input, tokens, at, &"while")
+        or token_is(input, tokens, at, &"invariant")
+        or token_is(input, tokens, at, &"decreases")
+        or token_is(input, tokens, at, &"proof")
+        or token_is(input, tokens, at, &"assert")
+        or token_is(input, tokens, at, &"return")
+        or token_is(input, tokens, at, &"defer")
+        or token_is(input, tokens, at, &"try")
+        or token_is(input, tokens, at, &"if")
+        or token_is(input, tokens, at, &"else")
+        or token_is(input, tokens, at, &"match")
+        or token_is(input, tokens, at, &"true")
+        or token_is(input, tokens, at, &"false")
+        or token_is(input, tokens, at, &"and")
+        or token_is(input, tokens, at, &"or")
+        or token_is(input, tokens, at, &"modulo")
+    { return false }
+    true
+}
+
+function aggregate_layout(state: &Slice<UnsignedWord>, id: UnsignedWord) -> UnsignedWord effects { read(state) } { state[state[PARSER_LAYOUT_OFFSET] + id] }
+
+function aggregate_code(id: UnsignedWord, width: UnsignedWord) -> UnsignedWord {
+    // A reference or slice adds a mutability bit to twice this payload.
+    // Check the representation bound before either multiplication.
+    let payload_limit = (TYPE_TAG_SPAN - 1) / 2
+    if width > MAX_AGGREGATE_WORDS or id > (payload_limit - width) / 16 { return 0 }
+    AGGREGATE_TYPE_BASE + 16 * id + width
+}
+
+function find_layout(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>, name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    if token_kind(tokens, state[1], name) != 1 { return 0 }
+    layout_index_candidate(input, tokens, state, name)
+}
+
+function skip_braced(tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(tokens), read(state), write(state) }
+{
+    if accept(tokens, state, '{') == false { return false }
+    let mutable open: UnsignedWord = 1
+    while open > 0 {
+        let kind = current_token(tokens, &state)
+        if kind == 0 { return false }
+        if kind == '{' { open = open + 1 }
+        if kind == '}' { open = open - 1 }
+        state[0] = state[0] + 1
+    }
+    true
+}
+
+function collect_layouts(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let mutable file: UnsignedWord = 0
+    while raw_token_kind(tokens, state[1], state[0]) != 0 {
+        let tagged = token_is(input, tokens, state[0], &"enum")
+        if raw_token_kind(tokens, state[1], state[0]) == FILE_FENCE {
+            state[0] = state[0] + 1
+            file = file + 1
+        } else if scope_file(&state, file) != 0 {
+            skip_source_file(tokens, state)
+        } else if token_is(input, tokens, state[0], &"const") {
+            if collect_constant(input, tokens, state) == false { return false }
+        } else if tagged or token_is(input, tokens, state[0], &"record") {
+            if collect_layout_declaration(input, tokens, state, tagged) == false { return false }
+        } else if current_token(tokens, &state) == '{' {
+            if skip_braced(tokens, state) == false { return false }
+        } else {
+            state[0] = state[0] + 1
+        };
+    }
+    let mutable binding: UnsignedWord = 1
+    while binding <= state[SCOPE_BINDING_COUNT] {
+        let row = scope_binding_row(&state, binding)
+        state[SCOPE_CONTEXT] = scope_interface(binding)
+        if collect_contract_companions(input, tokens, state, state[row + 3]) == false { return false }
+        state[0] = state[row + 5]
+        if collect_binding_layouts(input, tokens, state, state[row + 6]) == false { return false }
+        if scope_has_provider(&state, binding) {
+            state[SCOPE_CONTEXT] = scope_provider(binding)
+            state[0] = state[row + 7]
+            if collect_binding_layouts(input, tokens, state, state[row + 8]) == false { return false }
+        };
+        binding = binding + 1
+    }
+    state[21] = state[17]
+    state[PARSER_LOGICAL_OPAQUE_ROOT] = if package_logical_opaque_needed(input, tokens, &state) { 1 } else { 0 }
+    if state[PARSER_LOGICAL_OPAQUE_ROOT] != 0 { return true }
+    if evaluate_constant_graph(input, tokens, state) == false
+        or evaluate_layout_graph(input, tokens, state) == false { return false }
+    state[0] = 0
+    state[SCOPE_CONTEXT] = 0
+    true
+}
+
+function collect_layout_declaration(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    tagged: Bool,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let name = state[0] + 1
+    state[0] = name
+    let id = state[17]
+    if id >= state[PARSER_LAYOUT_CAPACITY] { parser_capacity_error(state, 3); return false }
+    if identifier_token(input, tokens, name) == false
+        or scalar_type(input, tokens, name) != 0 or token_is(input, tokens, name, &"ByteRegion")
+        or token_is(input, tokens, name, &"Storage") or intrinsic_enum_kind(input, tokens, name) != 0
+        or token_is(input, tokens, name, &"Cancellation") or token_is(input, tokens, name, &"Mutex")
+        or channel_intrinsic_name(input, tokens, name)
+        or find_layout(input, tokens, &state, name) != 0
+        or accept(tokens, state, 1) == false
+    { return false }
+    let row = parser_allocate_layout(state, id, parser_declared_layout_words(tokens, &state, tagged))
+    if row == 0 { return false }
+    state[row] = name
+    if tagged { state[row + 6] = 1 }
+    state[state[PARSER_LAYOUT_SCOPE_OFFSET] + id] = state[SCOPE_CONTEXT]
+    if tagged == false and accept(tokens, state, '<') and collect_generic_record_parameters(input, tokens, state, row) == false
+    {
+        parse_error_at(state, 24, name);
+        return false
+    }
+    state[row + 1] = state[0] + 1
+    if skip_braced(tokens, state) == false { return false }
+    state[row + 2] = state[0] - 1
+    state[17] = id + 1
+    index_layout(input, tokens, state, id)
+}
+
+function collect_binding_layouts(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    end: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let interface = state[SCOPE_CONTEXT] modulo 2 != 0
+    while state[0] < end {
+        let at = state[0]
+        if interface and token_is(input, tokens, at, &"enum") {
+            let id = state[17]
+            if collect_layout_declaration(input, tokens, state, true) == false { return false }
+            state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id] = SCOPE_CONTRACT_ENUM
+        } else if interface and token_is(input, tokens, at, &"opaque") {
+            if collect_opaque_type(input, tokens, state) == false { return false }
+        } else if interface == false and token_is(input, tokens, at, &"representation") {
+            if collect_opaque_representation(input, tokens, state) == false { return false }
+        } else if interface == false and token_is(input, tokens, at, &"private")
+            and token_is(input, tokens, at + 1, &"record")
+        {
+            let id = state[17]
+            state[0] = at + 1
+            if collect_layout_declaration(input, tokens, state, false) == false { return false }
+            state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id] = SCOPE_PRIVATE_LAYOUT
+        } else if interface == false and token_is(input, tokens, at, &"layout") {
+            state[0] = at + 1
+            if token_is(input, tokens, state[0], &"const") == false
+                or collect_constant(input, tokens, state) == false
+            { return false }
+        } else if interface == false and token_is(input, tokens, at, &"const") {
+            if collect_constant(input, tokens, state) == false { return false }
+        } else if current_token(tokens, &state) == '{' {
+            if skip_braced(tokens, state) == false { return false }
+        } else {
+            state[0] = at + 1
+        };
+    }
+    state[0] == end
+}
+
+function resolve_layout(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, id: UnsignedWord
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    // The interface's nominal type has no layout in this pass. Provider
+    // selection and ABI layout happen only for an executable package.
+    if unrepresented_opaque_declaration(&state, id) { return aggregate_code(id, 0) }
+    let row = aggregate_layout(&state, id)
+    let status = state[row + 4]
+    if status == 1 { return parse_error_at(state, 12, state[row]) }
+    if status == 2 { return aggregate_code(id, state[row + 3]) }
+    let template = if state[row + 6] == 0 { state[row + GENERIC_RECORD_TEMPLATE] } else { 0 }
+    if template != 0 and state[aggregate_layout(&state, template - 1) + 4] == 1 {
+        return parse_error_at(state, 12, state[row])
+    }
+    if state[PARSER_LAYOUT_DRIVER_ACTIVE] != 0 {
+        state[PARSER_LAYOUT_REQUESTED] = id + 1
+        return 0
+    }
+    resolve_concrete_layout(input, tokens, state, id)
+}
+
+function parse_resource_field(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let at = state[0]
+    let id = declared_resource_layout(input, tokens, &state, at, at + 2)
+    if id == 0 { return parse_error_at(state, 16, at) }
+    state[0] = at + 3
+    resolve_layout(input, tokens, state, id - 1)
+}
+
+function resolve_layout_fields(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, id: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let row = aggregate_layout(&state, id)
+    state[row + 4] = 1
+    state[0] = state[row + 1]
+    if state[row + 6] != 0 { return resolve_enum(input, tokens, state, id) }
+    let field_capacity = (state[row + LAYOUT_ROW_WORDS] - LAYOUT_HEADER_WORDS) / 3
+    let mutable count: UnsignedWord = 0
+    let mutable width: UnsignedWord = 0
+    let mutable ownership: UnsignedWord = 0
+    while state[0] < state[row + 2] {
+        let name = state[0]
+        if count >= field_capacity or identifier_token(input, tokens, name) == false
+            or accept(tokens, state, 1) == false or accept(tokens, state, ':') == false
+        { return parse_error_at(state, 12, name) }
+        let mutable previous: UnsignedWord = 0
+        while previous < count {
+            if same_name(input, tokens, state[row + LAYOUT_HEADER_WORDS + 3 * previous], name) {
+                return parse_error_at(state, 12, name)
+            }
+            previous = previous + 1
+        }
+        let qualified = state[row + GENERIC_RECORD_TEMPLATE] == 0
+            and token_kind(tokens, state[1], state[0] + 1) == '.'
+        let ty = if qualified { parse_resource_field(input, tokens, state) } else { parse_type(input, tokens, state) }
+        if ty == 0 or nominal_without_layout(ty) or borrowed_type(ty) or record_array(&state, ty)
+            or opaque_layout_flag(state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id]) and owned_type(&state, ty)
+            and (state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id] != SCOPE_RESOURCE_LAYOUT
+                    or (storage_type(ty) == false and qualified == false))
+        {
+            return parse_error_at(state, 12, name)
+        }
+        let field_ownership = value_ownership(&state, ty)
+        if field_ownership > ownership { ownership = field_ownership }
+        let field_width = record_field_words(&state, ty)
+        if field_width > MAX_AGGREGATE_WORDS - width { return parse_error_at(state, 12, name) }
+        let field = row + LAYOUT_HEADER_WORDS + 3 * count
+        state[field] = name
+        state[field + 1] = ty
+        state[field + 2] = width
+        count = count + 1
+        width = width + field_width
+        if accept(tokens, state, ',') == false and current_token(tokens, &state) != '}' {
+            return parse_error(state, 12)
+        }
+    }
+    if count == 0 or state[0] != state[row + 2] { return parse_error(state, 12) }
+    if width == 0 { width = 1 }
+    state[row + 3] = width
+    state[row + 4] = 2
+    state[row + 5] = count
+    state[row + LAYOUT_OWNERSHIP] = ownership
+    seed_layout_properties(state, id)
+    aggregate_code(id, width)
+}
+
+function find_record_field(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    ty: UnsignedWord, name: UnsignedWord
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    if opaque_visible(state, ty) == false { return 0 }
+    let row = aggregate_layout(state, aggregate_id(ty))
+    if state[row + 6] != 0 { return 0 }
+    if state[row + 7] == CHANNEL_PAIR { return channel_pair_field(input, tokens, row, name) }
+    let mutable index: UnsignedWord = 0
+    while index < state[row + 5] {
+        let field = row + LAYOUT_HEADER_WORDS + 3 * index
+        if same_name(input, tokens, state[field], name) { return field }
+        index = index + 1
+    }
+    0
+}
+
+function temporary_slots(state: &mutable Slice<UnsignedWord>, width: UnsignedWord) -> UnsignedWord
+    effects { read(state), write(state) }
+{
+    let slot = state[6]
+    if slot + width > NATIVE_FRAME_WORD_CAPACITY { return 0 }
+    state[6] = slot + width
+    slot + 1
+}
+
+function record_literal_follows(tokens: &Slice<UnsignedWord>, count: UnsignedWord, at: UnsignedWord)
+    -> Bool effects { read(tokens) }
+{
+    token_kind(tokens, count, at) == '{' and token_kind(tokens, count, at + 1) == 1
+        and token_kind(tokens, count, at + 2) == ':'
+}
+
+function parse_record_literal(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_RECORD
+    pm_run(input, tokens, words, state)
+}
+
+function variant_layout(row: UnsignedWord, index: UnsignedWord) -> UnsignedWord {
+    row + LAYOUT_HEADER_WORDS + LAYOUT_VARIANT_WORDS * index
+}
+
+function resolve_enum(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, id: UnsignedWord
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let row = aggregate_layout(&state, id)
+    let mutable count: UnsignedWord = 0
+    let mutable width: UnsignedWord = 1
+    let mutable ownership: UnsignedWord = 0
+    while state[0] < state[row + 2] {
+        let name = state[0]
+        if count >= (state[row + LAYOUT_ROW_WORDS] - LAYOUT_HEADER_WORDS) / LAYOUT_VARIANT_WORDS
+            or identifier_token(input, tokens, name) == false
+            or accept(tokens, state, 1) == false
+        { return parse_error_at(state, 12, name) }
+        let mutable previous: UnsignedWord = 0
+        while previous < count {
+            if same_name(input, tokens, state[variant_layout(row, previous)], name) {
+                return parse_error_at(state, 12, name)
+            }
+            previous = previous + 1
+        }
+        let variant = variant_layout(row, count)
+        state[variant] = name
+        let mutable payload: UnsignedWord = 0
+        let mutable span: UnsignedWord = 1
+        if accept(tokens, state, '(') {
+            if state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id] == SCOPE_CONTRACT_ENUM {
+                return parse_error_at(state, 12, name)
+            }
+            while current_token(tokens, &state) != ')' {
+                if payload >= MAX_VARIANT_FIELDS { return parse_error_at(state, 12, name) }
+                let ty = parse_type(input, tokens, state)
+                if ty == 0 or array_type(ty) or borrowed_type(ty)
+                    or value_words(ty) > MAX_AGGREGATE_WORDS - span
+                {
+                    return parse_error_at(state, 12, name)
+                }
+                let payload_ownership = value_ownership(&state, ty)
+                if payload_ownership > ownership { ownership = payload_ownership }
+                state[variant + 2 + payload] = ty
+                payload = payload + 1
+                span = span + value_words(ty)
+                if accept(tokens, state, ',') == false and current_token(tokens, &state) != ')' {
+                    return parse_error(state, 12)
+                }
+            }
+            if accept(tokens, state, ')') == false { return parse_error(state, 12) }
+        }
+        state[variant + 1] = payload
+        count = count + 1
+        if span > width { width = span }
+        if accept(tokens, state, ',') == false and current_token(tokens, &state) != '}' {
+            return parse_error(state, 12)
+        }
+    }
+    if count == 0 or state[0] != state[row + 2] { return parse_error(state, 12) }
+    state[row + 3] = width
+    state[row + 4] = 2
+    state[row + 5] = count
+    state[row + LAYOUT_OWNERSHIP] = ownership
+    seed_layout_properties(state, id)
+    aggregate_code(id, width)
+}
+
+function enum_type(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    aggregate_type(ty) and state[aggregate_layout(state, aggregate_id(ty)) + 6] == 1
+}
+
+function payload_free_enum(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool effects { read(state) } {
+    if enum_type(state, ty) == false or value_words(ty) != 1 { return false }
+    state[aggregate_layout(state, aggregate_id(ty)) + LAYOUT_PAYLOAD_FREE] != 0
+}
+
+function find_variant(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    ty: UnsignedWord, name: UnsignedWord
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    if enum_type(state, ty) == false or token_kind(tokens, state[1], name) != 1 { return 0 }
+    let row = aggregate_layout(state, aggregate_id(ty))
+    let mutable i: UnsignedWord = 0
+    while i < state[row + 5] {
+        let variant = variant_layout(row, i)
+        let kind = state[row + 7]
+        if kind == 1 {
+            if i == 0 and token_is(input, tokens, name, &"None") { return variant }
+            if i == 1 and token_is(input, tokens, name, &"Some") { return variant }
+        } else if kind == 2 {
+            if i == 0 and token_is(input, tokens, name, &"Success") { return variant }
+            if i == 1 and token_is(input, tokens, name, &"Error") { return variant }
+        } else if kind == ARITHMETIC_ERROR_LAYOUT {
+            if i == ARITHMETIC_OVERFLOW and token_is(input, tokens, name, &"Overflow") { return variant }
+            if i == ARITHMETIC_DIVISION_BY_ZERO and token_is(input, tokens, name, &"DivisionByZero") { return variant }
+            if i == ARITHMETIC_CONVERSION_OUT_OF_RANGE and token_is(input, tokens, name, &"ConversionOutOfRange") { return variant }
+        } else if kind == ALLOCATION_ERROR_LAYOUT {
+            if i == ALLOCATION_SIZE_OVERFLOW and token_is(input, tokens, name, &"SizeOverflow") { return variant }
+            if i == ALLOCATION_OUT_OF_MEMORY and token_is(input, tokens, name, &"OutOfMemory") { return variant }
+        } else if kind == MUTEX_ERROR_LAYOUT {
+            if i == MUTEX_INVARIANT_REJECTED and token_is(input, tokens, name, &"InvariantRejected") { return variant }
+            if i == MUTEX_ALLOCATION_FAILED and token_is(input, tokens, name, &"AllocationFailed") { return variant }
+        } else if kind == MUTEX_UPDATE_LAYOUT {
+            if i == MUTEX_UPDATED and token_is(input, tokens, name, &"Updated") { return variant }
+            if i == MUTEX_BUSY and token_is(input, tokens, name, &"Busy") { return variant }
+            if i == MUTEX_REJECTED and token_is(input, tokens, name, &"Rejected") { return variant }
+        } else if kind >= CHANNEL_SEND_RESULT and kind <= CHANNEL_CLOSE_RESULT {
+            if channel_result_variant(input, tokens, name, kind, i) { return variant }
+        } else if same_name(input, tokens, state[variant], name) {
+            return variant
+        };
+        i = i + 1
+    }
+    0
+}
+
+// A return of one marks an ambiguity. Variant rows start above the layout base.
+function unqualified_variant(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    expected: UnsignedWord, name: UnsignedWord
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    if expected != 0 { return find_variant(input, tokens, state, expected, name) }
+    let mutable found: UnsignedWord = 0
+    let mutable id: UnsignedWord = 0
+    while id < state[17] {
+        if scope_binding(state[state[PARSER_LAYOUT_SCOPE_OFFSET] + id]) == scope_binding(state[SCOPE_CONTEXT]) {
+            let candidate = aggregate_code(id, state[aggregate_layout(state, id) + 3])
+            let variant = find_variant(input, tokens, state, candidate, name)
+            if variant != 0 {
+                if found != 0 { return 1 }
+                found = variant
+            }
+        }
+        id = id + 1
+    }
+    found
+}
+
+function emit_variant(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_VARIANT
+    pm_run(input, tokens, words, state)
+}
+
+function parse_match(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_MATCH
+    pm_run(input, tokens, words, state)
+}
+
+function match_payload(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> Bool effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let variant = state[18]
+    let count = state[variant + 1]
+    if accept(tokens, state, '(') == false { return count == 0 }
+    let mutable offset = state[20]
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let name = state[0]
+        let ignored = token_is(input, tokens, name, &"_")
+        if ignored == false and (identifier_token(input, tokens, name) == false
+                or find_local(input, tokens, &state, name) != 0)
+        { return false }
+        if accept(tokens, state, 1) == false { return false }
+        let ty = state[variant + 2 + i]
+        if ignored and release_required_type(&state, ty) {
+            parse_error_at(state, 22, name);
+            return false
+        }
+        if ignored == false {
+            let local = add_local(state, name, ty, false, local_name_hash(input, tokens, name))
+            if local == 0 { return false }
+            let slot = state[local_record(&state, local - 1) + 2]
+            load_value(words, state, offset, ty)
+            store_value(words, state, slot, ty)
+            owned_instruction(words, state, OWNED_INIT_INSTRUCTION, ty, slot, name)
+        }
+        offset = offset + value_words(ty)
+        i = i + 1
+        if i < count and accept(tokens, state, ',') == false { return false }
+    }
+    if count != 0 { accept(tokens, state, ','); }
+    accept(tokens, state, ')')
+}
+
+function arithmetic_error_layout(state: &mutable Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(state), write(state) }
+{
+    intrinsic_enum_layout(state, ARITHMETIC_ERROR_LAYOUT, 3)
+}
+
+function intrinsic_enum_kind(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, name: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(tokens) } {
+    if token_is(input, tokens, name, &"ArithmeticError") { return ARITHMETIC_ERROR_LAYOUT }
+    if token_is(input, tokens, name, &"AllocationError") { return ALLOCATION_ERROR_LAYOUT }
+    if token_is(input, tokens, name, &"MutexError") { return MUTEX_ERROR_LAYOUT }
+    if token_is(input, tokens, name, &"MutexUpdate") { return MUTEX_UPDATE_LAYOUT }
+    0
+}
+
+function intrinsic_enum_count(kind: UnsignedWord) -> UnsignedWord {
+    if kind == ARITHMETIC_ERROR_LAYOUT or kind == MUTEX_UPDATE_LAYOUT { 3 } else { 2 }
+}
+
+function intrinsic_enum_layout(state: &mutable Slice<UnsignedWord>, kind: UnsignedWord, count: UnsignedWord)
+    -> UnsignedWord effects { read(state), write(state) }
+{
+    let slot = layout_shape_slot(state, kind, 0, 0)
+    if slot == 0 { return 0 }
+    let candidate = state[slot]
+    if candidate != 0 { return aggregate_code(candidate - 1, 1) }
+    let id = state[21]
+    if id >= state[PARSER_LAYOUT_CAPACITY] { return parser_capacity_error(state, 3) }
+    let row = parser_allocate_layout(state, id, LAYOUT_HEADER_WORDS + LAYOUT_VARIANT_WORDS * count)
+    if row == 0 { return 0 }
+    state[row + 3] = 1
+    state[row + 4] = 2
+    state[row + 5] = count
+    state[row + 6] = 1
+    state[row + 7] = kind
+    state[21] = id + 1
+    state[slot] = id + 1
+    seed_layout_properties(state, id)
+    aggregate_code(id, 1)
+}
+
+function anonymous_layout(
+    state: &mutable Slice<UnsignedWord>, kind: UnsignedWord, value: UnsignedWord, error: UnsignedWord
+) -> UnsignedWord effects { read(state), write(state) } {
+    let slot = layout_shape_slot(state, kind, value, error)
+    if slot == 0 { return 0 }
+    let candidate = state[slot]
+    if candidate != 0 {
+        let existing = aggregate_layout(&state, candidate - 1)
+        return aggregate_code(candidate - 1, state[existing + 3])
+    }
+    let id = state[21]
+    if id >= state[PARSER_LAYOUT_CAPACITY] { return parser_capacity_error(state, 3) }
+    let mutable width = value_words(value) + 1
+    if kind == 2 and value_words(error) + 1 > width { width = value_words(error) + 1 }
+    if width > MAX_AGGREGATE_WORDS { return parse_error(state, 12) }
+    let row = parser_allocate_layout(state, id, LAYOUT_HEADER_WORDS + 2 * LAYOUT_VARIANT_WORDS)
+    if row == 0 { return 0 }
+    let first = variant_layout(row, 0)
+    let second = variant_layout(row, 1)
+    state[row + 3] = width
+    state[row + 4] = 2
+    state[row + 5] = 2
+    state[row + 6] = 1
+    state[row + 7] = kind
+    let first_ownership = value_ownership(&state, value)
+    let second_ownership = value_ownership(&state, error)
+    state[row + LAYOUT_OWNERSHIP] = if first_ownership > second_ownership { first_ownership } else { second_ownership }
+    state[second + 1] = 1
+    if kind == 1 {
+        state[second + 2] = value
+    } else {
+        state[first + 1] = 1
+        state[first + 2] = value
+        state[second + 2] = error
+    };
+    state[21] = id + 1
+    state[slot] = id + 1
+    seed_layout_properties(state, id)
+    aggregate_code(id, width)
+}
+
+function constant_row(state: &Slice<UnsignedWord>, id: UnsignedWord) -> UnsignedWord effects { read(state) } { state[PARSER_CONSTANT_OFFSET] + 7 * id }
+
+function invalid_constant() -> ConstantValue { ConstantValue { ty: 0, value: 0 } }
+
+function constant_error(state: &mutable Slice<UnsignedWord>, at: UnsignedWord) -> ConstantValue
+    effects { read(state), write(state) }
+{
+    parse_error_at(state, 14, at);
+    invalid_constant()
+}
+
+function find_constant_in(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    name: UnsignedWord, context: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    if token_kind(tokens, state[1], name) != 1 { return 0 }
+    constant_index_candidate(input, tokens, state, name, context)
+}
+
+function find_constant(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    find_constant_in(input, tokens, state, name, state[SCOPE_CONTEXT])
+}
+
+function find_executable_constant(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let context = state[SCOPE_CONTEXT]
+    let local = find_constant_in(input, tokens, state, name, context)
+    if local != 0 or context == 0 or context modulo 2 != 0 { return local }
+    find_constant_in(input, tokens, state, name, context - 1)
+}
+
+function declaration_at(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord
+) -> Bool effects { read(input), read(tokens) } {
+    token_is(input, tokens, at, &"function") or token_is(input, tokens, at, &"external")
+        or (token_is(input, tokens, at, &"private")
+                and (token_is(input, tokens, at + 1, &"function") or token_is(input, tokens, at + 1, &"record")))
+        or token_is(input, tokens, at, &"const") or token_is(input, tokens, at, &"model")
+        or token_is(input, tokens, at, &"record") or token_is(input, tokens, at, &"enum")
+        or token_is(input, tokens, at, &"layout") or token_is(input, tokens, at, &"representation")
+        or token_is(input, tokens, at, &"contract") or token_is(input, tokens, at, &"implementation")
+}
+
+function collect_constant(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let id = state[22]
+    let name = state[0] + 1
+    state[0] = name
+    if id >= state[PARSER_CONSTANT_CAPACITY] { parser_capacity_error(state, 4); return false }
+    if identifier_token(input, tokens, name) == false
+        or channel_intrinsic_name(input, tokens, name)
+        or find_constant(input, tokens, &state, name) != 0
+        or accept(tokens, state, 1) == false or accept(tokens, state, ':') == false
+    {
+        constant_error(state, name);
+        return false
+    }
+    let ty = scalar_type(input, tokens, state[0])
+    if ty == 0 { constant_error(state, state[0]); return false }
+    state[0] = state[0] + 1
+    if accept(tokens, state, '=') == false { constant_error(state, state[0]); return false }
+    let start = state[0]
+    let mutable braces: UnsignedWord = 0
+    let mutable kind = current_token(tokens, &state)
+    while kind != 0 and (braces != 0
+            or kind != ';' and kind != '}' and declaration_at(input, tokens, state[0]) == false)
+    {
+        if kind == '{' { braces = braces + 1 }
+        if kind == '}' { braces = braces - 1 }
+        state[0] = state[0] + 1
+        kind = current_token(tokens, &state)
+    }
+    if start == state[0] { constant_error(state, start); return false }
+    let row = constant_row(&state, id)
+    state[row] = name
+    state[row + 1] = ty
+    state[row + 2] = start
+    state[row + 3] = state[0]
+    state[row + 6] = state[SCOPE_CONTEXT]
+    state[22] = id + 1
+    accept(tokens, state, ';');
+    index_constant(input, tokens, state, id)
+}
+
+function evaluate_constant(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, id: UnsignedWord
+) -> ConstantValue effects { read(input), read(tokens), read(state), write(state) } {
+    let row = constant_row(&state, id)
+    let ty = state[row + 1]
+    if state[row + 4] == 2 { return ConstantValue { ty: ty, value: state[row + 5] } }
+    if state[row + 4] == 1 { return constant_error(state, state[row]) }
+    state[row + 4] = 1
+    let saved = state[0]
+    let active = state[23]
+    let context = state[SCOPE_CONTEXT]
+    state[0] = state[row + 2]
+    state[23] = 1
+    state[SCOPE_CONTEXT] = state[row + 6]
+    let value = constant_expression(input, tokens, state, 0, ty)
+    state[23] = active
+    state[SCOPE_CONTEXT] = context
+    if value.ty != ty or state[0] != state[row + 3] {
+        return constant_error(state, state[0])
+    }
+    state[0] = saved
+    state[row + 4] = 2
+    state[row + 5] = value.value
+    value
+}
+
+function parse_length(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>
+) -> ConstantValue effects { read(input), read(tokens), read(state), write(state) } {
+    let at = state[0]
+    if accept(tokens, state, 2) {
+        return ConstantValue { ty: 64, value: decimal_value(input, tokens, at) }
+    }
+    let named = find_executable_constant(input, tokens, &state, at)
+    if named == 0 { return constant_error(state, at) }
+    let value = evaluate_constant(input, tokens, state, named - 1)
+    if native_width(value.ty) == false { return constant_error(state, at) }
+    state[0] = at + 1
+    value
+}
+
+function constant_expression(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    minimum: UnsignedWord, expected: UnsignedWord
+) -> ConstantValue effects { read(input), read(tokens), read(state), write(state) } {
+    let scratch = parser_allocate_scratch(state, 0)
+    if scratch == 0 { return invalid_constant() }
+    let active = state[23]
+    let value = constant_walk(input, tokens, state, minimum, expected)
+    state[23] = active
+    parser_release_scratch(state, scratch)
+    value
+}
+
+function constant_limit(ty: UnsignedWord) -> UnsignedWord {
+    if ty == 8 { return 255 }
+    if ty == 16 { return 65535 }
+    if ty == 32 { return 4294967295 }
+    18446744073709551615
+}
+
+function constant_boolean(value: Bool) -> ConstantValue {
+    if value { ConstantValue { ty: 2, value: 1 } } else { ConstantValue { ty: 2, value: 0 } }
+}
+
+function compute_constant(
+    operation: UnsignedWord, ty: UnsignedWord, left: UnsignedWord, right: UnsignedWord,
+    active: Bool
+) -> ConstantValue {
+    if operation == 30 { return constant_boolean(left == right) }
+    if operation == 31 { return constant_boolean(left != right) }
+    if ty == 2 {
+        if operation == 40 { return constant_boolean(left == 1 and right == 1) }
+        if operation == 41 { return constant_boolean(left == 1 or right == 1) }
+        return invalid_constant()
+    }
+    if integer_type(ty) == false { return invalid_constant() }
+    if active == false and operation >= 20 and operation <= 24 {
+        return ConstantValue { ty: ty, value: 0 }
+    }
+    if signed_integer_type(ty) { return signed_constant_operation(operation, ty, left, right) }
+    if operation == 32 { return constant_boolean(left < right) }
+    if operation == 33 { return constant_boolean(left <= right) }
+    if operation == 34 { return constant_boolean(left > right) }
+    if operation == 35 { return constant_boolean(left >= right) }
+    let limit = constant_limit(ty)
+    if operation == 20 {
+        if right > limit - left { return invalid_constant() }
+        return ConstantValue { ty: ty, value: left + right }
+    }
+    if operation == 21 {
+        if right > left { return invalid_constant() }
+        return ConstantValue { ty: ty, value: left - right }
+    }
+    if operation == 22 {
+        if left != 0 and right > limit / left { return invalid_constant() }
+        return ConstantValue { ty: ty, value: left * right }
+    }
+    if right == 0 { return invalid_constant() }
+    if operation == 23 { return ConstantValue { ty: ty, value: left / right } }
+    if operation == 24 { return ConstantValue { ty: ty, value: left modulo right } }
+    invalid_constant()
+}

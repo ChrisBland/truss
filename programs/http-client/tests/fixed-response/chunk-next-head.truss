@@ -1,0 +1,79 @@
+record ChunkHeadHandoff { start: UnsignedWord, end: UnsignedWord, used: UnsignedWord, complete: Bool }
+
+function append_after_scripted_chunk(head: &mutable Slice<UInt8>, input: &Slice<UInt8>, wire: &Slice<UInt8>,
+    window: &mutable B.BufferWindow, body: ChunkTransportReceipt)
+    -> ChunkHeadHandoff imports B = BufferedBytes, C = HttpClient
+    effects { read(head), write(head), read(input), read(wire), read(window), write(window) }
+    requires body.status == ChunkComplete and body.committed <= body.published and body.published <= wire.len
+    requires window.first <= window.last and window.last <= input.len
+    requires body.published - body.committed == window.last - window.first
+    requires same_bytes(input, window.first, wire, body.committed, window.last - window.first)
+    ensures result.start == body.committed and result.end == to_natural(result.start) + result.used
+        and result.end <= body.published and window.last == old(window.last)
+        and window.first <= window.last and body.published - result.end == window.last - window.first
+        and same_bytes(head, 0, wire, result.start, result.used)
+        and same_bytes(input, window.first, wire, result.end, window.last - window.first)
+        and (if result.complete {
+            4 <= result.used and result.used <= head.len
+                and byte_pattern_absent(byte_window(head, 0, result.used - 1), 13, 10, 13, 10)
+        } else { true })
+    terminates
+{
+    let first = window.first
+    let step = C.append_first_head(head, &input[first..window.last], &"\r\n\r\n", 0)
+    B.discard(window, step.consumed)
+    let end = body.committed + step.consumed
+    proof {
+        assert same_bytes(input, first, wire, body.committed, step.consumed)
+        assert same_bytes(head, 0, wire, body.committed, step.consumed)
+        assert same_bytes(input, window.first, wire, end, window.last - window.first)
+    }
+    ChunkHeadHandoff {
+        start: body.committed, end: end, used: step.consumed, complete: step.complete,
+    }
+}
+
+function check_following_chunk_head(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, expected: &Slice<UInt8>,
+    prefetched: UnsignedWord, complete: Bool) -> Bool imports B = BufferedBytes, X = Bytes
+    effects { read(wire), read(widths), read(expected) }
+    requires wire.len <= 64 and prefetched <= wire.len
+{
+    let mutable output: [UInt8; 64] = [99; 64]
+    let mutable input: [UInt8; 64] = [99; 64]
+    let mutable head: [UInt8; 32] = [99; 32]
+    let mutable window = B.BufferWindow { first: 0, last: 0 }
+    let body = simulate_chunked_reads(&mutable output, &mutable input, wire, widths, &mutable window,
+        ChunkTransportScript {
+            prefetched: prefetched, writable: 4, terminal: ScriptReceiveEof, decoded: 4, framing: 64,
+    })
+    if body.status != ChunkComplete or body.committed != 14 or body.acknowledged != 4
+        or X.matching_prefix(&output, 0, &"abcd") != 4 { return false }
+    let next = append_after_scripted_chunk(&mutable head, &input, wire, &mutable window, body)
+    next.start == 14 and next.end == 14 + expected.len and next.used == expected.len
+        and next.complete == complete and X.matching_prefix(&head, 0, expected) == expected.len
+}
+
+function check_chunk_head_handoff() -> Bool {
+    let wire = "4\r\nabcd\r\n0\r\n\r\nHTTP/1.1 204 No Content\r\n\r\nnext"
+    let coalesced: [UnsignedWord; 1] = [64]
+    let split: [UnsignedWord; 3] = [4, 1, 10]
+    check_following_chunk_head(&wire, &coalesced, &"HTTP/1.1 204 No Content\r\n\r\n", wire.len, true)
+        and check_following_chunk_head(&wire, &split, &"H", 0, false)
+}
+
+function check_two_chunked_handoffs() -> Bool imports X = Bytes {
+    let first = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n"
+    let second = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\n"
+    let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\nnext"
+    let left_widths: [UnsignedWord; 7] = [1, 3, 2, 5, 1, 1, 2]
+    let right_widths: [UnsignedWord; 4] = [5, 2, 1, 64]
+    let mutable left: [UInt8; 160] = [18; 160]
+    let mutable right: [UInt8; 160] = [19; 160]
+    let result = paired_two_chunked_messages(&mutable left, &mutable right, &wire, &left_widths, &right_widths,
+        PairedChunkLimits { decoded: 8, framing: 64, line: 32 })
+    result.started_second and result.status == ChunkComplete and result.first_end == first.len
+        and result.second_start == first.len and result.end == first.len + second.len and result.payload == 5
+        and X.matching_prefix(&left, 0, &"abxyz") == 5 and X.matching_prefix(&right, 0, &"abxyz") == 5
+        and check_captured_paired_handoff(&wire, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".len,
+            result.second_start, &"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+}

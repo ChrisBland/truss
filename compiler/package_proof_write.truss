@@ -1,0 +1,246 @@
+// Copyright Bret Taylor
+
+record PackageProofWriter {
+    entry_end: UnsignedWord, block_end: UnsignedWord, roots: UnsignedWord,
+}
+
+function package_proof_candidate_order(previous: &Slice<UInt8>, rows: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord imports Storage = Memory effects { host_io, read(previous), read(rows), write(rows) } {
+    let counts = package_proof_counts(previous)
+    if counts.valid == false or counts.blocks > rows.len / PACKAGE_PROOF_ORDER_WORDS { return 0 }
+    let mutable entries = match workspace_words(counts.entries) {
+        Success(values) => values, Error(_) => { return 0 },
+    }
+    defer release_storage(entries)
+    let mutable blocks = match workspace_words(counts.blocks) {
+        Success(values) => values, Error(_) => { return 0 },
+    }
+    defer release_storage(blocks)
+    let mutable used = Storage.reserve(counts.blocks)
+    defer Storage.release(used)
+    if used.len != counts.blocks or package_proof_wire(previous, &mutable entries, &mutable blocks, &mutable used) == false {
+        return 0
+    }
+    let mutable index: UnsignedWord = 0
+    let mutable extent: UnsignedWord = 0
+    while index < blocks.len {
+        let block = blocks[index]
+        if block > previous.len or PACKAGE_PROOF_BLOCK_HEADER > previous.len - block { return 0 }
+        let size = proof_cache_read_word(previous, block + 34, 8)
+        let rule = proof_cache_read_u16(previous, block + 32)
+        if rule == PACKAGE_PROOF_AFFINE or rule == PACKAGE_PROOF_LOGICAL and size >= PORTABLE_PROOF_HEADER {
+            let start = block + PACKAGE_PROOF_BLOCK_HEADER
+            rows[extent] = if rule == PACKAGE_PROOF_AFFINE { start } else { start + 8 }
+            rows[extent + 1] = 32
+            rows[extent + 2] = block
+            extent = extent + PACKAGE_PROOF_ORDER_WORDS
+        };
+        index = index + 1
+    }
+    package_proof_order(previous, &mutable rows[0..extent])
+    extent
+}
+
+function package_proof_prior_witness(subject: &Slice<UInt8>, previous: &Slice<UInt8>,
+    candidates: &Slice<UnsignedWord>, output: &mutable Slice<UInt8>, affine: Bool) -> UnsignedWord
+    effects { read(subject), read(previous), read(candidates), write(output) } {
+    if candidates.len == 0 { return 0 }
+    let mutable digest: [UInt8; 32] = [0; 32]
+    if affine {
+        if subject.len < 32 { return 0 }
+        proof_cache_copy_bytes(&mutable digest, 0, subject, 32)
+    } else if sha256(subject, 0, subject.len, &mutable digest, 0) == false { return 0 };
+    let count = candidates.len / PACKAGE_PROOF_ORDER_WORDS
+    let mutable first: UnsignedWord = 0
+    let mutable last = count
+    while first < last {
+        let middle = first + (last - first) / 2
+        let at = candidates[middle * PACKAGE_PROOF_ORDER_WORDS]
+        if proof_cache_key_order(previous, at, &digest, 0) == 1 { first = middle + 1 } else { last = middle }
+    }
+    while first < count {
+        let row = first * PACKAGE_PROOF_ORDER_WORDS
+        if proof_cache_key_order(previous, candidates[row], &digest, 0) != 0 { return 0 }
+        let block = candidates[row + 2]
+        if block > previous.len or PACKAGE_PROOF_BLOCK_HEADER > previous.len - block { return 0 }
+        let start = block + PACKAGE_PROOF_BLOCK_HEADER
+        let size = proof_cache_read_word(previous, block + 34, 8)
+        if size > previous.len - start { return 0 }
+        let rule = proof_cache_read_u16(previous, block + 32)
+        let accepted = if size > output.len { false }
+            else if affine { rule == PACKAGE_PROOF_AFFINE and package_affine_replay(subject, &previous[start..start + size]) }
+            else { rule == PACKAGE_PROOF_LOGICAL and portable_check_single(subject, &previous[start..start + size]) }
+        if accepted {
+            proof_cache_copy_bytes(output, 0, &previous[start..start + size], size)
+            return size
+        }
+        first = first + 1
+    }
+    0
+}
+
+function package_proof_write_entry(artifact: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+    claim: &PackageProofSubject, digest: &Slice<UInt8>, roots: UnsignedWord, at: UnsignedWord)
+    -> UnsignedWord effects { write(artifact), read(input), read(claim), read(digest) } {
+    let name_length = claim.end - claim.start
+    let owner_length = claim.owner_end - claim.owner_start
+    let extent = 53 + name_length + owner_length + 4 * roots
+    if at > artifact.len or extent > artifact.len - at { return 0 }
+    artifact[at] = claim.kind
+    proof_cache_write_word(artifact, at + 1, 4, owner_length)
+    proof_cache_copy_bytes(artifact, at + 5, &input[claim.owner_start..claim.owner_end], owner_length)
+    let member = at + 5 + owner_length
+    proof_cache_write_word(artifact, member, 4, name_length)
+    proof_cache_copy_bytes(artifact, member + 4, &input[claim.start..claim.end], name_length)
+    let tail = member + 4 + name_length
+    proof_cache_write_word(artifact, tail, 4, claim.site)
+    proof_cache_write_word(artifact, tail + 4, 4, claim.argument)
+    proof_cache_copy_bytes(artifact, tail + 8, digest, 32)
+    proof_cache_write_word(artifact, tail + 40, 4, roots)
+    at + extent
+}
+
+function package_proof_collect_blocks(subject: &Slice<UInt8>, pool: &mutable Slice<UInt8>,
+    rows: &mutable Slice<UnsignedWord>, writer: &mutable PackageProofWriter, roots: UnsignedWord,
+    previous: &Slice<UInt8>, candidates: &Slice<UnsignedWord>)
+    -> UnsignedWord imports Storage = Memory effects { host_io, read(subject), read(pool), write(pool), write(rows), read(writer), write(writer),
+        read(previous), read(candidates) } {
+    if roots == 0 { return 0 }
+    let affine = package_affine_family(subject)
+    let limit = if affine { PACKAGE_AFFINE_LEAF_MAX } else { PORTABLE_JUDGMENT_MAX }
+    let capacity = if affine { PACKAGE_AFFINE_CERTIFICATE_MAX } else { PORTABLE_PROOF_MAX }
+    let mutable proof_bytes = Storage.reserve(capacity)
+    defer Storage.release(proof_bytes)
+    if proof_bytes.len != capacity { return PACKAGE_PROOF_INVALID }
+    let rule = if affine { PACKAGE_PROOF_AFFINE } else { PACKAGE_PROOF_LOGICAL }
+    let mutable digest: [UInt8; 32] = [0; 32]
+    let mutable root: UnsignedWord = 0
+    let mutable cursor = PORTABLE_BUNDLE_HEADER
+    let root_start = writer.entry_end - 4 * roots
+    while root < roots {
+        let next = portable_fragment_end(subject, cursor, limit)
+        if next == 0 { return PACKAGE_PROOF_INVALID }
+        let retained = package_proof_prior_witness(&subject[cursor + 2..next], previous, candidates, &mutable proof_bytes, affine)
+        let size = if retained != 0 { retained }
+            else if affine { package_affine_prove(&subject[cursor + 2..next], &mutable proof_bytes) }
+            else { portable_prove_single(&subject[cursor + 2..next], &mutable proof_bytes) }
+        if size == 0 { return PACKAGE_PROOF_NO_WITNESS }
+        let block = writer.block_end
+        let extent = PACKAGE_PROOF_BLOCK_HEADER + size
+        if block > pool.len or extent > pool.len - block { return PACKAGE_PROOF_NEEDS_SPACE }
+        let row = writer.roots * PACKAGE_PROOF_ORDER_WORDS
+        if row > rows.len or PACKAGE_PROOF_ORDER_WORDS > rows.len - row { return PACKAGE_PROOF_NEEDS_SPACE }
+        proof_cache_write_word(pool, block + 32, 2, rule)
+        proof_cache_write_word(pool, block + 34, 8, size)
+        proof_cache_copy_bytes(pool, block + PACKAGE_PROOF_BLOCK_HEADER, &proof_bytes, size)
+        if sha256(&pool, block + 32, size + 10, &mutable digest, 0) == false { return PACKAGE_PROOF_INVALID }
+        proof_cache_copy_bytes(pool, block, &digest, 32)
+        rows[row] = block
+        rows[row + 1] = 32
+        rows[row + 2] = root_start + 4 * root
+        writer.block_end = block + extent
+        writer.roots = writer.roots + 1
+        cursor = next
+        root = root + 1
+    }
+    if cursor == subject.len { 0 } else { PACKAGE_PROOF_INVALID }
+}
+
+function package_proof_finish(artifact: &mutable Slice<UInt8>, pool: &Slice<UInt8>,
+    rows: &mutable Slice<UnsignedWord>, start: UnsignedWord) -> Result<UnsignedWord, UnsignedWord>
+    effects { read(artifact), write(artifact), read(pool), read(rows), write(rows) } {
+    package_proof_order(pool, rows)
+    let mutable at = start
+    let mutable previous = FILE_FAILURE
+    let mutable blocks: UnsignedWord = 0
+    let mutable row: UnsignedWord = 0
+    while row < rows.len {
+        let block = rows[row]
+        if previous == FILE_FAILURE or proof_cache_key_order(pool, previous, pool, block) != 0 {
+            if block > pool.len or pool.len - block < PACKAGE_PROOF_BLOCK_HEADER { return Error(PACKAGE_PROOF_INVALID) }
+            let payload = proof_cache_read_word(pool, block + 34, 8)
+            let extent = PACKAGE_PROOF_BLOCK_HEADER + payload
+            if at > artifact.len or extent > artifact.len - at { return Error(PACKAGE_PROOF_NEEDS_SPACE) }
+            proof_cache_copy_bytes(artifact, at, &pool[block..block + extent], extent)
+            at = at + extent
+            previous = block
+            if blocks == 4294967295 { return Error(PACKAGE_PROOF_INVALID) }
+            blocks = blocks + 1
+        }
+        proof_cache_write_word(artifact, rows[row + 2], 4, blocks - 1)
+        row = row + PACKAGE_PROOF_ORDER_WORDS
+    }
+    proof_cache_write_word(artifact, 12, 4, blocks)
+    Success(at)
+}
+
+record PackageProofFailure { code: UnsignedWord, token: UnsignedWord }
+
+function package_proof_generation_error(code: UnsignedWord) -> PackageProofFailure {
+    PackageProofFailure { code: code, token: 0 }
+}
+
+function package_proof_declaration_error(state: &Slice<UnsignedWord>, id: UnsignedWord, code: UnsignedWord)
+    -> PackageProofFailure effects { read(state) } {
+    let functions = state[PARSER_FUNCTION_COUNT]
+    let token = if id < functions { state[function_record(id)] }
+        else if id - functions < state[PARSER_GENERIC_TEMPLATE_COUNT] {
+            state[generic_function_row(state, id - functions)]
+        } else { 0 }
+    PackageProofFailure { code: code, token: token }
+}
+
+function package_proof_generate(state: &mutable Slice<UnsignedWord>, words: &Slice<UnsignedWord>, input: &Slice<UInt8>,
+    tokens: &Slice<UnsignedWord>, identities: &Slice<UInt8>, plan: &Slice<UnsignedWord>,
+    artifact: &mutable Slice<UInt8>, previous: &Slice<UInt8>)
+    -> Result<UnsignedWord, PackageProofFailure> imports Storage = Memory
+    effects { host_io, read(state), write(state), read(words), read(input), read(tokens), read(identities), read(plan), read(artifact),
+        write(artifact), read(previous) } {
+    let entries = plan.len / PACKAGE_PROOF_ORDER_WORDS
+    if artifact.len < PACKAGE_PROOF_HEADER or entries >= 4294967296
+        or entries > WORKSPACE_MAX_WORDS / (PACKAGE_PROOF_ROOT_LIMIT * PACKAGE_PROOF_ORDER_WORDS) {
+        return Error(package_proof_generation_error(PACKAGE_PROOF_INVALID))
+    }
+    let mutable pool = Storage.reserve(artifact.len)
+    defer Storage.release(pool)
+    if pool.len != artifact.len { return Error(package_proof_generation_error(PACKAGE_PROOF_INVALID)) }
+    let mutable rows = match workspace_words(plan.len * PACKAGE_PROOF_ROOT_LIMIT) {
+        Success(values) => values, Error(_) => { return Error(package_proof_generation_error(PACKAGE_PROOF_INVALID)) },
+    }
+    defer release_storage(rows)
+    let count = package_proof_counts(previous).blocks
+    let candidate_words = if count <= WORKSPACE_MAX_WORDS / PACKAGE_PROOF_ORDER_WORDS { count * PACKAGE_PROOF_ORDER_WORDS } else { 0 }
+    let mutable candidates = match workspace_words(candidate_words) {
+        Success(values) => values, Error(_) => { return Error(package_proof_generation_error(PACKAGE_PROOF_INVALID)) },
+    }
+    defer release_storage(candidates)
+    let candidate_end = package_proof_candidate_order(previous, &mutable candidates)
+    proof_cache_copy_bytes(artifact, 0, &"TRUSINT1", 8)
+    proof_cache_write_word(artifact, 8, 4, entries)
+    let mutable position: UnsignedWord = 0
+    let mutable subject: [UInt8; PACKAGE_PROOF_SUBJECT_MAX] = [0; PACKAGE_PROOF_SUBJECT_MAX]
+    let mutable digest: [UInt8; 32] = [0; 32]
+    let mutable writer = PackageProofWriter { entry_end: PACKAGE_PROOF_HEADER, block_end: 0, roots: 0 }
+    while position < entries {
+        let id = plan[position * PACKAGE_PROOF_ORDER_WORDS + 2]
+        let claim = match package_proof_claim(&state, words, input, tokens, id, identities, &mutable subject, &mutable digest) {
+            Success(found) => found,
+            Error(status) => { return Error(package_proof_declaration_error(&state, id, status)) },
+        }
+        let roots = package_proof_root_count(&subject[0..claim.extent])
+        let entry_end = package_proof_write_entry(artifact, input, &claim, &digest, roots, writer.entry_end)
+        if entry_end == 0 { return Error(package_proof_generation_error(PACKAGE_PROOF_NEEDS_SPACE)) }
+        writer.entry_end = entry_end
+        let checked = package_proof_collect_blocks(&subject[0..claim.extent], &mutable pool, &mutable rows,
+            &mutable writer, roots, previous, &candidates[0..candidate_end])
+        if checked != 0 { return Error(package_proof_declaration_error(&state, id, checked)) }
+        position = position + 1
+    }
+    let extent = match package_proof_finish(artifact, &pool[0..writer.block_end],
+        &mutable rows[0..writer.roots * PACKAGE_PROOF_ORDER_WORDS], writer.entry_end) {
+        Success(length) => length,
+        Error(status) => { return Error(package_proof_generation_error(status)) },
+    }
+    let verified = package_proof_replay(state, words, input, tokens, identities, &artifact[0..extent], plan)
+    if verified == 0 { Success(extent) } else { Error(package_proof_generation_error(verified)) }
+}

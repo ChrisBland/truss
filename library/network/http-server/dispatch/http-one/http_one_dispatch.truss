@@ -1,0 +1,66 @@
+implementation HttpOneDispatch of HttpDispatch {
+    const RESPONSE_HEAD_CAPACITY: UnsignedWord = 512
+
+    function inspect(input: &Slice<UInt8>, max_head: UnsignedWord, max_body: UnsignedWord) -> DispatchResult
+        imports H = Http, S = HttpServer
+    {
+        let limit = if max_head < input.len { max_head } else { input.len }
+        let end = H.framing_head_end(&input[0..limit])
+        if end == 0 {
+            if input.len >= max_head { return DispatchRejected(431, 1) }
+            return DispatchWaitingHead
+        }
+        let plan = S.inspect_head(&input[0..end], max_head, max_body)
+        if plan.status != 0 {
+            let status = if plan.status >= 400 and plan.status <= 599 { plan.status } else { 400 }
+            return DispatchRejected(status, plan.minor)
+        }
+        if plan.expect_continue { return DispatchRejected(417, plan.minor) }
+        if plan.chunked { return DispatchRejected(501, plan.minor) }
+        let available = input.len - end
+        if available < plan.body_remaining {
+            return DispatchWaitingBody(end, plan.body_remaining - available)
+        }
+        DispatchReady(DispatchRequest {
+            method: plan.method, minor: plan.minor, head_end: end, body_end: end + plan.body_remaining,
+            path_start: plan.path_start, path_end: plan.path_end, asterisk: plan.asterisk,
+            implicit_root: plan.implicit_root, keep_alive: plan.keep_alive,
+        })
+    }
+
+    private function output_head(reply: &DispatchReply, length: UnsignedWord, content_type: &Slice<UInt8>,
+        output: &mutable Slice<UInt8>) -> UnsignedWord
+        imports H = Http effects { read(reply), read(content_type), write(output) }
+        ensures result <= output.len
+        terminates
+    {
+        if reply.status == 204 or reply.status == 304 {
+            if length != 0 { return 0 }
+            let no_content = H.response_head(reply.minor, reply.status, ResponseNoBody, 0, reply.keep_alive)
+            return H.write_response_head(output, &no_content, content_type)
+        }
+        let fixed = H.response_head(reply.minor, reply.status, ResponseFixedLength, length, reply.keep_alive)
+        H.write_response_head(output, &fixed, content_type)
+    }
+
+    private function commit(head: &Slice<UInt8>, body: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> UnsignedWord
+        imports B = Bytes effects { read(head), read(body), write(output) }
+        ensures result <= output.len and (if result == 0 { unchanged(output) } else { true })
+        terminates
+    {
+        if head.len == 0 or head.len > output.len or body.len > output.len - head.len { return 0 }
+        let prefix = B.copy(output, 0, head, 0, head.len)
+        let copied = B.copy(output, prefix.next, body, 0, body.len)
+        copied.next
+    }
+
+    function write(reply: &DispatchReply, body: &Slice<UInt8>, content_type: &Slice<UInt8>,
+        output: &mutable Slice<UInt8>) -> UnsignedWord
+    {
+        if reply.minor > 1 or reply.status < 200 or reply.status > 599 { return 0 }
+        let mutable scratch: [UInt8; RESPONSE_HEAD_CAPACITY] = [0; RESPONSE_HEAD_CAPACITY]
+        let used = output_head(reply, body.len, content_type, &mutable scratch)
+        if reply.head_only { return commit(&scratch[0..used], &"", output) }
+        commit(&scratch[0..used], body, output)
+    }
+}

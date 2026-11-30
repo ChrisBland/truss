@@ -1,0 +1,105 @@
+// Copyright Bret Taylor
+
+// Checked core expands allocation and release into calls to the audited
+// Memory map and unmap bindings. Scalar elements use the counted view path.
+// These operations handle the remaining multiword elements and heap copies.
+function amd64_storage_record(operation: UnsignedWord) -> Bool {
+    operation == RECORD_INDEX_LOAD or operation == RECORD_INDEX_STORE or operation == RECORD_SLICE_VIEW
+        or operation == HEAP_OWNER_INDEX_LOAD or operation == HEAP_OWNER_INDEX_STORE
+        or operation == HEAP_TRANSFER
+}
+
+function amd64_heap_index(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, store: Bool, width: UnsignedWord,
+) -> () effects { write(code), read(out), write(out) } {
+    if store {
+        amd64_rsp_load(code, out, 1, 16 * width) // index in RCX
+        amd64_rsp_load(code, out, 2, 16 * (width + 1)) // extent in RDX
+        amd64_rsp_load(code, out, 0, 16 * (width + 2)) // base in RAX
+    } else {
+        amd64_put(code, out, 5, AMD64_POP_RCX)
+        amd64_put(code, out, 5, AMD64_POP_RDX)
+        amd64_put(code, out, 5, AMD64_POP_RAX)
+    };
+    amd64_index_guard(code, out)
+    amd64_put(code, out, 4, 13200200 + 16777216 * (8 * width)) // imul rcx, rcx, stride
+    amd64_put(code, out, 4, 135564616) // lea rdx, [rax + rcx]
+    if store {
+        let mutable lane = width
+        while lane > 0 {
+            lane = lane - 1
+            amd64_put(code, out, 5, AMD64_POP_RAX)
+            amd64_put(code, out, 4, 4360520 + 16777216 * (8 * lane)) // mov [rdx + lane], rax
+        }
+        amd64_put(code, out, 4, 818185032) // discard base, extent, and index
+    } else {
+        let mutable lane: UnsignedWord = 0
+        while lane < width {
+            amd64_put(code, out, 4, 4361032 + 16777216 * (8 * lane)) // mov rax, [rdx + lane]
+            amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+            lane = lane + 1
+        }
+    };
+}
+
+function amd64_heap_slice(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, width: UnsignedWord,
+) -> () effects { write(code), read(out), write(out) } {
+    amd64_put(code, out, 6, AMD64_POP_R8) // end
+    amd64_put(code, out, 5, AMD64_POP_RCX) // start
+    amd64_put(code, out, 5, AMD64_POP_RDX) // length
+    amd64_put(code, out, 5, AMD64_POP_RAX) // base
+    amd64_put(code, out, 3, 12663116) // cmp rcx, r8
+    amd64_put(code, out, 4, 185533046) // jbe over ud2
+    amd64_put(code, out, 3, 13646153) // cmp r8, rdx
+    amd64_put(code, out, 4, 185533046)
+    amd64_put(code, out, 3, 13117769) // sub r8, rcx
+    amd64_put(code, out, 4, 13200200 + 16777216 * (8 * width)) // scale start
+    amd64_put(code, out, 3, 13107528) // add base, byte offset
+    amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+    amd64_put(code, out, 3, 12618060) // mov rax, r8
+    amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+}
+
+function amd64_storage_transfer(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    source: UnsignedWord, destination: UnsignedWord, stride: UnsignedWord,
+) -> () effects { write(code), read(out), write(out) } {
+    // Each owner is [base, initialized length, capacity]. Checked core
+    // changes the lengths after this copy. Owner allocations are disjoint.
+    amd64_put(code, out, 3, 9276232) // mov rcx, source length
+    amd64_put(code, out, 4, amd64_local_offset(source + 1))
+    amd64_put(code, out, 3, 8751944) // mov rax, destination capacity
+    amd64_put(code, out, 4, amd64_local_offset(destination + 2))
+    amd64_put(code, out, 3, 9800520) // mov rdx, destination length
+    amd64_put(code, out, 4, amd64_local_offset(destination + 1))
+    amd64_put(code, out, 3, 13642056) // sub rax, rdx (remaining capacity)
+    amd64_put(code, out, 4, 185533043) // jnc over ud2
+    amd64_put(code, out, 3, 12663112) // cmp rcx, rax
+    amd64_put(code, out, 4, 185533046) // jbe over ud2
+    amd64_put(code, out, 5, 122218448200) // skip the 28-byte copy for an empty source
+    amd64_put(code, out, 4, 13200200 + 16777216 * stride) // scale source length
+    amd64_put(code, out, 3, 11897672) // mov rsi, source base
+    amd64_put(code, out, 4, amd64_local_offset(source))
+    amd64_put(code, out, 3, 12421960) // mov rdi, destination base
+    amd64_put(code, out, 4, amd64_local_offset(destination))
+    amd64_put(code, out, 4, 13790024 + 16777216 * stride) // scale destination length
+    amd64_put(code, out, 3, 14090568) // add rdi, rdx
+    amd64_put(code, out, 3, 10810364) // cld; rep movsb
+}
+
+function amd64_emit_storage_record(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    operation: UnsignedWord, first: UnsignedWord, second: UnsignedWord, third: UnsignedWord, locals: UnsignedWord,
+) -> Bool effects { write(code), read(out), write(out) } {
+    if valid_native_operand(operation, first, second, third, locals) == false { return false }
+    if operation == HEAP_TRANSFER { amd64_storage_transfer(code, out, first, second, third) }
+    else if operation == RECORD_SLICE_VIEW { amd64_heap_slice(code, out, record_storage_width(first)) }
+    else {
+        let store = operation == RECORD_INDEX_STORE or operation == HEAP_OWNER_INDEX_STORE
+        let width = if operation == HEAP_OWNER_INDEX_LOAD or operation == HEAP_OWNER_INDEX_STORE { second }
+            else { record_storage_width(first) }
+        amd64_heap_index(code, out, store, width)
+    };
+    out.exhausted == false
+}

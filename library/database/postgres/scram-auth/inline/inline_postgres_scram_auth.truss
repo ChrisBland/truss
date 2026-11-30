@@ -1,0 +1,140 @@
+implementation InlinePostgresScramAuth of PostgresScramAuth {
+    private function xor_proof(signature: &mutable Slice<UInt8>, key: &Slice<UInt8>) -> ()
+        effects { read(signature), write(signature), read(key) }
+        requires signature.len == SCRAM_AUTH_KEY_BYTES and key.len == SCRAM_AUTH_KEY_BYTES
+        terminates
+    {
+        let mutable index: UnsignedWord = 0
+        while index < SCRAM_AUTH_KEY_BYTES
+            invariant index <= SCRAM_AUTH_KEY_BYTES
+            decreases SCRAM_AUTH_KEY_BYTES - index
+        {
+            signature[index] = bitwise_xor(signature[index], key[index])
+            index = index + 1
+        }
+    }
+
+    private function derive_keys(password: &Slice<UInt8>, salt: &Slice<UInt8>, auth_message: &Slice<UInt8>,
+        iterations: UInt32, max_iterations: UInt32, proof_bytes: &mutable Slice<UInt8>,
+        server_signature: &mutable Slice<UInt8>) -> Bool imports K = Pbkdf2Sha256, H = HmacSha256, S = Sha256
+        effects { read(password), read(salt), read(auth_message), read(proof_bytes), write(proof_bytes), write(server_signature) }
+        requires proof_bytes.len == SCRAM_AUTH_KEY_BYTES and server_signature.len == SCRAM_AUTH_KEY_BYTES
+        requires iterations > 0 and iterations <= max_iterations and salt.len <= SCRAM_AUTH_SALT_CAPACITY
+        requires password.len <= SCRAM_AUTH_MAX_PASSWORD and auth_message.len <= SCRAM_AUTH_MAX_TRANSCRIPT
+        ensures result
+        terminates
+    {
+        let mutable salted: [UInt8; SCRAM_AUTH_KEY_BYTES] = [0; SCRAM_AUTH_KEY_BYTES]
+        let derived = K.derive(password, salt, iterations, max_iterations, salt.len, &mutable salted)
+        proof { assert derived.complete and derived.rounds == iterations }
+
+        let mutable client_key: [UInt8; SCRAM_AUTH_KEY_BYTES] = [0; SCRAM_AUTH_KEY_BYTES]
+        let mutable stored_key: [UInt8; SCRAM_AUTH_KEY_BYTES] = [0; SCRAM_AUTH_KEY_BYTES]
+        let client_ready = H.authenticate(&salted, &"Client Key", &mutable client_key)
+        let stored_ready = S.digest(&client_key, &mutable stored_key)
+        let client_signature_ready = H.authenticate(&stored_key, auth_message, proof_bytes)
+        proof { assert client_ready and stored_ready and client_signature_ready }
+        xor_proof(proof_bytes, &client_key)
+
+        let mutable server_key: [UInt8; SCRAM_AUTH_KEY_BYTES] = [0; SCRAM_AUTH_KEY_BYTES]
+        let server_ready = H.authenticate(&salted, &"Server Key", &mutable server_key)
+        proof { assert server_ready }
+        H.authenticate(&server_key, auth_message, server_signature)
+    }
+
+    function derive(password: &Slice<UInt8>, encoded_salt: &Slice<UInt8>, auth_message: &Slice<UInt8>,
+        iterations: UInt32, limits: &ScramAuthLimits, proof_output: &mutable Slice<UInt8>,
+        signature_output: &mutable Slice<UInt8>) -> ScramDerivation imports E = Base64, B = Bytes
+    {
+        if proof_output.len < SCRAM_AUTH_PROOF_BYTES or signature_output.len < SCRAM_AUTH_KEY_BYTES {
+            return ScramOutputTooSmall
+        }
+        if iterations == 0 or iterations > limits.iterations or password.len > SCRAM_AUTH_MAX_PASSWORD {
+            return ScramParametersRejected
+        }
+        if auth_message.len == 0 or auth_message.len > limits.message_bytes or auth_message.len > SCRAM_AUTH_MAX_TRANSCRIPT {
+            return ScramParametersRejected
+        }
+        if encoded_salt.len == 0 or encoded_salt.len > SCRAM_AUTH_ENCODED_SALT_CAPACITY { return ScramSaltRejected }
+
+        let mutable salt: [UInt8; SCRAM_AUTH_SALT_CAPACITY] = [0; SCRAM_AUTH_SALT_CAPACITY]
+        let salt_length = match E.decode(encoded_salt, &mutable salt) {
+            InvalidInput => { return ScramSaltRejected },
+            InsufficientSpace => { return ScramSaltRejected },
+            Written(count) => count,
+        }
+        if salt_length == 0 { return ScramSaltRejected }
+        if salt_length > limits.salt_bytes { return ScramParametersRejected }
+
+        let mutable proof_bytes: [UInt8; SCRAM_AUTH_KEY_BYTES] = [0; SCRAM_AUTH_KEY_BYTES]
+        let mutable signature: [UInt8; SCRAM_AUTH_KEY_BYTES] = [0; SCRAM_AUTH_KEY_BYTES]
+        let keys_ready = derive_keys(password, &salt[0..salt_length], auth_message, iterations, limits.iterations,
+            &mutable proof_bytes, &mutable signature)
+        proof { assert keys_ready }
+        let mutable encoded_proof: [UInt8; SCRAM_AUTH_PROOF_BYTES] = [0; SCRAM_AUTH_PROOF_BYTES]
+        match E.encode(&proof_bytes, &mutable encoded_proof) {
+            InvalidInput => { return ScramDerivationFailed },
+            InsufficientSpace => { return ScramDerivationFailed },
+            Written(count) => { if count != SCRAM_AUTH_PROOF_BYTES { return ScramDerivationFailed } },
+        }
+
+        proof {
+            assert same_bytes(proof_output, SCRAM_AUTH_PROOF_BYTES, old(proof_output), SCRAM_AUTH_PROOF_BYTES,
+                proof_output.len - SCRAM_AUTH_PROOF_BYTES)
+            assert same_bytes(signature_output, SCRAM_AUTH_KEY_BYTES, old(signature_output), SCRAM_AUTH_KEY_BYTES,
+                signature_output.len - SCRAM_AUTH_KEY_BYTES)
+        }
+        B.copy(&mutable proof_output[0..SCRAM_AUTH_PROOF_BYTES], 0, &encoded_proof, 0, SCRAM_AUTH_PROOF_BYTES);
+        B.copy(&mutable signature_output[0..SCRAM_AUTH_KEY_BYTES], 0, &signature, 0, SCRAM_AUTH_KEY_BYTES);
+        ScramCredentialsReady
+    }
+
+    private function byte_difference(left: UInt8, right: UInt8) -> UnsignedWord
+        ensures result <= 1 and (if left == right { result == 0 } else { result == 1 })
+        terminates
+    {
+        // The complementary quantities sum to 512. Both quotients are one
+        // exactly at the equality point, 256. Off-center only one is one.
+        let center = 256 + UnsignedWord(left) - UnsignedWord(right)
+        let high = center / 256
+        let opposite = (512 - center) / 256
+        proof {
+            assert if left < right { high == 0 and opposite == 1 } else { true }
+            assert if left > right { high == 1 and opposite == 0 } else { true }
+            assert if left == right { high == 1 and opposite == 1 } else { true }
+        }
+        2 - high - opposite
+    }
+
+    private function compare_signatures(expected: &Slice<UInt8>, actual: &Slice<UInt8>) -> Bool
+        effects { read(expected), read(actual) }
+        requires expected.len == SCRAM_AUTH_KEY_BYTES and actual.len == SCRAM_AUTH_KEY_BYTES
+        ensures calls(byte_difference) == SCRAM_AUTH_KEY_BYTES
+            and (if result { same_bytes(expected, 0, actual, 0, SCRAM_AUTH_KEY_BYTES) } else { true })
+        terminates
+    {
+        let mutable index: UnsignedWord = 0
+        let mutable mismatches: UnsignedWord = 0
+        while index < SCRAM_AUTH_KEY_BYTES
+            invariant index <= SCRAM_AUTH_KEY_BYTES and mismatches <= index
+            invariant calls(byte_difference) == index
+            invariant if mismatches == 0 { same_bytes(expected, 0, actual, 0, index) } else { true }
+            decreases SCRAM_AUTH_KEY_BYTES - index
+        {
+            mismatches = mismatches + byte_difference(expected[index], actual[index])
+            index = index + 1
+        }
+        mismatches == 0
+    }
+
+    function verify_server(expected: &Slice<UInt8>, verifier: &Slice<UInt8>) -> ScramVerification imports E = Base64 {
+        if expected.len != SCRAM_AUTH_KEY_BYTES or verifier.len != SCRAM_AUTH_PROOF_BYTES { return InvalidScramVerifier }
+        let mutable decoded: [UInt8; SCRAM_AUTH_KEY_BYTES] = [0; SCRAM_AUTH_KEY_BYTES]
+        match E.decode(verifier, &mutable decoded) {
+            InvalidInput => { return InvalidScramVerifier },
+            InsufficientSpace => { return InvalidScramVerifier },
+            Written(count) => { if count != SCRAM_AUTH_KEY_BYTES { return InvalidScramVerifier } },
+        }
+        if compare_signatures(expected, &decoded) { ScramVerified } else { ScramSignatureMismatch }
+    }
+}

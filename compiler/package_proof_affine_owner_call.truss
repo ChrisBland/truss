@@ -1,0 +1,328 @@
+// Copyright Bret Taylor
+
+// Summarize a checked call that creates a typed owner product or returns
+// the still-live part of its typed inputs.
+const PACKAGE_AFFINE_CALL_OWNER_PRODUCT: UnsignedWord = 177
+const PACKAGE_AFFINE_CALL_PRODUCT_CREATES: UnsignedWord = 1
+const PACKAGE_AFFINE_CALL_PRODUCT_RELEASES: UnsignedWord = 2
+const PACKAGE_AFFINE_CALL_PRODUCT_REPLACES_WORD: UnsignedWord = 3
+
+record PackageAffineWordMove { input: UnsignedWord, preserved: UnsignedWord }
+
+function package_affine_word_move_operand(state: &Slice<UnsignedWord>, node: UnsignedWord, ty: UnsignedWord,
+    slot: UnsignedWord, mode: UnsignedWord) -> Bool effects { read(state) } {
+    if node == 0 or node > state[PARSER_PROOF_NODE_COUNT] { return false }
+    let row = proof_node_row(state, node)
+    state[row] == PROOF_BYTES_OPERAND and state[row + 1] == slot and state[row + 2] == mode and state[row + 3] == ty
+}
+
+function package_affine_word_move_preserved(state: &Slice<UnsignedWord>, node: UnsignedWord, ty: UnsignedWord,
+    input: UnsignedWord, output: UnsignedWord, depth: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    if node == 0 or node > state[PARSER_PROOF_NODE_COUNT] or depth >= PACKAGE_AFFINE_GHOST_DEPTH { return 0 }
+    let row = proof_node_row(state, node)
+    let kind = state[row]
+    let left = state[row + 1]
+    let right = state[row + 2]
+    if kind == 40 or kind == PROOF_BYTES_AND {
+        return bitwise_or(package_affine_word_move_preserved(state, left, ty, input, output, depth + 1),
+            package_affine_word_move_preserved(state, right, ty, input, output, depth + 1))
+    }
+    if kind != PROOF_ALLOCATION_EQUAL and kind != PROOF_ELEMENTS_EQUAL { return 0 }
+    let exact = package_affine_word_move_operand(state, left, ty, input, 1)
+        and package_affine_word_move_operand(state, right, ty, output, 2)
+        or package_affine_word_move_operand(state, right, ty, input, 1)
+        and package_affine_word_move_operand(state, left, ty, output, 2)
+    if exact { if kind == PROOF_ALLOCATION_EQUAL { 1 } else { 2 } } else { 0 }
+}
+
+function package_affine_word_move_tag(state: &Slice<UnsignedWord>, node: UnsignedWord, tag: UnsignedWord)
+    -> Bool effects { read(state) } {
+    if node == 0 or node > state[PARSER_PROOF_NODE_COUNT] { return false }
+    let row = proof_node_row(state, node)
+    let a = state[row + 1]
+    let b = state[row + 2]
+    if state[row] != 30 or a == 0 or b == 0 or a > state[PARSER_PROOF_NODE_COUNT]
+        or b > state[PARSER_PROOF_NODE_COUNT] { return false }
+    let side = proof_node_row(state, a)
+    let value = proof_node_row(state, b)
+    state[side] == PROOF_RESULT and state[side + 1] == 0 and state[side + 2] == 64
+        and state[value] == PROOF_LITERAL and state[value + 1] == tag
+}
+
+function package_affine_word_move_shape(state: &Slice<UnsignedWord>, id: UnsignedWord)
+    -> PackageAffineWordMove effects { read(state) } {
+    let invalid = PackageAffineWordMove { input: 0, preserved: 0 }
+    let signature = function_record(id)
+    let scalar = package_affine_scalar_storage(state, signature)
+    let returned = state[signature + 2]
+    let tags = package_affine_owner_tags(state, returned)
+    if scalar != 16 and scalar != 32 and scalar != 64 or tags < 2 or tags > 16
+        or state[signature + 5] != 8 or package_affine_writes(state, id) { return invalid }
+    let ty = storage_code(scalar)
+    let mutable input: UnsignedWord = 0
+    let mutable formal: UnsignedWord = 0
+    while formal < state[signature + 1] and state[signature + 8 + formal] != ty {
+        input = input + value_words(state[signature + 8 + formal])
+        formal = formal + 1
+    }
+    if formal == state[signature + 1] { return invalid }
+    let mutable post = state[proof_function_row(state, id) + 1]
+    let mutable preserved: UnsignedWord = 0
+    let mutable tag: UnsignedWord = 0
+    while tag < tags {
+        let mutable lanes: [UnsignedWord; MAX_AGGREGATE_WORDS] = [0; MAX_AGGREGATE_WORDS]
+        if post == 0 or post > state[PARSER_PROOF_NODE_COUNT]
+            or package_affine_owner_variant(state, &mutable lanes, returned, tag) == false { return invalid }
+        let mutable output = FILE_FAILURE
+        let mutable lane: UnsignedWord = 0
+        while lane < value_words(returned) {
+            if storage_type(lanes[lane]) {
+                if lanes[lane] != ty or output != FILE_FAILURE { return invalid }
+                output = lane
+            };
+            lane = lane + 1
+        }
+        if output == FILE_FAILURE { return invalid }
+        let arm = if tag + 1 == tags { post } else {
+            let row = proof_node_row(state, post)
+            if state[row] != PROOF_IF and state[row] != PROOF_BYTES_IF
+                or package_affine_word_move_tag(state, state[row + 1], tag) == false { return invalid }
+            post = state[row + 3]
+            state[row + 2]
+        }
+        if package_affine_word_move_preserved(state, arm, ty, input, output, 0) == 3 {
+            preserved = preserved + shift_left(1, tag)
+        };
+        tag = tag + 1
+    }
+    if preserved == 0 { return invalid }
+    PackageAffineWordMove { input: input + 1, preserved: preserved }
+}
+
+function package_affine_owner_call_mode(state: &Slice<UnsignedWord>, id: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    let routine = function_record(id)
+    let evidence = proof_function_row(state, id)
+    if state[evidence + 1] == 0 or state[routine + 5] != 8 or package_affine_writes(state, id)
+        or package_affine_foreign_result(state, state[routine + 2], state[routine + 7])
+        or package_affine_owner_tags(state, state[routine + 2]) == FILE_FAILURE { return 0 }
+    if package_affine_constructor_signature(state, routine) { return PACKAGE_AFFINE_CALL_PRODUCT_CREATES }
+    if package_affine_word_move_shape(state, id).input != 0 { return PACKAGE_AFFINE_CALL_PRODUCT_REPLACES_WORD }
+    if state[evidence + PROOF_STORAGE_EFFECTS] == PROOF_STORAGE_RELEASES
+        and package_affine_allocating_owner_product(state, routine) { return PACKAGE_AFFINE_CALL_PRODUCT_RELEASES }
+    0
+}
+
+function package_affine_owner_call_layout(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    id: UnsignedWord, mode: UnsignedWord, first: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(plan), write(plan) } {
+    let routine = function_record(id)
+    let descriptor = package_affine_instruction(plan, first, PACKAGE_AFFINE_CALL_OWNER_PRODUCT, mode)
+    if descriptor == 0 { return 0 }
+    if mode == PACKAGE_AFFINE_CALL_PRODUCT_RELEASES {
+        let mutable slot: UnsignedWord = 0
+        let mutable parameter: UnsignedWord = 0
+        let mutable owners: UnsignedWord = 0
+        while parameter < state[routine + 1] {
+            let ty = state[routine + 8 + parameter]
+            if package_affine_supported_storage(state, ty) {
+                if owners >= 2 { return 0 }
+                plan[first + 2 + owners] = slot + 1
+                owners = owners + 1
+            };
+            slot = slot + value_words(ty)
+            parameter = parameter + 1
+        }
+        if owners != 2 { return 0 }
+    } else if mode == PACKAGE_AFFINE_CALL_PRODUCT_REPLACES_WORD {
+        let shape = package_affine_word_move_shape(state, id)
+        if shape.input == 0 { return 0 }
+        plan[first + 2] = shape.input
+        plan[first + 3] = shape.preserved
+    };
+    package_affine_owner_descriptor(state, plan, state[routine + 2], descriptor, 0)
+}
+
+function package_affine_owner_call_end(plan: &Slice<UnsignedWord>, point: UnsignedWord)
+    -> UnsignedWord effects { read(plan) } {
+    let descriptor = point + 4
+    if descriptor > plan.len or plan.len - descriptor < 4 { return 0 }
+    let count = if plan[descriptor] == 0 { 1 } else { plan[descriptor] }
+    let extent = 4 + count * (MAX_AGGREGATE_WORDS + 1)
+    if count > 16 or extent > plan.len - descriptor { return 0 }
+    descriptor + extent
+}
+
+function package_affine_new_call_owner(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, ty: UnsignedWord)
+    -> UnsignedWord effects { read(world), write(world) } {
+    let next = world[frame + PACKAGE_AFFINE_NEXT_STORAGE]
+    if next >= PACKAGE_AFFINE_STORAGE_LIMIT { return 0 }
+    let pointer = PACKAGE_AFFINE_ALLOCATED_STORAGE + next
+    world[frame + PACKAGE_AFFINE_NEXT_STORAGE] = next + 1
+    world[frame + PACKAGE_AFFINE_ALLOCATED_TYPES + next] = ty
+    world[frame + PACKAGE_AFFINE_ALLOCATED_CONTENTS + next] = pointer
+    world[frame + PACKAGE_AFFINE_LIVE_STORAGE] = world[frame + PACKAGE_AFFINE_LIVE_STORAGE] + 1
+    pointer
+}
+
+record PackageAffineOwnerCallCase {
+    descriptor: UnsignedWord, tag: UnsignedWord, left: UnsignedWord, right: UnsignedWord,
+    left_type: UnsignedWord, right_type: UnsignedWord, length: UnsignedWord,
+}
+
+function package_affine_owner_call_case(plan: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, rows: &mutable Slice<UnsignedWord>, frame: UnsignedWord,
+    outcome: &PackageAffineOwnerCallCase) -> Bool effects { read(plan), read(world), write(world), read(rows), write(rows), read(outcome) } {
+    let width = plan[outcome.descriptor + 1]
+    if width > MAX_AGGREGATE_WORDS { return false }
+    let lanes = outcome.descriptor + 4 + outcome.tag * (MAX_AGGREGATE_WORDS + 1)
+    let mutable offset: UnsignedWord = 0
+    let mutable left_returned = false
+    let mutable right_returned = false
+    while offset < width {
+        let result = frame + PACKAGE_AFFINE_RESULT_CELLS + offset
+        let ty = plan[lanes + offset]
+        if storage_type(ty) {
+            if width - offset < 3 { return false }
+            let pointer = if outcome.left == 0 { package_affine_new_call_owner(world, frame, ty) }
+                else if ty == outcome.left_type and left_returned == false { outcome.left }
+                else if ty == outcome.right_type and right_returned == false { outcome.right } else { 0 }
+            if pointer == 0 { return false }
+            let element = storage_element(ty)
+            if outcome.left == 0 and portable_store_word(element) and element != 8 and world[frame + PACKAGE_AFFINE_WORD_LOAN] == 0 {
+                let origin = package_affine_scalar_owner_origin(&world, frame, pointer)
+                if origin == FILE_FAILURE { return false }
+                world[frame + PACKAGE_AFFINE_WORD_LOAN] = origin + 1
+            };
+            if pointer == outcome.left { left_returned = true }
+            if pointer == outcome.right { right_returned = true }
+            let capacity = package_affine_fresh(rows, symbols, world, frame, 64)
+            let length = if outcome.length != 0 { outcome.length } else { package_affine_fresh(rows, symbols, world, frame, 64) }
+            if capacity == 0 or length == 0
+                or package_affine_storage_extent_bound(rows, symbols, world, frame, capacity, length) == false { return false }
+            world[result] = pointer
+            world[result + 1] = length
+            world[result + 2] = capacity
+            offset = offset + 3
+        } else {
+            let value = if offset == 0 and plan[outcome.descriptor] != 0 { package_affine_literal(rows, symbols, outcome.tag) }
+                else if ty == 0 { package_affine_literal(rows, symbols, 0) }
+                else { package_affine_fresh(rows, symbols, world, frame, if integer_type(ty) or ty == 2 { ty } else { 64 }) }
+            if value == 0 { return false }
+            world[result] = value
+            offset = offset + 1
+        };
+    }
+    if outcome.left != 0 and left_returned == false
+        and package_affine_retire_owner(world, frame, outcome.left, outcome.left_type) == false { return false }
+    if outcome.right != 0 and right_returned == false
+        and package_affine_retire_owner(world, frame, outcome.right, outcome.right_type) == false { return false }
+    world[frame + PACKAGE_AFFINE_RESULT_WIDTH] = width
+    true
+}
+
+const PACKAGE_AFFINE_MODEL_ALLOCATION_ORIGIN: UnsignedWord = PACKAGE_AFFINE_LOCAL_LIMIT - PACKAGE_AFFINE_STORAGE_LIMIT
+
+function package_affine_owned_model_origin(world: &Slice<UnsignedWord>, frame: UnsignedWord, pointer: UnsignedWord)
+    -> UnsignedWord effects { read(world) } {
+    if package_affine_allocated_type(world, frame, pointer) != 0 {
+        let origin = PACKAGE_AFFINE_MODEL_ALLOCATION_ORIGIN + pointer - PACKAGE_AFFINE_ALLOCATED_STORAGE
+        if world[PACKAGE_AFFINE_OWNER_TYPES + origin] == 0 and world[PACKAGE_AFFINE_SLICE_TYPES + origin] == 0 {
+            return origin
+        }
+        return FILE_FAILURE
+    }
+    package_affine_moving_origin(world, pointer)
+}
+
+function package_affine_run_owner_call(plan: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, rows: &mutable Slice<UnsignedWord>, leaves: &mutable Slice<UInt8>,
+    roots: &mutable Slice<UnsignedWord>, depth: UnsignedWord, pc: UnsignedWord)
+    -> Bool effects { read(plan), read(world), write(world), read(rows), write(rows), read(leaves), write(leaves), read(roots), write(roots) } {
+    if depth + 1 >= PACKAGE_AFFINE_PATH_DEPTH { return false }
+    let frame = package_affine_frame(depth)
+    let child = package_affine_frame(depth + 1)
+    let mode = plan[pc + 1]
+    let continuation = package_affine_owner_call_end(plan, pc)
+    if continuation == 0 or world[frame + PACKAGE_AFFINE_CALL_RETURN] == 0 { return false }
+    let descriptor = pc + 4
+    let count = if plan[descriptor] == 0 { 1 } else { plan[descriptor] }
+    let left = if mode == PACKAGE_AFFINE_CALL_PRODUCT_RELEASES {
+        package_affine_argument(&world, frame, plan[pc + 2])
+    } else { 0 }
+    let right = if mode == PACKAGE_AFFINE_CALL_PRODUCT_RELEASES {
+        package_affine_argument(&world, frame, plan[pc + 3])
+    } else { 0 }
+    let left_type = if left == 0 { 0 } else { package_affine_live_owner_type(&world, frame, left) }
+    let right_type = if right == 0 { 0 } else { package_affine_live_owner_type(&world, frame, right) }
+    if mode == PACKAGE_AFFINE_CALL_PRODUCT_REPLACES_WORD {
+        return package_affine_run_word_owner_call(plan, symbols, world, rows, leaves, roots, depth, pc)
+    }
+    if mode == PACKAGE_AFFINE_CALL_PRODUCT_RELEASES {
+        let left_origin = package_affine_owned_model_origin(&world, frame, left)
+        let right_origin = package_affine_owned_model_origin(&world, frame, right)
+        if left_type == 0 or right_type == 0 or left_type == right_type or left_origin >= PACKAGE_AFFINE_LOCAL_LIMIT
+            or right_origin >= PACKAGE_AFFINE_LOCAL_LIMIT or left_origin == right_origin
+            or package_affine_forget_origin(world, frame, left_origin) == false
+            or package_affine_forget_origin(world, frame, right_origin) == false { return false }
+    } else if mode != PACKAGE_AFFINE_CALL_PRODUCT_CREATES { return false };
+    let checkpoint = rows[PACKAGE_AFFINE_COUNT]
+    let mutable tag: UnsignedWord = 0
+    while tag < count {
+        let outcome = PackageAffineOwnerCallCase { descriptor: descriptor, tag: tag, left: left, right: right,
+            left_type: left_type, right_type: right_type, length: 0 }
+        if package_affine_copy_path(world, frame, child) == false
+            or package_affine_owner_call_case(plan, symbols, world, rows, child, &outcome) == false { return false }
+        world[child] = continuation
+        if package_affine_run(plan, symbols, world, rows, leaves, roots, depth + 1) == false { return false }
+        rows[PACKAGE_AFFINE_COUNT] = checkpoint
+        tag = tag + 1
+    }
+    true
+}
+
+// A preserving arm carries the exact old allocation and initialized
+// extent. Other arms can either reuse the allocation or replace it,
+// with no facts about the returned contents beyond their checked post.
+function package_affine_run_word_owner_call(plan: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, rows: &mutable Slice<UnsignedWord>, leaves: &mutable Slice<UInt8>,
+    roots: &mutable Slice<UnsignedWord>, depth: UnsignedWord, pc: UnsignedWord)
+    -> Bool effects { read(plan), read(world), write(world), read(rows), write(rows), read(leaves), write(leaves), read(roots), write(roots) } {
+    let frame = package_affine_frame(depth)
+    let child = package_affine_frame(depth + 1)
+    let descriptor = pc + 4
+    let continuation = package_affine_owner_call_end(plan, pc)
+    let slot = plan[pc + 2]
+    let preserved = plan[pc + 3]
+    let input = package_affine_argument(&world, frame, slot)
+    let ty = package_affine_live_owner_type(&world, frame, input)
+    let origin = package_affine_scalar_owner_origin(&world, frame, input)
+    let length = package_affine_argument(&world, frame, slot + 1)
+    let capacity = package_affine_argument(&world, frame, slot + 2)
+    let zero = package_affine_literal(rows, symbols, 0)
+    if origin == FILE_FAILURE or ty == 0 or length == 0 or capacity == 0 or zero == 0 { return false }
+    let pending = PackageAffineWriteRange { origin: origin, offset: zero, count: capacity }
+    let checkpoint = rows[PACKAGE_AFFINE_COUNT]
+    let mutable tag: UnsignedWord = 0
+    while tag < plan[descriptor] {
+        let preserve = bitwise_and(preserved, shift_left(1, tag)) != 0
+        let cases = if preserve { 1 } else { 2 }
+        let mutable choice: UnsignedWord = 0
+        while choice < cases {
+            if package_affine_copy_path(world, frame, child) == false { return false }
+            if preserve == false and package_affine_forget_view(rows, symbols, world, child, &pending) == false { return false }
+            if choice != 0 and package_affine_retire_owner(world, child, input, ty) == false { return false }
+            let outcome = PackageAffineOwnerCallCase { descriptor: descriptor, tag: tag,
+                left: if choice == 0 { input } else { 0 }, right: 0, left_type: ty, right_type: 0,
+                length: if preserve { length } else { 0 } }
+            if package_affine_owner_call_case(plan, symbols, world, rows, child, &outcome) == false { return false }
+            world[child + PACKAGE_AFFINE_CALL_WORD_PRESERVED] = if preserve { input } else { 0 }
+            world[child] = continuation
+            if package_affine_run(plan, symbols, world, rows, leaves, roots, depth + 1) == false { return false }
+            rows[PACKAGE_AFFINE_COUNT] = checkpoint
+            choice = choice + 1
+        }
+        tag = tag + 1
+    }
+    true
+}

@@ -1,0 +1,1016 @@
+// Copyright Bret Taylor
+
+// Shared source obligation inventory, replay, and authoring.
+const PACKAGE_PROOF_UNSUPPORTED: UnsignedWord = 206
+const PACKAGE_PROOF_INVALID: UnsignedWord = 207
+const PACKAGE_PROOF_STALE: UnsignedWord = 208
+const PACKAGE_PROOF_NO_WITNESS: UnsignedWord = 209
+const PACKAGE_PROOF_WRONG_FRAME: UnsignedWord = 210
+const PACKAGE_PROOF_WRONG_RESULT: UnsignedWord = 211
+const PACKAGE_PROOF_NEEDS_SPACE: UnsignedWord = 212
+const PACKAGE_PROOF_IO_HEADER: UnsignedWord = 9
+const PACKAGE_PROOF_MODE_REPLAY: UInt8 = 0
+const PACKAGE_PROOF_MODE_UPDATE: UInt8 = 1
+const PACKAGE_PROOF_MODE_NATIVE: UInt8 = 2
+const PACKAGE_PROOF_MODE_DECLARATIONS: UInt8 = 3
+const PACKAGE_PROOF_PROVIDER_OPERATION: UInt8 = 2
+const PACKAGE_PROOF_ROOT_LIMIT: UnsignedWord = 128
+const PACKAGE_PROOF_SUBJECT_MAX: UnsignedWord =
+PORTABLE_BUNDLE_HEADER + PACKAGE_PROOF_ROOT_LIMIT * (2 + PORTABLE_JUDGMENT_MAX)
+
+record PackageProofSubject {
+    kind: UInt8, owner_start: UnsignedWord, owner_end: UnsignedWord,
+    start: UnsignedWord, end: UnsignedWord, extent: UnsignedWord, site: UnsignedWord, argument: UnsignedWord,
+}
+
+function package_proof_owned_binding(state: &Slice<UnsignedWord>) -> UnsignedWord effects { read(state) } {
+    let mutable found: UnsignedWord = 0
+    let mutable binding: UnsignedWord = 0
+    while binding < state[1] {
+        let row = resolution_binding_row(binding, state)
+        if state[row + 4] == 0 {
+            if found != 0 { return 0 }
+            found = binding + 1
+        };
+        binding = binding + 1
+    }
+    found
+}
+
+function package_proof_owned_scope(state: &Slice<UnsignedWord>) -> UnsignedWord effects { read(state) } {
+    let mutable found: UnsignedWord = 0
+    let mutable binding: UnsignedWord = 1
+    while binding <= state[SCOPE_BINDING_COUNT] {
+        if state[scope_binding_row(state, binding) + 4] == 0 {
+            if found != 0 { return 0 }
+            found = binding
+        };
+        binding = binding + 1
+    }
+    found
+}
+
+function package_proof_required_import(state: &Slice<UnsignedWord>) -> Bool effects { read(state) } {
+    let mutable index: UnsignedWord = 0
+    while index < state[1] {
+        let row = resolution_binding_row(index, state)
+        if state[row] != 0 and state[row] == state[row + 4] { return true }
+        index = index + 1
+    }
+    false
+}
+
+function package_proof_fill_identities(output: &mutable Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>)
+    -> Bool effects { host_io, write(output), read(state), read(data) } {
+    let owned_binding = package_proof_owned_binding(state)
+    if owned_binding == 0 {
+        return output.len == 96 and package_fill_identities(&mutable output[0..64], state, data)
+            and package_proof_application_contracts(&mutable output[64..96], state, data)
+    }
+    package_proof_provider_identities(output, state, data, owned_binding - 1)
+}
+
+function package_proof_provider_identities(output: &mutable Slice<UInt8>, state: &Slice<UnsignedWord>,
+    data: &Slice<UInt8>, binding: UnsignedWord) -> Bool effects { write(output), read(state), read(data) } {
+    if output.len < 64 or binding >= state[1] or state[0] > data.len / RESOLUTION_PACKAGE_DIGEST_BYTES { return false }
+    let row = resolution_binding_row(binding, state)
+    let contract_at = state[row + 3] * RESOLUTION_PACKAGE_DIGEST_BYTES
+    let provider_at = state[row + 4] * RESOLUTION_PACKAGE_DIGEST_BYTES
+    if contract_at > data.len or 64 > data.len - contract_at or provider_at > data.len or 64 > data.len - provider_at {
+        return false
+    }
+    let domain = "truss-package-provider-v1\0"
+    let mutable material: [UInt8; 128] = [0; 128]
+    proof_cache_copy_bytes(&mutable material, 0, &data[contract_at..contract_at + 64], 64)
+    proof_cache_copy_bytes(&mutable material, 64, &data[provider_at..provider_at + 64], 64)
+    sha256(&domain, 0, domain.len, output, 0) and sha256(&material, 0, material.len, output, 32)
+}
+
+function package_proof_claim(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, input: &Slice<UInt8>,
+    tokens: &Slice<UnsignedWord>, id: UnsignedWord, identities: &Slice<UInt8>, subject: &mutable Slice<UInt8>,
+    digest: &mutable Slice<UInt8>) -> Result<PackageProofSubject, UnsignedWord>
+    effects { host_io, read(state), read(words), read(input), read(tokens), read(identities), read(subject), write(subject), write(digest) }
+{
+    if identities.len < 64 { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+    if id >= PACKAGE_PROOF_LOWERING_BASE {
+        return package_proof_remainder_claim(state, words, id - PACKAGE_PROOF_LOWERING_BASE, input, tokens, identities, digest)
+    }
+    if id >= state[PARSER_FUNCTION_COUNT] {
+        return package_allocation_claim(state, input, tokens, id - state[PARSER_FUNCTION_COUNT], &identities[0..64], subject, digest)
+    }
+    let signature = function_record(id)
+    let token = state[signature]
+    let start = tokens[3 * token + 1]
+    let end = tokens[3 * token + 2]
+    if end <= start or end - start >= PATH_CAPACITY { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+    let context = state[signature + 7]
+    if scope_is_contract_root(state) and package_digest_owns(state, id) {
+        let owner = package_declaration_owner(state, id)
+        if owner == 0 { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+        let owner_start = tokens[3 * owner + 1]
+        let owner_end = tokens[3 * owner + 2]
+        if owner_end <= owner_start { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+        let used = package_digest_subject(&identities[0..64], &input[owner_start..owner_end], &input[start..end], subject, digest)
+        if used == 0 { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+        return Success(PackageProofSubject { site: 0, argument: 0, kind: PACKAGE_PROOF_SUPPORT, owner_start: owner_start,
+            owner_end: owner_end, start: start, end: end, extent: used })
+    }
+    if scope_provider_lemma(state, id) {
+        let bound = match package_proof_operation_subject(state, tokens, context, start, end, 0, PACKAGE_PROOF_PUBLIC_LEMMA) {
+            Success(claim) => claim, Error(status) => { return Error(status) },
+        }
+        let used = package_scoped_lemma_subject(state, words, id, &input[bound.owner_start..bound.owner_end],
+            &input[start..end], &identities[0..64], subject, digest)
+        if used == 0 { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+        return Success(PackageProofSubject { site: 0, argument: 0, kind: PACKAGE_PROOF_PUBLIC_LEMMA,
+            owner_start: bound.owner_start, owner_end: bound.owner_end, start: start, end: end, extent: used })
+    }
+    if id >= state[PARSER_LEMMA_FIRST_FUNCTION] and context modulo 2 != 0 {
+        let owner = package_declaration_owner(state, id)
+        if owner == 0 { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+        let owner_start = tokens[3 * owner + 1]
+        let owner_end = tokens[3 * owner + 2]
+        if owner_end <= owner_start { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+        let ranked = package_ranked_definition_node(state, words, id) != 0
+        let ordinary = if ranked { 0 } else { package_lemma_subject(state, words, id, &input[owner_start..owner_end],
+            &input[start..end], subject, digest) }
+        let used = if ordinary != 0 { ordinary } else {
+            package_scoped_lemma_subject(state, words, id, &input[owner_start..owner_end],
+                &input[start..end], &identities[0..64], subject, digest)
+        }
+        if used == 0 { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+        let kind = if ranked { PACKAGE_PROOF_SUPPORT } else { PACKAGE_PROOF_PUBLIC_LEMMA }
+        return Success(PackageProofSubject { site: 0, argument: 0, kind: kind, owner_start: owner_start,
+            owner_end: owner_end, start: start, end: end, extent: used })
+    }
+    if context != 0 and proof_check_deterministic_byte_operation(words, state, id) == false {
+        return Error(PACKAGE_PROOF_UNSUPPORTED)
+    }
+    let private_helper = context != 0 and state[state[PARSER_PRIVATE_OFFSET] + id] != 0
+    let entry = context == 0 and state[PARSER_ENTRY_FUNCTION] == id + 1
+    if entry {
+        let before = state[signature + 3]
+        let after = state[signature + 4]
+        let body = proof_function_row(state, id)
+        let first = state[body + 4]
+        let last = state[body + 7]
+        if state[signature + 1] == 0 and state[signature + 2] == 8 and state[signature + 5] == 0
+            and state[body + 3] == 0 and after == before + 3
+            and raw_token_kind(tokens, tokens.len / 3, before + 1) == 2
+            and last == first + 12 and words[first] == 1 and words[first + 4] == 3
+            and words[first + 5] <= 255 and words[first + 8] == 2 {
+            let domain = "truss-package-constant-entry-v1\0"
+            let mutable material: [UInt8; 33] = [0; 33]
+            if domain.len + 1 > material.len { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+            proof_cache_copy_bytes(&mutable material, 0, &domain, domain.len)
+            material[domain.len] = UInt8(words[first + 5])
+            if sha256(&material, 0, domain.len + 1, digest, 0) == false { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+            return Success(PackageProofSubject { site: 0, argument: 0, kind: PACKAGE_PROOF_FUNCTION, owner_start: 0, owner_end: 0,
+                start: start, end: end, extent: 0 })
+        }
+    }
+    if context == 0 and proof_needs_check(words, state, id) == false {
+        if package_proof_application_seal(&input[start..end], identities, digest) == false { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+        return Success(PackageProofSubject { site: 0, argument: 0, kind: PACKAGE_PROOF_FUNCTION, owner_start: 0, owner_end: 0,
+            start: start, end: end, extent: 0 })
+    }
+    if entry {
+        let used = package_proof_application_entry(state, words, id, &input[start..end], identities, subject, digest)
+        if used == 0 { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+        return Success(PackageProofSubject { site: 0, argument: 0, kind: PACKAGE_PROOF_FUNCTION, owner_start: 0,
+            owner_end: 0, start: start, end: end, extent: used })
+    }
+
+    if context != 0 and package_storage_transfer_forward(state, words, input, tokens, id, context) {
+        let domain = "truss-package-storage-transfer-call-v1\0"
+        if package_proof_provider_seal(&input[start..end], &identities[0..64], &domain, digest) == false {
+            return Error(PACKAGE_PROOF_UNSUPPORTED)
+        }
+        let kind = if private_helper { PACKAGE_PROOF_SUPPORT } else { PACKAGE_PROOF_PROVIDER_OPERATION }
+        return package_proof_operation_subject(state, tokens, context, start, end, 0, kind)
+    }
+    if context != 0 and package_storage_allocation_forward(state, words, input, tokens, id, context) {
+        let domain = "truss-package-storage-allocation-call-v1\0"
+        if package_proof_provider_seal(&input[start..end], &identities[0..64], &domain, digest) == false {
+            return Error(PACKAGE_PROOF_UNSUPPORTED)
+        }
+        let kind = if private_helper { PACKAGE_PROOF_SUPPORT } else { PACKAGE_PROOF_PROVIDER_OPERATION }
+        return package_proof_operation_subject(state, tokens, context, start, end, 0, kind)
+    }
+    if context != 0 and package_storage_moves(state, input, tokens, id) {
+        let domain = "truss-package-storage-moves-v1\0"
+        if package_proof_provider_seal(&input[start..end], &identities[0..64], &domain, digest) == false {
+            return Error(PACKAGE_PROOF_UNSUPPORTED)
+        }
+        let kind = if private_helper { PACKAGE_PROOF_SUPPORT } else { PACKAGE_PROOF_PROVIDER_OPERATION }
+        return package_proof_operation_subject(state, tokens, context, start, end, 0, kind)
+    }
+    if context != 0 and package_proof_checked_provider(state, words, id) {
+        let domain = "truss-package-checked-provider-v1\0"
+        if package_proof_provider_seal(&input[start..end], &identities[0..64], &domain, digest) == false {
+            return Error(PACKAGE_PROOF_UNSUPPORTED)
+        }
+        let kind = if private_helper { PACKAGE_PROOF_SUPPORT } else { PACKAGE_PROOF_PROVIDER_OPERATION }
+        return package_proof_operation_subject(state, tokens, context, start, end, 0, kind)
+    }
+    if context != 0 and package_proof_imported_owner(state, words, id) {
+        let domain = "truss-package-imported-owner-control-v1\0"
+        if package_proof_provider_seal(&input[start..end], &identities[0..64], &domain, digest) == false {
+            return Error(PACKAGE_PROOF_UNSUPPORTED)
+        }
+        let kind = if private_helper { PACKAGE_PROOF_SUPPORT } else { PACKAGE_PROOF_PROVIDER_OPERATION }
+        return package_proof_operation_subject(state, tokens, context, start, end, 0, kind)
+    }
+    if context != 0 and package_proof_resource_control(state, words, id) {
+        let domain = "truss-package-resource-control-v1\0"
+        if package_proof_provider_seal(&input[start..end], &identities[0..64], &domain, digest) == false {
+            return Error(PACKAGE_PROOF_UNSUPPORTED)
+        }
+        let kind = if private_helper { PACKAGE_PROOF_SUPPORT } else { PACKAGE_PROOF_PROVIDER_OPERATION }
+        return package_proof_operation_subject(state, tokens, context, start, end, 0, kind)
+    }
+    if context != 0 {
+        let lemma = package_scoped_runtime_subject(state, words, id, &input[start..end], &identities[0..64], subject, digest, false)
+        let scoped = if lemma != 0 { lemma } else {
+            package_scoped_runtime_subject(state, words, id, &input[start..end], &identities[0..64], subject, digest, true)
+        }
+        let affine = if scoped != 0 { scoped } else {
+            let mutable transfers: [UnsignedWord; PACKAGE_AFFINE_TRANSFER_WORDS] = [0; PACKAGE_AFFINE_TRANSFER_WORDS]
+            let count = package_affine_storage_transfer_calls(state, words, input, tokens, id, &mutable transfers)
+            if count == FILE_FAILURE { 0 } else {
+                package_affine_subject(state, words, id, &input[start..end], &identities[0..64], subject, digest, &transfers[0..count])
+            }
+        }
+        let used = if affine != 0 { affine } else {
+            package_scoped_forward_tagged_subject(state, words, id, &input[start..end], &identities[0..64], subject, digest)
+        }
+        if used != 0 {
+            let kind = if private_helper { PACKAGE_PROOF_SUPPORT } else { PACKAGE_PROOF_PROVIDER_OPERATION }
+            return package_proof_operation_subject(state, tokens, context, start, end, used, kind)
+        }
+    }
+    if private_helper { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+
+    let body = portable_store_body(state, words, id)
+    if body.first == 0 { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+    let mutable memory = match workspace_words(PORTABLE_STORE_LOCAL_BASE + body.locals * PORTABLE_STORE_VALUE_WORDS) {
+        Success(values) => values,
+        Error(_) => { return Error(PACKAGE_PROOF_UNSUPPORTED) },
+    }
+    defer release_storage(memory)
+    let trace = portable_store_walk(state, words, signature, &body, &mutable memory)
+    let postcondition = state[proof_function_row(state, id) + 1]
+    if trace.valid == false or trace.branch != 0 or trace.call != 0 or postcondition == 0 {
+        return Error(PACKAGE_PROOF_UNSUPPORTED)
+    }
+    if trace.stores == 0 { return Error(PACKAGE_PROOF_WRONG_FRAME) }
+    let checked = portable_store_contract(state, signature, postcondition, &trace, body.element, &memory,
+        portable_store_value(0, 0, 0))
+    if checked != 0 {
+        return Error(if checked == PORTABLE_STORE_BAD_RESULT { PACKAGE_PROOF_WRONG_RESULT } else { PACKAGE_PROOF_WRONG_FRAME })
+    }
+    let sites = PortableStoreSites { shared: trace.accesses, then_end: trace.accesses,
+        else_end: trace.accesses, guard: trace.guard }
+    let used = portable_store_subject(state, id, &memory, &memory[0..0], &sites, &identities[0..64], &input[start..end], subject)
+    if used == 0 or sha256(&subject, 0, used, digest, 0) == false { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+    if context != 0 {
+        return package_proof_operation_subject(state, tokens, context, start, end, used, PACKAGE_PROOF_PROVIDER_OPERATION)
+    }
+    Success(PackageProofSubject { site: 0, argument: 0, kind: PACKAGE_PROOF_FUNCTION, owner_start: 0, owner_end: 0,
+        start: start, end: end, extent: used })
+}
+
+function package_proof_operation_subject(state: &Slice<UnsignedWord>, tokens: &Slice<UnsignedWord>,
+    context: UnsignedWord, start: UnsignedWord, end: UnsignedWord, extent: UnsignedWord, kind: UInt8)
+    -> Result<PackageProofSubject, UnsignedWord> effects { read(state), read(tokens) } {
+    let binding = scope_binding_row(state, scope_binding(context))
+    if state[binding + 7] < 4 { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+    let owner = state[binding + 7] - 4
+    let owner_start = tokens[3 * owner + 1]
+    let owner_end = tokens[3 * owner + 2]
+    if owner_end <= owner_start or owner_end - owner_start >= PATH_CAPACITY { return Error(PACKAGE_PROOF_UNSUPPORTED) }
+    Success(PackageProofSubject { site: 0, argument: 0, kind: kind, owner_start: owner_start,
+        owner_end: owner_end, start: start, end: end, extent: extent })
+}
+
+function package_proof_companion_end(state: &Slice<UnsignedWord>, name_token: UnsignedWord, binding: UnsignedWord) -> UnsignedWord
+    effects { read(state) } {
+    let mutable id: UnsignedWord = 0
+    while id < state[PARSER_NAMED_LAYOUT_COUNT] {
+        let row = aggregate_layout(state, id)
+        if state[state[PARSER_LAYOUT_SCOPE_OFFSET] + id] == scope_interface(binding) and state[row] == name_token {
+            return state[row + 2] + 1
+        }
+        id = id + 1
+    }
+    0
+}
+
+function package_proof_provider_coverage(state: &Slice<UnsignedWord>, input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    owned_binding: UnsignedWord)
+    -> Bool effects { read(state), read(input), read(tokens) } {
+    if state[PARSER_ENTRY_FUNCTION] != 0
+        or (state[PARSER_FUNCTION_COUNT] == 0 and state[PARSER_GENERIC_TEMPLATE_COUNT] == 0) { return false }
+    let row = scope_binding_row(state, owned_binding)
+    let contract_scope = state[row + 3]
+    let contract_start = state[row + 5]
+    let contract_end = state[row + 6]
+    let provider_start = state[row + 7]
+    let provider_end = state[row + 8]
+    if contract_start < 3 or provider_start < 5 or contract_end <= contract_start or provider_end <= provider_start {
+        return false
+    }
+    let mutable at: UnsignedWord = 0
+    let mutable file: UnsignedWord = 0
+    let token_count = tokens.len / 3
+    while raw_token_kind(tokens, token_count, at) != 0 {
+        if raw_token_kind(tokens, token_count, at) == FILE_FENCE { at = at + 1; file = file + 1 }
+        else if at == contract_start - 3 { at = contract_end + 1 }
+        else if at == provider_start - 5 { at = provider_end + 1 }
+        else if scope_file(state, file) != 0 and scope_file(state, file) != contract_scope { at = at + 1 }
+        else if scope_file(state, file) == contract_scope and token_is(input, tokens, at, &"const") {
+            let context = scope_interface(owned_binding)
+            let named = find_constant_in(input, tokens, state, at + 1, context)
+            if named == 0 { return false }
+            let constant = constant_row(state, named - 1)
+            let next = state[constant + 3]
+            if state[constant] != at + 1 or state[constant + 4] != 2 or state[constant + 6] != context
+                or next <= at + 1 or next >= token_count { return false }
+            at = if raw_token_kind(tokens, token_count, next) == ';' { next + 1 } else { next }
+        }
+        else if scope_file(state, file) == contract_scope
+            and (token_is(input, tokens, at, &"enum") or token_is(input, tokens, at, &"record")) {
+            at = package_proof_companion_end(state, at + 1, owned_binding)
+            if at == 0 { return false }
+        }
+        else { return false };
+    }
+    let checked_interface = scope_interface_published(state, scope_interface(owned_binding))
+    at = contract_start
+    while at < contract_end {
+        if token_is(input, tokens, at, &"opaque") {
+            if checked_interface == false { return false }
+            let scope = scope_provider(owned_binding)
+            if token_is(input, tokens, at + 1, &"resource") {
+                if package_resource_declared(state, at + 3, scope) == false { return false }
+            } else {
+                if token_is(input, tokens, at + 1, &"owned") == false
+                    or package_affine_inline_shape(state, at + 3, scope) == false { return false }
+            }
+        } else if token_is(input, tokens, at, &"model") and checked_interface == false { return false };
+        at = at + 1
+    }
+    let mutable id: UnsignedWord = 0
+    while id < state[PARSER_FUNCTION_COUNT] {
+        let signature = function_record(id)
+        let binding = state[signature + 6]
+        let context = state[signature + 7]
+        if id >= state[PARSER_LEMMA_FIRST_FUNCTION] and scope_model_body_published(state, id) == false
+            and (context != scope_provider(owned_binding) or scope_provider_lemma(state, id) == false) { return false }
+        if context == scope_provider(owned_binding) and binding != 0
+            and package_proof_host_adapter(binding) == false { return false }
+        id = id + 1
+    }
+    true
+}
+
+function package_proof_declarations(state: &Slice<UnsignedWord>) -> Bool effects { read(state) } {
+    let mutable function_id: UnsignedWord = 0
+    while function_id < state[PARSER_FUNCTION_COUNT] {
+        let row = proof_function_row(state, function_id)
+        let context = state[function_record(function_id) + 7]
+        if context == 0 or scope_replays_root_interface(state, context)
+            and state[row + PROOF_DETERMINISTIC_BYTES] != 0
+            and (deterministic_byte_interface_signature(state, function_id) == false or state[row + 2] == 0) {
+            return false
+        }
+        function_id = function_id + 1
+    }
+    true
+}
+
+function package_proof_coverage(state: &Slice<UnsignedWord>, input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    owned_binding: UnsignedWord) -> Bool effects { read(state), read(input), read(tokens) }
+{
+    if scope_is_contract_root(state) { return package_proof_declarations(state) }
+    if owned_binding != 0 { return package_proof_provider_coverage(state, input, tokens, owned_binding) }
+    package_proof_application_coverage(state)
+}
+
+function package_proof_root_count(subject: &Slice<UInt8>) -> UnsignedWord effects { read(subject) } {
+    if subject.len >= PORTABLE_BUNDLE_HEADER and package_affine_family(subject) { return proof_cache_read_u16(subject, 40) }
+    portable_bundle_count(subject)
+}
+
+function package_proof_replay_roots(input: &Slice<UInt8>, entry: &PackageProofEntry,
+    blocks: &Slice<UnsignedWord>, subject: &Slice<UInt8>) -> Bool effects { read(input), read(entry), read(blocks), read(subject) } {
+    if subject.len == 0 { return entry.root_count == 0 }
+    let affine = package_affine_family(subject)
+    let root_limit = if affine { PACKAGE_PROOF_ROOT_LIMIT } else { PORTABLE_ROOTS }
+    if package_proof_root_count(subject) != entry.root_count or entry.root_count > root_limit or entry.roots > input.len
+        or entry.root_count > (input.len - entry.roots) / 4 { return false }
+    let rule = if affine { PACKAGE_PROOF_AFFINE } else { PACKAGE_PROOF_LOGICAL }
+    let limit = if affine { PACKAGE_AFFINE_LEAF_MAX } else { PORTABLE_JUDGMENT_MAX }
+    let mutable cursor = PORTABLE_BUNDLE_HEADER
+    let mutable root: UnsignedWord = 0
+    while root < entry.root_count {
+        let next = portable_fragment_end(subject, cursor, limit)
+        let index = proof_cache_read_u32(input, entry.roots + 4 * root)
+        if next == 0 or index >= blocks.len { return false }
+        let block = blocks[index]
+        if block > input.len or input.len - block < PACKAGE_PROOF_BLOCK_HEADER { return false }
+        if proof_cache_read_u16(input, block + 32) != rule { return false }
+        let start = block + PACKAGE_PROOF_BLOCK_HEADER
+        let size = proof_cache_read_word(input, block + 34, 8)
+        let checked = if affine { package_affine_replay(&subject[cursor + 2..next], &input[start..start + size]) }
+            else { portable_check_single(&subject[cursor + 2..next], &input[start..start + size]) }
+        if checked == false { return false }
+        cursor = next
+        root = root + 1
+    }
+    cursor == subject.len
+}
+
+record PackageProofPair { function_id: UnsignedWord, entry: PackageProofEntry, replay: Bool }
+
+function package_proof_verify_claim(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, input: &Slice<UInt8>,
+    tokens: &Slice<UnsignedWord>, identities: &Slice<UInt8>, artifact: &Slice<UInt8>,
+    pair: &PackageProofPair, blocks: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { host_io, read(state), read(words), read(input), read(tokens), read(identities),
+        read(artifact), read(pair), read(blocks) }
+{
+    let mutable digest: [UInt8; 32] = [0; 32]
+    let mutable subject: [UInt8; PACKAGE_PROOF_SUBJECT_MAX] = [0; PACKAGE_PROOF_SUBJECT_MAX]
+    let claim = match package_proof_claim(state, words, input, tokens, pair.function_id, identities, &mutable subject, &mutable digest) {
+        Success(found) => found,
+        Error(status) => { return status },
+    }
+    let entry = pair.entry
+    if entry.kind != claim.kind or entry.site != claim.site or entry.argument != claim.argument
+        or source_path_matches(artifact, entry.owner, entry.owner_length, &input[claim.owner_start..claim.owner_end]) == false
+        or source_path_matches(artifact, entry.member, entry.member_length, &input[claim.start..claim.end]) == false
+        or source_path_matches(artifact, entry.subject, 32, &digest) == false { return PACKAGE_PROOF_STALE }
+    if pair.replay == false or package_proof_replay_roots(artifact, &entry, blocks, &subject[0..claim.extent]) { 0 }
+    else { PACKAGE_PROOF_INVALID }
+}
+
+function package_proof_replay(state: &mutable Slice<UnsignedWord>, words: &Slice<UnsignedWord>, input: &Slice<UInt8>,
+    tokens: &Slice<UnsignedWord>, identities: &Slice<UInt8>, artifact: &Slice<UInt8>, plan: &Slice<UnsignedWord>)
+    -> UnsignedWord imports Storage = Memory
+    effects { host_io, read(state), write(state), read(words), read(input), read(tokens), read(identities), read(artifact), read(plan) } {
+    let counts = package_proof_counts(artifact)
+    if counts.valid == false { return PACKAGE_PROOF_INVALID }
+    if counts.entries > plan.len / PACKAGE_PROOF_ORDER_WORDS { return PACKAGE_PROOF_STALE }
+    let mutable entries = match workspace_words(counts.entries) {
+        Success(values) => values, Error(_) => { return PACKAGE_PROOF_INVALID },
+    }
+    defer release_storage(entries)
+    let mutable blocks = match workspace_words(counts.blocks) {
+        Success(values) => values, Error(_) => { return PACKAGE_PROOF_INVALID },
+    }
+    defer release_storage(blocks)
+    let mutable used = Storage.reserve(counts.blocks)
+    defer Storage.release(used)
+    if used.len != counts.blocks or package_proof_wire(artifact, &mutable entries, &mutable blocks, &mutable used) == false {
+        return PACKAGE_PROOF_INVALID
+    }
+    let mutable position: UnsignedWord = 0
+    let mutable row: UnsignedWord = 0
+    while row < plan.len {
+        let id = plan[row + 2]
+        let optional = id >= PACKAGE_PROOF_LOWERING_BASE
+        if position == counts.entries {
+            if optional == false { return PACKAGE_PROOF_STALE }
+        } else {
+            let entry = match package_proof_entry(artifact, entries[position]) {
+                Some(found) => found, None => { return PACKAGE_PROOF_INVALID },
+            }
+            let first = plan[row]
+            if optional == false or entry.kind == PACKAGE_PROOF_LOWERING
+                and source_path_matches(artifact, entry.member, entry.member_length, &input[first..first + plan[row + 1]]) {
+                let pair = PackageProofPair { function_id: id, entry: entry, replay: true }
+                let status = package_proof_verify_claim(&state, words, input, tokens, identities, artifact, &pair, &blocks)
+                if status != 0 { return status }
+                entries[position] = if optional { (id - PACKAGE_PROOF_LOWERING_BASE) * 64 + entry.argument } else { 0 }
+                position = position + 1
+            }
+        };
+        row = row + PACKAGE_PROOF_ORDER_WORDS
+    }
+    if position != counts.entries { return PACKAGE_PROOF_STALE }
+    // Commit lowering selections only after the complete inventory passes.
+    let mutable index: UnsignedWord = 0
+    while index < entries.len {
+        let choice = entries[index]
+        if choice != 0 {
+            state[proof_function_row(&state, choice / 64) + PROOF_PACKAGE_MASK_WIDTH] = choice modulo 64
+        };
+        index = index + 1
+    }
+    0
+}
+
+function package_proof_inventory(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, input: &Slice<UInt8>,
+    tokens: &Slice<UnsignedWord>, wanted: UnsignedWord, plan: &mutable Slice<UnsignedWord>) -> UnsignedWord
+    effects { host_io, read(state), read(words), read(input), read(tokens), read(plan), write(plan) } {
+    if scope_is_contract_root(state) { return package_declaration_plan(state, words, input, tokens, plan) }
+    let first = if wanted != 0 { package_proof_provider_lemma_plan(state, tokens, wanted, plan) }
+        else { package_proof_remainder_plan(state, words, tokens, wanted, plan) }
+    if first == FILE_FAILURE { return FILE_FAILURE }
+    package_proof_order(input, &mutable plan[0..first])
+    let inventory = package_proof_plan(state, tokens, wanted, &mutable plan[first..plan.len])
+    package_proof_order(input, &mutable plan[first..first + inventory.support])
+    let end = first + inventory.end
+    package_proof_order(input, &mutable plan[first + inventory.support..end])
+    if wanted == 0 { end } else {
+        let extra = package_proof_remainder_plan(state, words, tokens, wanted, &mutable plan[end..plan.len])
+        if extra == FILE_FAILURE { return FILE_FAILURE }
+        package_proof_order(input, &mutable plan[end..end + extra])
+        end + extra
+    }
+}
+
+function package_proof_inventory_words(state: &Slice<UnsignedWord>) -> UnsignedWord effects { read(state) } {
+    let declared = package_size_add(state[PARSER_FUNCTION_COUNT], state[PARSER_GENERIC_TEMPLATE_COUNT])
+    let count = if scope_is_contract_root(state) { declared }
+        else { package_size_add(declared, state[PARSER_LEMMA_FIRST_FUNCTION]) }
+    if count > WORKSPACE_MAX_WORDS / PACKAGE_PROOF_ORDER_WORDS { FILE_FAILURE }
+    else { count * PACKAGE_PROOF_ORDER_WORDS }
+}
+
+function package_proof_read_root_candidate(root: &Slice<UInt8>) -> ByteRegion imports Storage = Memory
+    effects { host_io, read(root) } {
+    let name = "package.proof"
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if filesystem_join(&mutable path, root, &name, 0, name.len) {
+        match package_read_bytes(&path) {
+            Success(bytes) => {
+                defer Storage.release(bytes)
+                match package_proof_text_decode(&bytes) {
+                    Success(wire) => { return wire }, Error(_) => {},
+                };
+            },
+            Error(_) => {},
+        }
+    }
+    Storage.reserve(0)
+}
+
+function package_proof_replay_root_candidate(state: &mutable Slice<UnsignedWord>, words: &Slice<UnsignedWord>, input: &Slice<UInt8>,
+    tokens: &Slice<UnsignedWord>, identities: &Slice<UInt8>, artifact: &Slice<UInt8>) -> Bool
+    effects { host_io, read(state), write(state), read(words), read(input), read(tokens), read(identities), read(artifact) } {
+    if package_proof_counts(artifact).valid == false or package_proof_application_coverage(&state) == false { return false }
+    let mutable binding: UnsignedWord = 1
+    while binding <= state[SCOPE_BINDING_COUNT] {
+        if scope_interface_published(&state, scope_interface(binding)) == false
+            or scope_has_provider(&state, binding) and scope_provider_published(&state, scope_provider(binding)) == false { return false }
+        binding = binding + 1
+    }
+    let capacity = package_proof_inventory_words(&state)
+    if capacity == FILE_FAILURE { return false }
+    let mutable plan = match workspace_words(capacity) {
+        Success(rows) => rows, Error(_) => { return false },
+    }
+    defer release_storage(plan)
+    let used = package_proof_inventory(&state, words, input, tokens, 0, &mutable plan)
+    used != FILE_FAILURE and used != 0
+        and package_proof_replay(state, words, input, tokens, identities, artifact, &plan[0..used]) == 0
+}
+
+function package_proof_apply(state: &mutable Slice<UnsignedWord>, words: &Slice<UnsignedWord>, input: &Slice<UInt8>,
+    tokens: &Slice<UnsignedWord>, identities: &Slice<UInt8>, context: &mutable Slice<UInt8>) -> UnsignedWord
+    imports Storage = Memory
+    effects { host_io, read(state), write(state), read(words), read(input), read(tokens),
+        read(identities), read(context), write(context) } {
+    let owned_binding = package_proof_owned_scope(&state)
+    if context.len < PACKAGE_PROOF_IO_HEADER or package_proof_coverage(&state, input, tokens, owned_binding) == false {
+        return PACKAGE_PROOF_UNSUPPORTED
+    }
+    let prior = proof_cache_read_word(&context, 1, 8)
+    if prior > context.len - PACKAGE_PROOF_IO_HEADER { return PACKAGE_PROOF_INVALID }
+    let declarations = scope_is_contract_root(&state)
+    let capacity = package_proof_inventory_words(&state)
+    if capacity == FILE_FAILURE { return PACKAGE_PROOF_INVALID }
+    let mutable plan = match workspace_words(capacity) {
+        Success(values) => values, Error(_) => { return PACKAGE_PROOF_INVALID },
+    }
+    defer release_storage(plan)
+    if owned_binding != 0 and package_proof_provider_dag(&state, words, &"", input, tokens) == false { return PACKAGE_PROOF_UNSUPPORTED }
+    if declarations and package_digest_declarations(&state, input, tokens) == false { return PACKAGE_PROOF_UNSUPPORTED }
+    let entries = package_proof_inventory(&state, words, input, tokens, scope_provider(owned_binding), &mutable plan)
+    if entries == FILE_FAILURE or entries == 0 and declarations == false { return PACKAGE_PROOF_UNSUPPORTED }
+    if context[0] == PACKAGE_PROOF_MODE_DECLARATIONS {
+        if declarations == false { return PACKAGE_PROOF_UNSUPPORTED }
+        let mutable subject: [UInt8; PACKAGE_PROOF_SUBJECT_MAX] = [0; PACKAGE_PROOF_SUBJECT_MAX]
+        let mutable digest: [UInt8; 32] = [0; 32]
+        let mutable at: UnsignedWord = 0
+        while at < entries {
+            match package_proof_claim(&state, words, input, tokens, plan[at + 2], identities, &mutable subject, &mutable digest) {
+                Success(claim) => {
+                    if package_scoped_lemma_check_author(&subject[0..claim.extent]) == false {
+                        return PACKAGE_PROOF_NO_WITNESS
+                    }
+                },
+                Error(status) => { return status },
+            }
+            at = at + PACKAGE_PROOF_ORDER_WORDS
+        }
+        return 0
+    }
+    let checked = package_proof_replay(state, words, input, tokens, identities,
+        &context[PACKAGE_PROOF_IO_HEADER..PACKAGE_PROOF_IO_HEADER + prior], &plan[0..entries])
+    if context[0] != PACKAGE_PROOF_MODE_UPDATE { return checked }
+    if checked == 0 {
+        proof_cache_write_word(context, 1, 8, 0)
+        return 0
+    }
+    let mutable previous = Storage.reserve(prior)
+    defer Storage.release(previous)
+    if previous.len == prior {
+        proof_cache_copy_bytes(&mutable previous, 0, &context[PACKAGE_PROOF_IO_HEADER..PACKAGE_PROOF_IO_HEADER + prior], prior)
+    }
+    match package_proof_generate(state, words, input, tokens, identities, &plan[0..entries],
+        &mutable context[PACKAGE_PROOF_IO_HEADER..context.len], &previous) {
+        Success(length) => { proof_cache_write_word(context, 1, 8, length); 0 },
+        Error(failure) => {
+            if failure.token != 0 { parse_error_at(state, failure.code, failure.token); }
+            failure.code
+        },
+    }
+}
+
+function package_proof_command(argc: UnsignedWord) -> UInt8 effects { host_io, write_stderr } {
+    let mutable argument: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let size = copy_argument(2, &mutable argument)
+    if size <= 1 or size > argument.len { return package_proof_usage() }
+    let length = size - 1
+    let action = if source_path_matches(&argument, 0, length, &"update") { PACKAGE_PROOF_UPDATE }
+        else if source_path_matches(&argument, 0, length, &"check") { PACKAGE_PROOF_CHECK }
+        else if source_path_matches(&argument, 0, length, &"inspect") { PACKAGE_PROOF_INSPECT }
+        else { return package_proof_usage() }
+    let mutable root: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    root[0] = '.'
+    let mutable has_root = false
+    let mutable has_target = false
+    let mutable triple = Arm64DarwinTarget
+    let mutable index: UnsignedWord = 3
+    while index < argc {
+        let used = copy_argument(index, &mutable argument)
+        if used <= 1 or used > argument.len { return package_proof_usage() }
+        if source_path_matches(&argument, 0, used - 1, &"--target") {
+            if has_target { return package_proof_usage() }
+            index = index + 1
+            let value = copy_argument(index, &mutable argument)
+            if value <= 1 or value > argument.len { return package_proof_usage() }
+            triple = match package_parse_target(&argument, value - 1) {
+                Some(selected) => selected,
+                None => { return package_proof_usage() },
+            }
+            has_target = true
+        } else {
+            if has_root or argument[0] == '-' { return package_proof_usage() }
+            proof_cache_copy_bytes(&mutable root, 0, &argument, used)
+            has_root = true
+        };
+        index = index + 1
+    }
+    let invocation = PackageInvocation { first_forwarded: argc, replay_only: false, diagnostic_json: false,
+        debug_traps: false, target: package_target_mode(triple, has_target) }
+    if action != PACKAGE_PROOF_UPDATE {
+        return package_command_selected(action, &root, &"", &"", &invocation, &"")
+    }
+    let lock = match filesystem_lock_directory(&root) {
+        Some(descriptor) => descriptor,
+        None => {
+            compiler_error_text(&"truss: could not lock the package directory to update package.proof\n")
+            return 1
+        },
+    }
+    let status = package_command_selected(action, &root, &"", &"", &invocation, &"")
+    filesystem_close_descriptor(lock);
+    status
+}
+
+function package_proof_usage() -> UInt8 effects { write_stderr } {
+    compiler_error_text(&"usage: truss proof update|check|inspect [package] [--target <target>]\n")
+    1
+}
+
+function package_proof_error_message(code: UnsignedWord) -> () effects { write_stderr } {
+    if code == PACKAGE_PROOF_STALE { compiler_error_text(&"stale package.proof or incomplete coverage") }
+    else if code == PACKAGE_PROOF_UNSUPPORTED { compiler_error_text(&"package.proof does not support these declarations yet") }
+    else if code == PACKAGE_PROOF_NO_WITNESS { compiler_error_text(&"could not derive a required package.proof witness") }
+    else if code == PACKAGE_PROOF_WRONG_FRAME { compiler_error_text(&"package.proof write frame differs from its contract") }
+    else if code == PACKAGE_PROOF_WRONG_RESULT { compiler_error_text(&"package.proof result differs from its contract") }
+    else { compiler_error_text(&"invalid package.proof") }
+}
+
+function package_proof_error(code: UnsignedWord) -> UInt8 effects { write_stderr } {
+    compiler_error_text(&"truss: ")
+    package_proof_error_message(code)
+    write_error_byte(10)
+    1
+}
+
+function package_proof_report(artifact: &Slice<UInt8>, evidence: &Slice<UInt8>)
+    -> UInt8 effects { host_io, read(artifact), read(evidence), write_stderr } {
+    let mutable digest: [UInt8; 32] = [0; 32]
+    let mutable rendered: [UInt8; 65] = [0; 65]
+    let title = "package proof SHA-256 "
+    let newline = "\n"
+    if sha256(evidence, 0, evidence.len, &mutable digest, 0) == false
+        or package_lock_digest(&mutable rendered, 0, &digest) != 64 { return 1 }
+    rendered[64] = '\n'
+    if filesystem_write_descriptor(1, &title, title.len) == false
+        or filesystem_write_descriptor(1, &rendered, rendered.len) == false { return 1 }
+    let counts = package_proof_counts(artifact)
+    if counts.entries == 0 {
+        let scope = "checked contract declarations, no implementation claims\n"
+        if filesystem_write_descriptor(1, &scope, scope.len) { return 0 }
+        return 1
+    }
+    let mutable at = PACKAGE_PROOF_HEADER
+    let mutable id: UnsignedWord = 0
+    while id < counts.entries {
+        let entry = match package_proof_entry(artifact, at) {
+            Some(found) => found,
+            None => { return package_proof_error(PACKAGE_PROOF_INVALID) },
+        }
+        let wrote_label = if entry.kind == PACKAGE_PROOF_PUBLIC_LEMMA {
+            let label = "checked public lemma "
+            filesystem_write_descriptor(1, &label, label.len)
+        } else if entry.kind == PACKAGE_PROOF_PROVIDER_OPERATION {
+            let label = "checked provider operation "
+            filesystem_write_descriptor(1, &label, label.len)
+        } else if entry.kind == PACKAGE_PROOF_SUPPORT {
+            let label = "checked support declaration "
+            filesystem_write_descriptor(1, &label, label.len)
+        } else if entry.kind == PACKAGE_PROOF_LOWERING {
+            let label = "checked lowering "
+            filesystem_write_descriptor(1, &label, label.len)
+        } else {
+            let label = "checked function "
+            filesystem_write_descriptor(1, &label, label.len)
+        }
+        if wrote_label == false
+            or entry.owner_length != 0
+            and (filesystem_write_descriptor(1, &artifact[entry.owner..entry.owner + entry.owner_length], entry.owner_length) == false
+                    or filesystem_write_descriptor(1, &".", 1) == false)
+            or filesystem_write_descriptor(1, &artifact[entry.member..entry.member + entry.member_length], entry.member_length) == false { return 1 }
+        if entry.kind == PACKAGE_PROOF_LOWERING {
+            let site = " remainder at site "
+            let width = ", retain "
+            let suffix = " low bits"
+            if filesystem_write_descriptor(1, &site, site.len) == false or package_proof_print_number(entry.site) == false
+                or filesystem_write_descriptor(1, &width, width.len) == false or package_proof_print_number(entry.argument) == false
+                or filesystem_write_descriptor(1, &suffix, suffix.len) == false { return 1 }
+        };
+        if filesystem_write_descriptor(1, &newline, newline.len) == false { return 1 }
+        at = entry.end
+        id = id + 1
+    }
+    0
+}
+
+function package_proof_file_matches(root: &Slice<UInt8>, name: &Slice<UInt8>, expected: &Slice<UInt8>)
+    -> Bool effects { host_io, read(root), read(name), read(expected) } {
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if filesystem_join(&mutable path, root, name, 0, name.len) == false { return false }
+    package_proof_path_matches(&path, expected)
+}
+
+function package_proof_path_matches(path: &Slice<UInt8>, expected: &Slice<UInt8>)
+    -> Bool imports Storage = Memory effects { host_io, read(path), read(expected) } {
+    if expected.len != 32 { return false }
+    let bytes = match package_read_bytes(path) { Success(found) => found, Error(_) => { return false } }
+    defer Storage.release(bytes)
+    let mutable digest: [UInt8; 32] = [0; 32]
+    sha256(&bytes, 0, bytes.len, &mutable digest, 0) and source_path_matches(&digest, 0, 32, expected)
+}
+
+function package_proof_import_current(directory: &Slice<UInt8>, state: &Slice<UnsignedWord>,
+    data: &Slice<UInt8>, scope: UnsignedWord) -> Bool effects { host_io, read(directory), read(state), read(data) } {
+    let name = "package.proof"
+    if state[resolution_package_row(scope) + RESOLUTION_PACKAGE_PROOF_PRESENT] == 0 {
+        let found = filesystem_find_entry(directory, &name, true)
+        return found.ok and found.present == false
+    }
+    let at = scope * RESOLUTION_PACKAGE_DIGEST_BYTES + RESOLUTION_PACKAGE_PROOF_DIGEST
+    if at > data.len or data.len - at < 32 { return false }
+    package_proof_file_matches(directory, &name, &data[at..at + 32])
+}
+
+function package_proof_manifest_current(root: &Slice<UInt8>, directory: &Slice<UInt8>, state: &Slice<UnsignedWord>,
+    data: &Slice<UInt8>, scope: UnsignedWord) -> Bool imports Storage = Memory
+    effects { host_io, read(root), read(directory), read(state), read(data) } {
+    let manifest = scope * RESOLUTION_PACKAGE_DIGEST_BYTES
+    if manifest > data.len or data.len - manifest < 32 { return false }
+    let name = "package.truss"
+    let variant = resolution_package_row(scope) + RESOLUTION_VARIANT_PATH
+    if state[variant + 1] == 0 {
+        return package_proof_file_matches(directory, &name, &data[manifest..manifest + 32])
+    }
+    let mutable base: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if resolution_base_path(root, state, data, scope, &mutable base) == false
+        or filesystem_join(&mutable path, &base, &name, 0, name.len) == false { return false }
+    let selector = match package_read_bytes(&path) { Success(bytes) => bytes, Error(_) => { return false } }
+    defer Storage.release(selector)
+    if filesystem_join(&mutable path, directory, &name, 0, name.len) == false { return false }
+    let leaf = match package_read_bytes(&path) { Success(bytes) => bytes, Error(_) => { return false } }
+    defer Storage.release(leaf)
+    let mutable digest: [UInt8; 32] = [0; 32]
+    resolution_variant_digest(&selector, &leaf, &mutable digest, 0)
+        and source_path_matches(data, manifest, 32, &digest)
+}
+
+function package_proof_snapshot_current(root: &Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+    source: &Slice<UInt8>) -> Bool imports Storage = Memory effects { host_io, read(root), read(state), read(data), read(source) } {
+    let lock = state[RESOLUTION_LOCK_START]
+    let target = resolution_target_triple(state[RESOLUTION_NATIVE_OPTIONS])
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if data.len < 32 or lock > data.len or data.len - lock < 32
+        or package_target_lock_path(&mutable path, root, state[RESOLUTION_DEVELOPMENT] != 0, target) == false
+        or package_proof_path_matches(&path, &data[lock..lock + 32]) == false { return false }
+    let path_bytes = state[RESOLUTION_FILES] * PATH_CAPACITY
+    let mutable paths = Storage.reserve(path_bytes)
+    defer Storage.release(paths)
+    if paths.len != path_bytes { return false }
+    let mutable file: UnsignedWord = 0
+    let mutable first: UnsignedWord = 0
+    let mutable directories: UnsignedWord = 0
+    let mutable directory: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    while file < state[2] {
+        let scope = state[resolution_file_row(file, state) + 1]
+        if scope >= state[0] or scope > data.len / RESOLUTION_PACKAGE_DIGEST_BYTES
+            or resolution_release_path(root, state, data, scope, &mutable directory) == false { return false }
+        if package_proof_manifest_current(root, &directory, state, data, scope) == false { return false }
+        if scope != 0 and package_proof_import_current(&directory, state, data, scope) == false { return false }
+        let count = source_collect_paths(&directory, &mutable paths)
+        if count == 0 or count > state[2] - file { return false }
+        let mutable entry: UnsignedWord = 0
+        while entry < count {
+            let at = entry * PATH_CAPACITY
+            let expected = resolution_file_name(file, state)
+            let name_length = filesystem_string_length(&paths[at..at + PATH_CAPACITY])
+            if name_length >= PATH_CAPACITY or state[resolution_file_row(file, state) + 1] != scope
+                or source_path_order(&paths, at, data, expected) != 0
+                or filesystem_join(&mutable path, &directory, &paths, at, name_length) == false { return false }
+            let end = state[resolution_file_row(file, state)]
+            if end < first or end > source.len { return false }
+            let bytes = match package_read_bounded_bytes(&path, end - first) {
+                Success(found) => found,
+                Error(_) => { return false },
+            }
+            let matches = source_path_matches(source, first, end - first, &bytes)
+            Storage.release(bytes)
+            if matches == false { return false }
+            first = end
+            file = file + 1
+            entry = entry + 1
+        }
+        if file < state[2] and state[resolution_file_row(file, state) + 1] == scope { return false }
+        directories = directories + 1
+    }
+    first == state[4] and directories == state[0]
+}
+
+function package_proof_publish(root: &Slice<UInt8>, path: &Slice<UInt8>, state: &Slice<UnsignedWord>,
+    data: &Slice<UInt8>, source: &Slice<UInt8>, evidence: &Slice<UInt8>) -> UInt8 imports FileIo = Files
+    effects { host_io, read(root), read(path), read(state), read(data), read(source), read(evidence), write_stderr } {
+    let mutable temporary: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if filesystem_write_temporary(path, evidence, evidence.len, Some(false), &mutable temporary) == false {
+        compiler_error_text(&"truss: could not stage package.proof\n")
+        return 1
+    }
+    if package_proof_snapshot_current(root, state, data, source) == false {
+        FileIo.remove(&temporary);
+        compiler_error_text(&"truss: package inputs changed during package.proof update\n")
+        return 1
+    }
+    if FileIo.rename(&temporary, path) { return 0 }
+    FileIo.remove(&temporary);
+    compiler_error_text(&"truss: could not publish package.proof\n")
+    1
+}
+
+function package_proof_loaded(root: &Slice<UInt8>, source: &mutable Slice<UInt8>, state: &Slice<UnsignedWord>,
+    data: &Slice<UInt8>, package_cache: &mutable Slice<UnsignedWord>, destination: &Slice<UInt8>,
+    author_capacity: UnsignedWord, request: &mutable PackageRequest) -> UInt8 imports Storage = Memory
+    effects { host_io, read(root), read(source), write(source), read(state), read(data), read(package_cache), write(package_cache),
+        read(destination), write(request), write_stderr } {
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable directory: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let filename = "package.proof"
+    if resolution_release_path(root, state, data, 0, &mutable directory) == false
+        or filesystem_join(&mutable path, &directory, &filename, 0, filename.len) == false { return package_path_error() }
+    let update = state[6] == PACKAGE_PROOF_UPDATE
+    let author = update or state[6] == PACKAGE_PROOF_AUTHOR_CHECK
+    let existing = filesystem_find_entry(&directory, &filename, true)
+    if existing.ok == false or existing.present and existing.regular_file == false {
+        return package_proof_error(PACKAGE_PROOF_INVALID)
+    }
+    if existing.present == false and author == false {
+        compiler_error_text(&"truss: missing package.proof\n")
+        return 1
+    }
+    let evidence = if existing.present {
+        match package_read_bytes(&path) {
+            Success(found) => found,
+            Error(_) => { return package_proof_error(PACKAGE_PROOF_INVALID) },
+        }
+    } else { Storage.reserve(0) }
+    defer Storage.release(evidence)
+    let prior = if existing.present {
+        match package_proof_text_decode(&evidence) {
+            Success(wire) => wire,
+            Error(at) => {
+                if author == false { return package_proof_text_error(&evidence, at) }
+                Storage.reserve(0)
+            },
+        }
+    } else { Storage.reserve(0) }
+    defer Storage.release(prior)
+    let capacity = if author and author_capacity > prior.len { author_capacity } else { prior.len }
+    let total = package_size_add(capacity, PACKAGE_PROOF_IO_HEADER)
+    if total == FILE_FAILURE { return package_proof_error(PACKAGE_PROOF_INVALID) }
+    let mutable buffer = Storage.reserve(total)
+    defer Storage.release(buffer)
+    if buffer.len != total { return 1 }
+    buffer[0] = if author { PACKAGE_PROOF_MODE_UPDATE }
+    else if state[6] == PACKAGE_PROOF_BUILD { PACKAGE_PROOF_MODE_NATIVE }
+    else { PACKAGE_PROOF_MODE_REPLAY }
+    proof_cache_copy_bytes(&mutable buffer, PACKAGE_PROOF_IO_HEADER, &prior, prior.len)
+    proof_cache_write_word(&mutable buffer, 1, 8, prior.len)
+    let compiled = match compile_resolved_source(source, state, data, &"", package_cache, &mutable buffer, &"") {
+        Success(program) => program,
+        Error(_) => { return package_proof_error(PACKAGE_PROOF_INVALID) },
+    }
+    let words = compiled.words
+    defer release_storage(words)
+    if compiled.status != 0 {
+        if words[0] == PACKAGE_PROOF_NEEDS_SPACE { request.retry = 5; return compiled.status }
+        if words[0] >= PACKAGE_PROOF_UNSUPPORTED and words[0] <= PACKAGE_PROOF_WRONG_RESULT
+            and words[3] == 0 {
+            return package_proof_error(words[0])
+        }
+        package_error_at(&source, state, data, &words)
+        return compiled.status
+    }
+    let used = proof_cache_read_word(&buffer, 1, 8)
+    if state[6] == PACKAGE_PROOF_BUILD {
+        return package_proof_build(root, destination, state, data, &source, &words, compiled.length)
+    }
+    if state[6] == PACKAGE_PROOF_INSPECT {
+        return package_proof_report(&buffer[PACKAGE_PROOF_IO_HEADER..PACKAGE_PROOF_IO_HEADER + used], &evidence)
+    }
+    if update and used != 0 {
+        let end = PACKAGE_PROOF_IO_HEADER + used
+        let output = match package_proof_text_encode(&buffer[PACKAGE_PROOF_IO_HEADER..end]) {
+            Success(bytes) => bytes, Error(_) => { return package_proof_error(PACKAGE_PROOF_INVALID) },
+        }
+        defer Storage.release(output)
+        let candidate = match package_proof_text_decode(&output) {
+            Success(bytes) => bytes, Error(at) => { return package_proof_text_error(&output, at) },
+        }
+        defer Storage.release(candidate)
+        if candidate.len != used or source_path_matches(&candidate, 0, candidate.len, &buffer[PACKAGE_PROOF_IO_HEADER..end]) == false {
+            return package_proof_error(PACKAGE_PROOF_INVALID)
+        }
+        return package_proof_publish(root, &path, state, data, &source, &output)
+    }
+    0
+}
+
+function package_proof_build(root: &Slice<UInt8>, destination: &Slice<UInt8>, state: &Slice<UnsignedWord>,
+    data: &Slice<UInt8>, source: &Slice<UInt8>, words: &Slice<UnsignedWord>, length: UnsignedWord)
+    -> UInt8 imports Storage = Memory
+    effects { host_io, read(root), read(destination), read(state), read(data), read(source), read(words), write_stderr } {
+    let mutable identities: [UInt8; 64] = [0; 64]
+    if package_fill_identities(&mutable identities, state, data) == false { return 5 }
+    let native = state[RESOLUTION_NATIVE_OPTIONS]
+    let target = resolution_target_triple(native)
+    let candidate = package_build_is_candidate(native)
+    let built = package_build_image(words, length, &identities, &source[0..state[4]], native)
+    let image = built.image
+    defer Storage.release(image)
+    if built.length == 0 { return 5 }
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if destination.len == 0 or destination[0] == 0 {
+        let mutable directory: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+        let row = resolution_package_row(0)
+        let directory_ok = if target != Arm64DarwinTarget and state[RESOLUTION_DEVELOPMENT] != 0 {
+            package_target_build_path(&mutable directory, root, target, &"/workspace")
+        } else { package_target_build_path(&mutable directory, root, target, &"") }
+        if directory_ok == false or filesystem_join(&mutable path, &directory, data, state[row], state[row + 1]) == false {
+            return package_path_error()
+        }
+    } else if filesystem_append(&mutable path, 0, destination, 0, destination.len) != destination.len {
+        return package_path_error()
+    };
+    if filesystem_publish_file(&path, &image, built.length, candidate == false) == false {
+        compiler_error_text(&"truss: could not publish executable\n")
+        return 1
+    }
+    0
+}

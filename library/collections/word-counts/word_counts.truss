@@ -1,0 +1,946 @@
+record CountEntry { offset: UInt64, length: UInt64, count: UInt64 }
+
+record Counts {
+    rows: Storage<CountEntry>,
+    bytes: Storage<UInt8>,
+    buckets: Storage<UInt64>,
+}
+
+record CountHit { index: UInt64, offset: UInt64, count: UInt64 }
+record ReadyCounts { entries: Storage<CountEntry>, bytes: Storage<UInt8> }
+enum CountReason { CountOverflow, CountCapacity, CountNoMemory }
+record CountFailure { original: Counts, reason: CountReason }
+record CountReservationFailure { original: Counts, reason: AllocationError }
+record CountStorageFailure { original: ReadyCounts, reason: AllocationError }
+
+record CountChange { table: Counts, index: UInt64, offset: UInt64, previous: UInt64 }
+enum CountObservation { Incremented(CountChange), Appended(CountChange), Failed(CountFailure) }
+
+enum BoundedCountObservation {
+    BoundedIncremented(CountChange), BoundedAppended(CountChange), BoundedFailed(CountReservationFailure),
+}
+
+contract WordCounts {
+    model function key_fingerprint(key: Seq<UInt8>, length: UInt64) -> UInt64
+        requires length <= key.len
+        decreases length
+    {
+        if length == 0 { 14695981039346656037 } else {
+            wrapping_multiply<UInt64>(
+                bitwise_xor<UInt64>(key_fingerprint(key, length - 1), key[length - 1]),
+                1099511628211,
+            )
+        }
+    }
+
+    model lemma same_key_home(left: Seq<UInt8>, right: Seq<UInt8>, length: UInt64, buckets: UInt64) {
+        requires left == right and length <= left.len and length <= right.len and 0 < buckets
+        ensures word_remainder<UInt64>(key_fingerprint(left, length), buckets)
+            == word_remainder<UInt64>(key_fingerprint(right, length), buckets)
+        proof { assert key_fingerprint(left, length) == key_fingerprint(right, length) }
+    }
+
+    model predicate key_matches(rows: Seq<CountEntry>, bytes: Seq<UInt8>, row: UInt64, key: Seq<UInt8>) {
+        if row < rows.len {
+            if to_natural(rows[row].offset) + rows[row].length <= bytes.len {
+                slice(bytes, rows[row].offset, to_natural(rows[row].offset) + rows[row].length) == key
+            } else { false }
+        } else { false }
+    }
+
+    model predicate rejected_row(rows: Seq<CountEntry>, bytes: Seq<UInt8>, key: Seq<UInt8>, row: UInt64) {
+        if row < rows.len {
+            if rows[row].length == key.len and to_natural(rows[row].offset) + rows[row].length <= bytes.len {
+                exists(byte, key.len,
+                    slice(bytes, rows[row].offset, to_natural(rows[row].offset) + rows[row].length)[byte] != key[byte])
+            } else { true }
+        } else { true }
+    }
+
+    model predicate rejected_marker(rows: Seq<CountEntry>, bytes: Seq<UInt8>, key: Seq<UInt8>, marker: UInt64) {
+        if 0 < marker and marker <= rows.len { rejected_row(rows, bytes, key, to_natural(marker) - 1) }
+        else { true }
+    }
+
+    model predicate rejected_bucket(
+        rows: Seq<CountEntry>, bytes: Seq<UInt8>, buckets: Seq<UInt64>, key: Seq<UInt8>,
+        home: UInt64, distance: UInt64,
+    ) {
+        if distance < buckets.len - home {
+            rejected_marker(rows, bytes, key, buckets[home + distance])
+        } else {
+            rejected_marker(rows, bytes, key, buckets[distance - (buckets.len - home)])
+        }
+    }
+
+    model lemma extend_rejections(
+        rows: Seq<CountEntry>, bytes: Seq<UInt8>, buckets: Seq<UInt64>, key: Seq<UInt8>,
+        home: UInt64, seen: UInt64,
+    ) {
+        requires home < buckets.len and seen < buckets.len
+        requires forall(d, seen, rejected_bucket(rows, bytes, buckets, key, home, d))
+        requires rejected_bucket(rows, bytes, buckets, key, home, seen)
+        ensures forall(d, to_natural(seen) + 1, rejected_bucket(rows, bytes, buckets, key, home, d))
+        proof {
+            assert prove_forall(d, to_natural(seen) + 1, rejected_bucket(rows, bytes, buckets, key, home, d),
+                if d < seen {
+                    instantiate(prior, seen, rejected_bucket(rows, bytes, buckets, key, home, prior), d)
+                } else { d == seen })
+        }
+    }
+
+    model predicate key_absent(rows: Seq<CountEntry>, bytes: Seq<UInt8>, key: Seq<UInt8>) {
+        forall(row, rows.len, if key_matches(rows, bytes, row, key) { false } else { true })
+    }
+
+    model predicate row_key_span(rows: Seq<CountEntry>, bytes: Seq<UInt8>, row: UInt64) {
+        if row < rows.len { to_natural(rows[row].offset) + rows[row].length <= bytes.len }
+        else { false }
+    }
+
+    model predicate distinct_row_keys(rows: Seq<CountEntry>, bytes: Seq<UInt8>, earlier: UInt64, later: UInt64) {
+        if row_key_span(rows, bytes, earlier) and row_key_span(rows, bytes, later) {
+            if slice(bytes, rows[earlier].offset, to_natural(rows[earlier].offset) + rows[earlier].length)
+                == slice(bytes, rows[later].offset, to_natural(rows[later].offset) + rows[later].length) {
+                false
+            } else { true }
+        } else { false }
+    }
+
+    model predicate unique_row(rows: Seq<CountEntry>, bytes: Seq<UInt8>, row: UInt64) {
+        row_key_span(rows, bytes, row)
+            and forall(earlier, row, distinct_row_keys(rows, bytes, earlier, row))
+    }
+
+    model predicate rows_unique(rows: Seq<CountEntry>, bytes: Seq<UInt8>) {
+        forall(row, rows.len, unique_row(rows, bytes, row))
+    }
+
+    model lemma key_window_equality(left: Seq<UInt8>, middle: Seq<UInt8>, right: Seq<UInt8>) {
+        requires left == middle and middle == right
+        ensures left == right
+        proof {
+            assert prove_forall(i, left.len, left[i] == right[i],
+                instantiate(j, left.len, left[j] == middle[j], i)
+                and instantiate(j, middle.len, middle[j] == right[j], i))
+        }
+    }
+
+    model lemma reverse_key_window_equality(left: Seq<UInt8>, right: Seq<UInt8>) {
+        requires left == right
+        ensures right == left
+        proof {
+            assert prove_forall(i, right.len, right[i] == left[i],
+                instantiate(j, left.len, left[j] == right[j], i))
+        }
+    }
+
+    model lemma retain_key_window_difference(
+        left: Seq<UInt8>, right: Seq<UInt8>, retained_left: Seq<UInt8>, retained_right: Seq<UInt8>,
+    ) {
+        requires left == retained_left and retained_right == right
+        requires if left == right { false } else { true }
+        ensures if retained_left == retained_right { false } else { true }
+        proof {
+            // Scope the equality premise to the contradictory case.
+            assert prove_forall(case_index, 1, if retained_left == retained_right { false } else { true },
+                if retained_left == retained_right {
+                    using(key_window_equality(left, retained_left, retained_right))
+                    and using(key_window_equality(left, retained_right, right))
+                } else { true })
+            assert instantiate(case_index, 1,
+                if retained_left == retained_right { false } else { true }, 0)
+        }
+    }
+
+    model lemma ordered_matches_conflict(
+        rows: Seq<CountEntry>, bytes: Seq<UInt8>, key: Seq<UInt8>, earlier: UInt64, later: UInt64,
+    ) {
+        requires rows_unique(rows, bytes) and earlier < later
+        requires key_matches(rows, bytes, earlier, key) and key_matches(rows, bytes, later, key)
+        ensures false
+        proof {
+            assert later < rows.len
+            assert instantiate(i, rows.len, unique_row(rows, bytes, i), later)
+            assert instantiate(i, later, distinct_row_keys(rows, bytes, i, later), earlier)
+            assert using(reverse_key_window_equality(
+                slice(bytes, rows[later].offset, to_natural(rows[later].offset) + rows[later].length), key))
+            assert using(key_window_equality(
+                slice(bytes, rows[earlier].offset, to_natural(rows[earlier].offset) + rows[earlier].length),
+                key, slice(bytes, rows[later].offset, to_natural(rows[later].offset) + rows[later].length)))
+        }
+    }
+
+    model lemma unique_match(rows: Seq<CountEntry>, bytes: Seq<UInt8>, key: Seq<UInt8>, left: UInt64, right: UInt64) {
+        requires rows_unique(rows, bytes)
+        requires key_matches(rows, bytes, left, key) and key_matches(rows, bytes, right, key)
+        ensures left == right
+        proof {
+            assert prove_forall(case_index, 1, if case_index == 0 { left == right } else { true },
+                if left < right { using(ordered_matches_conflict(rows, bytes, key, left, right)) } else {
+                    if right < left { using(ordered_matches_conflict(rows, bytes, key, right, left)) }
+                    else { true }
+                })
+            assert instantiate(case_index, 1, if case_index == 0 { left == right } else { true }, 0)
+        }
+    }
+
+    model lemma rejection_excludes_key(rows: Seq<CountEntry>, bytes: Seq<UInt8>, key: Seq<UInt8>, row: UInt64) {
+        requires rejected_row(rows, bytes, key, row)
+        requires key_matches(rows, bytes, row, key)
+        ensures false
+        proof {
+            assert eliminate(byte, key.len,
+                slice(bytes, rows[row].offset, to_natural(rows[row].offset) + rows[row].length)[byte] != key[byte],
+                false,
+                instantiate(i, slice(bytes, rows[row].offset, to_natural(rows[row].offset) + rows[row].length).len,
+                    slice(bytes, rows[row].offset, to_natural(rows[row].offset) + rows[row].length)[i] == key[i], byte))
+        }
+    }
+
+    model lemma extend_row_rejections(rows: Seq<CountEntry>, bytes: Seq<UInt8>, key: Seq<UInt8>, at: UInt64) {
+        requires at < rows.len
+        requires forall(row, at, rejected_row(rows, bytes, key, row))
+        requires rejected_row(rows, bytes, key, at)
+        ensures forall(row, to_natural(at) + 1, rejected_row(rows, bytes, key, row))
+        proof {
+            assert prove_forall(row, to_natural(at) + 1, rejected_row(rows, bytes, key, row),
+                if row < at {
+                    instantiate(prior, at, rejected_row(rows, bytes, key, prior), row)
+                } else { row == at })
+        }
+    }
+
+    model lemma rejected_rows_exclude_key(rows: Seq<CountEntry>, bytes: Seq<UInt8>, key: Seq<UInt8>) {
+        requires forall(row, rows.len, rejected_row(rows, bytes, key, row))
+        ensures key_absent(rows, bytes, key)
+        proof {
+            assert prove_forall(row, rows.len,
+                if key_matches(rows, bytes, row, key) { false } else { true },
+                if key_matches(rows, bytes, row, key) {
+                    instantiate(prior, rows.len, rejected_row(rows, bytes, key, prior), row)
+                    and using(rejection_excludes_key(rows, bytes, key, row))
+                } else { true })
+        }
+    }
+
+    model predicate bucket_equals(buckets: Seq<UInt64>, home: UInt64, distance: UInt64, marker: UInt64) {
+        if distance < buckets.len - home { buckets[home + distance] == marker }
+        else { buckets[distance - (buckets.len - home)] == marker }
+    }
+
+    model predicate bucket_occupied(buckets: Seq<UInt64>, home: UInt64, distance: UInt64) {
+        if distance < buckets.len - home { buckets[home + distance] > 0 }
+        else { buckets[distance - (buckets.len - home)] > 0 }
+    }
+
+    model predicate bucket_vacant(buckets: Seq<UInt64>, home: UInt64, distance: UInt64) {
+        if distance < buckets.len - home { buckets[home + distance] == 0 }
+        else { buckets[distance - (buckets.len - home)] == 0 }
+    }
+
+    model predicate marker_reached(buckets: Seq<UInt64>, home: UInt64, distance: UInt64, marker: UInt64) {
+        bucket_equals(buckets, home, distance, marker)
+            and forall(prior, distance, bucket_occupied(buckets, home, prior))
+    }
+
+    model predicate marker_reachable(buckets: Seq<UInt64>, home: UInt64, marker: UInt64) {
+        exists(distance, buckets.len, marker_reached(buckets, home, distance, marker))
+    }
+
+    model predicate occupied_cells_unchanged(before: Seq<UInt64>, after: Seq<UInt64>) {
+        forall(i, before.len, if before[i] > 0 { after[i] == before[i] } else { true })
+    }
+
+    model lemma retain_marker(before: Seq<UInt64>, after: Seq<UInt64>, home: UInt64, marker: UInt64) {
+        requires after.len == before.len and home < before.len and marker > 0
+        requires occupied_cells_unchanged(before, after)
+        requires marker_reachable(before, home, marker)
+        ensures marker_reachable(after, home, marker)
+        proof {
+            assert eliminate(d, before.len, marker_reached(before, home, d, marker),
+                marker_reachable(after, home, marker),
+                prove_forall(k, d, bucket_occupied(after, home, k),
+                    instantiate(prior, d, bucket_occupied(before, home, prior), k)
+                    and if k < before.len - home {
+                        instantiate(i, before.len, if before[i] > 0 { after[i] == before[i] } else { true }, home + k)
+                    } else {
+                        instantiate(i, before.len, if before[i] > 0 { after[i] == before[i] } else { true },
+                            k - (before.len - home))
+                    })
+                and if d < before.len - home {
+                    instantiate(i, before.len, if before[i] > 0 { after[i] == before[i] } else { true }, home + d)
+                } else {
+                    instantiate(i, before.len, if before[i] > 0 { after[i] == before[i] } else { true },
+                        d - (before.len - home))
+                }
+                and witness(w, after.len, marker_reached(after, home, w, marker), d))
+        }
+    }
+
+    model lemma stopped_before_marker(buckets: Seq<UInt64>, home: UInt64, marker: UInt64, seen: UInt64) {
+        requires home < buckets.len and marker > 0 and seen <= buckets.len
+        requires if seen < buckets.len { bucket_vacant(buckets, home, seen) } else { true }
+        requires marker_reachable(buckets, home, marker)
+        ensures exists(d, seen, bucket_equals(buckets, home, d, marker))
+        proof {
+            assert eliminate(d, buckets.len, marker_reached(buckets, home, d, marker),
+                exists(r, seen, bucket_equals(buckets, home, r, marker)),
+                if d < seen {
+                    witness(k, seen, bucket_equals(buckets, home, k, marker), d)
+                } else {
+                    if d == seen { bucket_equals(buckets, home, seen, marker) } else {
+                        instantiate(k, d, bucket_occupied(buckets, home, k), seen)
+                    }
+                })
+        }
+    }
+
+    model predicate row_home_matches(
+        rows: Seq<CountEntry>, bytes: Seq<UInt8>, row: UInt64, capacity: UInt64, home: UInt64,
+    ) {
+        if row < rows.len and 0 < capacity {
+            if to_natural(rows[row].offset) + rows[row].length <= bytes.len {
+                home == word_remainder<UInt64>(key_fingerprint(
+                    slice(bytes, rows[row].offset, to_natural(rows[row].offset) + rows[row].length),
+                    rows[row].length), capacity)
+            } else { false }
+        } else { false }
+    }
+
+    model predicate row_placement(
+        rows: Seq<CountEntry>, bytes: Seq<UInt8>, buckets: Seq<UInt64>, row: UInt64, home: UInt64,
+    ) {
+        row_home_matches(rows, bytes, row, buckets.len, home)
+            and marker_reachable(buckets, home, to_natural(row) + 1)
+    }
+
+    model predicate row_indexed(rows: Seq<CountEntry>, bytes: Seq<UInt8>, buckets: Seq<UInt64>, row: UInt64) {
+        exists(home, buckets.len, row_placement(rows, bytes, buckets, row, home))
+    }
+
+    model predicate rows_indexed(rows: Seq<CountEntry>, bytes: Seq<UInt8>, buckets: Seq<UInt64>, used: UInt64) {
+        used <= rows.len and forall(row, used, row_indexed(rows, bytes, buckets, row))
+    }
+
+    model lemma occupied_suffix(buckets: Seq<UInt64>, home: UInt64, distance: UInt64) {
+        requires home < buckets.len and distance <= buckets.len - home
+        requires forall(i, distance, buckets[home + i] > 0)
+        ensures forall(i, distance, bucket_occupied(buckets, home, i))
+        proof {
+            assert prove_forall(i, distance, bucket_occupied(buckets, home, i),
+                instantiate(j, distance, buckets[home + j] > 0, i))
+        }
+    }
+
+    model lemma occupied_wrap(buckets: Seq<UInt64>, home: UInt64, head: UInt64, distance: UInt64) {
+        requires home < buckets.len and head <= home and distance == buckets.len - home + head
+        requires forall(i, buckets.len - home, buckets[home + i] > 0)
+        requires forall(i, head, buckets[i] > 0)
+        ensures forall(i, distance, bucket_occupied(buckets, home, i))
+        proof {
+            assert prove_forall(i, distance, bucket_occupied(buckets, home, i),
+                if i < buckets.len - home {
+                    instantiate(j, buckets.len - home, buckets[home + j] > 0, i)
+                } else {
+                    instantiate(j, head, buckets[j] > 0, i - (buckets.len - home))
+                })
+        }
+    }
+
+    model predicate preserved_key_fields(before: Seq<CountEntry>, after: Seq<CountEntry>, used: UInt64) {
+        forall(i, used, if i < used {
+            before[i].offset == after[i].offset and before[i].length == after[i].length
+        } else { true })
+    }
+
+    model predicate preserved_bytes(before: Seq<UInt8>, after: Seq<UInt8>) {
+        forall(i, before.len, before[i] == after[i])
+    }
+
+    model lemma retain_key_window(
+        before_rows: Seq<CountEntry>, after_rows: Seq<CountEntry>,
+        before_bytes: Seq<UInt8>, after_bytes: Seq<UInt8>, row: UInt64,
+    ) {
+        requires row < before_rows.len and before_rows.len <= after_rows.len
+        requires before_bytes.len <= after_bytes.len
+        requires row_key_span(before_rows, before_bytes, row)
+        requires preserved_key_fields(before_rows, after_rows, before_rows.len)
+        requires preserved_bytes(before_bytes, after_bytes)
+        ensures row_key_span(before_rows, before_bytes, row) and row_key_span(after_rows, after_bytes, row)
+            and slice(before_bytes, before_rows[row].offset, to_natural(before_rows[row].offset) + before_rows[row].length)
+                == slice(after_bytes, after_rows[row].offset, to_natural(after_rows[row].offset) + after_rows[row].length)
+        proof {
+            assert instantiate(i, before_rows.len, if i < before_rows.len {
+                before_rows[i].offset == after_rows[i].offset and before_rows[i].length == after_rows[i].length
+            } else { true }, row)
+            assert row_key_span(after_rows, after_bytes, row)
+            assert row_key_span(before_rows, before_bytes, row)
+            assert prove_forall(byte, slice(before_bytes, before_rows[row].offset,
+                    to_natural(before_rows[row].offset) + before_rows[row].length).len,
+                slice(before_bytes, before_rows[row].offset,
+                    to_natural(before_rows[row].offset) + before_rows[row].length)[byte]
+                == slice(after_bytes, after_rows[row].offset,
+                    to_natural(after_rows[row].offset) + after_rows[row].length)[byte],
+                instantiate(i, before_bytes.len, before_bytes[i] == after_bytes[i],
+                    to_natural(before_rows[row].offset) + byte))
+        }
+    }
+
+    model lemma retain_distinct_row_keys(
+        before_rows: Seq<CountEntry>, after_rows: Seq<CountEntry>,
+        before_bytes: Seq<UInt8>, after_bytes: Seq<UInt8>, earlier: UInt64, later: UInt64,
+    ) {
+        requires earlier < later and later < before_rows.len and before_rows.len <= after_rows.len
+        requires before_bytes.len <= after_bytes.len
+        requires preserved_key_fields(before_rows, after_rows, before_rows.len)
+        requires preserved_bytes(before_bytes, after_bytes)
+        requires distinct_row_keys(before_rows, before_bytes, earlier, later)
+        ensures distinct_row_keys(after_rows, after_bytes, earlier, later)
+        proof {
+            assert using(retain_key_window(before_rows, after_rows, before_bytes, after_bytes, earlier))
+            assert using(retain_key_window(before_rows, after_rows, before_bytes, after_bytes, later))
+            assert using(reverse_key_window_equality(
+                slice(before_bytes, before_rows[later].offset,
+                    to_natural(before_rows[later].offset) + before_rows[later].length),
+                slice(after_bytes, after_rows[later].offset,
+                    to_natural(after_rows[later].offset) + after_rows[later].length)))
+            assert using(retain_key_window_difference(
+                slice(before_bytes, before_rows[earlier].offset,
+                    to_natural(before_rows[earlier].offset) + before_rows[earlier].length),
+                slice(before_bytes, before_rows[later].offset,
+                    to_natural(before_rows[later].offset) + before_rows[later].length),
+                slice(after_bytes, after_rows[earlier].offset,
+                    to_natural(after_rows[earlier].offset) + after_rows[earlier].length),
+                slice(after_bytes, after_rows[later].offset,
+                    to_natural(after_rows[later].offset) + after_rows[later].length)))
+        }
+    }
+
+    model lemma retain_unique_row(
+        before_rows: Seq<CountEntry>, after_rows: Seq<CountEntry>,
+        before_bytes: Seq<UInt8>, after_bytes: Seq<UInt8>, row: UInt64,
+    ) {
+        requires row < before_rows.len and before_rows.len <= after_rows.len
+        requires before_bytes.len <= after_bytes.len
+        requires rows_unique(before_rows, before_bytes)
+        requires preserved_key_fields(before_rows, after_rows, before_rows.len)
+        requires preserved_bytes(before_bytes, after_bytes)
+        ensures unique_row(after_rows, after_bytes, row)
+        proof {
+            assert instantiate(i, before_rows.len, unique_row(before_rows, before_bytes, i), row)
+            assert using(retain_key_window(before_rows, after_rows, before_bytes, after_bytes, row))
+            assert prove_forall(earlier, row, distinct_row_keys(after_rows, after_bytes, earlier, row),
+                instantiate(i, row, distinct_row_keys(before_rows, before_bytes, i, row), earlier)
+                and using(retain_distinct_row_keys(before_rows, after_rows, before_bytes, after_bytes, earlier, row)))
+        }
+    }
+
+    model lemma retain_unique_rows(
+        before_rows: Seq<CountEntry>, after_rows: Seq<CountEntry>,
+        before_bytes: Seq<UInt8>, after_bytes: Seq<UInt8>,
+    ) {
+        requires before_rows.len == after_rows.len and before_bytes.len <= after_bytes.len
+        requires rows_unique(before_rows, before_bytes)
+        requires preserved_key_fields(before_rows, after_rows, before_rows.len)
+        requires preserved_bytes(before_bytes, after_bytes)
+        ensures rows_unique(after_rows, after_bytes)
+        proof {
+            assert prove_forall(row, after_rows.len, unique_row(after_rows, after_bytes, row),
+                using(retain_unique_row(before_rows, after_rows, before_bytes, after_bytes, row)))
+        }
+    }
+
+    model lemma retained_key_matches(
+        before_rows: Seq<CountEntry>, after_rows: Seq<CountEntry>,
+        before_bytes: Seq<UInt8>, after_bytes: Seq<UInt8>, key: Seq<UInt8>, row: UInt64,
+    ) {
+        requires row < before_rows.len and before_rows.len <= after_rows.len
+        requires before_bytes.len <= after_bytes.len
+        requires rows_unique(before_rows, before_bytes)
+        requires preserved_key_fields(before_rows, after_rows, before_rows.len)
+        requires preserved_bytes(before_bytes, after_bytes)
+        requires key_matches(after_rows, after_bytes, row, key)
+        ensures key_matches(before_rows, before_bytes, row, key)
+        proof {
+            assert instantiate(i, before_rows.len, unique_row(before_rows, before_bytes, i), row)
+            assert using(retain_key_window(before_rows, after_rows, before_bytes, after_bytes, row))
+            assert slice(after_bytes, after_rows[row].offset,
+                to_natural(after_rows[row].offset) + after_rows[row].length) == key
+            assert prove_forall(byte,
+                slice(before_bytes, before_rows[row].offset,
+                    to_natural(before_rows[row].offset) + before_rows[row].length).len,
+                slice(before_bytes, before_rows[row].offset,
+                    to_natural(before_rows[row].offset) + before_rows[row].length)[byte] == key[byte],
+                instantiate(i, slice(before_bytes, before_rows[row].offset,
+                    to_natural(before_rows[row].offset) + before_rows[row].length).len,
+                    slice(before_bytes, before_rows[row].offset,
+                        to_natural(before_rows[row].offset) + before_rows[row].length)[i]
+                    == slice(after_bytes, after_rows[row].offset,
+                        to_natural(after_rows[row].offset) + after_rows[row].length)[i], byte)
+                and instantiate(i, slice(after_bytes, after_rows[row].offset,
+                    to_natural(after_rows[row].offset) + after_rows[row].length).len,
+                    slice(after_bytes, after_rows[row].offset,
+                        to_natural(after_rows[row].offset) + after_rows[row].length)[i] == key[i], byte))
+        }
+    }
+
+    model lemma retain_key_absence_prefix(
+        before_rows: Seq<CountEntry>, after_rows: Seq<CountEntry>,
+        before_bytes: Seq<UInt8>, after_bytes: Seq<UInt8>, key: Seq<UInt8>,
+    ) {
+        requires before_rows.len <= after_rows.len and before_bytes.len <= after_bytes.len
+        requires rows_unique(before_rows, before_bytes) and key_absent(before_rows, before_bytes, key)
+        requires preserved_key_fields(before_rows, after_rows, before_rows.len)
+        requires preserved_bytes(before_bytes, after_bytes)
+        ensures forall(row, before_rows.len,
+            if key_matches(after_rows, after_bytes, row, key) { false } else { true })
+        proof {
+            assert prove_forall(row, before_rows.len,
+                if key_matches(after_rows, after_bytes, row, key) { false } else { true },
+                if key_matches(after_rows, after_bytes, row, key) {
+                    using(retained_key_matches(before_rows, after_rows, before_bytes, after_bytes, key, row))
+                    and instantiate(i, before_rows.len,
+                        if key_matches(before_rows, before_bytes, i, key) { false } else { true }, row)
+                } else { true })
+        }
+    }
+
+    model lemma append_key_absence(rows: Seq<CountEntry>, bytes: Seq<UInt8>, key: Seq<UInt8>, at: UInt64) {
+        requires rows.len == to_natural(at) + 1
+        requires forall(row, at, if key_matches(rows, bytes, row, key) { false } else { true })
+        requires rejected_row(rows, bytes, key, at)
+        ensures key_absent(rows, bytes, key)
+        proof {
+            assert prove_forall(row, rows.len, if key_matches(rows, bytes, row, key) { false } else { true },
+                if key_matches(rows, bytes, row, key) {
+                    if row < at {
+                        instantiate(i, at, if key_matches(rows, bytes, i, key) { false } else { true }, row)
+                    } else {
+                        row == at and using(rejection_excludes_key(rows, bytes, key, row))
+                    }
+                } else { true })
+        }
+    }
+
+    model lemma appended_key_is_distinct(
+        before_rows: Seq<CountEntry>, after_rows: Seq<CountEntry>,
+        before_bytes: Seq<UInt8>, after_bytes: Seq<UInt8>, key: Seq<UInt8>, earlier: UInt64, at: UInt64,
+    ) {
+        requires earlier < before_rows.len and at == before_rows.len and at < after_rows.len
+        requires before_bytes.len <= after_bytes.len
+        requires rows_unique(before_rows, before_bytes)
+        requires preserved_key_fields(before_rows, after_rows, before_rows.len)
+        requires preserved_bytes(before_bytes, after_bytes)
+        requires key_absent(before_rows, before_bytes, key)
+        requires key_matches(after_rows, after_bytes, at, key)
+        ensures distinct_row_keys(after_rows, after_bytes, earlier, at)
+        proof {
+            assert instantiate(i, before_rows.len, unique_row(before_rows, before_bytes, i), earlier)
+            assert using(retain_key_window(before_rows, after_rows, before_bytes, after_bytes, earlier))
+            assert row_key_span(after_rows, after_bytes, at)
+            assert slice(after_bytes, after_rows[at].offset,
+                to_natural(after_rows[at].offset) + after_rows[at].length) == key
+            assert instantiate(i, before_rows.len,
+                if key_matches(before_rows, before_bytes, i, key) { false } else { true }, earlier)
+            assert using(retain_key_window_difference(
+                slice(before_bytes, before_rows[earlier].offset,
+                    to_natural(before_rows[earlier].offset) + before_rows[earlier].length), key,
+                slice(after_bytes, after_rows[earlier].offset,
+                    to_natural(after_rows[earlier].offset) + after_rows[earlier].length),
+                slice(after_bytes, after_rows[at].offset,
+                    to_natural(after_rows[at].offset) + after_rows[at].length)))
+        }
+    }
+
+    model lemma new_row_is_unique(
+        before_rows: Seq<CountEntry>, after_rows: Seq<CountEntry>,
+        before_bytes: Seq<UInt8>, after_bytes: Seq<UInt8>, key: Seq<UInt8>, at: UInt64,
+    ) {
+        requires after_rows.len == to_natural(before_rows.len) + 1 and before_bytes.len <= after_bytes.len
+        requires at == before_rows.len
+        requires rows_unique(before_rows, before_bytes)
+        requires preserved_key_fields(before_rows, after_rows, before_rows.len)
+        requires preserved_bytes(before_bytes, after_bytes)
+        requires key_absent(before_rows, before_bytes, key)
+        requires key_matches(after_rows, after_bytes, at, key)
+        ensures unique_row(after_rows, after_bytes, at)
+        proof {
+            assert row_key_span(after_rows, after_bytes, at)
+            assert prove_forall(earlier, at,
+                distinct_row_keys(after_rows, after_bytes, earlier, at),
+                using(appended_key_is_distinct(before_rows, after_rows, before_bytes, after_bytes, key, earlier, at)))
+        }
+    }
+
+    model lemma append_unique_row(
+        before_rows: Seq<CountEntry>, after_rows: Seq<CountEntry>,
+        before_bytes: Seq<UInt8>, after_bytes: Seq<UInt8>, key: Seq<UInt8>,
+    ) {
+        requires after_rows.len == to_natural(before_rows.len) + 1 and before_bytes.len <= after_bytes.len
+        requires rows_unique(before_rows, before_bytes)
+        requires preserved_key_fields(before_rows, after_rows, before_rows.len)
+        requires preserved_bytes(before_bytes, after_bytes)
+        requires key_absent(before_rows, before_bytes, key)
+        requires key_matches(after_rows, after_bytes, before_rows.len, key)
+        ensures rows_unique(after_rows, after_bytes)
+        proof {
+            assert prove_forall(row, after_rows.len, unique_row(after_rows, after_bytes, row),
+                if row < before_rows.len {
+                    using(retain_unique_row(before_rows, after_rows, before_bytes, after_bytes, row))
+                } else {
+                    row == before_rows.len
+                    and key_matches(after_rows, after_bytes, row, key)
+                    and using(new_row_is_unique(before_rows, after_rows, before_bytes, after_bytes, key, row))
+                })
+        }
+    }
+
+    model lemma extend_indexed_rows(
+        before_rows: Seq<CountEntry>, after_rows: Seq<CountEntry>,
+        before_bytes: Seq<UInt8>, after_bytes: Seq<UInt8>, buckets: Seq<UInt64>, used: UInt64,
+    ) {
+        requires used <= after_rows.len and before_bytes.len <= after_bytes.len
+        requires rows_indexed(before_rows, before_bytes, buckets, used)
+        requires preserved_key_fields(before_rows, after_rows, used)
+        requires preserved_bytes(before_bytes, after_bytes)
+        ensures rows_indexed(after_rows, after_bytes, buckets, used)
+        proof {
+            assert prove_forall(row, used, row_indexed(after_rows, after_bytes, buckets, row),
+                instantiate(prior, used, row_indexed(before_rows, before_bytes, buckets, prior), row)
+                and instantiate(prior, used, if prior < used {
+                    before_rows[prior].offset == after_rows[prior].offset
+                        and before_rows[prior].length == after_rows[prior].length
+                } else { true }, row)
+                and eliminate(home, buckets.len, row_placement(before_rows, before_bytes, buckets, row, home),
+                    row_indexed(after_rows, after_bytes, buckets, row),
+                    prove_forall(byte,
+                        slice(before_bytes, before_rows[row].offset,
+                            to_natural(before_rows[row].offset) + before_rows[row].length).len,
+                        slice(before_bytes, before_rows[row].offset,
+                            to_natural(before_rows[row].offset) + before_rows[row].length)[byte]
+                        == slice(after_bytes, after_rows[row].offset,
+                            to_natural(after_rows[row].offset) + after_rows[row].length)[byte],
+                        instantiate(prior_byte, before_bytes.len, before_bytes[prior_byte] == after_bytes[prior_byte],
+                            to_natural(before_rows[row].offset) + byte))
+                    and slice(before_bytes, before_rows[row].offset,
+                        to_natural(before_rows[row].offset) + before_rows[row].length)
+                        == slice(after_bytes, after_rows[row].offset,
+                            to_natural(after_rows[row].offset) + after_rows[row].length)
+                    and key_fingerprint(slice(before_bytes, before_rows[row].offset,
+                        to_natural(before_rows[row].offset) + before_rows[row].length), before_rows[row].length)
+                        == key_fingerprint(slice(after_bytes, after_rows[row].offset,
+                            to_natural(after_rows[row].offset) + after_rows[row].length), after_rows[row].length)
+                    and word_remainder<UInt64>(key_fingerprint(slice(before_bytes, before_rows[row].offset,
+                        to_natural(before_rows[row].offset) + before_rows[row].length), before_rows[row].length), buckets.len)
+                        == word_remainder<UInt64>(key_fingerprint(slice(after_bytes, after_rows[row].offset,
+                            to_natural(after_rows[row].offset) + after_rows[row].length), after_rows[row].length), buckets.len)
+                    and row_home_matches(after_rows, after_bytes, row, buckets.len, home)
+                    and witness(new_home, buckets.len,
+                        row_placement(after_rows, after_bytes, buckets, row, new_home), home)))
+        }
+    }
+
+    model lemma fill_first_vacancy(before: Seq<UInt64>, after: Seq<UInt64>, home: UInt64,
+                                  distance: UInt64, at: UInt64, marker: UInt64) {
+        requires home < before.len and distance < before.len and marker > 0
+        requires if distance < before.len - home { at == home + distance }
+            else { at == distance - (before.len - home) }
+        requires bucket_vacant(before, home, distance)
+        requires forall(prior, distance, bucket_occupied(before, home, prior))
+        requires after.len == before.len and at < after.len and after[at] == marker
+        requires forall(i, before.len, if i != at { after[i] == before[i] } else { true })
+        ensures after.len == before.len
+            and occupied_cells_unchanged(before, after)
+            and marker_reached(after, home, distance, marker)
+        proof {
+            assert before[at] == 0
+            assert prove_forall(i, before.len, if before[i] > 0 { after[i] == before[i] } else { true },
+                if i == at { before[i] == before[at] and before[i] == 0 } else {
+                    instantiate(slot, before.len, if slot != at { after[slot] == before[slot] } else { true }, i)
+                })
+            assert prove_forall(i, distance, bucket_occupied(after, home, i),
+                if i < before.len - home {
+                    instantiate(prior, distance, bucket_occupied(before, home, prior), i)
+                    and instantiate(slot, before.len,
+                        if before[slot] > 0 { after[slot] == before[slot] } else { true }, home + i)
+                } else {
+                    instantiate(prior, distance, bucket_occupied(before, home, prior), i)
+                    and instantiate(slot, before.len,
+                        if before[slot] > 0 { after[slot] == before[slot] } else { true },
+                        i - (before.len - home))
+                })
+            assert if distance < after.len - home {
+                home + distance == at and after[home + distance] == after[at]
+            } else {
+                distance - (after.len - home) == at and after[distance - (after.len - home)] == after[at]
+            }
+            assert bucket_equals(after, home, distance, marker)
+        }
+    }
+
+    model lemma retain_indexed_rows(rows: Seq<CountEntry>, bytes: Seq<UInt8>, before: Seq<UInt64>,
+                                   after: Seq<UInt64>, used: UInt64) {
+        requires before.len == after.len
+        requires occupied_cells_unchanged(before, after)
+        requires rows_indexed(rows, bytes, before, used)
+        ensures rows_indexed(rows, bytes, after, used)
+        proof {
+            assert prove_forall(row, used, row_indexed(rows, bytes, after, row),
+                instantiate(i, used, row_indexed(rows, bytes, before, i), row)
+                and eliminate(h, before.len,
+                    row_placement(rows, bytes, before, row, h),
+                    row_indexed(rows, bytes, after, row),
+                    using(retain_marker(before, after, h, to_natural(row) + 1))
+                    and h < after.len
+                    and word_remainder<UInt64>(key_fingerprint(
+                        slice(bytes, rows[row].offset, to_natural(rows[row].offset) + rows[row].length),
+                        rows[row].length), before.len)
+                        == word_remainder<UInt64>(key_fingerprint(
+                            slice(bytes, rows[row].offset, to_natural(rows[row].offset) + rows[row].length),
+                            rows[row].length), after.len)
+                    and row_home_matches(rows, bytes, row, after.len, h)
+                    and witness(w, after.len,
+                        row_placement(rows, bytes, after, row, w), h)))
+        }
+    }
+
+    model lemma complete_index(rows: Seq<CountEntry>, bytes: Seq<UInt8>, buckets: Seq<UInt64>,
+                                used: UInt64, appended: UInt64, home: UInt64, distance: UInt64) {
+        requires used < rows.len and appended == used + 1
+        requires distance < buckets.len and home < buckets.len
+        requires rows_indexed(rows, bytes, buckets, used)
+        requires row_home_matches(rows, bytes, used, buckets.len, home)
+        requires marker_reached(buckets, home, distance, appended)
+        ensures rows_indexed(rows, bytes, buckets, appended)
+        proof {
+            assert prove_forall(row, appended, row_indexed(rows, bytes, buckets, row),
+                if row < used {
+                    instantiate(i, used, row_indexed(rows, bytes, buckets, i), row)
+                } else {
+                    row == used and rows[row].offset == rows[used].offset and rows[row].length == rows[used].length
+                    and to_natural(rows[row].offset) + rows[row].length <= bytes.len
+                    and slice(bytes, rows[row].offset, to_natural(rows[row].offset) + rows[row].length)
+                        == slice(bytes, rows[used].offset, to_natural(rows[used].offset) + rows[used].length)
+                    and word_remainder<UInt64>(key_fingerprint(
+                        slice(bytes, rows[row].offset, to_natural(rows[row].offset) + rows[row].length),
+                        rows[row].length), buckets.len)
+                        == word_remainder<UInt64>(key_fingerprint(
+                            slice(bytes, rows[used].offset, to_natural(rows[used].offset) + rows[used].length),
+                            rows[used].length), buckets.len)
+                    and row_home_matches(rows, bytes, row, buckets.len, home)
+                    and witness(d, buckets.len, marker_reached(buckets, home, d, to_natural(row) + 1), distance)
+                    and witness(h, buckets.len, row_placement(rows, bytes, buckets, row, h), home)
+                })
+        }
+    }
+
+    model lemma stopped_excludes_key(
+        rows: Seq<CountEntry>, bytes: Seq<UInt8>, buckets: Seq<UInt64>, key: Seq<UInt8>,
+        home: UInt64, seen: UInt64,
+    ) {
+        requires home < buckets.len and seen <= buckets.len
+        requires rows_indexed(rows, bytes, buckets, rows.len)
+        requires home == word_remainder<UInt64>(key_fingerprint(key, key.len), buckets.len)
+        requires if seen < buckets.len { bucket_vacant(buckets, home, seen) } else { true }
+        requires forall(d, seen, rejected_bucket(rows, bytes, buckets, key, home, d))
+        ensures key_absent(rows, bytes, key)
+        proof {
+            assert prove_forall(row, rows.len,
+                if key_matches(rows, bytes, row, key) { false } else { true },
+                if key_matches(rows, bytes, row, key) {
+                    instantiate(candidate, rows.len,
+                        row_indexed(rows, bytes, buckets, candidate), row)
+                    and eliminate(saved_home, buckets.len,
+                        row_placement(rows, bytes, buckets, row, saved_home),
+                        false,
+                        using(same_key_home(
+                            slice(bytes, rows[row].offset, to_natural(rows[row].offset) + rows[row].length),
+                            key, rows[row].length, buckets.len))
+                        and word_remainder<UInt64>(key_fingerprint(key, rows[row].length), buckets.len)
+                            == word_remainder<UInt64>(key_fingerprint(key, key.len), buckets.len)
+                        and saved_home == home
+                        and using(stopped_before_marker(buckets, saved_home, to_natural(row) + 1, seen))
+                        and eliminate(distance, seen,
+                            bucket_equals(buckets, saved_home, distance, to_natural(row) + 1),
+                            false,
+                            bucket_equals(buckets, home, distance, to_natural(row) + 1)
+                            and instantiate(d, seen,
+                                rejected_bucket(rows, bytes, buckets, key, home, d),
+                                distance)
+                            and using(rejection_excludes_key(rows, bytes, key, row))))
+                } else { true })
+        }
+    }
+
+    model predicate optional_index(rows: Seq<CountEntry>, bytes: Seq<UInt8>, buckets: Seq<UInt64>, used: UInt64) {
+        if buckets.len == 0 { true } else { rows_indexed(rows, bytes, buckets, used) }
+    }
+
+    function find_exact(
+        rows: &Slice<CountEntry>, bytes: &Slice<UInt8>, buckets: &Slice<UInt64>, key: &Slice<UInt8>,
+    ) -> Option<CountHit> effects { read(rows), read(bytes), read(buckets), read(key) }
+        requires forall(row, rows.len, to_natural(snapshot(rows)[row].offset) + snapshot(rows)[row].length <= bytes.len)
+        requires optional_index(snapshot(rows), snapshot(bytes), snapshot(buckets), rows.len)
+        ensures match result {
+            Some(found) => if found.index < rows.len {
+                found.offset == rows[found.index].offset and found.count == rows[found.index].count
+                    and key_matches(snapshot(rows), snapshot(bytes), found.index, snapshot(key))
+            } else { false },
+            None => key_absent(snapshot(rows), snapshot(bytes), snapshot(key)),
+        }
+        terminates
+
+    function start() -> Result<Counts, AllocationError> effects { host_io }
+        ensures match result {
+            Success(table) => table.rows.len == 0 and table.bytes.len == 0 and table.buckets.len == 0
+                and rows_unique(snapshot(table.rows), snapshot(table.bytes)),
+            Error(_) => true,
+        }
+
+    // Insert a new byte key with count one or increment its existing count.
+    // The caller carries a table returned by this capability. Use collect to
+    // consume it before decoding an entry's offset and length against bytes.
+    function observe(table: Counts, key: &Slice<UInt8>) -> Result<Counts, CountFailure>
+        effects { host_io, read(key) }
+
+    function find(rows: &Slice<CountEntry>, bytes: &Slice<UInt8>, buckets: &Slice<UInt64>, key: &Slice<UInt8>)
+        -> Option<CountHit> effects { read(rows), read(bytes), read(buckets), read(key) }
+        ensures match result {
+            Some(found) => if found.index < rows.len {
+                found.offset == rows[found.index].offset and found.count == rows[found.index].count
+                    and rows[found.index].length == key.len
+                    and same_bytes(bytes, found.offset, key, 0, key.len)
+            } else { false },
+            None => true,
+        }
+        terminates
+
+    function increment_at(
+        rows_input: Storage<CountEntry>, bytes: Storage<UInt8>, buckets: Storage<UInt64>, index: UInt64,
+    ) -> Result<Counts, CountFailure>
+        requires index < rows_input.len
+        ensures match result {
+            Success(table) => if index < table.rows.len {
+                table.rows.len == old(rows_input.len)
+                    and table.rows[index].offset == old(rows_input[index].offset)
+                    and table.rows[index].length == old(rows_input[index].length)
+                    and table.rows[index].count == to_natural(old(rows_input[index].count)) + 1
+                    and same_elements_range(table.rows, old(rows_input), 0, index)
+                    and same_elements_range(table.rows, old(rows_input), to_natural(index) + 1,
+                        old(rows_input.len) - to_natural(index) - 1)
+                    and same_elements(table.bytes, old(bytes)) and same_elements(table.buckets, old(buckets))
+            } else { false },
+            Error(failure) => old(rows_input[index].count) == 18446744073709551615
+                and same_elements(failure.original.rows, old(rows_input))
+                and same_elements(failure.original.bytes, old(bytes))
+                and same_elements(failure.original.buckets, old(buckets)),
+        }
+        terminates
+
+    // Return the exact changed row and its complete key window. On failure
+    // the initialized rows and arena bytes have their original contents.
+    function observe_entry(
+        input: Storage<CountEntry>, arena: Storage<UInt8>, buckets: Storage<UInt64>, key: &Slice<UInt8>,
+    ) -> CountObservation effects { host_io, read(key) }
+        ensures match result {
+            Incremented(change) => same_bytes(change.table.bytes, change.offset, key, 0, key.len)
+                and if change.index < change.table.rows.len {
+                    change.table.rows.len == old(input.len)
+                        and exists(chosen, old(input.len), old(input[chosen].count) == change.previous, change.index)
+                        and exists(chosen, old(input.len), old(input[chosen].offset) == change.offset, change.index)
+                        and exists(chosen, old(input.len), old(input[chosen].length) == key.len, change.index)
+                        and change.table.rows[change.index].count == to_natural(change.previous) + 1
+                        and change.table.rows[change.index].offset == change.offset
+                        and change.table.rows[change.index].length == key.len
+                        and same_elements_range(change.table.rows, old(input), 0, change.index)
+                        and same_elements_range(change.table.rows, old(input), to_natural(change.index) + 1,
+                            old(input.len) - to_natural(change.index) - 1)
+                        and same_elements(change.table.bytes, old(arena))
+                        and same_elements(change.table.buckets, old(buckets))
+                } else { false },
+            Appended(change) => same_bytes(change.table.bytes, change.offset, key, 0, key.len)
+                and if change.index < change.table.rows.len {
+                    change.index == old(input.len) and change.table.rows.len == old(input.len) + 1
+                        and change.offset == old(arena.len) and change.table.bytes.len == old(arena.len) + key.len
+                        and change.previous == 0 and change.table.rows[change.index].count == 1
+                        and change.table.rows[change.index].offset == change.offset
+                        and change.table.rows[change.index].length == key.len
+                        and same_elements_range(change.table.rows, old(input), 0, old(input.len))
+                        and same_elements_range(change.table.bytes, old(arena), 0, old(arena.len))
+                } else { false },
+            Failed(failure) => same_elements(failure.original.rows, old(input))
+                and same_elements(failure.original.bytes, old(arena)),
+        }
+
+    // Use the caller's strict upper bound to rule out a saturated hit.
+    // A failed reservation returns the original logical rows and arena.
+    function observe_bounded(
+        input: Storage<CountEntry>, arena: Storage<UInt8>, buckets: Storage<UInt64>, key: &Slice<UInt8>, bound: UInt64,
+    ) -> Result<Counts, CountReservationFailure> effects { host_io, read(key) }
+        requires bound < 18446744073709551615 and forall(row, input.len, input[row].count <= bound)
+        ensures match result {
+            Success(table) => forall(row, table.rows.len, table.rows[row].count <= to_natural(bound) + 1),
+            Error(failure) => same_elements(failure.original.rows, old(input))
+                and same_elements(failure.original.bytes, old(arena)),
+        }
+
+    function observe_bounded_entry(
+        input: Storage<CountEntry>, arena: Storage<UInt8>, buckets: Storage<UInt64>, key: &Slice<UInt8>, bound: UInt64,
+    ) -> BoundedCountObservation effects { host_io, read(key) }
+        requires bound < 18446744073709551615 and forall(row, input.len, input[row].count <= bound)
+        requires rows_unique(snapshot(input), snapshot(arena))
+        requires optional_index(snapshot(input), snapshot(arena), snapshot(buckets), input.len)
+        ensures match result {
+            BoundedIncremented(change) => rows_unique(snapshot(change.table.rows), snapshot(change.table.bytes))
+                and optional_index(snapshot(change.table.rows), snapshot(change.table.bytes),
+                    snapshot(change.table.buckets), change.table.rows.len)
+                and same_bytes(change.table.bytes, change.offset, key, 0, key.len)
+                and forall(row, change.table.rows.len, change.table.rows[row].count <= to_natural(bound) + 1)
+                and if change.index < change.table.rows.len {
+                    change.table.rows.len == old(input.len)
+                        and exists(chosen, old(input.len), old(input[chosen].count) == change.previous, change.index)
+                        and exists(chosen, old(input.len), old(input[chosen].offset) == change.offset, change.index)
+                        and exists(chosen, old(input.len), old(input[chosen].length) == key.len, change.index)
+                        and change.table.rows[change.index].count == to_natural(change.previous) + 1
+                        and change.table.rows[change.index].offset == change.offset
+                        and change.table.rows[change.index].length == key.len
+                        and same_elements_range(change.table.rows, old(input), 0, change.index)
+                        and same_elements_range(change.table.rows, old(input), to_natural(change.index) + 1,
+                            old(input.len) - to_natural(change.index) - 1)
+                        and same_elements(change.table.bytes, old(arena))
+                        and same_elements(change.table.buckets, old(buckets))
+                        and preserved_key_fields(old(snapshot(input)), snapshot(change.table.rows), old(input.len))
+                        and preserved_bytes(old(snapshot(arena)), snapshot(change.table.bytes))
+                } else { false },
+            BoundedAppended(change) => rows_unique(snapshot(change.table.rows), snapshot(change.table.bytes))
+                and optional_index(snapshot(change.table.rows), snapshot(change.table.bytes),
+                    snapshot(change.table.buckets), change.table.rows.len)
+                and key_absent(old(snapshot(input)), old(snapshot(arena)), snapshot(key))
+                and same_bytes(change.table.bytes, change.offset, key, 0, key.len)
+                and forall(row, change.table.rows.len, change.table.rows[row].count <= to_natural(bound) + 1)
+                and if change.index < change.table.rows.len {
+                    change.index == old(input.len) and change.table.rows.len == old(input.len) + 1
+                        and change.offset == old(arena.len) and change.table.bytes.len == old(arena.len) + key.len
+                        and change.previous == 0 and change.table.rows[change.index].count == 1
+                        and change.table.rows[change.index].offset == change.offset
+                        and change.table.rows[change.index].length == key.len
+                        and same_elements_range(change.table.rows, old(input), 0, old(input.len))
+                        and same_elements_range(change.table.bytes, old(arena), 0, old(arena.len))
+                        and preserved_key_fields(old(snapshot(input)), snapshot(change.table.rows), old(input.len))
+                        and preserved_bytes(old(snapshot(arena)), snapshot(change.table.bytes))
+                } else { false },
+            BoundedFailed(failure) => rows_unique(snapshot(failure.original.rows), snapshot(failure.original.bytes))
+                and optional_index(snapshot(failure.original.rows), snapshot(failure.original.bytes),
+                    snapshot(failure.original.buckets), failure.original.rows.len)
+                and same_elements(failure.original.rows, old(input))
+                and same_elements(failure.original.bytes, old(arena)),
+        }
+
+    function collect(table: Counts) -> ReadyCounts effects { host_io }
+        ensures same_elements(result.entries, old(table.rows))
+            and same_allocation(result.entries, old(table.rows))
+            and same_elements(result.bytes, old(table.bytes))
+            and same_allocation(result.bytes, old(table.bytes))
+    function close(table: Counts) -> () effects { host_io }
+}

@@ -1,0 +1,69 @@
+const POOL_VACANT: UInt8 = 0
+const POOL_AVAILABLE: UInt8 = 1
+const POOL_BORROWED: UInt8 = 2
+const POOL_EXHAUSTED: UInt8 = 3
+const POOL_MAX_GENERATION: UInt64 = 18446744073709551615
+
+record PoolSlot { id: UInt64, generation: UInt64, phase: UInt8 }
+record PoolLease { slot_id: UInt64, generation: UInt64 }
+record PoolTransition { slot: PoolSlot, applied: Bool }
+enum PoolCheckout { PoolAcquired(PoolSlot, PoolLease), PoolUnavailable(PoolSlot) }
+enum PoolReturn { PoolReturnKeep(PoolSlot), PoolReturnClose(PoolSlot), PoolReturnRejected(PoolSlot) }
+
+contract SqlPool {
+    function new_slot(id: UInt64) -> PoolSlot
+        ensures result.id == id and result.generation == 0 and result.phase == POOL_VACANT
+        terminates
+
+    // Accept an already-open idle connection into a vacant slot.
+    function offer(prior: &PoolSlot) -> PoolTransition effects { read(prior) }
+        requires prior.phase <= POOL_EXHAUSTED
+        ensures result.slot.id == prior.id and result.slot.generation == prior.generation
+            and (if prior.phase == POOL_VACANT and prior.generation < POOL_MAX_GENERATION {
+                result.applied and result.slot.phase == POOL_AVAILABLE
+            } else { result.applied == false and result.slot.phase == prior.phase })
+        terminates
+
+    function checkout(prior: &PoolSlot) -> PoolCheckout effects { read(prior) }
+        requires prior.phase <= POOL_EXHAUSTED
+        ensures match result {
+            PoolAcquired(next, lease) => prior.phase == POOL_AVAILABLE
+                and prior.generation < POOL_MAX_GENERATION and next.id == prior.id
+                and next.phase == POOL_BORROWED and to_natural(next.generation) == to_natural(prior.generation) + 1
+                and lease.slot_id == next.id and lease.generation == next.generation,
+            PoolUnavailable(next) => next.id == prior.id and next.generation == prior.generation
+                and next.phase == prior.phase
+                and (if prior.phase == POOL_AVAILABLE { prior.generation == POOL_MAX_GENERATION } else { true }),
+        }
+        terminates
+
+    // Reuse only a driver-owned connection known to be idle and in autocommit.
+    function give_back(prior: &PoolSlot, lease: &PoolLease, reusable: Bool) -> PoolReturn
+        effects { read(prior), read(lease) }
+        requires prior.phase <= POOL_EXHAUSTED
+        ensures match result {
+            PoolReturnKeep(next) => prior.phase == POOL_BORROWED and prior.id == lease.slot_id
+                and prior.generation == lease.generation and lease.generation != 0
+                and reusable and prior.generation < POOL_MAX_GENERATION
+                and next.id == prior.id and next.generation == prior.generation and next.phase == POOL_AVAILABLE,
+            PoolReturnClose(next) => prior.phase == POOL_BORROWED and prior.id == lease.slot_id
+                and prior.generation == lease.generation and lease.generation != 0
+                and next.id == prior.id and next.generation == prior.generation
+                and (if prior.generation == POOL_MAX_GENERATION {
+                    next.phase == POOL_EXHAUSTED
+                } else { reusable == false and next.phase == POOL_VACANT }),
+            PoolReturnRejected(next) => next.id == prior.id and next.generation == prior.generation
+                and next.phase == prior.phase and (prior.phase != POOL_BORROWED or prior.id != lease.slot_id
+                    or prior.generation != lease.generation or lease.generation == 0),
+        }
+        terminates
+
+    // An applied eviction transfers an idle connection to the caller for close.
+    function evict(prior: &PoolSlot) -> PoolTransition effects { read(prior) }
+        requires prior.phase <= POOL_EXHAUSTED
+        ensures result.slot.id == prior.id and result.slot.generation == prior.generation
+            and (if prior.phase == POOL_AVAILABLE {
+                result.applied and result.slot.phase == POOL_VACANT
+            } else { result.applied == false and result.slot.phase == prior.phase })
+        terminates
+}

@@ -1,0 +1,405 @@
+// Copyright Bret Taylor
+
+// The package checker keeps dense affine rows only while reconstructing a
+// leaf. The wire carries the standard canonical key and its certificate.
+const PACKAGE_AFFINE_ROWS: UnsignedWord = 512
+const PACKAGE_AFFINE_COUNT: UnsignedWord = PACKAGE_AFFINE_ROWS * LINEAR_ROW_WORDS
+const PACKAGE_AFFINE_PREMISES: UnsignedWord = 128
+const PACKAGE_AFFINE_PREMISE_WORDS: UnsignedWord = PACKAGE_AFFINE_PREMISES * LINEAR_ROW_WORDS
+const PACKAGE_AFFINE_CERTIFICATE_MAX: UnsignedWord = PROOF_CACHE_ENTRY_HEADER + 4 + 37 * LINEAR_MAX_STEPS
+const PACKAGE_AFFINE_LEAF_HEADER: UnsignedWord = 35
+const PACKAGE_AFFINE_LEAF_ROW_HEADER: UnsignedWord = 17
+const PACKAGE_AFFINE_LEAF_TERM_BYTES: UnsignedWord = 17
+
+function package_affine_new_row(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    left: UnsignedWord, right: UnsignedWord, subtract: Bool, shift: ProofInteger, normalize: Bool)
+    -> UnsignedWord effects { read(rows), write(rows) } {
+    let next = rows[PACKAGE_AFFINE_COUNT]
+    if next >= PACKAGE_AFFINE_ROWS or left >= next or right >= next or shift.valid == false { return 0 }
+    let mutable column: UnsignedWord = 0
+    while column <= symbols {
+        let a = linear_coefficient(&rows, left, column)
+        let b = linear_coefficient(&rows, right, column)
+        let joined = if subtract { proof_integer_subtract(a, b) } else { proof_integer_add(a, b) }
+        let value = if column == 0 { proof_integer_add(joined, shift) } else { joined }
+        if linear_set_coefficient(rows, next, column, value) == false { return 0 }
+        column = column + 1
+    }
+    if normalize and linear_normalize(rows, next, symbols) == false { return 0 }
+    package_affine_intern_row(rows, symbols, next)
+}
+
+function package_affine_intern_row(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    next: UnsignedWord) -> UnsignedWord effects { read(rows), write(rows) } {
+    let mutable seen: UnsignedWord = 1
+    while seen < next {
+        if linear_same_row(&rows, seen, next, symbols) { return seen }
+        seen = seen + 1
+    }
+    rows[PACKAGE_AFFINE_COUNT] = next + 1
+    next
+}
+
+function package_affine_product(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    left: UnsignedWord, right: UnsignedWord) -> UnsignedWord effects { read(rows), write(rows) } {
+    let next = rows[PACKAGE_AFFINE_COUNT]
+    if next >= PACKAGE_AFFINE_ROWS or left >= next or right >= next { return 0 }
+    let fixed = if linear_constant_row(&rows, left, symbols) { left }
+        else if linear_constant_row(&rows, right, symbols) { right } else { return 0 }
+    let scaled = if fixed == left { right } else { left }
+    let factor = linear_coefficient(&rows, fixed, 0)
+    let mutable column: UnsignedWord = 0
+    while column <= symbols {
+        let coefficient = linear_coefficient(&rows, scaled, column)
+        if linear_set_coefficient(rows, next, column, proof_integer_scale(coefficient, factor)) == false { return 0 }
+        column = column + 1
+    }
+    package_affine_intern_row(rows, symbols, next)
+}
+
+function package_affine_literal(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord, value: UnsignedWord)
+    -> UnsignedWord effects { read(rows), write(rows) } {
+    package_affine_new_row(rows, symbols, 0, 0, false, proof_integer(value), false)
+}
+
+function package_affine_initial_rows(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord)
+    -> Bool effects { read(rows), write(rows) } {
+    rows[PACKAGE_AFFINE_COUNT] = symbols + 1
+    let mutable symbol: UnsignedWord = 1
+    while symbol <= symbols {
+        if linear_set_coefficient(rows, symbol, symbol, proof_integer(1)) == false { return false }
+        symbol = symbol + 1
+    }
+    true
+}
+
+// Equal coefficients leave only a signed 128-bit constant comparison.
+function package_affine_covers_fact(rows: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    premise: UnsignedWord, wanted: UnsignedWord) -> Bool effects { read(rows) } {
+    if wanted == 0 or premise == 0 { return false }
+    if premise == wanted { return true }
+    if package_affine_coefficients_match(rows, premise, wanted, symbols) == false { return false }
+    let lower = linear_coefficient(rows, premise, 0)
+    let higher = linear_coefficient(rows, wanted, 0)
+    if lower.valid == false or higher.valid == false { return false }
+    let lower_negative = proof_integer_negative(lower)
+    let higher_negative = proof_integer_negative(higher)
+    if lower_negative != higher_negative { return lower_negative }
+    lower.high < higher.high or lower.high == higher.high and lower.low <= higher.low
+}
+
+const PACKAGE_AFFINE_DIFFERENCE_ENDPOINTS: UnsignedWord = LINEAR_SYMBOLS + 1
+
+record PackageAffineDifference { valid: Bool, positive: UnsignedWord, negative: UnsignedWord }
+
+function package_affine_difference(rows: &Slice<UnsignedWord>, symbols: UnsignedWord, row: UnsignedWord)
+    -> PackageAffineDifference effects { read(rows) } {
+    let invalid = PackageAffineDifference { valid: false, positive: 0, negative: 0 }
+    let one = proof_integer(1)
+    let minus_one = proof_integer_negate(one)
+    let mutable positive: UnsignedWord = 0
+    let mutable negative: UnsignedWord = 0
+    let mutable symbol: UnsignedWord = 1
+    while symbol <= symbols {
+        let coefficient = linear_coefficient(rows, row, symbol)
+        if coefficient.valid == false { return invalid }
+        if proof_integer_zero(coefficient) == false {
+            if positive == 0 and proof_integer_order(coefficient, one) == 0 { positive = symbol }
+            else if negative == 0 and proof_integer_order(coefficient, minus_one) == 0 { negative = symbol }
+            else { return invalid }
+        };
+        symbol = symbol + 1
+    }
+    PackageAffineDifference { valid: positive != 0 or negative != 0, positive: positive, negative: negative }
+}
+
+function package_affine_covers_difference_chain(rows: &Slice<UnsignedWord>, normalized: &Slice<UnsignedWord>,
+    symbols: UnsignedWord, premises: &Slice<UnsignedWord>, wanted: UnsignedWord) -> Bool effects { read(rows), read(normalized), read(premises) } {
+    let goal = package_affine_difference(normalized, symbols, wanted)
+    if goal.valid == false or premises.len > PACKAGE_AFFINE_PREMISES { return false }
+    let required = linear_coefficient(normalized, wanted, 0)
+    let mutable starts: [UnsignedWord; PACKAGE_AFFINE_PREMISES] = [0; PACKAGE_AFFINE_PREMISES]
+    let mutable ends: [UnsignedWord; PACKAGE_AFFINE_PREMISES] = [0; PACKAGE_AFFINE_PREMISES]
+    let mutable row_ids: [UnsignedWord; PACKAGE_AFFINE_PREMISES] = [0; PACKAGE_AFFINE_PREMISES]
+    let mutable edge_count: UnsignedWord = 0
+    let mutable index: UnsignedWord = 0
+    while index < premises.len {
+        let row = premises[index]
+        let bound = package_affine_difference(rows, symbols, row)
+        if bound.valid {
+            starts[edge_count] = bound.negative
+            ends[edge_count] = bound.positive
+            row_ids[edge_count] = row
+            edge_count = edge_count + 1
+        };
+        index = index + 1
+    }
+    let mutable seen: [UInt8; PACKAGE_AFFINE_DIFFERENCE_ENDPOINTS] = [0; PACKAGE_AFFINE_DIFFERENCE_ENDPOINTS]
+    let mutable lower: [UnsignedWord; PACKAGE_AFFINE_DIFFERENCE_ENDPOINTS] = [0; PACKAGE_AFFINE_DIFFERENCE_ENDPOINTS]
+    let mutable upper: [UnsignedWord; PACKAGE_AFFINE_DIFFERENCE_ENDPOINTS] = [0; PACKAGE_AFFINE_DIFFERENCE_ENDPOINTS]
+    seen[goal.negative] = 1
+    let mutable pass: UnsignedWord = 0
+    while pass < edge_count {
+        let mutable changed = false
+        index = 0
+        while index < edge_count {
+            let source = starts[index]
+            let destination = ends[index]
+            if seen[source] != 0 {
+                let source_bound = ProofInteger { low: lower[source], high: upper[source], valid: true }
+                let current = ProofInteger { low: lower[destination], high: upper[destination], valid: true }
+                let sum = proof_integer_add(source_bound, linear_coefficient(rows, row_ids[index], 0))
+                if sum.valid and (seen[destination] == 0 or proof_integer_order(sum, current) == 1) {
+                    if destination == goal.positive and proof_integer_order(sum, required) <= 1 { return true }
+                    seen[destination] = 1
+                    lower[destination] = sum.low
+                    upper[destination] = sum.high
+                    changed = true
+                }
+            };
+            index = index + 1
+        }
+        if changed == false { return false }
+        pass = pass + 1
+    }
+    false
+}
+
+const PACKAGE_AFFINE_PAIR_WORDS: UnsignedWord = 3 * LINEAR_ROW_WORDS
+
+// Integer normalization preserves the inequality, including its constant.
+// A single stronger premise can discharge a goal before it needs a witness.
+function package_affine_covers_goal(rows: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    premises: &Slice<UnsignedWord>, goal: UnsignedWord) -> Bool effects { read(rows), read(premises) } {
+    if goal == 0 { return false }
+    if linear_constant_row(rows, goal, symbols) { return proof_integer_negative(linear_coefficient(rows, goal, 0)) == false }
+    let mutable pair: [UnsignedWord; PACKAGE_AFFINE_PAIR_WORDS] = [0; PACKAGE_AFFINE_PAIR_WORDS]
+    linear_copy_row(&mutable pair, 1, rows, goal, symbols)
+    if linear_normalize(&mutable pair, 1, symbols) == false { return false }
+    let mutable index: UnsignedWord = 0
+    while index < premises.len {
+        let premise = premises[index]
+        if package_affine_covers_fact(rows, symbols, premise, goal) { return true }
+        linear_copy_row(&mutable pair, 2, rows, premise, symbols)
+        if linear_normalize(&mutable pair, 2, symbols) and package_affine_covers_fact(&pair, symbols, 2, 1) { return true }
+        index = index + 1
+    }
+    package_affine_covers_difference_chain(rows, &pair, symbols, premises, 1)
+}
+
+// Result zero denotes an impossible path. FILE_FAILURE denotes exhaustion.
+function package_affine_assume(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    path: &mutable Slice<UnsignedWord>, count: UnsignedWord, fact: UnsignedWord) -> UnsignedWord
+    effects { read(rows), write(rows), read(path), write(path) } {
+    if fact == 0 { return FILE_FAILURE }
+    if linear_constant_row(&rows, fact, symbols) {
+        return if proof_integer_negative(linear_coefficient(&rows, fact, 0)) { 0 } else { count + 1 }
+    }
+    let opposite = package_affine_new_row(rows, symbols, 0, fact, true, proof_integer_negate(proof_integer(1)), false)
+    if opposite == 0 { return FILE_FAILURE }
+    let mutable index: UnsignedWord = 0
+    while index < count {
+        if package_affine_covers_fact(&rows, symbols, path[index], opposite) { return 0 }
+        if path[index] == fact { return count + 1 }
+        index = index + 1
+    }
+    if package_affine_covers_difference_chain(&rows, &rows, symbols, &path[0..count], opposite) { return 0 }
+    if count >= path.len { return FILE_FAILURE }
+    path[count] = fact
+    count + 2
+}
+
+function package_affine_copy_row(input: &Slice<UnsignedWord>, id: UnsignedWord, output: &mutable Slice<UInt8>,
+    start: UnsignedWord, symbols: UnsignedWord) -> UnsignedWord effects { read(input), write(output) } {
+    if start > output.len or PACKAGE_AFFINE_LEAF_ROW_HEADER > output.len - start { return FILE_FAILURE }
+    let constant = linear_coefficient(input, id, 0)
+    proof_cache_write_word(output, start, 8, constant.low)
+    proof_cache_write_word(output, start + 8, 8, constant.high)
+    let mutable terms: UnsignedWord = 0
+    let mutable column: UnsignedWord = 1
+    let mutable at = start + PACKAGE_AFFINE_LEAF_ROW_HEADER
+    while column <= symbols {
+        let coefficient = linear_coefficient(input, id, column)
+        if coefficient.low != 0 or coefficient.high != 0 {
+            if PACKAGE_AFFINE_LEAF_TERM_BYTES > output.len - at { return FILE_FAILURE }
+            output[at] = UInt8(column)
+            proof_cache_write_word(output, at + 1, 8, coefficient.low)
+            proof_cache_write_word(output, at + 9, 8, coefficient.high)
+            at = at + PACKAGE_AFFINE_LEAF_TERM_BYTES
+            terms = terms + 1
+        };
+        column = column + 1
+    }
+    output[start + 16] = UInt8(terms)
+    at
+}
+
+// Work entries hold digest start, 32, and the end of the leaf. The two
+// header words retain append length and the exact number of unique leaves.
+const PACKAGE_AFFINE_ROOT_WORDS: UnsignedWord = 2 + PACKAGE_PROOF_ROOT_LIMIT * PACKAGE_PROOF_ORDER_WORDS
+
+function package_affine_collect_rows(rows: &Slice<UnsignedWord>, symbols: UnsignedWord, path: &Slice<UnsignedWord>,
+    goal: UnsignedWord, leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(rows), read(path), read(leaves), write(leaves), read(roots), write(roots) } {
+    package_affine_collect_rows_in(rows, symbols, path, goal, leaves, roots, false)
+}
+
+// Each affine premise is a normalized integer inequality. Opposed
+// coefficients with a negative sum of constants prove an empty scope.
+function package_affine_opposed_premises(rows: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    premises: &Slice<UnsignedWord>) -> Bool effects { read(rows), read(premises) } {
+    let mutable i: UnsignedWord = 0
+    while i < premises.len {
+        let first = premises[i]
+        let constant = linear_coefficient(rows, first, 0)
+        let mutable j = i
+        while j < premises.len {
+            let second = premises[j]
+            let sum = proof_integer_add(constant, linear_coefficient(rows, second, 0))
+            if sum.valid and proof_integer_negative(sum) {
+                let mutable column: UnsignedWord = 1
+                let mutable opposed = true
+                while column <= symbols and opposed {
+                    let coefficient = proof_integer_add(
+                        linear_coefficient(rows, first, column), linear_coefficient(rows, second, column))
+                    opposed = coefficient.valid and proof_integer_zero(coefficient)
+                    column = column + 1
+                }
+                if opposed { return true }
+            };
+            j = j + 1
+        }
+        i = i + 1
+    }
+    false
+}
+
+function package_affine_collect_rows_in(rows: &Slice<UnsignedWord>, symbols: UnsignedWord, path: &Slice<UnsignedWord>,
+    goal: UnsignedWord, leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>, check_conflict: Bool)
+    -> Bool effects { read(rows), read(path), read(leaves), write(leaves), read(roots), write(roots) } {
+    if goal == 0 or path.len > PACKAGE_AFFINE_PREMISES { return false }
+    if linear_constant_row(rows, goal, symbols) and proof_integer_negative(linear_coefficient(rows, goal, 0)) == false {
+        return true
+    }
+    let mutable premises: [UnsignedWord; PACKAGE_AFFINE_PREMISE_WORDS] = [0; PACKAGE_AFFINE_PREMISE_WORDS]
+    let mutable index: UnsignedWord = 0
+    while index < path.len {
+        linear_copy_row(&mutable premises, index, rows, path[index], symbols)
+        index = index + 1
+    }
+    let mutable matrix: [UnsignedWord; PROOF_CACHE_MATRIX_WORDS] = [0; PROOF_CACHE_MATRIX_WORDS]
+    let mutable keys: [UnsignedWord; PROOF_CACHE_ROW_KEY_WORDS] = [0; PROOF_CACHE_ROW_KEY_WORDS]
+    let mutable order: [UnsignedWord; PROOF_CACHE_ORDER_WORDS] = [0; PROOF_CACHE_ORDER_WORDS]
+    let start = goal * LINEAR_ROW_WORDS
+    let gathered = proof_cache_index_rows(&premises, path.len, &rows[start..start + LINEAR_ROW_WORDS], symbols,
+        &mutable matrix, &mutable keys, &mutable order)
+    if gathered > LINEAR_ROWS { return false }
+    if check_conflict and package_affine_opposed_premises(&matrix, symbols, &order[0..gathered]) { return true }
+    let options = roots.len > PACKAGE_AFFINE_ROOT_WORDS
+    let expanded = roots.len == PACKAGE_AFFINE_PLANNED_ROOT_WORDS + 1
+    let mode = if options { roots[roots.len - 1] } else { 0 }
+    let count = if mode == 1 {
+        package_affine_project_rows(&matrix, &keys, &mutable order, gathered, symbols)
+    } else { gathered }
+    let mutable digest: [UInt8; 32] = [0; 32]
+    if proof_cache_key(&matrix, &keys, &order[0..count + 1], &mutable digest, false) == false { return false }
+    index = 0
+    while index < roots[1] {
+        if source_path_matches(&leaves, roots[2 + index * PACKAGE_PROOF_ORDER_WORDS], 32, &digest) { return true }
+        index = index + 1
+    }
+    let first = roots[0]
+    let capacity = if expanded { PACKAGE_AFFINE_PLANNED_ROOTS } else { PACKAGE_PROOF_ROOT_LIMIT }
+    if roots[1] >= capacity {
+        if options and expanded == false { roots[roots.len - 1] = 2 };
+        return false
+    }
+    if first > leaves.len or PACKAGE_AFFINE_LEAF_HEADER > leaves.len - first { return false }
+    proof_cache_copy_bytes(leaves, first, &digest, 32)
+    leaves[first + 32] = UInt8(symbols)
+    proof_cache_write_word(leaves, first + 33, 2, count)
+    let mutable at = first + PACKAGE_AFFINE_LEAF_HEADER
+    index = 0
+    while index <= count {
+        at = package_affine_copy_row(&matrix, order[index], leaves, at, symbols)
+        if at == FILE_FAILURE { return false }
+        index = index + 1
+    }
+    let slot = 2 + roots[1] * PACKAGE_PROOF_ORDER_WORDS
+    roots[slot] = first
+    roots[slot + 1] = 32
+    roots[slot + 2] = at
+    roots[0] = at
+    roots[1] = roots[1] + 1
+    true
+}
+
+function package_affine_leaf_count(leaf: &Slice<UInt8>) -> UnsignedWord effects { read(leaf) } {
+    if leaf.len < PACKAGE_AFFINE_LEAF_HEADER { return LINEAR_ROWS + 1 }
+    let symbols = UnsignedWord(leaf[32])
+    let count = proof_cache_read_u16(leaf, 33)
+    if symbols > PACKAGE_AFFINE_MAX_SYMBOLS or count > PACKAGE_AFFINE_PREMISES
+        or leaf.len - PACKAGE_AFFINE_LEAF_HEADER < (count + 1) * PACKAGE_AFFINE_LEAF_ROW_HEADER { return LINEAR_ROWS + 1 }
+    count
+}
+
+function package_affine_decode_rows(leaf: &Slice<UInt8>, matrix: &mutable Slice<UnsignedWord>,
+    order: &mutable Slice<UnsignedWord>, count: UnsignedWord) -> Bool effects { read(leaf), write(matrix), write(order) } {
+    let symbols = UnsignedWord(leaf[32])
+    let mutable row: UnsignedWord = 0
+    let mutable at = PACKAGE_AFFINE_LEAF_HEADER
+    while row <= count {
+        order[row] = row
+        if at > leaf.len or PACKAGE_AFFINE_LEAF_ROW_HEADER > leaf.len - at { return false }
+        let base = row * LINEAR_ROW_WORDS
+        matrix[base] = proof_cache_read_word(leaf, at, 8)
+        matrix[base + 1] = proof_cache_read_word(leaf, at + 8, 8)
+        let terms = UnsignedWord(leaf[at + 16])
+        at = at + PACKAGE_AFFINE_LEAF_ROW_HEADER
+        if terms > symbols or terms * PACKAGE_AFFINE_LEAF_TERM_BYTES > leaf.len - at { return false }
+        let mutable previous: UnsignedWord = 0
+        let mutable term: UnsignedWord = 0
+        while term < terms {
+            let column = UnsignedWord(leaf[at])
+            if column <= previous or column > symbols { return false }
+            matrix[base + 2 * column] = proof_cache_read_word(leaf, at + 1, 8)
+            matrix[base + 2 * column + 1] = proof_cache_read_word(leaf, at + 9, 8)
+            previous = column
+            term = term + 1
+            at = at + PACKAGE_AFFINE_LEAF_TERM_BYTES
+        }
+        row = row + 1
+    }
+    at == leaf.len
+}
+
+function package_affine_replay(leaf: &Slice<UInt8>, witness: &Slice<UInt8>) -> Bool
+    effects { read(leaf), read(witness) } {
+    let count = package_affine_leaf_count(leaf)
+    if count > LINEAR_ROWS or witness.len < PROOF_CACHE_ENTRY_HEADER + 5 or witness.len > PACKAGE_AFFINE_CERTIFICATE_MAX
+        or source_path_matches(witness, 0, 32, &leaf[0..32]) == false { return false }
+    let length = proof_cache_read_u32(witness, 32)
+    if length != witness.len - PROOF_CACHE_ENTRY_HEADER { return false }
+    let steps = proof_cache_read_u32(witness, PROOF_CACHE_ENTRY_HEADER)
+    let entry = ProofCacheEntry { offset: 0, length: length, steps: steps, entries: 1, total_steps: steps, status: 1 }
+    let mutable matrix: [UnsignedWord; PROOF_CACHE_MATRIX_WORDS] = [0; PROOF_CACHE_MATRIX_WORDS]
+    let mutable order: [UnsignedWord; PROOF_CACHE_ORDER_WORDS] = [0; PROOF_CACHE_ORDER_WORDS]
+    if package_affine_decode_rows(leaf, &mutable matrix, &mutable order, count) == false { return false }
+    proof_cache_verify_entry(&matrix, &order[0..count + 1], UnsignedWord(leaf[32]), witness, &entry)
+}
+
+function package_affine_prove(leaf: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> UnsignedWord
+    effects { read(leaf), read(output), write(output) } {
+    let count = package_affine_leaf_count(leaf)
+    if count > LINEAR_ROWS { return 0 }
+    let mutable matrix: [UnsignedWord; PROOF_CACHE_MATRIX_WORDS] = [0; PROOF_CACHE_MATRIX_WORDS]
+    let mutable order: [UnsignedWord; PROOF_CACHE_ORDER_WORDS] = [0; PROOF_CACHE_ORDER_WORDS]
+    let mutable certificate: [UnsignedWord; LINEAR_CERTIFICATE_WORDS] = [0; LINEAR_CERTIFICATE_WORDS]
+    if package_affine_decode_rows(leaf, &mutable matrix, &mutable order, count) == false { return 0 }
+    let symbols = UnsignedWord(leaf[32])
+    let derived = proof_cache_derive_canonical(&matrix, &order[0..count + 1], symbols, &mutable certificate)
+    if derived.status != 1 { return 0 }
+    match proof_cache_encode_canonical(&matrix, &order[0..count + 1], symbols, &leaf[0..32], &certificate, output) {
+        Verified(size) => size, Unavailable => 0, Rejected => 0,
+    }
+}

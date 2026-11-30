@@ -1,0 +1,130 @@
+// Copyright Bret Taylor
+
+// Extended slots are private to the approved SQLite profiles. The normal
+// static entry cannot reach their checked host signatures.
+const AMD64_SQLITE_LOGICAL_COUNT: UnsignedWord = 17
+const AMD64_SQLITE_EXTENDED_SLOTS: UnsignedWord = AMD64_HOST_SLOTS + AMD64_SQLITE_LOGICAL_COUNT + 1
+const AMD64_SQLITE_VERSION_SLOT: UnsignedWord = AMD64_SQLITE_EXTENDED_SLOTS - 1
+const AMD64_SQLITE_MAX_SYMBOLS: UnsignedWord = 18
+
+function amd64_sqlite_symbol_count(profile: UnsignedWord) -> UnsignedWord {
+    if profile == NATIVE_ELF_SQLITE_CANDIDATE { return 1 }
+    if profile == NATIVE_ELF_SQLITE_LIFECYCLE { return 4 }
+    if profile == NATIVE_ELF_SQLITE_QUERY or profile == NATIVE_ELF_SQLITE_TOOL { return 17 }
+    if profile == NATIVE_ELF_SQLITE_SHARED { return AMD64_SQLITE_MAX_SYMBOLS }
+    0
+}
+
+function amd64_sqlite_admits_symbols(used_symbols: UnsignedWord, profile: UnsignedWord) -> Bool {
+    // Shared keeps the full table and must call one of the two open paths.
+    if profile == NATIVE_ELF_SQLITE_SHARED { return bitwise_and(used_symbols, 65537) != 0 }
+    if profile == NATIVE_ELF_SQLITE_TOOL { return bitwise_and(used_symbols, 65536) != 0 }
+    let required = shift_left(UnsignedWord(1), amd64_sqlite_symbol_count(profile)) - 1
+    bitwise_and(used_symbols, required) == required
+}
+
+function amd64_sqlite_host_slot(binding: UnsignedWord, profile: UnsignedWord) -> UnsignedWord {
+    if profile == NATIVE_ELF_SQLITE_CANDIDATE and binding == HOST_LINUX_SQLITE_VERSION {
+        return AMD64_SQLITE_VERSION_SLOT
+    }
+    let limit = if profile == NATIVE_ELF_SQLITE_LIFECYCLE { HOST_SQLITE_CLOSE }
+        else if profile == NATIVE_ELF_SQLITE_SHARED { HOST_SQLITE_AUTOCOMMIT }
+        else if profile == NATIVE_ELF_SQLITE_TOOL or profile == NATIVE_ELF_SQLITE_QUERY { HOST_SQLITE_OPEN_FILE }
+        else { 0 }
+    if binding >= HOST_SQLITE_OPEN_MEMORY and binding <= limit {
+        return AMD64_HOST_SLOTS + binding - HOST_SQLITE_OPEN_MEMORY
+    }
+    0
+}
+
+function amd64_sqlite_profile_local(slot: UnsignedWord, profile: UnsignedWord) -> Bool {
+    slot == AMD64_HOST_ARGC or slot == AMD64_HOST_ARGV
+        or (profile == NATIVE_ELF_SQLITE_TOOL
+            and (slot == AMD64_HOST_WRITE or slot == AMD64_HOST_WRITE_DESCRIPTOR))
+        or (profile == NATIVE_ELF_SQLITE_SHARED and amd64_sqlite_shared_local(slot))
+}
+
+function amd64_sqlite_shared_local(slot: UnsignedWord) -> Bool {
+    slot == AMD64_HOST_MAP or slot == AMD64_HOST_UNMAP
+        or slot == AMD64_HOST_READ_DESCRIPTOR or slot == AMD64_HOST_CLOSE
+        or slot == AMD64_HOST_PIPE_CREATE or slot == AMD64_HOST_PIPE_WRITE
+        or slot == AMD64_HOST_PROCESS_FORK or slot == AMD64_HOST_PROCESS_WAIT
+        or slot == AMD64_HOST_PROCESS_TERMINATE or slot == AMD64_HOST_PROCESS_IDENTITY
+        or slot == AMD64_HOST_PROCESS_PARENT or slot == AMD64_HOST_PROCESS_PAUSE
+        or slot == AMD64_HOST_BLOCK_TERMINATION or slot == AMD64_HOST_TERMINATION_PENDING
+}
+
+function amd64_sqlite_shared_slot(binding: UnsignedWord) -> UnsignedWord {
+    if binding == HOST_READ { return AMD64_HOST_READ_DESCRIPTOR }
+    if binding == HOST_CLOSE { return AMD64_HOST_CLOSE }
+    let slot = amd64_host_slot(binding, false)
+    if slot != 0 { return slot }
+    amd64_daemon_host_slot(binding)
+}
+
+// Translate plain checked used_symbols to their zero-based QUERY_SYMBOLS slot.
+// Each adapter keeps its own checked import identity.
+function amd64_sqlite_symbol(binding: UnsignedWord) -> UnsignedWord {
+    if binding == HOST_SQLITE_FINALIZE { return 2 }
+    if binding == HOST_SQLITE_CLOSE { return 3 }
+    if binding == HOST_SQLITE_AUTOCOMMIT { return 17 }
+    let direct = sqlite_query_direct_symbol(binding)
+    if direct >= MACHO_SQLITE_STEP and direct <= MACHO_SQLITE_COLUMN_INTEGER {
+        return direct - MACHO_SQLITE_OPEN_V2
+    }
+    FILE_FAILURE
+}
+
+function amd64_sqlite_plan(used: &Slice<UInt8>, starts: &mutable Slice<UnsignedWord>, profile: UnsignedWord)
+    -> UnsignedWord effects { read(used), write(starts) } {
+    if used.len != AMD64_SQLITE_EXTENDED_SLOTS or starts.len != AMD64_SQLITE_EXTENDED_SLOTS {
+        return FILE_FAILURE
+    }
+    let version_probe = profile == NATIVE_ELF_SQLITE_CANDIDATE
+    let symbols = amd64_sqlite_symbol_count(profile)
+    if symbols == 0 { return FILE_FAILURE }
+    let local = amd64_host_plan(&used[0..AMD64_HOST_SLOTS], &mutable starts[0..AMD64_HOST_SLOTS])
+    if local == FILE_FAILURE { return FILE_FAILURE }
+    // Host slot zero never carries an entry. On extended tables it records
+    // the same profile so encoding revalidates the measured host references.
+    starts[0] = profile
+    let mutable slot: UnsignedWord = 1
+    while slot < AMD64_HOST_SLOTS {
+        if used[slot] != 0 and amd64_sqlite_profile_local(slot, profile) == false {
+            return FILE_FAILURE
+        }
+        slot = slot + 1
+    }
+    let mutable tail = local + symbols * AMD64_SQLITE_PROBE_THUNK_BYTES
+    let mutable used_symbols: UnsignedWord = 0
+    while slot < starts.len {
+        starts[slot] = FILE_FAILURE
+        if used[slot] != 0 {
+            if used[slot] != 1 { return FILE_FAILURE }
+            if slot == AMD64_SQLITE_VERSION_SLOT {
+                if version_probe == false { return FILE_FAILURE }
+                starts[slot] = local
+                used_symbols = 1
+            } else {
+                if version_probe { return FILE_FAILURE }
+                let binding = HOST_SQLITE_OPEN_MEMORY + slot - AMD64_HOST_SLOTS
+                if amd64_sqlite_host_slot(binding, profile) != slot { return FILE_FAILURE }
+                let extent = amd64_sqlite_adapter_extent(binding)
+                if extent != 0 {
+                    let mask = amd64_sqlite_adapter_symbols(binding)
+                    if shift_right(mask, symbols) != 0 { return FILE_FAILURE }
+                    used_symbols = bitwise_or(used_symbols, mask)
+                    starts[slot] = tail
+                    tail = tail + extent
+                } else {
+                    let symbol = amd64_sqlite_symbol(binding)
+                    if symbol >= symbols { return FILE_FAILURE }
+                    used_symbols = bitwise_or(used_symbols, shift_left(UnsignedWord(1), symbol))
+                    starts[slot] = local + symbol * AMD64_SQLITE_PROBE_THUNK_BYTES
+                };
+            };
+        };
+        slot = slot + 1
+    }
+    if amd64_sqlite_admits_symbols(used_symbols, profile) { tail } else { FILE_FAILURE }
+}

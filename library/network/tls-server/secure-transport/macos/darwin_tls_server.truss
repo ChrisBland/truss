@@ -1,0 +1,471 @@
+implementation Darwin of TlsServer {
+    const PATH_BYTES: UInt64 = 4096
+    const NULL_OBJECT: UInt32 = 4294967295
+    const SIGNED_DESCRIPTOR_LIMIT: UInt32 = 2147483648
+    const MAX_WAIT_MS: UInt64 = 100
+    const NANOS_PER_MILLISECOND: UInt64 = 1000000
+    const STATUS_WORD: UInt64 = 4294967296
+    const PROGRESS_WORD: UInt64 = 65536
+    const SSL_WOULD_BLOCK: UInt32 = 4294957493
+    const SSL_CLOSED_GRACEFUL: UInt32 = 4294957491
+    const POLL_IN: UInt16 = 1
+    const POLL_OUT: UInt16 = 4
+    const POLL_INVALID: UInt32 = 32
+    const EINTR: UInt32 = 4
+    const EBADF: UInt32 = 9
+    const EAGAIN: UInt32 = 35
+    const ECONNABORTED: UInt32 = 53
+    const TERMINATION_SIGNALS: UInt32 = 16386
+    const STREAM_READY: UInt8 = 0
+    const STREAM_PEER_CLOSED: UInt8 = 1
+    const STREAM_RETIRED: UInt8 = 2
+    const MAX_DEADLINE: UInt64 = 18446744073709551615
+
+    representation Context { handle: UInt64, certificates: UInt64, identity: UInt64, state: TlsServerStatus }
+    representation Listener { descriptor: UInt32, port: UInt16, error: UInt32 }
+    representation Stream {
+        handle: UInt64, certificates: UInt64, identity: UInt64, socket_state: UInt64, descriptor: UInt32,
+        accepted: TlsServerAccept, phase: UInt8,
+    }
+    private record Wait { milliseconds: UInt32, expired: Bool, error: UInt32 }
+    private record AcceptedSocket { descriptor: UInt32, result: TlsServerAccept }
+
+    external function copy_data(bytes: &Slice<UInt8>) -> UInt64
+        effects { host_io, read(bytes) } = "cf_data_create";
+    external function certificate_array(identity: UInt64) -> UInt64 effects { host_io } = "cf_array_create_one";
+    external function release(object: UInt64) -> () effects { host_io } = "cf_release";
+    external function decode_certificate(data: UInt64) -> UInt64 effects { host_io } = "sec_certificate_create";
+    external function open_keychain(path: &Slice<UInt8>) -> UInt64
+        effects { host_io, read(path) } = "sec_keychain_open";
+    external function find_identity(keychain: UInt64, certificate: UInt64) -> UInt64
+        effects { host_io } = "sec_identity_find";
+    external function server_context() -> UInt64 effects { host_io } = "ssl_server_context";
+    external function require_tls12(handle: UInt64) -> UInt32 effects { host_io } = "ssl_minimum_tls12";
+    external function install_certificate(handle: UInt64, certificates: UInt64) -> UInt32
+        effects { host_io } = "ssl_set_certificate";
+    external function socket(domain: UInt32, kind: UInt32, protocol: UInt32) -> UInt32
+        effects { host_io } = "socket";
+    external function bind_socket(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "bind_ipv4";
+    external function start_listening(fd: UInt32, backlog: UInt32) -> UInt32 effects { host_io } = "listen";
+    external function socket_name(fd: UInt32, address: &mutable Slice<UInt8>) -> UInt32
+        effects { host_io, write(address) } = "getsockname_ipv4";
+    external function accept_socket(fd: UInt32) -> UInt32 effects { host_io } = "accept";
+    external function close_fd(fd: UInt32) -> UInt32 effects { host_io } = "close";
+    external function set_close_on_exec(fd: UInt32) -> UInt32 effects { host_io } = "set_close_on_exec";
+    external function set_reuse_address(fd: UInt32) -> UInt32 effects { host_io } = "set_socket_reuse";
+    external function set_nonblocking(fd: UInt32) -> UInt32 effects { host_io } = "set_socket_nonblocking";
+    external function poll_socket(fd: UInt32, events: UInt16, milliseconds: UInt32) -> UInt32
+        effects { host_io } = "socket_poll";
+    external function termination_pending() -> UInt32 effects { host_io } = "process_termination_pending";
+    external function last_error() -> UInt32 effects { host_io } = "host_errno";
+    external function allocate_socket_state(fd: UInt32) -> UInt64 effects { host_io } = "tls_socket_allocate";
+    external function release_socket_state(state: UInt64) -> () effects { host_io } = "tls_socket_release";
+    external function attach_socket(handle: UInt64, state: UInt64) -> UInt32
+        effects { host_io } = "ssl_attach_socket";
+    external function handshake_once(handle: UInt64, state: UInt64) -> UInt64
+        effects { host_io } = "ssl_handshake_step";
+    external function receive_once(handle: UInt64, state: UInt64, output: &mutable Slice<UInt8>) -> UInt64
+        effects { host_io, write(output) } = "ssl_receive_step";
+    external function send_once(handle: UInt64, state: UInt64, input: &Slice<UInt8>) -> UInt64
+        effects { host_io, read(input) } = "ssl_send_step";
+    external function close_once(handle: UInt64, state: UInt64) -> UInt64 effects { host_io } = "ssl_close_step";
+
+    private function dispose(handle: UInt64, certificates: UInt64, identity: UInt64) -> () effects { host_io } {
+        if handle != 0 { release(handle); }
+        if certificates != 0 { release(certificates); }
+        if identity != 0 { release(identity); }
+    }
+
+    private function failed(state: TlsServerStatus) -> Context {
+        Context { handle: 0, certificates: 0, identity: 0, state: state }
+    }
+
+    private function reject(handle: UInt64, certificates: UInt64, identity: UInt64, code: UInt32) -> Context
+        effects { host_io }
+    {
+        dispose(handle, certificates, identity);
+        failed(ServerContextFailed(code))
+    }
+
+    private function configure(identity: UInt64) -> Context effects { host_io } {
+        let certificates = certificate_array(identity)
+        if certificates == 0 { return reject(0, 0, identity, NULL_OBJECT) }
+        let handle = server_context()
+        if handle == 0 { return reject(0, certificates, identity, NULL_OBJECT) }
+        let protocol = require_tls12(handle)
+        if protocol != 0 { return reject(handle, certificates, identity, protocol) }
+        let installed = install_certificate(handle, certificates)
+        if installed != 0 { return reject(handle, certificates, identity, installed) }
+        Context { handle: handle, certificates: certificates, identity: identity, state: ServerContextReady }
+    }
+
+    private function explicit_keychain(text: &Slice<UInt8>) -> UInt64 effects { host_io, read(text) } {
+        if text.len == 0 or text.len >= PATH_BYTES { return 0 }
+        let mutable path: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
+        let mutable at: UInt64 = 0
+        while at < text.len {
+            let byte = text[at]
+            if byte == 0 { return 0 }
+            path[at] = byte
+            at = at + 1
+        }
+        open_keychain(&path[0..text.len + 1])
+    }
+
+    private function load_certificate(bytes: &Slice<UInt8>) -> UInt64 effects { host_io, read(bytes) } {
+        if bytes.len == 0 { return 0 }
+        let data = copy_data(bytes)
+        if data == 0 { return 0 }
+        let certificate = decode_certificate(data)
+        release(data);
+        certificate
+    }
+
+    function prepare(certificate_der: &Slice<UInt8>, keychain_path: &Slice<UInt8>) -> Context {
+        let certificate = load_certificate(certificate_der)
+        if certificate == 0 { return failed(InvalidServerCertificate) }
+        let keychain = explicit_keychain(keychain_path)
+        if keychain == 0 {
+            release(certificate);
+            return failed(ServerKeychainUnavailable)
+        }
+        let identity = find_identity(keychain, certificate)
+        release(keychain);
+        release(certificate);
+        if identity == 0 { return failed(ServerIdentityUnavailable) }
+        configure(identity)
+    }
+
+    function status(context: &Context) -> TlsServerStatus { context.state }
+
+    function close(context: Context) -> () {
+        dispose(context.handle, context.certificates, context.identity);
+        consume(context);
+    }
+
+    private function setup_socket(fd: UInt32) -> Bool effects { host_io } {
+        set_close_on_exec(fd) == 0 and set_nonblocking(fd) == 0
+    }
+
+    function listen_ipv4(first: UInt8, second: UInt8, third: UInt8, fourth: UInt8, port: UInt16) -> Listener {
+        let high = port / 256
+        if high > 255 { return Listener { descriptor: NULL_OBJECT, port: 0, error: NULL_OBJECT } }
+        let fd = socket(2, 1, 0)
+        if fd >= SIGNED_DESCRIPTOR_LIMIT {
+            return Listener { descriptor: NULL_OBJECT, port: 0, error: last_error() }
+        }
+        let mutable address: [UInt8; 16] = [
+            16, 2, UInt8(high), UInt8(port modulo 256), first, second, third, fourth,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        if setup_socket(fd) == false or set_reuse_address(fd) != 0 or bind_socket(fd, &address) != 0
+            or start_listening(fd, 32) != 0 or socket_name(fd, &mutable address) != 0
+        {
+            let error = last_error()
+            close_fd(fd);
+            return Listener { descriptor: NULL_OBJECT, port: 0, error: error }
+        }
+        let actual = UInt16(address[2]) * 256 + UInt16(address[3])
+        if actual == 0 or (port != 0 and port != actual) or address[0] != 16 or address[1] != 2
+            or address[4] != first or address[5] != second or address[6] != third or address[7] != fourth
+        {
+            close_fd(fd);
+            return Listener { descriptor: NULL_OBJECT, port: 0, error: NULL_OBJECT }
+        }
+        Listener { descriptor: fd, port: actual, error: 0 }
+    }
+
+    function listener_port(listener: &Listener) -> UInt16 { listener.port }
+    function listener_error(listener: &Listener) -> UInt32 { listener.error }
+    function close_listener(listener: Listener) -> () {
+        if listener.descriptor < SIGNED_DESCRIPTOR_LIMIT { close_fd(listener.descriptor); };
+        consume(listener);
+    }
+
+    private function failed_wait(error: UInt32) -> Wait {
+        Wait { milliseconds: 0, expired: false, error: if error == 0 { NULL_OBJECT } else { error } }
+    }
+
+    private function remaining_wait(deadline: UInt64) -> Wait imports Time = Clock effects { host_io } {
+        let pending = termination_pending()
+        if pending == NULL_OBJECT { return failed_wait(last_error()) }
+        if bitwise_and(pending, TERMINATION_SIGNALS) != 0 { return failed_wait(EINTR) }
+        let now = match Time.monotonic_nanoseconds() {
+            Reading(time) => time, ClockUnavailable => { return failed_wait(NULL_OBJECT) },
+        }
+        if now >= deadline { return Wait { milliseconds: 0, expired: true, error: 0 } }
+        let elapsed = (deadline - now - 1) / NANOS_PER_MILLISECOND
+        let wait = if elapsed >= MAX_WAIT_MS { UInt32(MAX_WAIT_MS) } else { UInt32(elapsed + 1) }
+        Wait { milliseconds: wait, expired: false, error: 0 }
+    }
+
+    private function wait_for_socket(fd: UInt32, direction: UInt16, deadline: UInt64) -> Wait effects { host_io } {
+        if direction != POLL_IN and direction != POLL_OUT { return failed_wait(NULL_OBJECT) }
+        while true {
+            let wait = remaining_wait(deadline)
+            if wait.expired or wait.error != 0 { return wait }
+            let event = poll_socket(fd, direction, wait.milliseconds)
+            if event == NULL_OBJECT {
+                let error = last_error()
+                if error != EINTR { return failed_wait(error) }
+            } else if event != 0 {
+                if bitwise_and(event, POLL_INVALID) != 0 { return failed_wait(EBADF) }
+                return remaining_wait(deadline)
+            };
+        }
+        failed_wait(NULL_OBJECT)
+    }
+
+    private function accept_descriptor(fd: UInt32, deadline: UInt64) -> AcceptedSocket effects { host_io } {
+        while true {
+            let wait = wait_for_socket(fd, POLL_IN, deadline)
+            if wait.expired { return AcceptedSocket { descriptor: NULL_OBJECT, result: ServerAcceptTimedOut } }
+            if wait.error != 0 {
+                return AcceptedSocket { descriptor: NULL_OBJECT, result: ServerAcceptFailed(wait.error) }
+            }
+            let peer = accept_socket(fd)
+            if peer < SIGNED_DESCRIPTOR_LIMIT {
+                if setup_socket(peer) { return AcceptedSocket { descriptor: peer, result: ServerEstablished } }
+                let error = last_error()
+                close_fd(peer);
+                return AcceptedSocket { descriptor: NULL_OBJECT, result: ServerAcceptFailed(error) }
+            }
+            let error = last_error()
+            if error != EINTR and error != EAGAIN and error != ECONNABORTED {
+                return AcceptedSocket { descriptor: NULL_OBJECT, result: ServerAcceptFailed(error) }
+            }
+        }
+        AcceptedSocket { descriptor: NULL_OBJECT, result: ServerAcceptFailed(NULL_OBJECT) }
+    }
+
+    private function closed_stream(result: TlsServerAccept) -> Stream {
+        Stream {
+            handle: 0, certificates: 0, identity: 0, socket_state: 0, descriptor: NULL_OBJECT,
+            accepted: result, phase: STREAM_RETIRED,
+        }
+    }
+
+    private function status_code(step: UInt64) -> UInt32 { UInt32(step modulo STATUS_WORD) }
+
+    private function perform_handshake(handle: UInt64, state: UInt64, fd: UInt32, deadline: UInt64)
+        -> TlsServerAccept effects { host_io }
+    {
+        let mutable waiting = remaining_wait(deadline)
+        while true {
+            if waiting.expired { return ServerHandshakeTimedOut }
+            if waiting.error != 0 { return ServerHandshakeFailed(waiting.error) }
+            let step = handshake_once(handle, state)
+            let code = status_code(step)
+            if code == 0 { return ServerEstablished }
+            if code != SSL_WOULD_BLOCK { return ServerHandshakeFailed(code) }
+            let direction = UInt16((step / STATUS_WORD) modulo PROGRESS_WORD)
+            waiting = wait_for_socket(fd, direction, deadline)
+        }
+        ServerHandshakeFailed(NULL_OBJECT)
+    }
+
+    private function handshake_succeeded(accepted: TlsServerAccept) -> Bool {
+        match accepted {
+            ServerEstablished => true, ServerContextRejected => false, ServerAcceptTimedOut => false,
+            ServerAcceptFailed(_) => false, ServerHandshakeTimedOut => false, ServerHandshakeFailed(_) => false,
+        }
+    }
+
+    private function bind_connection(handle: UInt64, state: UInt64, fd: UInt32, deadline: UInt64)
+        -> TlsServerAccept effects { host_io }
+    {
+        let configured = attach_socket(handle, state)
+        if configured != 0 { return ServerHandshakeFailed(configured) }
+        perform_handshake(handle, state, fd, deadline)
+    }
+
+    private function open_stream(context: Context, fd: UInt32, deadline: UInt64) -> Stream effects { host_io } {
+        let state = allocate_socket_state(fd)
+        if state == 0 {
+            close(context);
+            close_fd(fd);
+            return closed_stream(ServerHandshakeFailed(NULL_OBJECT))
+        }
+        let accepted = bind_connection(context.handle, state, fd, deadline)
+        if handshake_succeeded(accepted) == false {
+            close(context);
+            release_socket_state(state);
+            close_fd(fd);
+            return closed_stream(accepted)
+        }
+        let stream = Stream {
+            handle: context.handle, certificates: context.certificates, identity: context.identity,
+            socket_state: state, descriptor: fd, accepted: ServerEstablished, phase: STREAM_READY,
+        }
+        consume(context);
+        stream
+    }
+
+    private function handshake_deadline(timeout: UInt64) -> Option<UInt64> imports Time = Clock effects { host_io } {
+        match Time.monotonic_nanoseconds() {
+            Reading(now) => Some(if timeout > MAX_DEADLINE - now { MAX_DEADLINE } else { now + timeout }),
+            ClockUnavailable => None,
+        }
+    }
+
+    private function start_accepted(context: Context, fd: UInt32, deadline: UInt64, budget: Option<UInt64>) -> Stream
+        effects { host_io }
+    {
+        match budget {
+            None => open_stream(context, fd, deadline),
+            Some(duration) => {
+                match handshake_deadline(duration) {
+                    Some(expiration) => open_stream(context, fd, expiration),
+                    None => {
+                        close(context);
+                        close_fd(fd);
+                        closed_stream(ServerHandshakeFailed(NULL_OBJECT))
+                    },
+                }
+            },
+        }
+    }
+
+    private function accept_connection(listener: &mutable Listener, context: Context, deadline: UInt64,
+        budget: Option<UInt64>,
+    ) -> Stream effects { host_io, read(listener), write(listener) } {
+        if context.handle == 0 {
+            close(context);
+            return closed_stream(ServerContextRejected)
+        }
+        if listener.descriptor >= SIGNED_DESCRIPTOR_LIMIT {
+            close(context);
+            return closed_stream(ServerAcceptFailed(listener.error))
+        }
+        let peer = accept_descriptor(listener.descriptor, deadline)
+        if peer.descriptor >= SIGNED_DESCRIPTOR_LIMIT {
+            close(context);
+            return closed_stream(peer.result)
+        }
+        start_accepted(context, peer.descriptor, deadline, budget)
+    }
+
+    function accept_until(listener: &mutable Listener, context: Context, deadline: UInt64) -> Stream {
+        accept_connection(listener, context, deadline, None)
+    }
+
+    function accept_with_handshake_timeout(
+        listener: &mutable Listener, context: Context, accept_deadline: UInt64, handshake_timeout: UInt64,
+    ) -> Stream {
+        accept_connection(listener, context, accept_deadline, Some(handshake_timeout))
+    }
+
+    function accept_status(stream: &Stream) -> TlsServerAccept { stream.accepted }
+
+    private function transfer(status: TlsServerTransferStatus, count: UInt64, error: UInt32) -> TlsServerTransfer
+        ensures result.count == count
+    {
+        TlsServerTransfer { status: status, count: count, error: error }
+    }
+
+    private function step_count(step: UInt64) -> UInt64 { (step / STATUS_WORD) modulo PROGRESS_WORD }
+    private function step_direction(step: UInt64) -> UInt16 {
+        UInt16(((step / STATUS_WORD) / PROGRESS_WORD) modulo PROGRESS_WORD)
+    }
+
+    private function receive_active(handle: UInt64, state: UInt64, fd: UInt32,
+        output: &mutable Slice<UInt8>, deadline: UInt64,
+    ) -> TlsServerTransfer effects { host_io, write(output) }
+    {
+        let mutable waiting = remaining_wait(deadline)
+        while true {
+            if waiting.expired { return transfer(ServerTransferTimedOut, 0, 0) }
+            if waiting.error != 0 { return transfer(ServerTransferFailed, 0, waiting.error) }
+            let step = receive_once(handle, state, output)
+            let code = status_code(step)
+            let count = step_count(step)
+            if code == SSL_CLOSED_GRACEFUL { return transfer(ServerPeerClosed, count, 0) }
+            if (code == 0 or code == SSL_WOULD_BLOCK) and count != 0 {
+                return transfer(ServerProgress, count, 0)
+            }
+            if code != SSL_WOULD_BLOCK { return transfer(ServerTransferFailed, 0, code) }
+            waiting = wait_for_socket(fd, step_direction(step), deadline)
+        }
+        transfer(ServerTransferFailed, 0, NULL_OBJECT)
+    }
+
+    function receive_until(stream: &mutable Stream, output: &mutable Slice<UInt8>, deadline: UInt64)
+        -> TlsServerTransfer
+    {
+        if stream.phase == STREAM_PEER_CLOSED { return transfer(ServerPeerClosed, 0, 0) }
+        if stream.phase != STREAM_READY { return transfer(ServerTransferFailed, 0, NULL_OBJECT) }
+        if output.len == 0 { return transfer(ServerProgress, 0, 0) }
+        let received = receive_active(stream.handle, stream.socket_state, stream.descriptor, output, deadline)
+        if received.count > output.len {
+            stream.phase = STREAM_RETIRED
+            return transfer(ServerTransferFailed, 0, NULL_OBJECT)
+        }
+        if received.status == ServerTransferFailed { stream.phase = STREAM_RETIRED };
+        if received.status == ServerPeerClosed {
+            stream.phase = STREAM_PEER_CLOSED
+            if received.count != 0 { return transfer(ServerProgress, received.count, 0) }
+        };
+        received
+    }
+
+    private function send_active(handle: UInt64, state: UInt64, fd: UInt32, input: &Slice<UInt8>, deadline: UInt64)
+        -> TlsServerTransfer effects { host_io, read(input) }
+    {
+        let mutable waiting = remaining_wait(deadline)
+        while true {
+            if waiting.expired { return transfer(ServerTransferTimedOut, 0, 0) }
+            if waiting.error != 0 { return transfer(ServerTransferFailed, 0, waiting.error) }
+            let step = send_once(handle, state, input)
+            let code = status_code(step)
+            let count = step_count(step)
+            if code == 0 and count != 0 { return transfer(ServerProgress, count, 0) }
+            if code != SSL_WOULD_BLOCK { return transfer(ServerTransferFailed, 0, code) }
+            waiting = wait_for_socket(fd, step_direction(step), deadline)
+            if count != 0 { return flush_send(handle, state, fd, count, waiting, deadline) }
+        }
+        transfer(ServerTransferFailed, 0, NULL_OBJECT)
+    }
+
+    private function flush_send(handle: UInt64, state: UInt64, fd: UInt32, queued: UInt64,
+        initial_wait: Wait, deadline: UInt64,
+    ) -> TlsServerTransfer effects { host_io }
+    {
+        // SSLWrite can consume a prefix while encrypted records remain queued.
+        // An empty write flushes the queue without submitting those bytes again.
+        let mutable waiting = initial_wait
+        while true {
+            if waiting.expired { return transfer(ServerTransferTimedOut, 0, 0) }
+            if waiting.error != 0 { return transfer(ServerTransferFailed, 0, waiting.error) }
+            let step = send_once(handle, state, &"")
+            let code = status_code(step)
+            if step_count(step) != 0 { return transfer(ServerTransferFailed, 0, NULL_OBJECT) }
+            if code == 0 { return transfer(ServerProgress, queued, 0) }
+            if code != SSL_WOULD_BLOCK {
+                return transfer(ServerTransferFailed, 0, code)
+            }
+            waiting = wait_for_socket(fd, step_direction(step), deadline)
+        }
+        transfer(ServerTransferFailed, 0, NULL_OBJECT)
+    }
+
+    function send_until(stream: &mutable Stream, input: &Slice<UInt8>, deadline: UInt64) -> TlsServerTransfer {
+        if stream.phase != STREAM_READY { return transfer(ServerTransferFailed, 0, NULL_OBJECT) }
+        if input.len == 0 { return transfer(ServerProgress, 0, 0) }
+        let sent = send_active(stream.handle, stream.socket_state, stream.descriptor, input, deadline)
+        if sent.count > input.len {
+            stream.phase = STREAM_RETIRED
+            return transfer(ServerTransferFailed, 0, NULL_OBJECT)
+        }
+        if sent.status != ServerProgress { stream.phase = STREAM_RETIRED };
+        sent
+    }
+
+    function close_stream(stream: Stream) -> () {
+        if stream.phase != STREAM_RETIRED { close_once(stream.handle, stream.socket_state); };
+        dispose(stream.handle, stream.certificates, stream.identity);
+        if stream.socket_state != 0 { release_socket_state(stream.socket_state); };
+        if stream.descriptor < SIGNED_DESCRIPTOR_LIMIT { close_fd(stream.descriptor); };
+        consume(stream);
+    }
+}

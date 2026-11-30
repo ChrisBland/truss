@@ -1,0 +1,197 @@
+// Copyright Bret Taylor
+
+// Lower checked host-operation records to calls into the audited Linux thunks.
+record Amd64HostSite { slot: UnsignedWord, flags: UnsignedWord }
+enum Amd64OperandSource { UnknownOperand, LoadedOperand, LiteralOperand(UnsignedWord) }
+
+function amd64_operand_effect(operation: UnsignedWord, count: UnsignedWord, output: UnsignedWord) -> CoreStackEffect {
+    if operation == 3 or operation == 4 or operation == 27 {
+        return CoreStackEffect { input: 0, output: 1 }
+    }
+    if operation == 5 or operation == 6 or operation == 12 or operation == 26 {
+        return CoreStackEffect { input: 1, output: 0 }
+    }
+    if operation == 10 or operation == 37 { return CoreStackEffect { input: count, output: output } }
+    if operation == 16 or operation == 15 { return CoreStackEffect { input: 1, output: 2 } }
+    if operation == 17 { return CoreStackEffect { input: 3, output: 1 } }
+    if operation == 18 { return CoreStackEffect { input: 4, output: 0 } }
+    if operation == 29 { return CoreStackEffect { input: 2, output: 0 } }
+    if operation == INDEXED_STORE_GUARD { return CoreStackEffect { input: 3, output: 3 } }
+    if operation == 25 { return CoreStackEffect { input: count, output: 2 } }
+    if operation == 28 or operation == 36 { return CoreStackEffect { input: 1, output: 1 } }
+    if operation == 38 { return CoreStackEffect { input: 4, output: 2 } }
+    if operation == 19 or operation >= 20 and operation <= 24 or operation >= 30 and operation <= 35
+        or operation == NATIVE_MASKED_MODULO {
+        return CoreStackEffect { input: 2, output: 1 }
+    }
+    CoreStackEffect { input: CORE_INVALID, output: 0 }
+}
+
+// Trace one checked operand to its producer in this straight-line region.
+// A local-word load is distinguishable from a direct literal. Conversions,
+// calls, and control merges provide no descriptor evidence in this pass.
+function amd64_operand_source(words: &Slice<UnsignedWord>, at: UnsignedWord, height: UnsignedWord)
+    -> Amd64OperandSource effects { read(words) } {
+    let mutable cursor = at
+    let mutable remaining = height
+    while cursor >= 4 {
+        cursor = cursor - 4
+        let operation = words[cursor]
+        let count = words[cursor + 2]
+        let output = words[cursor + 3]
+        let effect = amd64_operand_effect(operation, count, output)
+        if effect.input == CORE_INVALID { return UnknownOperand }
+        if remaining <= effect.output {
+            if operation == 3 and count == 0 and output == 0 { return LiteralOperand(words[cursor + 1]) }
+            if operation == 4 or operation == 28 { return LoadedOperand }
+            return UnknownOperand
+        }
+        remaining = remaining - effect.output + effect.input
+    }
+    UnknownOperand
+}
+
+function amd64_literal_operand(words: &Slice<UnsignedWord>, at: UnsignedWord, height: UnsignedWord)
+    -> UnsignedWord effects { read(words) } {
+    match amd64_operand_source(words, at, height) {
+        LiteralOperand(value) => value,
+        UnknownOperand => CORE_INVALID,
+        LoadedOperand => CORE_INVALID,
+    }
+}
+
+function amd64_host_record(operation: UnsignedWord) -> Bool {
+    operation == 37 or operation == 12 or operation == 26
+}
+
+function amd64_host_descriptor_slot(words: &Slice<UnsignedWord>, at: UnsignedWord,
+    arguments: UnsignedWord, binding: UnsignedWord) -> UnsignedWord effects { read(words) } {
+    match amd64_operand_source(words, at, arguments) {
+        LiteralOperand(value) => if value <= 2 { amd64_host_slot(binding, true) }
+        else { amd64_host_file_slot(binding) },
+        LoadedOperand => amd64_host_file_slot(binding),
+        UnknownOperand => 0,
+    }
+}
+
+function amd64_host_site(words: &Slice<UnsignedWord>, at: UnsignedWord, profile: UnsignedWord)
+    -> Amd64HostSite effects { read(words) } {
+    let operation = words[at]
+    let binding = words[at + 1]
+    let arguments = words[at + 2]
+    let result = words[at + 3]
+    let invalid = Amd64HostSite { slot: 0, flags: 0 }
+    if operation == 12 or operation == 26 {
+        if binding != 0 or arguments != 0 or result != 0 { return invalid }
+        if profile != 0 and profile != NATIVE_ELF_SQLITE_TOOL { return invalid }
+        return Amd64HostSite { slot: AMD64_HOST_WRITE, flags: 0 }
+    }
+    if operation != 37 or result > 2 { return invalid }
+    if arguments > 4 and binding != HOST_STORE_OPEN and binding != HOST_STORE_RENAME
+        and binding != HOST_LINUX_SUBPROCESS_REPLACE and binding != HOST_LINUX_SUBPROCESS_SPAWN_STDIO
+        and binding != HOST_LINUX_UDP_SENDTO and binding != HOST_LINUX_UDP_RECVMSG {
+        return invalid
+    }
+    let signature = native_host_signature(binding)
+    if signature.result == 0 or arguments != host_register_count(&signature)
+        or result != host_value_words(signature.result) { return invalid }
+    if native_elf_tls_profile(profile) {
+        let engine_slot = amd64_tls_host_slot(binding)
+        if engine_slot != 0 { return Amd64HostSite { slot: engine_slot, flags: signature.result } }
+        let local = amd64_local_host_site(words, at, binding, arguments)
+        if amd64_tls_profile_local(local.slot) { return local }
+        return invalid
+    }
+    if profile != 0 {
+        let sqlite_slot = amd64_sqlite_host_slot(binding, profile)
+        if sqlite_slot != 0 { return Amd64HostSite { slot: sqlite_slot, flags: signature.result } }
+        if profile == NATIVE_ELF_SQLITE_TOOL and binding == HOST_WRITE {
+            let slot = amd64_host_descriptor_slot(words, at, arguments, binding)
+            return Amd64HostSite { slot: slot, flags: 0 }
+        }
+        let local_slot = if profile == NATIVE_ELF_SQLITE_SHARED { amd64_sqlite_shared_slot(binding) }
+            else { amd64_host_slot(binding, false) }
+        if amd64_sqlite_profile_local(local_slot, profile) == false { return invalid }
+        return Amd64HostSite { slot: local_slot, flags: 0 }
+    }
+    amd64_local_host_site(words, at, binding, arguments)
+}
+
+function amd64_local_host_site(words: &Slice<UnsignedWord>, at: UnsignedWord,
+    binding: UnsignedWord, arguments: UnsignedWord) -> Amd64HostSite effects { read(words) } {
+    if binding == HOST_READ or binding == HOST_WRITE {
+        let slot = amd64_host_descriptor_slot(words, at, arguments, binding)
+        return Amd64HostSite { slot: slot, flags: 0 }
+    }
+    if binding == HOST_OPEN_CHECKED {
+        let access = amd64_literal_operand(words, at, 2)
+        let mode = amd64_literal_operand(words, at, 1)
+        let opening = if access <= 4294967295 { amd64_host_open_plan(true, UInt32(access), mode == 0) }
+            else { amd64_host_open_plan(false, 0, false) }
+        return Amd64HostSite { slot: opening.slot, flags: UnsignedWord(opening.linux_flags) }
+    }
+    let network = amd64_network_host_slot(binding)
+    if network != 0 {
+        let extent = if binding == HOST_SOCKET_PENDING_ERROR { HOST_SOCKET_ERROR_BYTES }
+            else { native_host_socket_address_extent(binding) }
+        return Amd64HostSite { slot: network, flags: extent }
+    }
+    let slot = amd64_host_slot(binding, false)
+    if slot != 0 { return Amd64HostSite { slot: slot, flags: 0 } }
+    let file = amd64_host_file_slot(binding)
+    Amd64HostSite { slot: if file == 0 { amd64_daemon_host_slot(binding) } else { file }, flags: 0 }
+}
+
+function amd64_host_register(slot: UnsignedWord, binding: UnsignedWord, word: UnsignedWord) -> UnsignedWord {
+    if word == 0 { return 7 } // RDI
+    if binding == HOST_OPEN_CHECKED or binding == HOST_MKDIR_CHECKED or binding == HOST_UNLINK_CHECKED {
+        if word == 1 { return 2 } // Counted path extent in RDX.
+        if word == 2 { return 6 } // Access or mode in RSI.
+        return 1
+    }
+    if word == 1 { return 6 } // RSI
+    if word == 2 { return 2 } // RDX
+    if word == 3 {
+        if slot == AMD64_HOST_READ_AT or slot == AMD64_HOST_WRITE_AT or slot == AMD64_HOST_STABLE_READ_AT { return 10 }
+        return 1 // RCX
+    }
+    if word == 4 { return 8 } // R8
+    if word == 5 { return 9 } // R9
+    10 // R10 holds the seventh counted spawn argument.
+}
+
+function amd64_emit_host(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    host: &Amd64HostSite, operation: UnsignedWord, binding: UnsignedWord, arguments: UnsignedWord, result: UnsignedWord,
+) -> UnsignedWord effects { write(code), read(out), write(out), read(host) } {
+    let mutable extent = arguments
+    if operation == 12 or operation == 26 {
+        // The low byte of the existing aligned operand slot is the buffer.
+        amd64_put(code, out, 3, 15108424) // mov rsi, rsp
+        amd64_put(code, out, 5, 442) // mov edx, 1
+        amd64_put(code, out, 5, if operation == 12 { 447 } else { 703 }) // mov edi, 1 or 2
+        extent = 1
+    } else {
+        let mutable index: UnsignedWord = 0
+        while index < arguments {
+            amd64_rsp_load(code, out, amd64_host_register(host.slot, binding, index), 16 * (arguments - index - 1))
+            index = index + 1
+        }
+        if host.slot == AMD64_HOST_OPEN_FILE {
+            amd64_put(code, out, 5, 190 + 256 * host.flags) // mov esi, approved Linux flags
+        }
+        if host.slot >= AMD64_HOST_NETWORK_FIRST and host.slot <= AMD64_HOST_NETWORK_LAST and host.flags != 0 {
+            // The nominal address and SO_ERROR projections trap before a
+            // shared thunk can read an input or write an output span.
+            amd64_put(code, out, 4, 16417608 + 16777216 * host.flags) // cmp rdx, imm8
+            amd64_put(code, out, 4, 185533044) // je +2; ud2
+        }
+    }
+    let site = out.position
+    amd64_put(code, out, 5, 232) // E8 rel32 only, resolved after thunks are placed.
+    if host.slot >= AMD64_HOST_SLOTS and host.flags == 32 {
+        amd64_put(code, out, 2, 49289) // mov eax, eax: preserve the checked UInt32 result.
+    };
+    amd64_drop_arguments(code, out, extent)
+    amd64_push_results(code, out, result)
+    site
+}

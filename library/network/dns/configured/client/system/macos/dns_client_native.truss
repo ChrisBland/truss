@@ -1,0 +1,505 @@
+implementation NativeDnsClient of DnsClient {
+    const READY: UInt8 = 0
+    const IGNORE: UInt8 = 1
+    const FOLLOW: UInt8 = 2
+    const FALLBACK: UInt8 = 3
+    const EXPIRED: UInt8 = 4
+    const INVALID_CONFIG: UInt8 = 5
+    const INVALID_NAME: UInt8 = 6
+    const NAME_ERROR: UInt8 = 7
+    const NO_ADDRESS: UInt8 = 8
+    const SERVER_ERROR: UInt8 = 9
+    const TRANSPORT: UInt8 = 10
+    const CLOCK: UInt8 = 11
+    const ENTROPY: UInt8 = 12
+    const MALFORMED: UInt8 = 13
+    const LIMIT: UInt8 = 14
+    const ALIAS_CYCLE: UInt8 = 15
+    const ALIAS_DEPTH: UInt8 = 16
+    const TCP_LIMIT: UnsignedWord = 4096
+
+    private record Action {
+        status: UInt8,
+        amount: UnsignedWord,
+        code: UInt8,
+        hops: UInt8,
+        ttl: UInt32,
+    }
+
+    private function failed(status: UInt8) -> Action
+        ensures result.status == status and result.amount == 0 and result.code == 0 and result.hops == 0 and result.ttl == 0
+        terminates
+    {
+        Action { status: status, amount: 0, code: 0, hops: 0, ttl: 0 }
+    }
+
+    private function now() -> Option<UnsignedWord> imports C = Clock effects { host_io } {
+        match C.monotonic_nanoseconds() { Reading(value) => Some(value), ClockUnavailable => None }
+    }
+
+    private function id() -> Option<UInt16> imports R = Random, B = ByteOrder effects { host_io } {
+        let mutable entropy: [UInt8; 2] = [0; 2]
+        match R.fill(&mutable entropy) {
+            EntropyFilled => Some(B.read_big_16(&entropy)),
+            EntropyUnavailable => None, EntropyTooLarge => None,
+        }
+    }
+
+    private function ready(bytes: &Slice<UInt8>, window: &R.ResolverWindow, budget: &R.ResolverChainBudget,
+        addresses: &mutable Slice<UInt8>) -> Action imports R = DnsResolver
+        effects { host_io, read(bytes), read(window), read(budget), write(addresses) }
+        ensures result.status != FOLLOW and result.status != SERVER_ERROR and (result.status != READY or (0 < result.amount and result.amount <= 32
+            and result.amount == window.count and 21 * to_natural(result.amount) <= addresses.len
+            and result.hops <= budget.maximum_hops and result.hops <= 8))
+    {
+        let at = match now() { Some(value) => value, None => { return failed(CLOCK) } }
+        match R.publish_chain(budget, bytes, window, at, addresses) {
+            ResolverChainWritten(value) => Action {
+                status: READY, amount: value.count, code: 0, hops: value.hops, ttl: value.minimum_alias_ttl,
+            },
+            ResolverChainTimedOut => failed(EXPIRED),
+            ResolverChainDepth => failed(ALIAS_DEPTH),
+            ResolverChainOutputLimit => failed(LIMIT),
+            ResolverChainInvalidWindow => failed(MALFORMED),
+        }
+    }
+
+    private function follow(bytes: &Slice<UInt8>, alias: &R.ResolverAliasWindow, budget: &R.ResolverChainBudget,
+        next_question: &mutable Slice<UInt8>) -> Action imports R = DnsResolver
+        effects { host_io, read(bytes), read(alias), read(budget), write(next_question) }
+        ensures result.status != READY and result.status != SERVER_ERROR and (result.status != FOLLOW or (17 <= result.amount and result.amount <= 271
+            and result.amount <= next_question.len and budget.hops < result.hops and result.hops <= budget.maximum_hops))
+    {
+        let offered = match id() { Some(value) => value, None => { return failed(ENTROPY) } }
+        let fresh = if offered != alias.previous_id { offered } else {
+            if offered == 65535 { 0 } else { offered + 1 }
+        }
+        let at = match now() { Some(value) => value, None => { return failed(CLOCK) } }
+        let mutable current = R.ResolverChainBudget {
+            deadline: budget.deadline, maximum_hops: budget.maximum_hops,
+            hops: budget.hops, minimum_alias_ttl: budget.minimum_alias_ttl,
+        }
+        match R.follow_alias(&mutable current, alias, bytes, at, fresh, next_question) {
+            ResolverFollowWritten(count) => Action {
+                status: FOLLOW, amount: count, code: 0, hops: current.hops, ttl: current.minimum_alias_ttl,
+            },
+            ResolverFollowNoSpace(_) => failed(LIMIT),
+            ResolverFollowTimedOut => failed(EXPIRED),
+            ResolverFollowDepth => failed(ALIAS_DEPTH),
+            ResolverFollowInvalid => failed(MALFORMED),
+        }
+    }
+
+    private function inspect(config: &R.DnsResolverConfig, offer: &R.DnsResolverOffer, query: &Slice<UInt8>,
+        bytes: &Slice<UInt8>, budget: &R.ResolverChainBudget,
+        next_question: &mutable Slice<UInt8>, addresses: &mutable Slice<UInt8>) -> Action
+        imports R = DnsResolver
+        effects { host_io, read(config), read(offer), read(query), read(bytes), read(budget),
+            write(next_question), write(addresses) }
+        ensures (result.status != FOLLOW or (17 <= result.amount and result.amount <= 271
+                and result.amount <= next_question.len and budget.hops < result.hops and result.hops <= budget.maximum_hops))
+            and (result.status != READY or (0 < result.amount and result.amount <= 32
+                and result.amount <= config.maximum_addresses and 21 * to_natural(result.amount) <= addresses.len
+                and result.hops <= budget.maximum_hops and result.hops <= 8))
+            and (result.status != SERVER_ERROR or (0 < result.code and result.code <= 15 and result.code != 3))
+    {
+        match R.observe(config, offer, query, bytes) {
+            ResolverReady(window) => ready(bytes, &window, budget, addresses),
+            ResolverFollow(alias) => follow(bytes, &alias, budget, next_question),
+            ResolverWait => failed(IGNORE),
+            ResolverTcpRetry => failed(FALLBACK),
+            ResolverTimedOut => failed(EXPIRED),
+            ResolverInvalidConfig => failed(INVALID_CONFIG),
+            ResolverInvalidQuery => failed(INVALID_NAME),
+            ResolverTruncated => failed(MALFORMED),
+            ResolverMalformed => failed(MALFORMED),
+            ResolverLimit => failed(LIMIT),
+            ResolverAliasCycle => failed(ALIAS_CYCLE),
+            ResolverAliasDepth => failed(ALIAS_DEPTH),
+            ResolverNoAddress => failed(NO_ADDRESS),
+            ResolverNameError => failed(NAME_ERROR),
+            ResolverServerError(code) => Action { status: SERVER_ERROR, amount: 0, code: code, hops: 0, ttl: 0 },
+        }
+    }
+
+    private function receive_udp(socket: &U.Socket, config: &R.DnsResolverConfig, query: &Slice<UInt8>,
+        budget: &R.ResolverChainBudget, next_question: &mutable Slice<UInt8>,
+        addresses: &mutable Slice<UInt8>) -> Action imports U = Udp, R = DnsResolver, W = ProcessWorkers
+        effects { host_io, read(socket), read(config), read(query), read(budget),
+            write(next_question), write(addresses) }
+        ensures (result.status != FOLLOW or (17 <= result.amount and result.amount <= 271
+                and result.amount <= next_question.len and budget.hops < result.hops and result.hops <= budget.maximum_hops))
+            and (result.status != READY or (0 < result.amount and result.amount <= 32
+                and result.amount <= config.maximum_addresses and 21 * to_natural(result.amount) <= addresses.len
+                and result.hops <= budget.maximum_hops and result.hops <= 8))
+            and (result.status != SERVER_ERROR or (0 < result.code and result.code <= 15 and result.code != 3))
+    {
+        let mutable bytes: [UInt8; 512] = [0; 512]
+        let at = match now() { Some(value) => value, None => { return failed(CLOCK) } }
+        if at >= config.deadline { return failed(EXPIRED) }
+        match U.receive(socket, &mutable bytes) {
+            UdpReceived(packet) => {
+                let observed = match now() { Some(value) => value, None => { return failed(CLOCK) } }
+                let offer = R.DnsResolverOffer {
+                    family: packet.peer.family, high: packet.peer.high, low: packet.peer.low, scope: packet.peer.scope,
+                    port: packet.peer.port, at: observed, tcp: false, truncated: packet.truncated,
+                }
+                inspect(config, &offer, query, &bytes[0..packet.count], budget, next_question, addresses)
+            },
+            UdpReceiveFailed(err) => {
+                match err {
+                    UdpWouldBlock => {},
+                    UdpInterrupted => {},
+                    UdpClosed => { return failed(TRANSPORT) },
+                    UdpInvalidEndpoint => { return failed(TRANSPORT) },
+                    UdpTooLarge => { return failed(TRANSPORT) },
+                    UdpSystem(_) => { return failed(TRANSPORT) },
+                };
+                if W.pause(1) { failed(IGNORE) } else { failed(TRANSPORT) }
+            },
+        }
+    }
+
+    private function await_udp(socket: &U.Socket, config: &R.DnsResolverConfig, query: &Slice<UInt8>,
+        budget: &R.ResolverChainBudget, next_question: &mutable Slice<UInt8>,
+        addresses: &mutable Slice<UInt8>) -> Action imports U = Udp, R = DnsResolver
+        effects { host_io, read(socket), read(config), read(query), read(budget),
+            write(next_question), write(addresses) }
+        ensures (result.status != FOLLOW or (17 <= result.amount and result.amount <= 271
+                and result.amount <= next_question.len and budget.hops < result.hops and result.hops <= budget.maximum_hops))
+            and (result.status != READY or (0 < result.amount and result.amount <= 32
+                and result.amount <= config.maximum_addresses and 21 * to_natural(result.amount) <= addresses.len
+                and result.hops <= budget.maximum_hops and result.hops <= 8))
+            and (result.status != SERVER_ERROR or (0 < result.code and result.code <= 15 and result.code != 3))
+    {
+        while true {
+            let action = receive_udp(socket, config, query, budget, next_question, addresses)
+            if action.status != IGNORE { return action }
+        }
+        failed(TRANSPORT)
+    }
+
+    private function tcp_write(stream: &mutable T.Stream, bytes: &Slice<UInt8>, deadline: UnsignedWord)
+        -> UInt8 imports T = Tcp effects { host_io, read(stream), write(stream), read(bytes) }
+        ensures result == READY or result == EXPIRED or result == TRANSPORT
+    {
+        let mutable at: UnsignedWord = 0
+        while at < bytes.len invariant at <= bytes.len {
+            match T.send_until(stream, &bytes[at..bytes.len], deadline) {
+                Transferred(count) => {
+                    if count == 0 or count > bytes.len - at { return TRANSPORT }
+                    at = at + count
+                },
+                TransferTimedOut => { return EXPIRED },
+                TransferFailed(_) => { return TRANSPORT }, PeerClosed => { return TRANSPORT },
+            };
+        }
+        READY
+    }
+
+    private function tcp_read(stream: &mutable T.Stream, bytes: &mutable Slice<UInt8>, deadline: UnsignedWord)
+        -> UInt8 imports T = Tcp effects { host_io, read(stream), write(stream), write(bytes) }
+        ensures result == READY or result == EXPIRED or result == TRANSPORT or result == MALFORMED
+    {
+        let mutable at: UnsignedWord = 0
+        while at < bytes.len invariant at <= bytes.len {
+            match T.receive_until(stream, &mutable bytes[at..bytes.len], deadline) {
+                Transferred(count) => {
+                    if count == 0 or count > bytes.len - at { return TRANSPORT }
+                    at = at + count
+                },
+                TransferTimedOut => { return EXPIRED },
+                TransferFailed(_) => { return TRANSPORT }, PeerClosed => { return MALFORMED },
+            };
+        }
+        READY
+    }
+
+    private function await_tcp(stream: &mutable T.Stream, config: &R.DnsResolverConfig, query: &Slice<UInt8>,
+        budget: &R.ResolverChainBudget, next_question: &mutable Slice<UInt8>,
+        addresses: &mutable Slice<UInt8>) -> Action imports T = Tcp, R = DnsResolver, B = ByteOrder
+        effects { host_io, read(stream), write(stream), read(config), read(query), read(budget),
+            write(next_question), write(addresses) }
+        ensures (result.status != FOLLOW or (17 <= result.amount and result.amount <= 271
+                and result.amount <= next_question.len and budget.hops < result.hops and result.hops <= budget.maximum_hops))
+            and (result.status != READY or (0 < result.amount and result.amount <= 32
+                and result.amount <= config.maximum_addresses and 21 * to_natural(result.amount) <= addresses.len
+                and result.hops <= budget.maximum_hops and result.hops <= 8))
+            and (result.status != SERVER_ERROR or (0 < result.code and result.code <= 15 and result.code != 3))
+    {
+        if query.len == 0 or query.len > 271 { return failed(INVALID_NAME) }
+        let mutable prefix: [UInt8; 2] = [0; 2]
+        B.write_big_16(&mutable prefix, UInt16(query.len))
+        let header = tcp_write(stream, &prefix, config.deadline)
+        if header != READY { return failed(header) }
+        let written = tcp_write(stream, query, config.deadline)
+        if written != READY { return failed(written) }
+        let mutable bytes: [UInt8; TCP_LIMIT] = [0; TCP_LIMIT]
+        while true {
+            let frame = tcp_read(stream, &mutable prefix, config.deadline)
+            if frame != READY { return failed(frame) }
+            let count = UnsignedWord(B.read_big_16(&prefix))
+            if count == 0 { return failed(MALFORMED) }
+            if count > TCP_LIMIT { return failed(LIMIT) }
+            let read = tcp_read(stream, &mutable bytes[0..count], config.deadline)
+            if read != READY { return failed(read) }
+            let at = match now() { Some(value) => value, None => { return failed(CLOCK) } }
+            let offer = R.DnsResolverOffer {
+                family: config.family, high: config.high, low: config.low, scope: config.scope,
+                port: config.port, at: at, tcp: true, truncated: false,
+            }
+            let next = inspect(config, &offer, query, &bytes[0..count], budget, next_question, addresses)
+            if next.status != IGNORE { return next }
+        }
+        failed(TRANSPORT)
+    }
+
+    private function connect(config: &R.DnsResolverConfig) -> T.Stream
+        imports R = DnsResolver, T = Tcp effects { host_io, read(config) }
+    {
+        if config.family == 6 {
+            return T.connect_ipv6(T.ipv6(config.high, config.low, config.scope), config.port, config.deadline)
+        }
+        let a = UInt8(config.low / 16777216 modulo 256)
+        let b = UInt8(config.low / 65536 modulo 256)
+        let c = UInt8(config.low / 256 modulo 256)
+        let d = UInt8(config.low modulo 256)
+        T.connect_ipv4(T.ipv4(a, b, c, d), config.port, config.deadline)
+    }
+
+    private function exchange_tcp(config: &R.DnsResolverConfig, query: &Slice<UInt8>,
+        budget: &R.ResolverChainBudget, next_question: &mutable Slice<UInt8>,
+        addresses: &mutable Slice<UInt8>) -> Action imports T = Tcp, R = DnsResolver
+        effects { host_io, read(config), read(query), read(budget), write(next_question), write(addresses) }
+        ensures (result.status != FOLLOW or (17 <= result.amount and result.amount <= 271
+                and result.amount <= next_question.len and budget.hops < result.hops and result.hops <= budget.maximum_hops))
+            and (result.status != READY or (0 < result.amount and result.amount <= 32
+                and result.amount <= config.maximum_addresses and 21 * to_natural(result.amount) <= addresses.len
+                and result.hops <= budget.maximum_hops and result.hops <= 8))
+            and (result.status != SERVER_ERROR or (0 < result.code and result.code <= 15 and result.code != 3))
+    {
+        let mutable stream = connect(config)
+        let next = match T.connect_status(&stream) {
+            ConnectTimedOut => failed(EXPIRED),
+            ConnectFailed(_) => failed(TRANSPORT),
+            ConnectionOpened => await_tcp(&mutable stream, config, query, budget, next_question, addresses),
+        }
+        if T.close_stream(stream) { next } else { failed(TRANSPORT) }
+    }
+
+    private function exchange_udp(socket: &U.Socket, config: &R.DnsResolverConfig, query: &Slice<UInt8>,
+        budget: &R.ResolverChainBudget, next_question: &mutable Slice<UInt8>, addresses: &mutable Slice<UInt8>)
+        -> Action imports U = Udp, R = DnsResolver
+        effects { host_io, read(socket), read(config), read(query), read(budget), write(next_question), write(addresses) }
+        ensures (result.status != FOLLOW or (17 <= result.amount and result.amount <= 271
+                and result.amount <= next_question.len and budget.hops < result.hops and result.hops <= budget.maximum_hops))
+            and (result.status != READY or (0 < result.amount and result.amount <= 32
+                and result.amount <= config.maximum_addresses and 21 * to_natural(result.amount) <= addresses.len
+                and result.hops <= budget.maximum_hops and result.hops <= 8))
+            and (result.status != SERVER_ERROR or (0 < result.code and result.code <= 15 and result.code != 3))
+    {
+        let at = match now() { Some(value) => value, None => { return failed(CLOCK) } }
+        if at >= config.deadline { return failed(EXPIRED) }
+        let peer = U.UdpEndpoint {
+            family: config.family, high: config.high, low: config.low, scope: config.scope, port: config.port,
+        }
+        match U.send(socket, peer, query) {
+            UdpSent => {},
+            UdpSendFailed(_) => { return failed(TRANSPORT) },
+        };
+        let action = await_udp(socket, config, query, budget, next_question, addresses)
+        if action.status == FALLBACK { return exchange_tcp(config, query, budget, next_question, addresses) }
+        action
+    }
+
+    private function run_chain(socket: &U.Socket, config: &R.DnsResolverConfig, host: &Slice<UInt8>,
+        kind: UInt16, maximum_hops: UInt8, addresses: &mutable Slice<UInt8>) -> Action
+        imports U = Udp, R = DnsResolver, W = DnsWire, B = Bytes
+        effects { host_io, read(socket), read(config), read(host), write(addresses) }
+        ensures (result.status != READY or (0 < result.amount and result.amount <= 32
+            and result.amount <= config.maximum_addresses and 21 * to_natural(result.amount) <= addresses.len
+            and result.hops <= maximum_hops and result.hops <= 8))
+            and (result.status != SERVER_ERROR or (0 < result.code and result.code <= 15 and result.code != 3))
+    {
+        let transaction = match id() { Some(value) => value, None => { return failed(ENTROPY) } }
+        let mutable question: [UInt8; 271] = [0; 271]
+        let mutable extent = match W.query(host, transaction, true, kind, &mutable question) {
+            DnsQueryWritten(count) => count,
+            DnsQueryNoSpace(_) => { return failed(LIMIT) },
+            DnsInvalidHost => { return failed(INVALID_NAME) },
+        }
+        let mutable following: [UInt8; 271] = [0; 271]
+        let mutable hops: UInt8 = 0
+        let mutable ttl: UInt32 = 4294967295
+        let maximum = if maximum_hops <= 8 { maximum_hops } else { 8 }
+        while hops <= maximum
+            invariant extent <= 271
+        {
+            let budget = R.ResolverChainBudget {
+                deadline: config.deadline, maximum_hops: maximum, hops: hops, minimum_alias_ttl: ttl,
+            }
+            let action = exchange_udp(socket, config, &question[0..extent], &budget, &mutable following, addresses)
+            if action.status != FOLLOW { return action }
+            hops = action.hops
+            ttl = action.ttl
+            extent = action.amount
+            if B.copy(&mutable question[0..extent], 0, &following[0..extent], 0, extent).ok == false {
+                return failed(LIMIT)
+            }
+        }
+        failed(ALIAS_DEPTH)
+    }
+
+    private function run_attempt(config: &R.DnsResolverConfig, host: &Slice<UInt8>, kind: UInt16,
+        maximum_hops: UInt8, addresses: &mutable Slice<UInt8>) -> Action
+        imports U = Udp, R = DnsResolver effects { host_io, read(config), read(host), write(addresses) }
+        ensures (result.status != READY or (0 < result.amount and result.amount <= 32
+            and result.amount <= config.maximum_addresses and 21 * to_natural(result.amount) <= addresses.len
+            and result.hops <= maximum_hops and result.hops <= 8))
+            and (result.status != SERVER_ERROR or (0 < result.code and result.code <= 15 and result.code != 3))
+    {
+        let socket = U.open(U.UdpEndpoint { family: config.family, high: 0, low: 0, scope: 0, port: 0 })
+        let action = match U.open_error(&socket) {
+            Some(_) => failed(TRANSPORT),
+            None => run_chain(&socket, config, host, kind, maximum_hops, addresses),
+        }
+        if U.close(socket) == 0 { action } else { failed(TRANSPORT) }
+    }
+
+    private function retry(action: &Action) -> Bool effects { read(action) }
+        ensures result == (action.status == EXPIRED or action.status == TRANSPORT or action.status == SERVER_ERROR)
+        terminates
+    {
+        action.status == EXPIRED or action.status == TRANSPORT or action.status == SERVER_ERROR
+    }
+
+    private function lookup_candidate(snapshot: &Slice<UInt8>, plan: &C.ConfiguredPlan, candidate: &Slice<UInt8>,
+        request: &DnsLookup, addresses: &mutable Slice<UInt8>) -> Action
+        imports C = DnsConfigured, R = DnsResolver
+        effects { host_io, read(snapshot), read(plan), read(candidate), read(request), write(addresses) }
+        requires 0 < plan.servers and plan.servers <= 3 and 0 < plan.attempts and plan.attempts <= 5
+            and 0 < plan.timeout_seconds and plan.timeout_seconds <= 30
+        ensures (result.status != READY or (0 < result.amount and result.amount <= 32
+            and result.amount <= request.maximum_addresses and 21 * to_natural(result.amount) <= addresses.len
+            and result.hops <= request.maximum_alias_hops and result.hops <= 8))
+            and (result.status != SERVER_ERROR or (0 < result.code and result.code <= 15 and result.code != 3))
+    {
+        let mutable round: UnsignedWord = 0
+        let mutable ordinal: UnsignedWord = 0
+        let mutable last = failed(TRANSPORT)
+        while round < plan.attempts
+            invariant round <= plan.attempts and ordinal < plan.servers
+            invariant last.status == EXPIRED or last.status == TRANSPORT or last.status == SERVER_ERROR
+            invariant last.status != SERVER_ERROR or (0 < last.code and last.code <= 15 and last.code != 3)
+        {
+            let at = match now() { Some(value) => value, None => { return failed(CLOCK) } }
+            let deadline = match C.attempt_deadline(at, request.deadline, plan.timeout_seconds) {
+                Some(value) => value, None => { return failed(EXPIRED) },
+            }
+            let peer = match C.peer(snapshot, plan, ordinal, request.rotation) {
+                Some(value) => value, None => { return failed(INVALID_CONFIG) },
+            }
+            let config = R.DnsResolverConfig {
+                family: peer.family, high: peer.high, low: peer.low, scope: peer.scope, port: request.port,
+                deadline: deadline, maximum_addresses: request.maximum_addresses, fallback: true,
+            }
+            let action = run_attempt(&config, candidate, request.kind, request.maximum_alias_hops, addresses)
+            if retry(&action) == false { return action }
+            last = action
+            if ordinal + 1 == plan.servers {
+                ordinal = 0
+                round = round + 1
+            } else {
+                ordinal = ordinal + 1
+            }
+        }
+        last
+    }
+
+    private function search(snapshot: &Slice<UInt8>, plan: &C.ConfiguredPlan, host: &Slice<UInt8>,
+        request: &DnsLookup, addresses: &mutable Slice<UInt8>) -> Action
+        imports C = DnsConfigured effects { host_io, read(snapshot), read(plan), read(host), read(request), write(addresses) }
+        requires 0 < plan.servers and plan.servers <= 3 and plan.suffixes <= 6 and 0 < plan.attempts and plan.attempts <= 5
+            and 0 < plan.timeout_seconds and plan.timeout_seconds <= 30
+        ensures (result.status != READY or (0 < result.amount and result.amount <= 32
+            and result.amount <= request.maximum_addresses and 21 * to_natural(result.amount) <= addresses.len
+            and result.hops <= request.maximum_alias_hops and result.hops <= 8))
+            and (result.status != SERVER_ERROR or (0 < result.code and result.code <= 15 and result.code != 3))
+    {
+        let mutable name: [UInt8; 254] = [0; 254]
+        let mutable ordinal: UnsignedWord = 0
+        let mutable last = failed(INVALID_NAME)
+        while ordinal <= plan.suffixes
+            invariant last.status == INVALID_NAME or last.status == NO_ADDRESS or last.status == NAME_ERROR
+        {
+            let count = match C.name(snapshot, plan, host, ordinal, &mutable name) {
+                ConfiguredName(value) => value,
+                ConfiguredNamesEnd => { return last },
+                ConfiguredNameTooLong => { return failed(LIMIT) },
+                ConfiguredNameNoSpace(_) => { return failed(LIMIT) },
+                ConfiguredInvalidName => { return failed(INVALID_NAME) },
+                ConfiguredInvalidPlan => { return failed(INVALID_CONFIG) },
+            }
+            let action = lookup_candidate(snapshot, plan, &name[0..count], request, addresses)
+            if action.status != NO_ADDRESS and action.status != NAME_ERROR { return action }
+            last = action
+            ordinal = ordinal + 1
+        }
+        last
+    }
+
+    function lookup_system(host: &Slice<UInt8>, request: &DnsLookup, output: &mutable Slice<UInt8>)
+        -> DnsLookupResult imports S = ResolverConfigSource
+    {
+        let at = match now() { Some(value) => value, None => { return DnsLookupClock } }
+        if at >= request.deadline { return DnsLookupDeadline }
+        let mutable snapshot: [UInt8; 4096] = [0; 4096]
+        let count = match S.system_snapshot(&mutable snapshot) {
+            ResolverSnapshotReady(value) => value,
+            ResolverSnapshotTooLarge => { return DnsLookupLimit },
+            ResolverSnapshotInvalidPath => { return DnsLookupInvalidConfig },
+            ResolverSnapshotOpenFailed(_) => { return DnsLookupInvalidConfig },
+            ResolverSnapshotNotRegular => { return DnsLookupInvalidConfig },
+            ResolverSnapshotReadFailed(_) => { return DnsLookupInvalidConfig },
+            ResolverSnapshotCloseFailed => { return DnsLookupInvalidConfig },
+        }
+        lookup(&snapshot[0..count], host, request, &mutable output)
+    }
+
+    function lookup(snapshot: &Slice<UInt8>, host: &Slice<UInt8>, request: &DnsLookup, output: &mutable Slice<UInt8>)
+        -> DnsLookupResult imports C = DnsConfigured, B = Bytes
+    {
+        if request.port == 0 or request.maximum_addresses == 0 or request.maximum_addresses > 32 {
+            return DnsLookupInvalidConfig
+        }
+        if request.kind != 1 and request.kind != 28 { return DnsLookupInvalidName }
+        let plan = match C.analyze(snapshot, 4096) {
+            ConfiguredPlanReady(value) => value,
+            ConfiguredNoServer => { return DnsLookupInvalidConfig },
+            ConfiguredPlanLimit => { return DnsLookupLimit },
+            ConfiguredMalformed => { return DnsLookupInvalidConfig },
+        }
+        let mutable staged: [UInt8; 672] = [0; 672]
+        let action = search(snapshot, &plan, host, request, &mutable staged)
+        if action.status == READY {
+            let bytes = 21 * action.amount
+            if bytes > output.len { return DnsLookupLimit }
+            proof { assert same_bytes(output, bytes, old(output), bytes, output.len - bytes) }
+            if B.copy(&mutable output[0..bytes], 0, &staged[0..bytes], 0, bytes).ok == false { return DnsLookupLimit }
+            return DnsLookupReady(DnsLookupAnswers { count: action.amount, alias_hops: action.hops, minimum_alias_ttl: action.ttl })
+        }
+        if action.status == NAME_ERROR { return DnsLookupNameError }
+        if action.status == NO_ADDRESS { return DnsLookupNoAddress }
+        if action.status == SERVER_ERROR { return DnsLookupServerError(action.code) }
+        if action.status == EXPIRED { return DnsLookupDeadline }
+        if action.status == INVALID_CONFIG { return DnsLookupInvalidConfig }
+        if action.status == INVALID_NAME { return DnsLookupInvalidName }
+        if action.status == CLOCK { return DnsLookupClock }
+        if action.status == ENTROPY { return DnsLookupEntropy }
+        if action.status == MALFORMED { return DnsLookupMalformed }
+        if action.status == LIMIT { return DnsLookupLimit }
+        if action.status == ALIAS_CYCLE { return DnsLookupAliasCycle }
+        if action.status == ALIAS_DEPTH { return DnsLookupAliasDepth }
+        DnsLookupTransport
+    }
+}

@@ -1,0 +1,196 @@
+// Copyright Bret Taylor
+
+function exchange_literal(
+    address: &Ip.IpLiteral, port: UInt16, request: &Slice<UInt8>, method: H.ClientMethod, deadline: UnsignedWord,
+) -> FetchStatus imports Net = Tcp, H = HttpClient, Ip = IpAddress effects { host_io, read(address), read(request) } {
+    let stream = if address.kind == Ipv6Literal {
+        Net.connect_ipv6(Net.ipv6(address.high, address.low, address.scope), port, deadline)
+    } else {
+        let packed = address.low
+        let remote = Net.ipv4(UInt8(shift_right(packed, 24) modulo 256),
+            UInt8(shift_right(packed, 16) modulo 256), UInt8(shift_right(packed, 8) modulo 256),
+            UInt8(packed modulo 256))
+        Net.connect_ipv4(remote, port, deadline)
+    }
+    finish_exchange(stream, request, method, deadline)
+}
+
+function finish_exchange(
+    connection: Net.Stream, request: &Slice<UInt8>, method: H.ClientMethod, deadline: UnsignedWord,
+) -> FetchStatus imports Net = Tcp, H = HttpClient effects { host_io, read(request) } {
+    let status = match Net.connect_status(&connection) {
+        ConnectionOpened => { return finish_transport(Success(connection), request, method, deadline) },
+        ConnectTimedOut => ExchangeTimedOut,
+        ConnectFailed(_) => NetworkFailure,
+    }
+    Net.close_stream(connection);
+    status
+}
+
+function finish_transport(
+    connection: Result<Net.Stream, Secure.Stream>, request: &Slice<UInt8>, method: H.ClientMethod, deadline: UInt64,
+) -> FetchStatus imports Net = Tcp, Secure = Tls, H = HttpClient effects { host_io, read(request) } {
+    let mutable outcome = FetchOutcome { status: FetchComplete }
+    let mutable stream = send_request(connection, request, deadline, &mutable outcome)
+    if outcome.status == FetchComplete { stream = fetch_response(stream, method, deadline, &mutable outcome) };
+    let closed = close_transport(stream)
+    if outcome.status == FetchComplete and closed == false { return NetworkFailure }
+    outcome.status
+}
+
+function exchange_tls(
+    peer: &Slice<UInt8>, port: UInt16, trust_path: &Slice<UInt8>, request: &Slice<UInt8>,
+    method: H.ClientMethod, timeout: UInt64,
+) -> FetchStatus imports Secure = Tls, H = HttpClient effects { host_io, read(peer), read(trust_path), read(request) } {
+    match tls_reference_identity(peer) {
+        TlsInvalidReference => { return InvalidArguments },
+        TlsDnsReference => {},
+        TlsIpv4Reference(_) => {},
+        TlsIpv6Reference(_) => {},
+    }
+    let milliseconds = timeout / 1000000
+    if milliseconds > MAX_TIMEOUT_MS { return InvalidArguments }
+    let deadline = client_deadline(timeout)
+    if deadline == 0 { return NetworkFailure }
+    let stream = Secure.connect(peer, port, trust_path, UInt32(milliseconds))
+    let status = match Secure.connect_status(&stream) {
+        TlsEstablished => { return finish_transport(Error(stream), request, method, deadline) },
+        TlsInvalidEndpoint => InvalidArguments,
+        TlsPeerRejected => PeerAuthenticationFailure,
+        TlsConnectTimedOut => ExchangeTimedOut,
+        TlsConnectFailed(_) => NetworkFailure,
+    }
+    Secure.close(stream);
+    status
+}
+
+function exchange_hostname(
+    hostname: &Slice<UInt8>, port: UInt16, request: &Slice<UInt8>, method: H.ClientMethod, timeout: UnsignedWord,
+) -> FetchStatus imports D = Dns, Net = Tcp, H = HttpClient effects { host_io, read(hostname), read(request) } {
+    let first = D.resolve_ipv4(hostname)
+    let second = D.resolve_ipv6(hostname)
+    let deadline = client_deadline(timeout)
+    if deadline == 0 { return NetworkFailure }
+    let tried_ipv4 = match first {
+        Success(address) => {
+            let connection = Net.connect_ipv4(Net.ipv4(address.first, address.second, address.third, address.fourth),
+                port, deadline)
+            match Net.connect_status(&connection) {
+                ConnectionOpened => { return finish_exchange(connection, request, method, deadline) },
+                ConnectTimedOut => { return finish_exchange(connection, request, method, deadline) },
+                ConnectFailed(_) => {
+                    Net.close_stream(connection);
+                    true
+                },
+            }
+        },
+        Error(_) => false,
+    }
+    match second {
+        Success(address) => {
+            let connection = Net.connect_ipv6(Net.ipv6(address.high, address.low, address.scope), port, deadline)
+            finish_exchange(connection, request, method, deadline)
+        },
+        Error(_) => if tried_ipv4 { NetworkFailure } else { NameResolutionFailure },
+    }
+}
+
+function fetch() -> FetchStatus imports P = Process, H = HttpClient, T = HttpTransport, Ip = IpAddress effects { host_io } {
+    let count = P.argument_count()
+    if count < 6 or count > 10 { return InvalidArguments }
+    let mutable word: [UInt8; 64] = [0; 64]
+    let first_length = argument(1, &mutable word)
+    let tls = argument_is(&word[0..first_length], &"--tls")
+    let mutable method_at: UInt64 = if tls { 2 } else { 1 }
+    let mutable trust_path: [UInt8; 4096] = [0; 4096]
+    let mutable trust_length: UInt64 = 0
+    if tls {
+        let option_length = argument(method_at, &mutable word)
+        if argument_is(&word[0..option_length], &"--ca-file") {
+            trust_length = argument(method_at + 1, &mutable trust_path)
+            if trust_length == 0 { return InvalidArguments }
+            method_at = method_at + 2
+        };
+    };
+    let timeout_at = method_at + 5
+    if count < timeout_at or count > timeout_at + 1 { return InvalidArguments }
+    let timeout = timeout_from_args(count, timeout_at)
+    if timeout == 0 { return InvalidArguments }
+    let method_length = argument(method_at, &mutable word)
+    let selected = target_method(&word[0..method_length])
+    if selected == 0 { return InvalidArguments }
+    let method: H.ClientMethod = if selected == 1 { ClientGet } else { ClientHead }
+    let request_method: T.RequestMethod = if selected == 1 { RequestGet } else { RequestHead }
+    let mutable peer: [UInt8; 254] = [0; 254]
+    let address_length = argument(method_at + 1, &mutable peer)
+    let port_length = argument(method_at + 2, &mutable word)
+    let port = bounded_decimal(&word[0..port_length], 65535)
+    if port == 0 or port > 65535 { return InvalidArguments }
+    let mutable target: [UInt8; 4096] = [0; 4096]
+    let mutable authority: [UInt8; 512] = [0; 512]
+    let target_length = argument(method_at + 3, &mutable target)
+    let authority_length = argument(method_at + 4, &mutable authority)
+    if target_length == 0 or authority_length == 0 { return InvalidArguments }
+    let mutable request: [UInt8; REQUEST_BYTES] = [0; REQUEST_BYTES]
+    let size = T.write_closing_request(&mutable request, request_method, &target[0..target_length],
+        &authority[0..authority_length], 0)
+    if size == 0 { return InvalidArguments }
+    if tls {
+        return exchange_tls(&peer[0..address_length], UInt16(port), &trust_path[0..trust_length],
+            &request[0..size], method, timeout)
+    }
+    let address = Ip.parse(&peer[0..address_length])
+    if address.kind == InvalidIp {
+        if hostname_argument(&peer[0..address_length]) == false { return InvalidArguments }
+        return exchange_hostname(&peer[0..address_length], UInt16(port), &request[0..size], method, timeout)
+    }
+    let deadline = client_deadline(timeout)
+    if deadline == 0 { return NetworkFailure }
+    exchange_literal(&address, UInt16(port), &request[0..size], method, deadline)
+}
+
+function main() -> UInt8 imports F = Files effects { host_io } {
+    match fetch() {
+        FetchComplete => 0,
+        InvalidArguments => {
+            F.write_all_error(&"Usage: http-client [--tls [--ca-file PATH]] get|head PEER PORT TARGET HOST [TIMEOUT-MS]\n");
+            2
+        },
+        NetworkFailure => {
+            F.write_all_error(&"TCP connection or transfer failed\n");
+            3
+        },
+        NameResolutionFailure => {
+            F.write_all_error(&"Could not resolve peer hostname\n");
+            3
+        },
+        PeerAuthenticationFailure => {
+            F.write_all_error(&"TLS peer certificate or identity verification failed\n");
+            10
+        },
+        ExchangeTimedOut => {
+            F.write_all_error(&"HTTP exchange deadline expired\n");
+            4
+        },
+        InvalidResponse => {
+            F.write_all_error(&"Malformed or unsupported HTTP response\n");
+            5
+        },
+        ResponseLimit => {
+            F.write_all_error(&"HTTP response exceeded a configured limit\n");
+            6
+        },
+        TruncatedResponse => {
+            F.write_all_error(&"HTTP response ended before its framing was complete\n");
+            7
+        },
+        OutputFailure => {
+            F.write_all_error(&"Could not write the response to stdout\n");
+            8
+        },
+        HttpFailure => {
+            F.write_all_error(&"HTTP server returned an error status\n");
+            9
+        },
+    }
+}

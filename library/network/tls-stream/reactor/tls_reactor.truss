@@ -1,0 +1,70 @@
+enum TlsAlpn { TlsNoAlpn, TlsHttpOne, TlsHttpTwo, TlsPostgresql }
+enum TlsDirection { TlsRead, TlsWrite }
+enum TlsHandshakeState {
+    TlsPending(TlsDirection), TlsAuthenticated, TlsVersionRejected, TlsIdentityRejected, TlsTrustRejected,
+    TlsAlpnRejected, TlsInvalidConfiguration, TlsHandshakeFailed, TlsHandshakeTimedOut, TlsHandshakeClosed,
+}
+enum TlsTransfer {
+    TlsProgress(UnsignedWord), TlsIdle, TlsWouldBlock(TlsDirection), TlsTransferTimedOut, TlsClosed, TlsTruncated, TlsTransferIo,
+}
+
+// Status is 0 idle, 1 ready, 2 cancelled, 3 interrupted, or 4 failed.
+// Peer event bits are 1 socket read, 2 socket write, 4 plaintext, and 8 terminal.
+record TlsBatch {
+    status: UInt8, listener_ready: Bool, first_generation: UInt64, second_generation: UInt64,
+    first_events: UInt8, second_events: UInt8,
+}
+
+contract TlsReactor {
+    opaque resource type Reactor
+
+    // The reactor acquires its listener and wake pair together. A bind failure or
+    // unavailable wake pair yields an inert owner. Port zero requests an available port.
+    function listen(endpoint: &Slice<UInt8>, port: UInt16, certificate: &Slice<UInt8>,
+        private_key: &Slice<UInt8>, alpn: TlsAlpn) -> Reactor
+        effects { host_io, read(endpoint), read(certificate), read(private_key) }
+    function local_port(reactor: &Reactor) -> UInt16 effects { read(reactor) } terminates
+    // A nonzero result reserves the requested slot until retirement and fixes its deadline.
+    function accept(reactor: &mutable Reactor, slot: UInt8, deadline: UInt64) -> UInt64
+        effects { host_io, write(reactor), read(reactor) }
+    // Only request listener interest when ready to accept. The wait observes one
+    // absolute deadline and reports the generations it polled.
+    function wait(reactor: &mutable Reactor, now: UInt64, stop: UInt64, accept_interest: Bool) -> TlsBatch
+        effects { host_io, write(reactor), read(reactor) }
+    function ready(reactor: &mutable Reactor, batch: TlsBatch, slot: UInt8, now: UInt64) -> Bool
+        effects { read(reactor) } terminates
+    function advance(reactor: &mutable Reactor, slot: UInt8, generation: UInt64, now: UInt64)
+        -> TlsHandshakeState effects { host_io, read(reactor), write(reactor) }
+    // Retry a suspended send with its original offered prefix, or retire the token.
+    // Receive remains suspended until the write completes.
+    function send(reactor: &mutable Reactor, slot: UInt8, generation: UInt64, input: &Slice<UInt8>,
+        now: UInt64) -> TlsTransfer effects { host_io, read(reactor), write(reactor), read(input) }
+        ensures match result {
+            TlsProgress(count) => 0 < count and count <= input.len,
+            TlsIdle => input.len == 0,
+            TlsWouldBlock(_) => input.len > 0,
+            TlsTransferTimedOut => true,
+            TlsClosed => true,
+            TlsTruncated => true,
+            TlsTransferIo => true,
+        }
+    // A successful receive changes only the reported prefix.
+    function receive(reactor: &mutable Reactor, slot: UInt8, generation: UInt64,
+        output: &mutable Slice<UInt8>, now: UInt64) -> TlsTransfer
+        effects { host_io, read(reactor), write(reactor), write(output) }
+        ensures match result {
+            TlsProgress(count) => 0 < count and count <= output.len
+                and same_bytes(output, count, old(output), count, output.len - count),
+            TlsIdle => output.len == 0 and unchanged(output),
+            TlsWouldBlock(_) => output.len > 0 and unchanged(output),
+            TlsTransferTimedOut => unchanged(output),
+            TlsClosed => unchanged(output),
+            TlsTruncated => unchanged(output),
+            TlsTransferIo => unchanged(output),
+        }
+    function retire(reactor: &mutable Reactor, slot: UInt8, generation: UInt64) -> Bool
+        effects { host_io, read(reactor), write(reactor) }
+    // A queued wake takes priority in the shared wait and latches cancellation.
+    function request_wake(reactor: &mutable Reactor) -> Bool effects { host_io, read(reactor) }
+    function close(reactor: Reactor) -> () effects { host_io }
+}

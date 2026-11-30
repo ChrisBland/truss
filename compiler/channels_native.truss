@@ -1,0 +1,421 @@
+// Copyright Bret Taylor
+
+// A one-spare-slot ring. Only the sender writes tail and sender_closed.
+// Only the receiver writes head and receiver_closing. Acquire and release
+// pair across a cursor before reusing or observing a payload slot.
+const CHANNEL_HEADER_BYTES: UnsignedWord = 32
+
+const NATIVE_CHANNEL_CREATE: UnsignedWord = 70
+const NATIVE_CHANNEL_SEND: UnsignedWord = 71
+const NATIVE_CHANNEL_RECEIVE: UnsignedWord = 72
+const NATIVE_CHANNEL_REQUEST_CLOSE: UnsignedWord = 73
+const NATIVE_CHANNEL_CLOSE_SENDER: UnsignedWord = 74
+const NATIVE_CHANNEL_CLOSE_RECEIVER: UnsignedWord = 75
+
+const CHANNEL_HEAD: UnsignedWord = 0
+const CHANNEL_TAIL: UnsignedWord = 8
+const CHANNEL_SENDER_CLOSED: UnsignedWord = 16
+const CHANNEL_RECEIVER_CLOSING: UnsignedWord = 24
+const A64_CHANNEL_STORE_HALF: UnsignedWord = 2030043136 // 79000000 STRH Wt, [Xn]
+
+function a64_channel_branch(
+    code: &mutable Slice<UnsignedWord>, state: &A64Encoder, at: UnsignedWord, target: UnsignedWord, operation: UnsignedWord,
+) -> () effects { write(code), read(state) } {
+    if state.exhausted == false and state.counting == false { code[at] = operation + 32 * (target - at) }
+}
+
+function a64_channel_acquire(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, into: UnsignedWord, offset: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    if offset == 0 { a64_write(code, state, a64_registers(A64_LDAR, into, 9)) }
+    else {
+        a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, into, 9, offset))
+        a64_write(code, state, a64_registers(A64_LDAR, into, into))
+    };
+}
+
+function a64_channel_release(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, source_register: UnsignedWord, offset: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    if offset == 0 { a64_write(code, state, a64_registers(A64_STLR, source_register, 9)) }
+    else {
+        a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 8, 9, offset))
+        a64_write(code, state, a64_registers(A64_STLR, source_register, 8))
+    };
+}
+
+function a64_channel_next(code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder) -> ()
+    effects { write(code), read(state), write(state) }
+{
+    // x9 is the map, x10 is the slot count and x11 is the current index.
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 12, 11, 1))
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, 12, 10))
+    a64_write(code, state, a64_signed_select(12, 31, 12, 0))
+}
+
+function a64_channel_address(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, element: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_move_immediate(code, state, 8, channel_stride(element))
+    a64_write(code, state, a64_three_registers(A64_MUL, 11, 11, 8))
+    a64_write(code, state, a64_three_registers(A64_ADD, 11, 9, 11))
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 11, 11, CHANNEL_HEADER_BYTES))
+}
+
+function channel_slot_access(element: UnsignedWord, storing: Bool) -> UnsignedWord {
+    let bits = integer_bits(element)
+    if integer_type(element) and bits == 8 { return if storing { A64_STORE_BYTE } else { A64_LOAD_BYTE } }
+    if integer_type(element) and bits == 16 { return if storing { A64_CHANNEL_STORE_HALF } else { A64_LOAD_HALF } }
+    if integer_type(element) and bits == 32 { return if storing { A64_STORE_W } else { A64_LOAD_W } }
+    if storing { A64_STORE } else { A64_LOAD }
+}
+
+function a64_channel_pad(code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, width: UnsignedWord)
+    -> () effects { write(code), read(state), write(state) }
+{
+    let mutable remaining = width
+    while remaining != 0 {
+        a64_push(code, state, 31)
+        remaining = remaining - 1
+    }
+}
+
+function a64_channel_size(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, destination_register: UnsignedWord, slots: UnsignedWord,
+    element: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_move_immediate(code, state, 8, channel_stride(element))
+    a64_write(code, state, a64_three_registers(A64_MUL, destination_register, slots, 8))
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, destination_register, destination_register, CHANNEL_HEADER_BYTES))
+}
+
+function a64_channel_create(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, relocations: &mutable Slice<UnsignedWord>,
+    element: UnsignedWord,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    a64_pop(code, state, 10)
+    a64_move_immediate(code, state, 8, (STORAGE_MAP_LIMIT - CHANNEL_HEADER_BYTES) / channel_stride(element))
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, 10, 8))
+    let overflow = state.position
+    a64_write(code, state, 0)
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 10, 10, 1))
+    a64_channel_size(code, state, 0, 10, element)
+    a64_push(code, state, 10)
+    a64_memory_call(code, state, relocations, HOST_MEMORY_MAP)
+    a64_pop(code, state, 10)
+    let allocation_failed = state.position
+    a64_write(code, state, 0)
+
+    a64_push(code, state, 31)
+    a64_push(code, state, 0)
+    a64_push(code, state, 10)
+    a64_push(code, state, 0)
+    a64_push(code, state, 10)
+    let success = state.position
+    a64_write(code, state, 0)
+
+    let unavailable = state.position
+    a64_move_immediate(code, state, 8, ALLOCATION_OUT_OF_MEMORY)
+    let unavailable_jump = state.position
+    a64_write(code, state, 0)
+    let too_large = state.position
+    a64_move_immediate(code, state, 8, ALLOCATION_SIZE_OVERFLOW)
+    let error = state.position
+    a64_move_immediate(code, state, 9, 1)
+    a64_push(code, state, 9)
+    a64_push(code, state, 8)
+    a64_channel_pad(code, state, 3)
+    a64_channel_branch(code, &state, overflow, too_large, A64_CONDITIONAL + 2)
+    a64_channel_branch(code, &state, allocation_failed, unavailable, A64_CBZ)
+    a64_channel_branch(code, &state, success, state.position, A64_CBZ + 31)
+    a64_channel_branch(code, &state, unavailable_jump, error, A64_CBZ + 31)
+}
+
+function a64_channel_send(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, element: UnsignedWord, width: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_pop(code, state, 10)
+    a64_pop(code, state, 9)
+    a64_channel_acquire(code, state, 13, CHANNEL_RECEIVER_CLOSING)
+    let closed = state.position
+    a64_write(code, state, 0)
+    a64_write(code, state, a64_immediate(A64_LOAD, 11, 9, CHANNEL_TAIL / 8))
+    a64_channel_next(code, state)
+    a64_channel_acquire(code, state, 13, CHANNEL_HEAD)
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, 12, 13))
+    let full = state.position
+    a64_write(code, state, 0)
+    a64_channel_address(code, state, element)
+    let mutable part: UnsignedWord = 0
+    while part < width {
+        a64_write(code, state, a64_immediate(A64_LOAD, 8, 31, 2 * (width - 1 - part)))
+        a64_write(code, state, a64_immediate(channel_slot_access(element, true), 8, 11, part))
+        part = part + 1
+    }
+    a64_channel_release(code, state, 12, CHANNEL_TAIL)
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 31, 31, 16 * width))
+    a64_push(code, state, 31)
+    a64_channel_pad(code, state, width)
+    let sent = state.position
+    a64_write(code, state, 0)
+
+    let closed_result = state.position
+    a64_move_immediate(code, state, 15, 2)
+    let skip_full = state.position
+    a64_write(code, state, 0)
+    let full_result = state.position
+    a64_move_immediate(code, state, 15, 1)
+    let rejected = state.position
+    a64_pop_arguments(code, state, width)
+    a64_push(code, state, 15)
+    a64_push_results(code, state, width)
+    a64_channel_branch(code, &state, closed, closed_result, A64_CBNZ + 13)
+    a64_channel_branch(code, &state, full, full_result, A64_CONDITIONAL)
+    a64_channel_branch(code, &state, skip_full, rejected, A64_CBZ + 31)
+    a64_channel_branch(code, &state, sent, state.position, A64_CBZ + 31)
+}
+
+function a64_channel_receive(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, element: UnsignedWord, width: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_pop(code, state, 10)
+    a64_pop(code, state, 9)
+    // Observe closure before tail. If closed is visible, a subsequent tail
+    // read includes every committed write by that sender.
+    a64_channel_acquire(code, state, 14, CHANNEL_SENDER_CLOSED)
+    a64_channel_acquire(code, state, 13, CHANNEL_TAIL)
+    a64_write(code, state, a64_immediate(A64_LOAD, 11, 9, CHANNEL_HEAD / 8))
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, 11, 13))
+    let empty = state.position
+    a64_write(code, state, 0)
+    a64_channel_next(code, state)
+    a64_channel_address(code, state, element)
+    let mutable part: UnsignedWord = 0
+    while part < width {
+        a64_write(code, state, a64_immediate(channel_slot_access(element, false), part, 11, part))
+        part = part + 1
+    }
+    a64_channel_release(code, state, 12, CHANNEL_HEAD)
+    a64_push(code, state, 31)
+    a64_push_results(code, state, width)
+    let received = state.position
+    a64_write(code, state, 0)
+    let no_payload = state.position
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 14, 14, 1))
+    a64_push(code, state, 14)
+    a64_channel_pad(code, state, width)
+    a64_channel_branch(code, &state, empty, no_payload, A64_CONDITIONAL)
+    a64_channel_branch(code, &state, received, state.position, A64_CBZ + 31)
+}
+
+function a64_channel_close_receiver(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, relocations: &mutable Slice<UnsignedWord>,
+    element: UnsignedWord,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    a64_pop(code, state, 10)
+    a64_pop(code, state, 9)
+    a64_channel_acquire(code, state, 14, CHANNEL_SENDER_CLOSED)
+    let sender_live = state.position
+    a64_write(code, state, 0)
+    a64_channel_acquire(code, state, 13, CHANNEL_TAIL)
+    a64_write(code, state, a64_immediate(A64_LOAD, 11, 9, CHANNEL_HEAD / 8))
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, 11, 13))
+    let unread = state.position
+    a64_write(code, state, 0)
+    a64_write(code, state, A64_MOV_REGISTER + 65536 * 9)
+    a64_channel_size(code, state, 1, 10, element)
+    a64_memory_call(code, state, relocations, HOST_MEMORY_UNMAP)
+    a64_channel_pad(code, state, 3)
+    let reclaimed = state.position
+    a64_write(code, state, 0)
+    let busy = state.position
+    a64_move_immediate(code, state, 8, 1)
+    a64_push(code, state, 8)
+    a64_push(code, state, 9)
+    a64_push(code, state, 10)
+    a64_channel_branch(code, &state, sender_live, busy, A64_CBZ + 14)
+    a64_channel_branch(code, &state, unread, busy, A64_CONDITIONAL + 1)
+    a64_channel_branch(code, &state, reclaimed, state.position, A64_CBZ + 31)
+}
+
+function a64_channel(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, relocations: &mutable Slice<UnsignedWord>,
+    operation: UnsignedWord, element: UnsignedWord, width: UnsignedWord,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    if operation == NATIVE_CHANNEL_CREATE { a64_channel_create(code, state, relocations, element); return }
+    if operation == NATIVE_CHANNEL_CLOSE_RECEIVER { a64_channel_close_receiver(code, state, relocations, element); return }
+    if operation == NATIVE_CHANNEL_SEND { a64_channel_send(code, state, element, width); return }
+    if operation == NATIVE_CHANNEL_RECEIVE { a64_channel_receive(code, state, element, width); return }
+    a64_pop(code, state, 10)
+    a64_pop(code, state, 9)
+    a64_move_immediate(code, state, 13, 1)
+    let offset = if operation == NATIVE_CHANNEL_REQUEST_CLOSE { CHANNEL_RECEIVER_CLOSING } else { CHANNEL_SENDER_CLOSED }
+    a64_channel_release(code, state, 13, offset)
+}
+
+function emit_channel_padding(width: UnsignedWord) -> () effects { write_stdout } {
+    let mutable remaining = width
+    while remaining != 0 {
+        emit_assembly_text(&"    str xzr, [sp, #-16]!\n")
+        remaining = remaining - 1
+    }
+}
+
+function emit_channel_slot(element: UnsignedWord, register: UnsignedWord, at: UnsignedWord, storing: Bool)
+    -> () effects { write_stdout }
+{
+    let stride = channel_stride(element)
+    let bits = if integer_type(element) { 8 * stride } else { 64 }
+    if bits == 8 {
+        if storing { emit_assembly_text(&"    strb w") } else { emit_assembly_text(&"    ldrb w") }
+    } else if bits == 16 {
+        if storing { emit_assembly_text(&"    strh w") } else { emit_assembly_text(&"    ldrh w") }
+    } else if bits == 32 {
+        if storing { emit_assembly_text(&"    str w") } else { emit_assembly_text(&"    ldr w") }
+    } else {
+        if storing { emit_assembly_text(&"    str x") } else { emit_assembly_text(&"    ldr x") }
+    };
+    emit_assembly_number(register)
+    emit_assembly_text(&", [x11, #")
+    emit_assembly_number(at * 8)
+    emit_assembly_text(&"]\n")
+}
+
+function emit_channel_address(element: UnsignedWord) -> () effects { write_stdout } {
+    emit_native_immediate(8, channel_stride(element))
+    emit_assembly_text(&"    mul x11, x11, x8\n    add x11, x9, x11\n    add x11, x11, #32\n")
+}
+
+function emit_channel_next() -> () effects { write_stdout } {
+    emit_assembly_text(&"    add x12, x11, #1\n    cmp x12, x10\n    csel x12, xzr, x12, eq\n")
+}
+
+function emit_channel_create(element: UnsignedWord) -> () effects { write_stdout } {
+    emit_native_pop(10)
+    emit_native_immediate(8, (STORAGE_MAP_LIMIT - CHANNEL_HEADER_BYTES) / channel_stride(element))
+    emit_assembly_text(&"    cmp x10, x8\n    b.hs 4f\n    add x10, x10, #1\n")
+    emit_native_immediate(8, channel_stride(element))
+    emit_assembly_text(&"    mul x0, x10, x8\n    add x0, x0, #32\n")
+    emit_native_push(10)
+    emit_native_external_import(HOST_MEMORY_MAP, false)
+    emit_native_pop(10)
+    emit_assembly_text(&"    cbz x0, 3f\n")
+    emit_channel_padding(1)
+    emit_native_push(0)
+    emit_native_push(10)
+    emit_native_push(0)
+    emit_native_push(10)
+    emit_assembly_text(&"    b 6f\n3:\n    movz x8, #1\n    b 5f\n4:\n    movz x8, #0\n5:\n    movz x9, #1\n")
+    emit_native_push(9)
+    emit_native_push(8)
+    emit_channel_padding(3)
+    emit_assembly_text(&"6:\n")
+}
+
+function emit_channel_send(element: UnsignedWord, width: UnsignedWord) -> () effects { write_stdout } {
+    emit_native_pop(10)
+    emit_native_pop(9)
+    emit_assembly_text(&"    add x13, x9, #24\n    ldar x13, [x13]\n    cbnz x13, 4f\n    ldr x11, [x9, #8]\n")
+    emit_channel_next()
+    emit_assembly_text(&"    ldar x13, [x9]\n    cmp x12, x13\n    b.eq 3f\n")
+    emit_channel_address(element)
+    let mutable part: UnsignedWord = 0
+    while part < width {
+        emit_record_memory(&"    ldr x8, ", 31, 16 * (width - 1 - part))
+        emit_channel_slot(element, 8, part, true)
+        part = part + 1
+    }
+    emit_assembly_text(&"    add x8, x9, #8\n    stlr x12, [x8]\n    add sp, sp, #")
+    emit_assembly_number(16 * width)
+    write_byte(10)
+    emit_channel_padding(width + 1)
+    emit_assembly_text(&"    b 6f\n4:\n    movz x15, #2\n    b 5f\n3:\n    movz x15, #1\n5:\n")
+    while part != 0 {
+        part = part - 1
+        emit_native_pop(part)
+    }
+    emit_native_push(15)
+    while part < width {
+        emit_native_push(part)
+        part = part + 1
+    }
+    emit_assembly_text(&"6:\n")
+}
+
+function emit_channel_receive(element: UnsignedWord, width: UnsignedWord) -> () effects { write_stdout } {
+    emit_native_pop(10)
+    emit_native_pop(9)
+    emit_assembly_text(&"    add x14, x9, #16\n    ldar x14, [x14]\n    add x13, x9, #8\n    ldar x13, [x13]\n")
+    emit_assembly_text(&"    ldr x11, [x9]\n    cmp x11, x13\n    b.eq 3f\n")
+    emit_channel_next()
+    emit_channel_address(element)
+    let mutable part: UnsignedWord = 0
+    while part < width {
+        emit_channel_slot(element, part, part, false)
+        part = part + 1
+    }
+    emit_assembly_text(&"    stlr x12, [x9]\n")
+    emit_channel_padding(1)
+    part = 0
+    while part < width {
+        emit_native_push(part)
+        part = part + 1
+    }
+    emit_assembly_text(&"    b 6f\n3:\n    add x14, x14, #1\n")
+    emit_native_push(14)
+    emit_channel_padding(width)
+    emit_assembly_text(&"6:\n")
+}
+
+function emit_channel_close_receiver(element: UnsignedWord) -> () effects { write_stdout } {
+    emit_native_pop(10)
+    emit_native_pop(9)
+    emit_assembly_text(&"    add x14, x9, #16\n    ldar x14, [x14]\n    cbz x14, 3f\n")
+    emit_assembly_text(&"    add x13, x9, #8\n    ldar x13, [x13]\n    ldr x11, [x9]\n    cmp x11, x13\n    b.ne 3f\n")
+    emit_assembly_text(&"    mov x0, x9\n")
+    emit_native_immediate(8, channel_stride(element))
+    emit_assembly_text(&"    mul x1, x10, x8\n    add x1, x1, #32\n")
+    emit_native_external_import(HOST_MEMORY_UNMAP, false)
+    emit_channel_padding(3)
+    emit_assembly_text(&"    b 6f\n3:\n    movz x8, #1\n")
+    emit_native_push(8)
+    emit_native_push(9)
+    emit_native_push(10)
+    emit_assembly_text(&"6:\n")
+}
+
+function emit_channel(operation: UnsignedWord, element: UnsignedWord, width: UnsignedWord)
+    -> () effects { write_stdout }
+{
+    if operation == NATIVE_CHANNEL_CREATE { emit_channel_create(element); return }
+    if operation == NATIVE_CHANNEL_CLOSE_RECEIVER { emit_channel_close_receiver(element); return }
+    if operation == NATIVE_CHANNEL_SEND { emit_channel_send(element, width); return }
+    if operation == NATIVE_CHANNEL_RECEIVE { emit_channel_receive(element, width); return }
+    emit_native_pop(10)
+    emit_native_pop(9)
+    emit_assembly_text(&"    movz x13, #1\n    add x8, x9, #")
+    let offset = if operation == NATIVE_CHANNEL_REQUEST_CLOSE { CHANNEL_RECEIVER_CLOSING } else { CHANNEL_SENDER_CLOSED }
+    emit_assembly_number(offset)
+    emit_assembly_text(&"\n    stlr x13, [x8]\n")
+}
+
+function native_channel_operation(operation: UnsignedWord) -> Bool {
+    operation >= NATIVE_CHANNEL_CREATE and operation <= NATIVE_CHANNEL_CLOSE_RECEIVER
+}
+
+function channel_host_operation(operation: UnsignedWord) -> Bool {
+    operation == NATIVE_CHANNEL_CREATE or operation == NATIVE_CHANNEL_CLOSE_RECEIVER
+}
+
+function channel_operand_shape(element: UnsignedWord, width: UnsignedWord) -> Bool {
+    if width < 1 or width > 7 { return false }
+    if integer_type(element) { return width == 1 }
+    if element == BYTE_REGION_TYPE { return width == 2 }
+    aggregate_type(element) and record_storage_width(element) == width
+}
+
+function channel_stride(element: UnsignedWord) -> UnsignedWord {
+    if integer_type(element) { return integer_bits(element) / 8 }
+    if element == BYTE_REGION_TYPE { return 16 }
+    8 * record_storage_width(element)
+}

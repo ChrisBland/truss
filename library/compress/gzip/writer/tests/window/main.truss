@@ -1,0 +1,169 @@
+enum StageObservation { ObservedStaged, ObservedPending, ObservedNoSpace, ObservedEmptyInput, ObservedInvalid }
+
+function observe(result: G.GzipStage) -> StageObservation imports G = GzipWriter {
+    match result {
+        GzipStaged(_) => ObservedStaged,
+        GzipPending => ObservedPending,
+        GzipNoSpace => ObservedNoSpace,
+        GzipEmptyInput => ObservedEmptyInput,
+        GzipStageInvalid => ObservedInvalid,
+    }
+}
+
+function staged(result: G.GzipStage, expected: UnsignedWord) -> Bool imports G = GzipWriter {
+    match result {
+        GzipStaged(accepted) => accepted == expected,
+        GzipPending => false, GzipNoSpace => false, GzipEmptyInput => false, GzipStageInvalid => false,
+    }
+}
+
+function report(window: &mutable G.GzipWriteWindow, capacity: UnsignedWord, end: UnsignedWord, transfer: S.Transfer)
+    -> Bool imports G = GzipWriter, S = Stream effects { read(window), write(window) }
+{
+    G.commit_output(window, capacity, end, transfer.status, transfer.count, transfer.error)
+}
+
+function retain() -> UInt8 imports G = GzipWriter, S = Stream {
+    let mutable window = G.empty()
+    let mutable scratch: [UInt8; 14] = [205; 14]
+    let mutable tiny: [UInt8; 4] = [201; 4]
+    if observe(G.finish(&mutable window, &mutable scratch)) != ObservedInvalid { return 1 }
+    if observe(G.stage_header(&mutable window, &mutable tiny)) != ObservedNoSpace or tiny[0] != 201 { return 2 }
+    if staged(G.stage_header(&mutable window, &mutable scratch), 0) == false { return 3 }
+    if report(&mutable window, scratch.len, 2, S.report(Progress, 1, 0)) == false { return 4 }
+    if report(&mutable window, scratch.len, 10, S.report(Interrupted, 0, 0)) == false { return 5 }
+    if report(&mutable window, scratch.len, 10, S.report(WouldBlock, 0, 0)) == false { return 6 }
+    if report(&mutable window, scratch.len, 10, S.report(Failed, 0, 32)) == false { return 7 }
+    if report(&mutable window, scratch.len, 2, S.report(Progress, 2, 0)) { return 8 }
+    if report(&mutable window, scratch.len, 2, S.report(End, 0, 0)) { return 9 }
+    if report(&mutable window, scratch.len, 10, S.report(Idle, 0, 0)) { return 10 }
+    if observe(G.stage_header(&mutable window, &mutable scratch)) != ObservedPending { return 11 }
+    if observe(G.finish(&mutable window, &mutable scratch)) != ObservedPending { return 12 }
+    if observe(G.stage_input(&"stray", &mutable window, &mutable scratch)) != ObservedPending { return 13 }
+    if window.first != 1 or window.last != 10 or window.crc != 0 or window.size != 0
+        or scratch[0] != 31 or scratch[1] != 139 or scratch[2] != 8 or scratch[9] != 255 or scratch[10] != 205 { return 14 }
+    if report(&mutable window, scratch.len, 10, S.report(Progress, 9, 0)) == false { return 15 }
+    if observe(G.stage_input(&"", &mutable window, &mutable scratch)) != ObservedEmptyInput { return 16 }
+    if observe(G.stage_input(&"x", &mutable window, &mutable tiny)) != ObservedInvalid { return 17 }
+    let mutable short: [UInt8; 10] = [204; 10]
+    if observe(G.finish(&mutable window, &mutable short)) != ObservedNoSpace or short[0] != 204 { return 18 }
+    if staged(G.finish(&mutable window, &mutable scratch), 0) == false { return 19 }
+    if G.output_complete(&window) or scratch[0] != 1 or scratch[1] != 0 or scratch[2] != 0
+        or scratch[3] != 255 or scratch[4] != 255 or scratch[12] != 0 or scratch[13] != 205 { return 20 }
+    if report(&mutable window, scratch.len, 13, S.report(Progress, 12, 0)) == false { return 21 }
+    if G.output_complete(&window) or observe(G.stage_input(&"stray", &mutable window, &mutable scratch)) != ObservedPending { return 22 }
+    if report(&mutable window, scratch.len, 13, S.report(Progress, 1, 0)) == false { return 23 }
+    if G.output_complete(&window) == false or observe(G.finish(&mutable window, &mutable scratch)) != ObservedInvalid { return 24 }
+    0
+}
+
+function drain(window: &mutable G.GzipWriteWindow, scratch: &Slice<UInt8>, output: &mutable Slice<UInt8>)
+    -> Result<UnsignedWord, UInt8> imports G = GzipWriter, S = Stream
+    effects { read(window), write(window), read(scratch), write(output) }
+    ensures match result { Success(count) => count <= output.len, Error(_) => true }
+{
+    let mutable written: UnsignedWord = 0
+    while window.first < window.last invariant written <= output.len {
+        let at = window.first
+        if at >= scratch.len or written >= output.len { return Error(31) }
+        output[written] = scratch[at]
+        if report(window, scratch.len, at + 1, S.report(Progress, 1, 0)) == false { return Error(32) }
+        written = written + 1
+    }
+    Success(written)
+}
+
+function encode(source: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> Result<UnsignedWord, UInt8>
+    imports G = GzipWriter effects { read(source), write(output) }
+    ensures match result { Success(count) => count <= output.len, Error(_) => true }
+{
+    let mutable window = G.empty()
+    let mutable scratch: [UInt8; 14] = [199; 14]
+    if staged(G.stage_header(&mutable window, &mutable scratch), 0) == false { return Error(33) }
+    let mutable used = try drain(&mutable window, &scratch, output)
+    let mutable at: UnsignedWord = 0
+    while at < source.len invariant at <= source.len and used <= output.len {
+        match G.stage_input(&source[at..source.len], &mutable window, &mutable scratch) {
+            GzipStaged(accepted) => {
+                if accepted == 0 or accepted > source.len - at or accepted > 9 { return Error(34) }
+                at = at + accepted
+            },
+            GzipPending => { return Error(35) }, GzipNoSpace => { return Error(35) },
+            GzipEmptyInput => { return Error(35) }, GzipStageInvalid => { return Error(35) },
+        };
+        let count = try drain(&mutable window, &scratch, &mutable output[used..output.len])
+        used = used + count
+    }
+    if staged(G.finish(&mutable window, &mutable scratch), 0) == false { return Error(36) }
+    let trailer = try drain(&mutable window, &scratch, &mutable output[used..output.len])
+    if G.output_complete(&window) == false { return Error(37) }
+    Success(used + trailer)
+}
+
+function roundtrip() -> UInt8 imports G = Gzip {
+    let input = "short\0writes-over-blocks"
+    let mutable encoded: [UInt8; 128] = [217; 128]
+    let count = match encode(&input, &mutable encoded) {
+        Success(count) => count,
+        Error(status) => { return status },
+    }
+    if count != 23 + input.len + 15 or encoded[10] != 0 or encoded[11] != 9
+        or encoded[12] != 0 or encoded[13] != 246 or encoded[14] != 255 or encoded[count - 13] != 1 { return 38 }
+    let mutable scratch: [UInt8; 64] = [205; 64]
+    let mutable output: [UInt8; 64] = [207; 64]
+    match G.read_member(&encoded[0..count], 10, &mutable scratch, &mutable output) {
+        GzipMember(extent) => { if extent.written != input.len or extent.consumed != count { return 39 } },
+        GzipInputEnd => { return 40 }, GzipHeaderLimit => { return 40 }, GzipBadHeader => { return 40 },
+        GzipBadHeaderChecksum => { return 40 }, GzipBadDeflate => { return 40 }, GzipOutputLimit => { return 40 },
+        GzipBadChecksum => { return 40 }, GzipBadSize => { return 40 },
+    };
+    let mutable at: UnsignedWord = 0
+    while at < input.len invariant at <= input.len {
+        if output[at] != input[at] { return 41 }
+        at = at + 1
+    }
+    if output[input.len] == 207 { 0 } else { 42 }
+}
+
+function block_retries() -> UInt8 imports G = GzipWriter, S = Stream {
+    let mutable window = G.empty()
+    let mutable scratch: [UInt8; 14] = [203; 14]
+    let mutable input = "A\0Z"
+    if staged(G.stage_header(&mutable window, &mutable scratch), 0) == false { return 43 }
+    if report(&mutable window, scratch.len, 10, S.report(Progress, 10, 0)) == false { return 44 }
+    if staged(G.stage_input(&input, &mutable window, &mutable scratch), 3) == false { return 45 }
+    input[0] = 'x'
+    if report(&mutable window, scratch.len, 3, S.report(Progress, 2, 0)) == false { return 46 }
+    if observe(G.stage_input(&input, &mutable window, &mutable scratch)) != ObservedPending
+        or observe(G.finish(&mutable window, &mutable scratch)) != ObservedPending { return 47 }
+    if window.first != 2 or window.last != 8 or window.crc != 94864911 or window.size != 3
+        or scratch[0] != 0 or scratch[1] != 3 or scratch[2] != 0 or scratch[3] != 252 or scratch[4] != 255
+        or scratch[5] != 'A' or scratch[6] != 0 or scratch[7] != 'Z' or scratch[10] != 203 { return 48 }
+    if report(&mutable window, scratch.len, 8, S.report(Progress, 6, 0)) == false { return 49 }
+    if staged(G.finish(&mutable window, &mutable scratch), 0) == false { return 50 }
+    if scratch[5] != 15 or scratch[6] != 134 or scratch[7] != 167 or scratch[8] != 5
+        or scratch[9] != 3 or scratch[10] != 0 or scratch[11] != 0 or scratch[12] != 0 { return 51 }
+    0
+}
+
+function wraps_isize() -> UInt8 imports G = GzipWriter, S = Stream {
+    let mutable window = G.empty()
+    let mutable scratch: [UInt8; 14] = [0; 14]
+    if staged(G.stage_header(&mutable window, &mutable scratch), 0) == false { return 52 }
+    if report(&mutable window, scratch.len, 10, S.report(Progress, 10, 0)) == false { return 53 }
+    window.size = 4294967295
+    if staged(G.stage_input(&"ab", &mutable window, &mutable scratch), 2) == false or window.size != 1 { return 54 }
+    if report(&mutable window, scratch.len, 7, S.report(Progress, 7, 0)) == false { return 55 }
+    if staged(G.finish(&mutable window, &mutable scratch), 0) == false { return 56 }
+    if scratch[9] == 1 and scratch[10] == 0 and scratch[11] == 0 and scratch[12] == 0 { 0 } else { 57 }
+}
+
+function main() -> UInt8 {
+    let pending = retain()
+    if pending != 0 { return pending }
+    let block = block_retries()
+    if block != 0 { return block }
+    let modular = wraps_isize()
+    if modular != 0 { return modular }
+    roundtrip()
+}

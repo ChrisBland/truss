@@ -1,0 +1,153 @@
+implementation InlineMediaType of MediaType {
+    private record QuoteEnd { closed: Bool, end: UnsignedWord }
+
+    private function token_byte(byte: UInt8) -> Bool terminates {
+        (byte >= '0' and byte <= '9') or (byte >= 'A' and byte <= 'Z') or (byte >= 'a' and byte <= 'z')
+            or byte == '!' or byte == '#' or byte == '$' or byte == '%' or byte == '&' or byte == 39
+            or byte == '*' or byte == '+' or byte == '-' or byte == '.' or byte == '^' or byte == '_'
+            or byte == '`' or byte == '|' or byte == '~'
+    }
+
+    private function token_end(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= input.len
+        ensures start <= result and result <= input.len
+        terminates
+    {
+        let mutable at = start
+        while at < input.len invariant start <= at and at <= input.len decreases input.len - at {
+            if token_byte(input[at]) == false { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function skip_ows(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= input.len
+        ensures start <= result and result <= input.len
+        terminates
+    {
+        let mutable at = start
+        while at < input.len invariant start <= at and at <= input.len decreases input.len - at {
+            let byte = input[at]
+            if byte != ' ' and byte != 9 { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function quoted_ascii(byte: UInt8) -> Bool terminates {
+        byte == 9 or (byte >= 32 and byte <= 126)
+    }
+
+    function value_unit(input: &Slice<UInt8>, cursor: UnsignedWord, quoted: Bool) -> ValueUnitResult {
+        if cursor == input.len { return ValueEnd }
+        let byte = input[cursor]
+        if quoted and byte == 92 {
+            if input.len - cursor < 2 { return MalformedValueByte }
+            let value = input[cursor + 1]
+            if quoted_ascii(value) == false { return MalformedValueByte }
+            return ValueByte(MediaTypeUnit { next: cursor + 2, value: value })
+        }
+        let valid = if quoted { byte != 34 and quoted_ascii(byte) } else { token_byte(byte) }
+        if valid { ValueByte(MediaTypeUnit { next: cursor + 1, value: byte }) } else { MalformedValueByte }
+    }
+
+    private function quoted_end(input: &Slice<UInt8>, start: UnsignedWord) -> QuoteEnd
+        effects { read(input) }
+        requires start <= input.len
+        ensures start <= result.end and result.end <= input.len
+            and (if result.closed { result.end < input.len and input[result.end] == 34 } else { true })
+        terminates
+    {
+        let mutable at = start
+        while at < input.len invariant start <= at and at <= input.len decreases input.len - at {
+            if input[at] == 34 { return QuoteEnd { closed: true, end: at } }
+            match value_unit(input, at, true) {
+                ValueByte(unit) => { at = unit.next },
+                ValueEnd => { return QuoteEnd { closed: false, end: at } },
+                MalformedValueByte => { return QuoteEnd { closed: false, end: at } },
+            }
+        }
+        QuoteEnd { closed: false, end: at }
+    }
+
+    function next_parameter(input: &Slice<UInt8>, cursor: UnsignedWord) -> ParameterResult {
+        let separator = skip_ows(input, cursor)
+        if separator == input.len { return ParametersEnd }
+        if input[separator] != ';' { return ParameterMalformed(separator) }
+        let mutable start = skip_ows(input, separator + 1)
+        while start < input.len and input[start] == ';'
+            invariant cursor < start and start <= input.len decreases input.len - start
+        {
+            start = skip_ows(input, start + 1)
+        }
+        if start == input.len { return ParametersEnd }
+        let name_end = token_end(input, start)
+        if start == name_end or name_end == input.len { return ParameterMalformed(name_end) }
+        if input[name_end] != '=' { return ParameterMalformed(name_end) }
+        let value = name_end + 1
+        if value == input.len { return ParameterMalformed(value) }
+        if input[value] == 34 {
+            let inner = value + 1
+            let quoted = quoted_end(input, inner)
+            if quoted.closed == false { return ParameterMalformed(quoted.end) }
+            return ParameterReady(MediaTypeParameter {
+                name_start: start, name_end: name_end, value_start: inner,
+                value_end: quoted.end, next: quoted.end + 1, quoted: true,
+            })
+        }
+        let end = token_end(input, value)
+        if value == end { return ParameterMalformed(value) }
+        ParameterReady(MediaTypeParameter {
+            name_start: start, name_end: name_end, value_start: value,
+            value_end: end, next: end, quoted: false,
+        })
+    }
+
+    function parse(input: &Slice<UInt8>, maximum_bytes: UnsignedWord, maximum_parameters: UnsignedWord) -> MediaTypeResult {
+        if input.len > maximum_bytes { return MediaByteLimit }
+        let first = skip_ows(input, 0)
+        let slash = token_end(input, first)
+        if slash == first or slash == input.len { return MediaMalformed(slash) }
+        if input[slash] != '/' { return MediaMalformed(slash) }
+        let subtype = slash + 1
+        let end = token_end(input, subtype)
+        if subtype == end { return MediaMalformed(subtype) }
+        let mutable at = end
+        let mutable count: UnsignedWord = 0
+        while at < input.len
+            invariant end <= at and at <= input.len and count <= maximum_parameters
+            decreases input.len - at
+        {
+            match next_parameter(input, at) {
+                ParameterReady(parameter) => {
+                    if count == maximum_parameters { return MediaParameterLimit }
+                    count = count + 1
+                    at = parameter.next
+                },
+                ParametersEnd => { at = input.len },
+                ParameterMalformed(offset) => { return MediaMalformed(offset) },
+            }
+        }
+        MediaParsed(MediaTypeView {
+            type_start: first, type_end: slash, subtype_start: subtype,
+            subtype_end: end, parameter_count: count,
+        })
+    }
+
+    private function ascii_lower(byte: UInt8) -> UInt8 terminates {
+        if byte >= 'A' and byte <= 'Z' { byte + 32 } else { byte }
+    }
+
+    function equal_ascii_fold(left: &Slice<UInt8>, right: &Slice<UInt8>) -> Bool {
+        if left.len != right.len { return false }
+        let mutable at: UnsignedWord = 0
+        while at < left.len invariant at <= left.len decreases left.len - at {
+            if ascii_lower(left[at]) != ascii_lower(right[at]) { return false }
+            at = at + 1
+        }
+        true
+    }
+}

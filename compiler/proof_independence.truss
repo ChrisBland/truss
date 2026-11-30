@@ -1,0 +1,165 @@
+// Copyright Bret Taylor
+
+const PROOF_AUDIT_UNSUPPORTED: UnsignedWord = 63
+
+function probe_audit_command(argc: UnsignedWord) -> UInt8 effects { host_io, write_stderr } {
+    let mutable root: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable name: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable argument: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    root[0] = '.'
+    let mutable has_root = false
+    let mutable selected: UnsignedWord = 0
+    let mutable restricted = false
+    let mutable replay = false
+    let mutable json = false
+    let mutable at: UnsignedWord = 2
+    while at < argc {
+        let used = copy_argument(at, &mutable argument)
+        if used <= 1 or used > argument.len { return compiler_usage() }
+        let length = used - 1
+        if source_path_matches(&argument, 0, length, &"--function") {
+            if selected != 0 { return compiler_usage() }
+            at = at + 1
+            let value = copy_argument(at, &mutable name)
+            if value <= 1 or value > name.len { return compiler_usage() }
+            selected = value - 1
+        } else if source_path_matches(&argument, 0, length, &"--no-probe-rules") {
+            if restricted { return compiler_usage() }
+            restricted = true
+        } else if source_path_matches(&argument, 0, length, &"--replay-only") {
+            if replay { return compiler_usage() }
+            replay = true
+        } else if source_path_matches(&argument, 0, length, &"--diagnostic-format=json") {
+            if json { return compiler_usage() }
+            json = true
+        } else {
+            if argument[0] == '-' or has_root { return compiler_usage() }
+            filesystem_append(&mutable root, 0, &argument, 0, used);
+            has_root = true
+        };
+        at = at + 1
+    }
+    if selected == 0 or restricted == false { return compiler_usage() }
+    let status = package_command(PACKAGE_PROBE_AUDIT, &root, &"", argc, replay, json, &name[0..selected], false)
+    if status != 0 { return status }
+    let prefix = "verified source without specialized probe or FNV-1a rules for "
+    if filesystem_write_descriptor(1, &prefix, prefix.len)
+        and filesystem_write_descriptor(1, &name, selected) and filesystem_write_descriptor(1, &"\n", 1) { 0 } else { 1 }
+}
+
+function probe_audit_root(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, parser: &Slice<UnsignedWord>, name: &Slice<UInt8>,
+) -> UnsignedWord effects { read(input), read(tokens), read(parser), read(name) } {
+    let mutable split: UnsignedWord = 0
+    while split < name.len and name[split] != '.' { split = split + 1 }
+    let mutable context: UnsignedWord = 0
+    let mutable operation: UnsignedWord = 0
+    if split < name.len {
+        if split == 0 or split + 1 == name.len { return 0 }
+        operation = split + 1
+        let mutable binding: UnsignedWord = 1
+        while binding <= parser[SCOPE_BINDING_COUNT] {
+            let row = scope_binding_row(parser, binding)
+            if parser[row] == 0 and source_path_matches(input, parser[row + 1], parser[row + 2], &name[0..split]) {
+                if context != 0 { return 0 }
+                context = scope_provider(binding)
+            };
+            binding = binding + 1
+        }
+        if context == 0 { return 0 }
+    }
+    let mutable chosen: UnsignedWord = 0
+    let mutable id: UnsignedWord = 0
+    while id < parser[PARSER_LEMMA_FIRST_FUNCTION] {
+        let signature = function_record(id)
+        let token = parser[signature]
+        let first = tokens[3 * token + 1]
+        let last = tokens[3 * token + 2]
+        if parser[signature + 7] == context
+            and source_path_matches(input, first, last - first, &name[operation..name.len]) {
+            if chosen != 0 { return 0 }
+            chosen = id + 1
+        };
+        id = id + 1
+    }
+    chosen
+}
+
+function probe_audit_enqueue(work: &mutable Slice<UnsignedWord>, count: UnsignedWord, wire: UnsignedWord)
+    -> Bool effects { read(work), write(work) } {
+    if wire == 0 or wire > count { return false }
+    let id = wire - 1
+    if work[id] != 0 { return true }
+    let pending = work[2 * count]
+    if pending >= count { return false }
+    work[id] = 1
+    work[count + pending] = id
+    work[2 * count] = pending + 1
+    true
+}
+
+function probe_audit_closure(
+    words: &Slice<UnsignedWord>, parser: &Slice<UnsignedWord>, work: &mutable Slice<UnsignedWord>, root: UnsignedWord,
+) -> Bool effects { read(words), read(parser), read(work), write(work) } {
+    let count = parser[PARSER_LEMMA_FIRST_FUNCTION]
+    if probe_audit_enqueue(work, count, root) == false { return false }
+    let mutable checked: UnsignedWord = 0
+    while checked < work[2 * count] {
+        let id = work[count + checked]
+        let row = proof_function_row(parser, id)
+        let start = parser[row + 4]
+        let end = parser[row + 7]
+        if start >= end or end > parser[2] or start modulo 4 != 0 or end modulo 4 != 0
+            or words[start] != 1 or words[start + 1] != wire_function(id, parser[11]) { return false }
+        let family = parser[row + PROOF_COMPUTED_FAMILY]
+        if family != 0 and probe_audit_enqueue(work, count, family) == false { return false }
+        let mutable at = start + 4
+        while at < end {
+            let operation = words[at]
+            if operation == 1 { return false }
+            if operation == 10 or operation == NATIVE_PARALLEL_EACH or operation == NATIVE_SPAWN_TASK
+                or operation == NATIVE_MUTEX_CREATE or operation == NATIVE_MUTEX_UPDATE {
+                if probe_audit_enqueue(work, count, words[at + 1]) == false { return false }
+            };
+            at = at + 4
+        }
+        checked = checked + 1
+    }
+    true
+}
+
+function check_probe_independent_source(
+    input: &mutable Slice<UInt8>, tokens: &Slice<UnsignedWord>, words: &mutable Slice<UnsignedWord>,
+    parser: &mutable Slice<UnsignedWord>, hints: &mutable Slice<UInt8>, name: &Slice<UInt8>,
+) -> Bool effects { host_io, read(input), write(input), read(tokens), read(words), write(words), read(parser),
+    write(parser), read(hints), write(hints), read(name) } {
+    let root = probe_audit_root(&input, tokens, &parser, name)
+    if root == 0 or parser[proof_function_row(&parser, root - 1) + 1] == 0 {
+        parse_error_at(parser, PROOF_AUDIT_UNSUPPORTED, 0);
+        return false
+    }
+    let count = parser[PARSER_LEMMA_FIRST_FUNCTION]
+    if count > (WORKSPACE_MAX_WORDS - 1) / 2 {
+        parse_error_at(parser, 41, 0);
+        return false
+    }
+    let mutable work = match workspace_words(2 * count + 1) {
+        Success(region) => region,
+        Error(_) => { parse_error_at(parser, 41, 0); return false },
+    }
+    defer release_storage(work)
+    if probe_audit_closure(&words, &parser, &mutable work, root) == false {
+        parse_error_at(parser, PROOF_AUDIT_UNSUPPORTED, parser[proof_function_row(&parser, root - 1) + 6]);
+        return false
+    }
+    check_source_proofs(input, words, parser, hints, &work[0..count], COMPILE_PROOF_AUDIT)
+}
+
+// One requests the source-closure audit. A diagnostic replaces that request
+// when the closure reaches a computed byte contract outside the audit.
+function proof_audit_allows(engine: &mutable Slice<UnsignedWord>, diagnostic: UnsignedWord)
+    -> Bool effects { read(engine), write(engine) } {
+    if engine[PROOF_AUDIT_RULE] == 0 { return true }
+    if engine[PROOF_AUDIT_RULE] == 1 { engine[PROOF_AUDIT_RULE] = diagnostic }
+    false
+}

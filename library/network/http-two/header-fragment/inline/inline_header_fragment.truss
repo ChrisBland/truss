@@ -1,0 +1,139 @@
+implementation InlineHttpTwoHeaderFragment of HttpTwoHeaderFragment {
+    private record HeaderFlags { end_stream: Bool, end_headers: Bool, padded: Bool, has_priority: Bool }
+    const PAD_READY: UInt8 = 0
+    const PAD_LENGTH_MISSING: UInt8 = 1
+    const PAD_OUT_OF_RANGE: UInt8 = 2
+    private record Padding { start: UnsignedWord, end: UnsignedWord, count: UInt8, status: UInt8 }
+
+    private function decode_flags(flags: UInt8) -> HeaderFlags terminates {
+        let high = flags / 64
+        let after_high = flags - 64 * high
+        let priority = after_high / 32
+        let after_priority = after_high - 32 * priority
+        let middle = after_priority / 16
+        let after_middle = after_priority - 16 * middle
+        let padded = after_middle / 8
+        let after_padded = after_middle - 8 * padded
+        let end_headers = after_padded / 4
+        let after_headers = after_padded - 4 * end_headers
+        let unused_low = after_headers / 2
+        let end_stream = after_headers - 2 * unused_low
+        proof {
+            assert to_natural(flags) == 64 * to_natural(high) + 32 * to_natural(priority)
+                + 16 * to_natural(middle) + 8 * to_natural(padded) + 4 * to_natural(end_headers)
+                + 2 * to_natural(unused_low) + to_natural(end_stream)
+            assert priority <= 1 and padded <= 1 and end_headers <= 1 and end_stream <= 1
+        }
+        HeaderFlags { end_stream: end_stream != 0, end_headers: end_headers != 0, padded: padded != 0,
+            has_priority: priority != 0 }
+    }
+
+    private function read_padding(payload: &Slice<UInt8>, padded: Bool) -> Padding effects { read(payload) }
+        ensures result.status <= PAD_OUT_OF_RANGE
+            and (if result.status == PAD_READY {
+                result.start <= result.end and result.end <= payload.len
+                and (if padded {
+                    result.start == 1 and result.count == payload[0]
+                        and to_natural(result.end) + to_natural(result.count) == to_natural(payload.len)
+                } else { result.start == 0 and result.count == 0 and result.end == payload.len })
+            } else {
+                if result.status == PAD_LENGTH_MISSING { padded and payload.len == 0 }
+                else { padded and payload.len > 0 and to_natural(payload[0]) >= to_natural(payload.len) }
+            })
+        terminates
+    {
+        if padded == false { return Padding { start: 0, end: payload.len, count: 0, status: PAD_READY } }
+        if payload.len == 0 { return Padding { start: 0, end: 0, count: 0, status: PAD_LENGTH_MISSING } }
+        let count = payload[0]
+        if UInt64(count) >= payload.len { return Padding { start: 0, end: 0, count: count, status: PAD_OUT_OF_RANGE } }
+        Padding { start: 1, end: payload.len - UInt64(count), count: count, status: PAD_READY }
+    }
+
+    private function read_priority(payload: &Slice<UInt8>, start: UnsignedWord) -> HeaderPriority
+        imports E = ByteOrder effects { read(payload) }
+        requires to_natural(start) + 5 <= to_natural(payload.len)
+        ensures result.dependency <= HEADER_FRAGMENT_MAX_STREAM and result.exclusive == (payload[start] >= 128)
+            and to_natural(result.weight) == to_natural(payload[start + 4]) + 1 and result.weight <= 256
+            and (if result.exclusive {
+                to_natural(result.dependency) + 2147483648 == 16777216 * to_natural(payload[start])
+                    + 65536 * to_natural(payload[start + 1]) + 256 * to_natural(payload[start + 2])
+                    + to_natural(payload[start + 3])
+            } else {
+                to_natural(result.dependency) == 16777216 * to_natural(payload[start])
+                    + 65536 * to_natural(payload[start + 1]) + 256 * to_natural(payload[start + 2])
+                    + to_natural(payload[start + 3])
+            })
+        terminates
+    {
+        let raw = E.read_big_32(&payload[start..start + 4])
+        let exclusive = payload[start] >= 128
+        let dependency = if exclusive { raw - 2147483648 } else { raw }
+        HeaderPriority { dependency: dependency, exclusive: exclusive, weight: UInt16(payload[start + 4]) + 1 }
+    }
+
+    private function headers(flags: &HeaderFlags, stream_id: UInt32, payload: &Slice<UInt8>)
+        -> HeaderFragmentResult effects { read(flags), read(payload) }
+        ensures match result {
+            HeaderFragmentReady(fragment) => fragment.start <= fragment.end and fragment.end <= payload.len
+                and fragment.end_stream == flags.end_stream and fragment.end_headers == flags.end_headers
+                and fragment.has_priority == flags.has_priority and fragment.padded == flags.padded
+                and (if fragment.padded {
+                    payload.len > 0 and fragment.padding == payload[0]
+                        and to_natural(fragment.end) + to_natural(fragment.padding) == to_natural(payload.len)
+                } else { fragment.padding == 0 and fragment.end == payload.len })
+                and (if fragment.has_priority {
+                    fragment.priority.dependency <= HEADER_FRAGMENT_MAX_STREAM and fragment.priority.dependency != stream_id
+                        and fragment.priority.weight > 0 and fragment.priority.weight <= 256
+                        and (if fragment.padded { fragment.start == 6 } else { fragment.start == 5 })
+                } else {
+                    fragment.priority.dependency == 0 and fragment.priority.exclusive == false
+                        and fragment.priority.weight == 0
+                        and (if fragment.padded { fragment.start == 1 } else { fragment.start == 0 })
+                }),
+            HeaderFragmentStreamProtocolError(fragment) => fragment.start <= fragment.end and fragment.end <= payload.len
+                and fragment.end_stream == flags.end_stream and fragment.end_headers == flags.end_headers
+                and fragment.has_priority and fragment.priority.dependency == stream_id
+                and fragment.priority.weight > 0 and fragment.priority.weight <= 256
+                and (if fragment.padded {
+                    fragment.start == 6 and payload.len > 0 and fragment.padding == payload[0]
+                        and to_natural(fragment.end) + to_natural(fragment.padding) == to_natural(payload.len)
+                } else { fragment.start == 5 and fragment.padding == 0 and fragment.end == payload.len }),
+            HeaderFragmentConnectionProtocolError => payload.len > 0
+                and to_natural(payload[0]) >= to_natural(payload.len),
+            HeaderFragmentFrameSizeError => true,
+            WrongHeaderFragmentKind => false,
+        }
+        terminates
+    {
+        let span = read_padding(payload, flags.padded)
+        if span.status == PAD_LENGTH_MISSING { return HeaderFragmentFrameSizeError }
+        if span.status == PAD_OUT_OF_RANGE { return HeaderFragmentConnectionProtocolError }
+        if flags.has_priority {
+            if span.end - span.start < 5 { return HeaderFragmentFrameSizeError }
+            let priority = read_priority(payload, span.start)
+            let fragment = HeaderFragment { start: span.start + 5, end: span.end, end_stream: flags.end_stream,
+                end_headers: flags.end_headers, padded: flags.padded, padding: span.count,
+                has_priority: true, priority: priority }
+            if priority.dependency == stream_id { return HeaderFragmentStreamProtocolError(fragment) }
+            return HeaderFragmentReady(fragment)
+        }
+        HeaderFragmentReady(HeaderFragment { start: span.start, end: span.end,
+            end_stream: flags.end_stream, end_headers: flags.end_headers, padded: flags.padded, padding: span.count,
+            has_priority: false, priority: HeaderPriority { dependency: 0, exclusive: false, weight: 0 } })
+    }
+
+    function inspect(kind: UInt8, flags: UInt8, stream_id: UInt32, declared: UInt32, payload: &Slice<UInt8>)
+        -> HeaderFragmentResult
+    {
+        if kind != 1 and kind != 9 { return WrongHeaderFragmentKind }
+        if stream_id == 0 or stream_id > HEADER_FRAGMENT_MAX_STREAM { return HeaderFragmentConnectionProtocolError }
+        if declared > HEADER_FRAGMENT_MAX_PAYLOAD or UInt64(declared) != payload.len { return HeaderFragmentFrameSizeError }
+        let decoded = decode_flags(flags)
+        if kind == 9 {
+            return HeaderFragmentReady(HeaderFragment { start: 0, end: payload.len,
+                end_stream: false, end_headers: decoded.end_headers, padded: false, padding: 0,
+                has_priority: false, priority: HeaderPriority { dependency: 0, exclusive: false, weight: 0 } })
+        }
+        headers(&decoded, stream_id, payload)
+    }
+}

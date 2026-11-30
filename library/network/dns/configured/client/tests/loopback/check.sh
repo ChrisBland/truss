@@ -1,0 +1,67 @@
+#!/bin/sh
+set -eu
+
+usage() {
+    printf 'usage: sh check.sh TARGET TRUSS_BOOTSTRAP TRUSS_SELF_HOSTED [LOCAL_LINUX_IMAGE_ID]\n' >&2
+    exit 2
+}
+
+[ "$#" -ge 3 ] || usage
+target=$1
+bootstrap=$(command -v "$2")
+self_hosted=$(command -v "$3")
+variant=
+image=
+case "$target" in
+    aarch64-apple-darwin)
+        [ "$#" -eq 3 ] || usage
+        lock=package.lock
+        ;;
+    aarch64-unknown-linux-gnu|x86_64-unknown-linux-gnu)
+        [ "$#" -le 4 ] || usage
+        if [ "$#" -eq 4 ]; then
+            case "$4" in sha256:*) image=$4 ;; *) usage ;; esac
+        fi
+        variant=linux/
+        lock=package.$target.lock
+        ;;
+    *) usage ;;
+esac
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+checkout=$(CDPATH= cd -- "$here/../../../../../../.." && pwd -P)
+work=$(mktemp -d "${TMPDIR:-/tmp}/truss-dns-configured.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$work/images"
+
+provider="$checkout/library/network/dns/configured/client/system"
+cmp "$provider/macos/dns_client_native.truss" "$provider/linux/dns_client_native.truss"
+
+for stage in c0 c2; do
+    case "$stage" in c0) compiler=$bootstrap ;; c2) compiler=$self_hosted ;; esac
+    app="$work/$stage-app"
+    mkdir "$app"
+    cp "$here/main.truss" "$here/support.truss" "$app/"
+    cp "$here/${variant}package.truss" "$here/$variant$lock" "$app/"
+    TRUSS_LIBRARY_ROOT="$checkout" "$bootstrap" fetch --offline --locked --target "$target" "$app"
+    env PATH=/nonexistent "$compiler" build --offline --locked --target "$target" "$app"
+    env PATH=/nonexistent "$compiler" check --offline --locked --replay-only --target "$target" "$app"
+    cp "$app/build/$target/dns-configured-live" "$work/images/$stage"
+done
+
+if [ "$target" = aarch64-apple-darwin ]; then
+    "$bootstrap" verify --host "$work/c2-app" --image "$work/images/c2"
+    for stage in c0 c2; do
+        "$work/images/$stage"
+        printf '%s configured DNS exchange passed\n' "$stage"
+    done
+else
+    "$bootstrap" verify --target "$target" "$work/c0-app" --image "$work/images/c0"
+    if [ -n "$image" ]; then
+        context=${TRUSS_DOCKER_CONTEXT:-$(docker context show)}
+        docker --context "$context" run --rm --pull never --network none \
+            --mount "type=bind,source=$work/images,target=/fixture,readonly" "$image" \
+            sh -ec 'for stage in c0 c2; do timeout 12 "/fixture/$stage"; printf "%s configured DNS exchange passed\n" "$stage"; done'
+    fi
+fi

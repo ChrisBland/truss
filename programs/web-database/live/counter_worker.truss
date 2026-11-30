@@ -1,0 +1,251 @@
+enum CounterTransfer { CounterMoved(UnsignedWord), CounterWait, CounterPipeClosed, CounterPipeFailed }
+
+function read_counter_frame(pipe: &P.Endpoints, bytes: &mutable Slice<UInt8>, used: UnsignedWord)
+    -> CounterTransfer imports P = Pipe effects { host_io, read(pipe), write(bytes) }
+    requires COUNTER_WIRE_BYTES <= bytes.len and used < COUNTER_WIRE_BYTES
+    ensures match result {
+        CounterMoved(next) => used < next and next <= COUNTER_WIRE_BYTES,
+        CounterWait => true, CounterPipeClosed => true, CounterPipeFailed => true,
+    }
+{
+    match P.read(pipe, &mutable bytes[used..COUNTER_WIRE_BYTES]) {
+        ReadProgress(count) => CounterMoved(used + count),
+        ReadEnd => CounterPipeClosed,
+        ReadInterrupted => CounterWait, ReadWouldBlock => CounterWait,
+        ReadIdle => CounterPipeFailed, ReadFailed(_) => CounterPipeFailed,
+    }
+}
+
+function write_counter_frame(pipe: &P.Endpoints, bytes: &Slice<UInt8>, sent: UnsignedWord)
+    -> CounterTransfer imports P = Pipe effects { host_io, read(pipe), read(bytes) }
+    requires COUNTER_WIRE_BYTES <= bytes.len and sent < COUNTER_WIRE_BYTES
+    ensures match result {
+        CounterMoved(next) => sent < next and next <= COUNTER_WIRE_BYTES,
+        CounterWait => true, CounterPipeClosed => true, CounterPipeFailed => true,
+    }
+{
+    match P.write(pipe, &bytes[sent..COUNTER_WIRE_BYTES]) {
+        WriteProgress(count) => CounterMoved(sent + count),
+        WriteInterrupted => CounterWait, WriteWouldBlock => CounterWait,
+        WriteIdle => CounterPipeFailed, WriteFailed(_) => CounterPipeFailed,
+    }
+}
+
+function counter_worker_live(pool: &W.Pool) -> Bool imports W = ProcessWorkers
+    effects { host_io, read(pool) }
+{
+    W.termination_requested() == false and W.supervisor_alive(pool)
+}
+
+function read_worker_frame(pool: &W.Pool, pipe: &P.Endpoints, bytes: &mutable Slice<UInt8>) -> Bool
+    imports P = Pipe, W = ProcessWorkers effects { host_io, read(pool), read(pipe), write(bytes) }
+    requires bytes.len == COUNTER_WIRE_BYTES
+{
+    let mutable used: UnsignedWord = 0
+    while used < COUNTER_WIRE_BYTES and counter_worker_live(pool)
+        invariant used <= COUNTER_WIRE_BYTES
+    {
+        match read_counter_frame(pipe, bytes, used) {
+            CounterMoved(next) => { used = next },
+            CounterWait => { if W.pause(5) == false { return false } },
+            CounterPipeClosed => { return false },
+            CounterPipeFailed => { return false },
+        };
+    }
+    used == COUNTER_WIRE_BYTES
+}
+
+function send_worker_frame(pool: &W.Pool, pipe: &P.Endpoints, bytes: &Slice<UInt8>) -> Bool
+    imports P = Pipe, W = ProcessWorkers effects { host_io, read(pool), read(pipe), read(bytes) }
+    requires bytes.len == COUNTER_WIRE_BYTES
+{
+    let mutable sent: UnsignedWord = 0
+    while sent < COUNTER_WIRE_BYTES and counter_worker_live(pool)
+        invariant sent <= COUNTER_WIRE_BYTES
+    {
+        match write_counter_frame(pipe, bytes, sent) {
+            CounterMoved(next) => { sent = next },
+            CounterWait => { if W.pause(5) == false { return false } },
+            CounterPipeClosed => { return false },
+            CounterPipeFailed => { return false },
+        };
+    }
+    sent == COUNTER_WIRE_BYTES
+}
+
+function publish_worker_key(pool: &W.Pool, replies: &P.Endpoints, key: Option<UnsignedWord>) -> Bool
+    imports P = Pipe, W = ProcessWorkers effects { host_io, read(pool), read(replies) }
+{
+    let mutable frame: [UInt8; COUNTER_WIRE_BYTES] = [0; COUNTER_WIRE_BYTES]
+    write_counter_key(key, &mutable frame) and send_worker_frame(pool, replies, &frame)
+}
+
+record CounterCheckout<C, L> { connection: C, lease: L }
+record CounterWorkerTurn<C> { parked: Option<C>, proceed: Bool }
+
+function store_counter_slot(slot: &mutable S.PoolSlot, next: S.PoolSlot) -> ()
+    imports S = SqlPool effects { write(slot) }
+{
+    slot.id = next.id
+    slot.generation = next.generation
+    slot.phase = next.phase
+}
+
+function checkout_counter_session(parked: Option<DB.Connection>, slot: &mutable S.PoolSlot, target: &Slice<UInt8>)
+    -> Result<CounterCheckout<DB.Connection, S.PoolLease>, UInt16> imports DB = Sql, S = SqlPool
+    effects { host_io, read(slot), write(slot), read(target) }
+{
+    let connection = match parked {
+        Some(owner) => owner,
+        None => {
+            if slot.phase != 0 { return Error(500) }
+            let connection = match DB.open(target) {
+                Success(owner) => owner,
+                Error(_) => { return Error(500) },
+            }
+            let offered = S.offer(&slot)
+            if offered.applied == false {
+                DB.close(connection)
+                return Error(500)
+            }
+            store_counter_slot(slot, offered.slot)
+            connection
+        },
+    }
+    if slot.phase != 1 {
+        DB.close(connection)
+        return Error(500)
+    }
+    match S.checkout(&slot) {
+        PoolAcquired(next, lease) => {
+            store_counter_slot(slot, next)
+            Success(CounterCheckout { connection: connection, lease: lease })
+        },
+        PoolUnavailable(_) => {
+            DB.close(connection)
+            Error(500)
+        },
+    }
+}
+
+function report_counter_result(pool: &W.Pool, requests: &P.Endpoints, replies: &P.Endpoints, reply: CounterReply)
+    -> CounterReturnFrame imports P = Pipe, W = ProcessWorkers effects { host_io, read(pool), read(requests), read(replies) }
+{
+    let mutable frame: [UInt8; COUNTER_WIRE_BYTES] = [0; COUNTER_WIRE_BYTES]
+    if write_counter_result(reply, &mutable frame) == false or send_worker_frame(pool, replies, &frame) == false
+        or read_worker_frame(pool, requests, &mutable frame) == false { return CounterInvalidReturn }
+    read_counter_return(&frame)
+}
+
+function close_parked_counter(connection: Option<DB.Connection>) -> () imports DB = Sql effects { host_io } {
+    match connection {
+        Some(owner) => { DB.close(owner); },
+        None => {},
+    };
+}
+
+function finish_counter_session(connection: Option<DB.Connection>, slot: &mutable S.PoolSlot, lease: S.PoolLease,
+    decision: CounterReturnFrame, reusable: Bool) -> CounterWorkerTurn<DB.Connection> imports DB = Sql, S = SqlPool
+    effects { host_io, read(slot), write(slot) }
+{
+    if slot.phase > 3 {
+        close_parked_counter(connection)
+        return CounterWorkerTurn { parked: None, proceed: false }
+    }
+    match S.give_back(&slot, &lease, reusable and decision == CounterReuse) {
+        PoolReturnKeep(next) => {
+            store_counter_slot(slot, next)
+            CounterWorkerTurn { parked: connection, proceed: true }
+        },
+        PoolReturnClose(next) => {
+            store_counter_slot(slot, next)
+            close_parked_counter(connection)
+            CounterWorkerTurn { parked: None, proceed: decision != CounterInvalidReturn }
+        },
+        PoolReturnRejected(_) => {
+            close_parked_counter(connection)
+            CounterWorkerTurn { parked: None, proceed: false }
+        },
+    }
+}
+
+function run_counter_job(pool: &W.Pool, requests: &P.Endpoints, replies: &P.Endpoints, target: &Slice<UInt8>,
+    replacement: Option<Int64>, parked: Option<DB.Connection>, slot: &mutable S.PoolSlot)
+    -> CounterWorkerTurn<DB.Connection> imports P = Pipe, W = ProcessWorkers, DB = Sql, E = ByteOrder, S = SqlPool
+    effects { host_io, read(pool), read(requests), read(replies), read(target), read(slot), write(slot) }
+{
+    let checked = match checkout_counter_session(parked, slot, target) {
+        Success(checkout) => checkout,
+        Error(status) => {
+            let proceed = publish_worker_key(pool, replies, None)
+                and report_counter_result(pool, requests, replies, CounterReply { status: status, value: 0 })
+                == CounterRetire
+            return CounterWorkerTurn { parked: None, proceed: proceed }
+        },
+    }
+    let lease = checked.lease
+    let connection = checked.connection
+    let mutable key: [UInt8; 8] = [0; 8]
+    let token: Option<UnsignedWord> = if DB.copy_cancel_token(&connection, &mutable key) == 8 {
+        Some(E.read_big_64(&key))
+    } else { None }
+    if publish_worker_key(pool, replies, token) == false {
+        return finish_counter_session(Some(connection), slot, lease, CounterInvalidReturn, false)
+    }
+    match postgres_counter(connection, replacement) {
+        Success(result) => {
+            let decision = report_counter_result(pool, requests, replies, CounterReply { status: 200, value: result.value })
+            finish_counter_session(Some(result.connection), slot, lease, decision, true)
+        },
+        Error(status) => {
+            let decision = report_counter_result(pool, requests, replies, CounterReply { status: status, value: 0 })
+            finish_counter_session(None, slot, lease, decision, false)
+        },
+    }
+}
+
+function serve_counter_worker(pool: &W.Pool, requests: &P.Endpoints, replies: &P.Endpoints,
+    target: &Slice<UInt8>) -> UInt8 imports W = ProcessWorkers, P = Pipe, DB = Sql, S = SqlPool
+    effects { host_io, read(pool), read(requests), read(replies), read(target) }
+{
+    let mutable frame: [UInt8; COUNTER_WIRE_BYTES] = [0; COUNTER_WIRE_BYTES]
+    let mutable parked: Option<DB.Connection> = None
+    let mutable slot = S.new_slot(0)
+    while counter_worker_live(pool) {
+        if read_worker_frame(pool, requests, &mutable frame) == false or counter_worker_live(pool) == false {
+            close_parked_counter(parked)
+            return 0
+        }
+        let replacement: Option<Int64> = match read_counter_job(&frame) {
+            CounterRead => None,
+            CounterReplace(value) => Some(value),
+            CounterInvalid => { close_parked_counter(parked); return 3 },
+        }
+        let turn = run_counter_job(pool, requests, replies, target, replacement, parked, &mutable slot)
+        let proceed = turn.proceed
+        parked = turn.parked
+        if proceed == false {
+            close_parked_counter(parked)
+            return if counter_worker_live(pool) { 3 } else { 0 }
+        }
+    }
+    close_parked_counter(parked)
+    0
+}
+
+function serve_cancel_worker(pool: &W.Pool, requests: &P.Endpoints, target: &Slice<UInt8>) -> UInt8
+    imports P = Pipe, W = ProcessWorkers, DB = Sql effects { host_io, read(pool), read(requests), read(target) }
+{
+    let mutable frame: [UInt8; COUNTER_WIRE_BYTES] = [0; COUNTER_WIRE_BYTES]
+    while read_worker_frame(pool, requests, &mutable frame) {
+        if counter_worker_live(pool) == false { return 0 }
+        match read_counter_key(&frame) {
+            CounterKey(_) => {
+                let dispatch = DB.request_cancel(target, &frame[1..COUNTER_WIRE_BYTES])
+            },
+            CounterNoKey => { return 3 },
+            CounterInvalidKey => { return 3 },
+        };
+    }
+    0
+}

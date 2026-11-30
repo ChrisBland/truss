@@ -1,0 +1,388 @@
+// Copyright Bret Taylor
+
+// Shared slice inputs keep a stable symbolic identity within one proof.
+// Reads at the same affine index then denote the same byte or word.
+const PROOF_IMMUTABLE_SEQUENCE_BASE: UnsignedWord = 6917529027641081856
+const PROOF_SEQUENCE_START: UnsignedWord = PROOF_VALUE_WORD_CAPACITY + 2
+// Keep sequence history and eager observations independent of the affine
+// symbol arena. Their traversal order contributes to retained proof keys.
+const PROOF_SEQUENCE_CAPACITY: UnsignedWord = 64
+// Optional eager observations leave at least three quarters of the sequence
+// table available for ordinary reads.
+const PROOF_EAGER_LITERAL_READS: UnsignedWord = PROOF_SEQUENCE_CAPACITY / 4
+const PROOF_SEQUENCE_READ_WORDS: UnsignedWord = 1 + 4 * PROOF_SEQUENCE_CAPACITY
+const PROOF_SEQUENCE_VIEW_START: UnsignedWord = PROOF_SEQUENCE_START + PROOF_SEQUENCE_READ_WORDS
+const PROOF_SEQUENCE_WRITE_START: UnsignedWord = PROOF_SEQUENCE_VIEW_START + 1 + 2 * PROOF_SEQUENCE_CAPACITY
+const PROOF_SEQUENCE_WORDS: UnsignedWord =
+PROOF_SEQUENCE_WRITE_START - PROOF_SEQUENCE_START + 6 * PROOF_SEQUENCE_CAPACITY
+const PROOF_IMMUTABLE_VIEW_BASE: UnsignedWord = 9223372036854775808
+const PROOF_UNKNOWN_SEQUENCE: UnsignedWord = 6917529027641081855
+const PROOF_NO_WRITE: UnsignedWord = 1
+const PROOF_WROTE: UnsignedWord = 2
+
+// Frame flags are zero for an untracked parameter, 1 or 2 for a known
+// no-write or write, and a Boolean proof value otherwise.
+function proof_unchanged_width(ty: UnsignedWord) -> UnsignedWord {
+    if mutable_borrow(ty) == false { return 0 }
+    if record_reference(ty) { return value_words(referent_type(ty)) }
+    1
+}
+
+function proof_unchanged_row(parameter: UnsignedWord, flow: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(flow) }
+{ proof_unchanged_base(flow) + 3 * parameter }
+
+function proof_track_unchanged(
+    flow: &mutable Slice<UnsignedWord>, parameter: UnsignedWord, slot: UnsignedWord, width: UnsignedWord,
+)
+    -> Bool effects { read(flow), write(flow) }
+{
+    if width == 0 { return true }
+    if parameter >= MAX_FUNCTION_PARAMETERS or slot >= proof_frame_words(&flow) { return false }
+    let row = proof_unchanged_row(parameter, &flow)
+    flow[row] = flow[proof_entry_base(&flow) + slot]
+    flow[row + 1] = width
+    flow[row + 2] = PROOF_NO_WRITE
+    true
+}
+
+function proof_unchanged_value(
+    flow: &Slice<UnsignedWord>, parameter: UnsignedWord, snapshot: Bool, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    if parameter >= MAX_FUNCTION_PARAMETERS { return 0 }
+    let status = flow[proof_unchanged_row(parameter, &flow) + 2]
+    if status == 0 { return 0 }
+    if snapshot or status <= PROOF_WROTE {
+        return proof_boolean_value(proof_predicate_constant(snapshot or status == PROOF_NO_WRITE, engine))
+    }
+    status
+}
+
+function proof_unchanged_unknown(engine: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(engine), write(engine) }
+{
+    proof_boolean_value(proof_as_predicate(proof_term_symbol(1, engine), engine))
+}
+
+function proof_unchanged_combine(before: UnsignedWord, after: UnsignedWord, engine: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(engine), write(engine) }
+{
+    if before == 0 or after == 0 { return 0 }
+    if before == PROOF_WROTE or after == PROOF_WROTE { return PROOF_WROTE }
+    if before == PROOF_NO_WRITE { return after }
+    if after == PROOF_NO_WRITE { return before }
+    proof_boolean_value(proof_predicate_combine(40, before - PROOF_BOOL_BASE, after - PROOF_BOOL_BASE, engine))
+}
+
+function proof_unchanged_overlap(
+    flow: &Slice<UnsignedWord>, row: UnsignedWord, pointer: UnsignedWord, width: UnsignedWord,
+    engine: &Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine) } {
+    let start = flow[row]
+    let extent = flow[row + 1]
+    if extent == 0 or width == 0 { return false }
+    if pointer < start + extent and start < pointer + width { return true }
+    if proof_bytes_root(pointer) == false or start < PROOF_PLACE_BASE or start - PROOF_PLACE_BASE >= proof_frame_words(flow) {
+        return false
+    }
+    // A proved byte view of the opaque inline field has a synthetic
+    // backing root, but writes still affect the enclosing receiver.
+    let origin = engine[PROOF_STORAGE_ORIGINS + pointer - PROOF_BYTES_ROOT_BASE]
+    origin != 0 and flow[PROOF_LOCAL_BASE + start - PROOF_PLACE_BASE] == origin
+}
+
+function proof_unchanged_matches(
+    flow: &Slice<UnsignedWord>, pointer: UnsignedWord, width: UnsignedWord, engine: &Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine) }
+{
+    if flow[PROOF_TRACK_UNCHANGED] == 0 { return false }
+    let mutable parameter: UnsignedWord = 0
+    while parameter < MAX_FUNCTION_PARAMETERS {
+        let row = proof_unchanged_row(parameter, &flow)
+        if flow[row + 2] != PROOF_WROTE and proof_unchanged_overlap(flow, row, pointer, width, engine) { return true }
+        parameter = parameter + 1
+    }
+    false
+}
+
+function proof_unchanged_forget(flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(flow), write(flow), read(engine), write(engine) }
+{
+    if flow[PROOF_TRACK_UNCHANGED] == 0 { return true }
+    let mutable parameter: UnsignedWord = 0
+    while parameter < MAX_FUNCTION_PARAMETERS {
+        let at = proof_unchanged_row(parameter, &flow) + 2
+        let status = flow[at]
+        if status != 0 and status != PROOF_WROTE {
+            let unknown = proof_unchanged_unknown(engine)
+            let combined = proof_unchanged_combine(status, unknown, engine)
+            if combined == 0 { return false }
+            flow[at] = combined
+        }
+        parameter = parameter + 1
+    }
+    true
+}
+
+function proof_unchanged_apply(
+    flow: &mutable Slice<UnsignedWord>, pointer: UnsignedWord, width: UnsignedWord,
+    after: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    if flow[PROOF_TRACK_UNCHANGED] == 0 { return true }
+    if pointer == PROOF_UNKNOWN_SEQUENCE { return proof_unchanged_forget(flow, engine) }
+    let mutable parameter: UnsignedWord = 0
+    while parameter < MAX_FUNCTION_PARAMETERS {
+        let row = proof_unchanged_row(parameter, &flow)
+        if proof_unchanged_overlap(&flow, row, pointer, width, &engine) {
+            let combined = proof_unchanged_combine(flow[row + 2], after, engine)
+            if combined == 0 { return false }
+            flow[row + 2] = combined
+        }
+        parameter = parameter + 1
+    }
+    true
+}
+
+function proof_apply_call_unchanged(
+    parser: &Slice<UnsignedWord>, caller: &mutable Slice<UnsignedWord>,
+    callee: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects {
+    read(parser), read(caller), write(caller), read(callee), write(callee), read(engine), write(engine),
+} {
+    let track_callee = parser[proof_function_row(parser, callee[7]) + PROOF_ENSURES_UNCHANGED] != 0
+    if caller[PROOF_TRACK_UNCHANGED] == 0 and track_callee == false { return true }
+    let signature = function_record(callee[7])
+    let mutable parameter: UnsignedWord = 0
+    let mutable slot: UnsignedWord = 0
+    while parameter < parser[signature + 1] {
+        let ty = parser[signature + 8 + parameter]
+        let tracked = track_callee and proof_unchanged_width(ty) != 0
+        if tracked and proof_track_unchanged(callee, parameter, slot, proof_unchanged_width(ty)) == false {
+            return false
+        }
+        if proof_record_writes(parser, signature, parameter) {
+            if mutable_borrow(ty) == false { return false }
+            let width = if record_reference(ty) { value_words(referent_type(ty)) } else { 1 }
+            let argument = proof_record_argument(slot, &caller, &callee)
+            if argument < PROOF_PLACE_BASE { return false }
+            let pointer = if slice_type(ty) {
+                proof_sequence_address(argument, proof_term_constant(0, engine), engine).root
+            } else { argument }
+            if pointer == 0 { return false }
+            let shared = proof_unchanged_matches(&caller, pointer, width, &engine)
+            let status = if tracked or shared { proof_unchanged_unknown(engine) } else { PROOF_NO_WRITE }
+            if status == 0 { return false }
+            if tracked { callee[proof_unchanged_row(parameter, &callee) + 2] = status }
+            if proof_unchanged_apply(caller, pointer, width, status, engine) == false { return false }
+        }
+        slot = slot + value_words(ty)
+        parameter = parameter + 1
+    }
+    true
+}
+
+record SequenceAddress {
+    root: UnsignedWord,
+    index: UnsignedWord,
+}
+
+function proof_record_observation_version(
+    address: SequenceAddress, key: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    let one = proof_term_constant(1, engine)
+    let mutable content = address.root
+    let mutable depth: UnsignedWord = 0
+    while content >= PROOF_BYTES_VERSION_BASE and depth < PROOF_SEQUENCE_CAPACITY {
+        let preserved = proof_element_frame_parent(content, address.index, flow, engine)
+        if preserved != 0 { content = preserved }
+        else {
+            if proof_observed_sequence(content, address.index, key, &engine) != 0 { return content }
+            let row = proof_sequence_write_row(content)
+            let previous = proof_retained_write_parent(&engine, row, content)
+            if previous == 0 { return content }
+            let start = engine[row + 2]
+            let count = engine[row + 3]
+            // A record read denotes one element, so either ordering proves
+            // it disjoint from this write. Keep the symbol at the old version.
+            let after = proof_compare(33, proof_term_arithmetic(20, start, count, engine), address.index, engine)
+            let before = proof_compare(33, proof_term_arithmetic(20, address.index, one, engine), start, engine)
+            if proof_establish(flow, proof_predicate_combine(41, before, after, engine), true, engine) == false { return content }
+            content = previous
+        };
+        depth = depth + 1
+    }
+    content
+}
+
+function proof_record_field_value(
+    address: SequenceAddress, selection: UnsignedWord, stored: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    let ty = selection modulo PROOF_RECORD_FIELD_STRIDE
+    if integer_type(ty) == false { return 0 }
+    if address.root < PROOF_IMMUTABLE_SEQUENCE_BASE or address.index == 0 {
+        return if stored == 0 { proof_term_symbol(ty, engine) } else { stored }
+    }
+    // Record lanes use keys outside the scalar type range. The stored value
+    // and fresh symbols still use the actual declared integer width.
+    let key = PROOF_RECORD_FIELD_STRIDE + selection
+    let content = if stored == 0 { proof_record_observation_version(address, key, flow, engine) } else { address.root }
+    if stored == 0 {
+        let known = proof_observed_sequence(content, address.index, key, &engine)
+        if known != 0 { return known }
+    }
+    let value = if stored == 0 { proof_term_symbol(ty, engine) } else { stored }
+    if value == 0 or proof_remember_sequence(content, address.index, key, value, engine) == false { return 0 }
+    value
+}
+
+function proof_sequence_address(
+    pointer: UnsignedWord, index: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> SequenceAddress effects { read(engine), write(engine) } {
+    if pointer < PROOF_IMMUTABLE_VIEW_BASE or pointer >= PROOF_BYTES_VERSION_BASE {
+        return SequenceAddress { root: pointer, index: index }
+    }
+    let invalid = SequenceAddress { root: 0, index: 0 }
+    let count = engine[PROOF_SEQUENCE_VIEW_START]
+    let slot = pointer - PROOF_IMMUTABLE_VIEW_BASE
+    if count > PROOF_SEQUENCE_CAPACITY or slot >= count { return invalid }
+    let row = PROOF_SEQUENCE_VIEW_START + 1 + 2 * slot
+    let absolute = proof_term_arithmetic(20, engine[row + 1], index, engine)
+    SequenceAddress { root: engine[row], index: absolute }
+}
+
+function proof_subsequence(
+    pointer: UnsignedWord, start: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(engine), write(engine) } {
+    if pointer < PROOF_IMMUTABLE_SEQUENCE_BASE and proof_bytes_root(pointer) == false { return pointer }
+    if engine.len < PROOF_SEQUENCE_START + PROOF_SEQUENCE_WORDS { return 0 }
+    let address = proof_sequence_address(pointer, start, engine)
+    if address.root == 0 or address.index == 0 { return 0 }
+    let count = engine[PROOF_SEQUENCE_VIEW_START]
+    if count > PROOF_SEQUENCE_CAPACITY { return 0 }
+    let mutable slot: UnsignedWord = 0
+    while slot < count {
+        let row = PROOF_SEQUENCE_VIEW_START + 1 + 2 * slot
+        if engine[row] == address.root and proof_term_same(address.index, engine[row + 1], &engine) {
+            return PROOF_IMMUTABLE_VIEW_BASE + slot
+        }
+        slot = slot + 1
+    }
+    if count == PROOF_SEQUENCE_CAPACITY { return proof_budget_exhausted(engine) }
+    let row = PROOF_SEQUENCE_VIEW_START + 1 + 2 * count
+    engine[row] = address.root
+    engine[row + 1] = address.index
+    engine[PROOF_SEQUENCE_VIEW_START] = count + 1
+    PROOF_IMMUTABLE_VIEW_BASE + count
+}
+
+function proof_read_sequence(
+    pointer: UnsignedWord, index: UnsignedWord, bits: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(engine), write(engine) } {
+    if pointer < PROOF_PLACE_BASE or engine.len < PROOF_VALUE_WORD_CAPACITY
+        or proof_value_term_valid(index, &engine) == false
+    { return 0 }
+    if pointer < PROOF_IMMUTABLE_SEQUENCE_BASE { return proof_term_symbol(bits, engine) }
+    if engine.len < PROOF_SEQUENCE_START + PROOF_SEQUENCE_WORDS { return 0 }
+    let address = proof_sequence_address(pointer, index, engine)
+    if address.root == 0 or address.index == 0 { return 0 }
+    // A view of mutable storage is stable only after its backing has been
+    // resolved to a particular content version.
+    if address.root < PROOF_IMMUTABLE_SEQUENCE_BASE { return proof_term_symbol(bits, engine) }
+
+    let known = proof_observed_sequence(address.root, address.index, bits, &engine)
+    if known != 0 { return known }
+    let value = proof_term_symbol(bits, engine)
+    if value == 0 or proof_remember_sequence(address.root, address.index, bits, value, engine) == false { return 0 }
+    value
+}
+
+function proof_observed_sequence(
+    pointer: UnsignedWord, index: UnsignedWord, bits: UnsignedWord, engine: &Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(engine) } {
+    let count = engine[PROOF_SEQUENCE_START]
+    if count > PROOF_SEQUENCE_CAPACITY { return 0 }
+    let mutable slot: UnsignedWord = 0
+    while slot < count {
+        let row = PROOF_SEQUENCE_START + 1 + 4 * slot
+        if engine[row] == pointer and engine[row + 2] == bits
+            and proof_term_same(index, engine[row + 1], &engine)
+        {
+            return engine[row + 3]
+        }
+        slot = slot + 1
+    }
+    0
+}
+
+function proof_observe_integer_literal_array(
+    pointer: UnsignedWord, count: UnsignedWord, ty: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    if count == 0 or count > PROOF_EAGER_LITERAL_READS or proof_bytes_root(pointer) == false
+        or engine[PROOF_SEQUENCE_START] + count > PROOF_EAGER_LITERAL_READS
+        or engine[0] + count > 3 * PROOF_VALUE_TERM_CAPACITY / 4 { return true }
+    let content = flow[proof_bytes_current(flow) + pointer - PROOF_BYTES_ROOT_BASE]
+    let start = proof_stack_base(flow) + flow[2]
+    let mutable index: UnsignedWord = 0
+    while index < count {
+        if proof_term_value(flow[start + index], &engine).valid == false { return true }
+        index = index + 1
+    }
+    index = 0
+    while index < count {
+        let position = proof_term_constant(index, engine)
+        if position == 0 or proof_remember_sequence(content, position, ty, flow[start + index], engine) == false {
+            return false
+        }
+        index = index + 1
+    }
+    true
+}
+
+function proof_remember_sequence(
+    pointer: UnsignedWord, index: UnsignedWord, bits: UnsignedWord, value: UnsignedWord,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(engine), write(engine) } {
+    let count = engine[PROOF_SEQUENCE_START]
+    if count >= PROOF_SEQUENCE_CAPACITY {
+        proof_budget_exhausted(engine);
+        return false
+    }
+    let row = PROOF_SEQUENCE_START + 1 + 4 * count
+    engine[row] = pointer
+    engine[row + 1] = index
+    engine[row + 2] = bits
+    engine[row + 3] = value
+    engine[PROOF_SEQUENCE_START] = count + 1
+    true
+}
+
+function proof_sequence_write_row(content: UnsignedWord) -> UnsignedWord {
+    PROOF_SEQUENCE_WRITE_START + 6 * (content modulo PROOF_SEQUENCE_CAPACITY)
+}
+
+// Version ancestry is an optional lookup aid. Reusing a slot can forget a
+// stored value, but an old id never matches a replacement in that slot.
+function proof_record_sequence_write(
+    content: UnsignedWord, previous: UnsignedWord, index: UnsignedWord, length: UnsignedWord,
+    ty: UnsignedWord, value: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> () effects { write(engine) } {
+    let row = proof_sequence_write_row(content)
+    engine[row] = content
+    engine[row + 1] = previous
+    engine[row + 2] = index
+    engine[row + 3] = length
+    engine[row + 4] = ty
+    engine[row + 5] = value
+}
+
+function proof_sequence_written_value(
+    content: UnsignedWord, index: UnsignedWord, ty: UnsignedWord, engine: &Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(engine) } {
+    let row = proof_sequence_write_row(content)
+    if engine[row] == content and engine[row + 4] == ty
+        and proof_term_same(index, engine[row + 2], &engine)
+    { return engine[row + 5] }
+    0
+}

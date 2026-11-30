@@ -1,0 +1,253 @@
+// Copyright Bret Taylor
+
+// One bounded session retains only lexer output issued in this process. The
+// directory stores four digest words, a token start, and a token count.
+const PACKAGE_TOKEN_LIMIT: UnsignedWord = 1048576
+const PACKAGE_SESSION_PROOF_WORDS: UnsignedWord = 4194304
+const PACKAGE_CONTRACT_SESSION_START: UnsignedWord = PACKAGE_TOKEN_LIMIT + PACKAGE_SESSION_PROOF_WORDS
+const PACKAGE_CONTRACT_SESSION_SLOTS: UnsignedWord = 1024
+const PACKAGE_CONTRACT_SESSION_REPLAYED: UnsignedWord = PACKAGE_CONTRACT_SESSION_START
+const PACKAGE_CONTRACT_SESSION_REUSED: UnsignedWord = PACKAGE_CONTRACT_SESSION_START + 1
+const PACKAGE_CONTRACT_SESSION_DIRECTORY: UnsignedWord = PACKAGE_CONTRACT_SESSION_START + 2
+const PACKAGE_TOKEN_WORKSPACE: UnsignedWord = PACKAGE_CONTRACT_SESSION_DIRECTORY + 5 * PACKAGE_CONTRACT_SESSION_SLOTS
+const PACKAGE_TOKEN_RECORDS: UnsignedWord = 64
+const PACKAGE_TOKEN_RECORD_WORDS: UnsignedWord = 6
+const PACKAGE_TOKEN_USED: UnsignedWord = 4
+const PACKAGE_TOKEN_ENTRIES: UnsignedWord = 5
+const PACKAGE_TOKEN_LEXED: UnsignedWord = 6
+const PACKAGE_TOKEN_REUSED: UnsignedWord = 7
+const PACKAGE_TOKEN_PROOF_REUSED: UnsignedWord = 8
+const PACKAGE_SESSION_PROOF_LENGTH: UnsignedWord = 12
+const PACKAGE_TOKEN_DIRECTORY: UnsignedWord = 13
+const PACKAGE_TOKEN_DATA: UnsignedWord = PACKAGE_TOKEN_DIRECTORY + PACKAGE_TOKEN_RECORDS * PACKAGE_TOKEN_RECORD_WORDS
+const PACKAGE_TOKEN_PLAN_WORDS: UnsignedWord = 7
+
+function package_token_hash_package(
+    workspace: &mutable Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>, scope: UnsignedWord,
+) -> Bool imports Hash = Sha256 effects { read(workspace), write(workspace), read(state), read(data) } {
+    let row = resolution_package_row(scope)
+    let name = state[row]
+    let name_length = state[row + 1]
+    let version_at = state[row + 2]
+    let version_length = state[row + 3]
+    let digest = scope * RESOLUTION_PACKAGE_DIGEST_BYTES
+    let mutable lengths: [UInt8; 16] = [0; 16]
+    macho_le64(&mutable lengths, 0, name_length)
+    macho_le64(&mutable lengths, 8, version_length)
+    Hash.update(workspace, &lengths)
+        and Hash.update(workspace, &data[name..name + name_length])
+        and Hash.update(workspace, &data[version_at..version_at + version_length])
+        and Hash.update(workspace, &data[digest..digest + 64])
+}
+
+function package_token_finish_key(workspace: &Slice<UInt8>, output: &mutable Slice<UnsignedWord>)
+    -> Bool imports Hash = Sha256 effects { read(workspace), write(output) }
+{
+    let mutable digest: [UInt8; 32] = [0; 32]
+    if output.len != 4 or Hash.finish(workspace, &mutable digest) == false { return false }
+    let mutable i: UnsignedWord = 0
+    while i < 4 {
+        output[i] = proof_cache_read_word(&digest, i * 8, 8)
+        i = i + 1
+    }
+    true
+}
+
+function package_token_public_key(state: &Slice<UnsignedWord>, data: &Slice<UInt8>, output: &mutable Slice<UnsignedWord>)
+    -> Bool imports Hash = Sha256 effects { read(state), read(data), write(output) }
+{
+    let mutable workspace: [UInt8; 104] = [0; 104]
+    let mutable triple: [UInt8; 32] = [0; 32]
+    let length = package_target_name(&mutable triple, 0, resolution_target_triple(state[RESOLUTION_NATIVE_OPTIONS]))
+    if length == FILE_FAILURE or Hash.begin(&mutable workspace) == false
+        or Hash.update(&mutable workspace, &"truss-c1-relative-token-scope-v1\0") == false
+        or Hash.update(&mutable workspace, &triple[0..length]) == false {
+        return false
+    }
+    let mutable binding: UnsignedWord = 0
+    while binding < state[1] {
+        let requirement = state[resolution_binding_row(binding, state) + 3]
+        if package_token_hash_package(&mutable workspace, state, data, requirement) == false { return false }
+        binding = binding + 1
+    }
+    package_token_finish_key(&workspace, output)
+}
+
+function package_token_source_key(
+    state: &Slice<UnsignedWord>, data: &Slice<UInt8>, scope: UnsignedWord, output: &mutable Slice<UnsignedWord>,
+) -> Bool imports Hash = Sha256 effects { read(state), read(data), write(output) } {
+    let mutable workspace: [UInt8; 104] = [0; 104]
+    Hash.begin(&mutable workspace) and package_token_hash_package(&mutable workspace, state, data, scope)
+        and package_token_finish_key(&workspace, output)
+}
+
+function package_token_keys_equal(left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>) -> Bool
+    effects { read(left), read(right) }
+{
+    left[0] == right[0] and left[1] == right[1] and left[2] == right[2] and left[3] == right[3]
+}
+
+function package_token_set_public_key(cache: &mutable Slice<UnsignedWord>, key: &Slice<UnsignedWord>) -> ()
+    effects { read(cache), write(cache), read(key) }
+{
+    if package_token_keys_equal(&cache[0..4], key) { return }
+    let mutable i: UnsignedWord = 0
+    while i < 4 { cache[i] = key[i]; i = i + 1 }
+    cache[PACKAGE_TOKEN_ENTRIES] = 0
+    cache[PACKAGE_TOKEN_USED] = 0
+}
+
+function package_token_find(cache: &Slice<UnsignedWord>, key: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(cache), read(key) }
+{
+    let mutable i: UnsignedWord = 0
+    while i < cache[PACKAGE_TOKEN_ENTRIES] {
+        let row = PACKAGE_TOKEN_DIRECTORY + i * PACKAGE_TOKEN_RECORD_WORDS
+        if package_token_keys_equal(&cache[row..row + 4], key) { return row }
+        i = i + 1
+    }
+    0
+}
+
+function package_token_store(
+    cache: &mutable Slice<UnsignedWord>, key: &Slice<UnsignedWord>, tokens: &Slice<UnsignedWord>, base: UnsignedWord,
+) -> () effects { read(cache), write(cache), read(key), read(tokens) } {
+    let used = cache[PACKAGE_TOKEN_USED]
+    let entries = cache[PACKAGE_TOKEN_ENTRIES]
+    let start = PACKAGE_TOKEN_DATA + used
+    if entries >= PACKAGE_TOKEN_RECORDS or tokens.len > PACKAGE_TOKEN_LIMIT - start { return }
+    let mutable i: UnsignedWord = 0
+    while i < tokens.len {
+        cache[start + i] = tokens[i]
+        cache[start + i + 1] = tokens[i + 1] - base
+        cache[start + i + 2] = tokens[i + 2] - base
+        i = i + 3
+    }
+    let row = PACKAGE_TOKEN_DIRECTORY + entries * PACKAGE_TOKEN_RECORD_WORDS
+    i = 0
+    while i < 4 { cache[row + i] = key[i]; i = i + 1 }
+    cache[row + 4] = start
+    cache[row + 5] = tokens.len / 3
+    cache[PACKAGE_TOKEN_USED] = used + tokens.len
+    cache[PACKAGE_TOKEN_ENTRIES] = entries + 1
+}
+
+function package_token_copy(
+    tokens: &mutable Slice<UnsignedWord>, cache: &Slice<UnsignedWord>, start: UnsignedWord, base: UnsignedWord, fenced: Bool,
+) -> () effects { write(tokens), read(cache) } {
+    let mutable i: UnsignedWord = 0
+    while i < tokens.len {
+        tokens[i] = cache[start + i]
+        tokens[i + 1] = cache[start + i + 1] + base
+        tokens[i + 2] = cache[start + i + 2] + base
+        i = i + 3
+    }
+    tokens[tokens.len - 3] = if fenced { FILE_FENCE } else { 0 }
+}
+
+function package_token_workspace(count: UnsignedWord) -> Result<Storage<UnsignedWord>, UInt8>
+    effects { host_io, write_stderr }
+{
+    if count == 0 or count > WORKSPACE_MAX_WORDS / 3 {
+        compiler_error_text(&"truss: malformed input or unrepresentable token count\n")
+        return Error(UInt8(3))
+    }
+    match workspace_words(count * 3) {
+        Success(tokens) => Success(tokens),
+        Error(_) => {
+            compiler_error_text(&"truss: could not allocate tokens workspace\n")
+            Error(UInt8(3))
+        },
+    }
+}
+
+function package_tokens_uncached(source: &Slice<UInt8>, ends: &Slice<UnsignedWord>, length: UnsignedWord)
+    -> Result<Storage<UnsignedWord>, UInt8> effects { host_io, read(source), read(ends), write_stderr }
+{
+    let count = lex_bundle_count(source, length, ends, ends.len)
+    let mutable tokens = try package_token_workspace(count)
+    if lex_bundle(source, length, &mutable tokens, ends, ends.len) == count { return Success(tokens) }
+    release_storage(tokens)
+    compiler_error_text(&"truss: malformed input or changed token count\n")
+    Error(UInt8(3))
+}
+
+// Plan the exact output extent before allocating it. Each row at a package's
+// first file gives the last file (exclusive), count, cached directory row,
+// and key. A zero directory row means the package still needs lexing.
+function package_token_plan(
+    source: &Slice<UInt8>, ends: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+    cache: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(source), read(ends), read(state), read(data), read(cache), read(plan), write(plan) } {
+    let mutable first: UnsignedWord = 0
+    let mutable total: UnsignedWord = 0
+    let length = state[4]
+    while first < ends.len {
+        let scope = state[resolution_file_row(first, state) + 1]
+        let mutable last = first + 1
+        while last < ends.len and state[resolution_file_row(last, state) + 1] == scope { last = last + 1 }
+        let row = first * PACKAGE_TOKEN_PLAN_WORDS
+        if package_token_source_key(state, data, scope, &mutable plan[row + 3..row + 7]) == false { return 0 }
+        let hit = package_token_find(cache, &plan[row + 3..row + 7])
+        let count = if hit != 0 { cache[hit + 5] } else { lex_bundle_count_range(source, length, ends, first, last) }
+        if count == 0 or count > WORKSPACE_MAX_WORDS / 3 - total { return 0 }
+        plan[row] = last
+        plan[row + 1] = count
+        plan[row + 2] = hit
+        total = total + count
+        first = last
+    }
+    total
+}
+
+function package_token_emit(
+    source: &Slice<UInt8>, ends: &Slice<UnsignedWord>, length: UnsignedWord, plan: &Slice<UnsignedWord>,
+    cache: &mutable Slice<UnsignedWord>, tokens: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(source), read(ends), read(plan), read(cache), write(cache), read(tokens), write(tokens) } {
+    let mutable first: UnsignedWord = 0
+    let mutable at: UnsignedWord = 0
+    while first < ends.len {
+        let row = first * PACKAGE_TOKEN_PLAN_WORDS
+        let last = plan[row]
+        let count = plan[row + 1]
+        let end = at + count * 3
+        let hit = plan[row + 2]
+        let base = if first == 0 { 0 } else { ends[first - 1] }
+        if hit != 0 {
+            package_token_copy(&mutable tokens[at..end], &cache, cache[hit + 4], base, last < ends.len)
+            cache[PACKAGE_TOKEN_REUSED] = cache[PACKAGE_TOKEN_REUSED] + 1
+        } else {
+            if lex_bundle_range(source, length, &mutable tokens[at..end], ends, first, last, ends.len) != count { return false }
+            package_token_store(cache, &plan[row + 3..row + 7], &tokens[at..end], base)
+            cache[PACKAGE_TOKEN_LEXED] = cache[PACKAGE_TOKEN_LEXED] + 1
+        };
+        at = end
+        first = last
+    }
+    at == tokens.len
+}
+
+function package_tokens(
+    source: &Slice<UInt8>, ends: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+    cache: &mutable Slice<UnsignedWord>,
+) -> Result<Storage<UnsignedWord>, UInt8>
+    effects { host_io, read(source), read(ends), read(state), read(data), read(cache), write(cache), write_stderr }
+{
+    let length = state[4]
+    if cache.len != PACKAGE_TOKEN_WORKSPACE { return package_tokens_uncached(source, ends, length) }
+    let mutable public: [UnsignedWord; 4] = [0; 4]
+    if package_token_public_key(state, data, &mutable public) == false { return package_tokens_uncached(source, ends, length) }
+    package_token_set_public_key(cache, &public)
+    let mutable plan = match workspace_words(ends.len * PACKAGE_TOKEN_PLAN_WORDS) {
+        Success(words) => words,
+        Error(_) => { return package_tokens_uncached(source, ends, length) },
+    }
+    defer release_storage(plan)
+    let count = package_token_plan(source, ends, state, data, &cache, &mutable plan)
+    if count == 0 { return package_tokens_uncached(source, ends, length) }
+    let mutable tokens = try package_token_workspace(count)
+    if package_token_emit(source, ends, length, &plan, cache, &mutable tokens) { return Success(tokens) }
+    release_storage(tokens)
+    compiler_error_text(&"truss: malformed input or changed token count\n")
+    Error(UInt8(3))
+}

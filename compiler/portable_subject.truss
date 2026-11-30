@@ -1,0 +1,244 @@
+// Copyright Bret Taylor
+
+// Project a supported contract from the typed compiler proof arena. The
+// interchange carries mathematical assumptions and a conclusion, separate
+// from the function's normal source and linked-code verification.
+function portable_parameter_sort(ty: UnsignedWord) -> UnsignedWord {
+    if portable_natural_parameter(ty) and ty != PORTABLE_NATURAL { return ty }
+    if slice_type(ty) and mutable_borrow(ty) == false {
+        let element = slice_element(ty)
+        if element == 8 { return 2 }
+        if element == 64 { return 3 }
+    }
+    0
+}
+
+function portable_parameter(
+    state: &Slice<UnsignedWord>, signature: UnsignedWord, local: UnsignedWord, read_cell: Bool,
+) -> PortableRow effects { read(state) } {
+    let invalid = PortableRow { rule: 0, a: 0, b: 0, c: 0 }
+    let mutable at: UnsignedWord = 0
+    let mutable offset: UnsignedWord = 0
+    while at < state[signature + 1] {
+        let ty = state[signature + 8 + at]
+        let sort = portable_parameter_sort(ty)
+        if sort == 0 { return invalid }
+        let scalar = portable_natural_parameter(sort)
+        if read_cell and scalar == false and local == offset {
+            return PortableRow { rule: PORTABLE_READ, a: at, b: 0, c: 0 }
+        }
+        if read_cell == false {
+            if scalar and local == offset {
+                return PortableRow { rule: PORTABLE_PARAMETER_TERM, a: at, b: 0, c: 0 }
+            }
+            if scalar == false and local == offset + 1 {
+                return PortableRow { rule: PORTABLE_LENGTH, a: at, b: 0, c: 0 }
+            }
+        }
+        offset = offset + value_words(ty)
+        at = at + 1
+    }
+    invalid
+}
+
+function portable_project_comparison_operand(
+    state: &Slice<UnsignedWord>, signature: UnsignedWord, nodes: &mutable Slice<UnsignedWord>,
+    source: UnsignedWord, opposite: UnsignedWord, binders: UnsignedWord, depth: UnsignedWord,
+) -> UnsignedWord effects { read(state), read(nodes), write(nodes) } {
+    if source == 0 or opposite == 0 or depth >= PORTABLE_DEPTH { return PORTABLE_INVALID }
+    let at = proof_node_row(state, source)
+    let other = proof_node_row(state, opposite)
+    let width = state[other + 3]
+    if state[at] == PROOF_LOCAL and state[other] == PROOF_INDEX
+        and (width == 8 or width == 64) and state[at + 2] == width {
+        let parameter = portable_parameter(state, signature, state[at + 1], false)
+        if parameter.rule == PORTABLE_PARAMETER_TERM and nodes[PORTABLE_PARAMETER_BASE + parameter.a] == width {
+            return portable_intern(nodes, PortableRow { rule: PORTABLE_ELEMENT_PARAMETER, a: parameter.a, b: 0, c: 0 })
+        }
+    }
+    portable_project_node(state, signature, nodes, source, binders, depth)
+}
+
+function portable_project_current_prefix(state: &Slice<UnsignedWord>, body: UnsignedWord)
+    -> Bool effects { read(state) } {
+    let comparison = proof_node_row(state, body)
+    if state[comparison] < 30 or state[comparison] > 35 { return false }
+    let cell = proof_node_row(state, state[comparison + 1])
+    let scalar = proof_node_row(state, state[comparison + 2])
+    if state[cell] != PROOF_INDEX or state[scalar] != PROOF_LOCAL { return false }
+    let index = proof_node_row(state, state[cell + 2])
+    state[index] == PROOF_QUANTIFIED_INDEX
+}
+
+function portable_project_node(
+    state: &Slice<UnsignedWord>, signature: UnsignedWord, nodes: &mutable Slice<UnsignedWord>,
+    source: UnsignedWord, binders: UnsignedWord, depth: UnsignedWord,
+) -> UnsignedWord effects { read(state), read(nodes), write(nodes) } {
+    if source == 0 or depth >= PORTABLE_DEPTH { return PORTABLE_INVALID }
+    let at = proof_node_row(state, source)
+    let kind = state[at]
+    let third = state[at + 3]
+    let prefix = kind == PROOF_PREFIX_ALL and third == PROOF_PREFIX_CURRENT
+    if prefix and portable_project_current_prefix(state, state[at + 1]) == false { return PORTABLE_INVALID }
+    let first = if prefix { state[at + 2] } else { state[at + 1] }
+    let second = if prefix { state[at + 1] } else { state[at + 2] }
+    if kind == PROOF_LITERAL {
+        if first >= PORTABLE_INVALID or signed_integer_type(second) { return PORTABLE_INVALID }
+        return portable_intern(nodes, PortableRow { rule: PORTABLE_LITERAL, a: first, b: 0, c: 0 })
+    }
+    if kind == PROOF_QUANTIFIED_INDEX {
+        if first == 0 or first > binders { return PORTABLE_INVALID }
+        return portable_intern(nodes, PortableRow { rule: PORTABLE_INDEX, a: binders - first, b: 0, c: 0 })
+    }
+    if kind == PROOF_LOCAL or kind == PROOF_INDEX {
+        let mutable row = portable_parameter(state, signature, first, kind == PROOF_INDEX)
+        if row.rule == 0 { return PORTABLE_INVALID }
+        if kind == PROOF_INDEX {
+            if (third == 8 and nodes[PORTABLE_PARAMETER_BASE + row.a] != 2)
+                or (third == 64 and nodes[PORTABLE_PARAMETER_BASE + row.a] != 3)
+                or (third != 8 and third != 64) { return PORTABLE_INVALID }
+            row.b = portable_project_node(state, signature, nodes, second, binders, depth + 1)
+        }
+        return portable_intern(nodes, row)
+    }
+    let rule = if kind == 20 { PORTABLE_ADD }
+        else if kind == 21 { PORTABLE_SUBTRACT }
+        else if kind == PROOF_LOGIC_FORALL or prefix { PORTABLE_FORALL }
+        else if kind == PROOF_LOGIC_EXISTS { PORTABLE_EXISTS }
+        else if kind == 40 or kind == PROOF_BYTES_AND { PORTABLE_AND }
+        else if kind == 32 or kind == 34 { PORTABLE_LESS }
+        else if kind == 33 or kind == 35 { PORTABLE_LESS_EQUAL }
+        else if kind == 31 { 11 }
+        else if kind == 30 { 12 }
+        else { 0 }
+    if rule == 0 { return PORTABLE_INVALID }
+    let scoped = if portable_bounded(rule) {
+        if (prefix and binders != 0) or (prefix == false and third != binders + 1) { return PORTABLE_INVALID }
+        binders + 1
+    } else { binders }
+    let compare = kind >= 30 and kind <= 35
+    let a = if compare {
+        portable_project_comparison_operand(state, signature, nodes, first, second, binders, depth + 1)
+    } else { portable_project_node(state, signature, nodes, first, binders, depth + 1) }
+    let b = if compare {
+        portable_project_comparison_operand(state, signature, nodes, second, first, scoped, depth + 1)
+    } else { portable_project_node(state, signature, nodes, second, scoped, depth + 1) }
+    if a == PORTABLE_INVALID or b == PORTABLE_INVALID { return PORTABLE_INVALID }
+    let row = if kind == 34 or kind == 35 { PortableRow { rule: rule, a: b, b: a, c: 0 } }
+        else { PortableRow { rule: rule, a: a, b: b, c: 0 } }
+    portable_intern(nodes, row)
+}
+
+function portable_selected_function(
+    state: &Slice<UnsignedWord>, input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, selection: &Slice<UInt8>,
+) -> UnsignedWord effects { read(state), read(input), read(tokens), read(selection) } {
+    let mutable selected: UnsignedWord = 0
+    let mutable id: UnsignedWord = 0
+    while id < state[3] {
+        let signature = function_record(id)
+        if state[signature + 7] == 0 and state[signature + 3] != 0 {
+            let token = state[signature]
+            let first = tokens[3 * token + 1]
+            let last = tokens[3 * token + 2]
+            if source_path_matches(input, first, last - first, selection) {
+                if selected != 0 { return 0 }
+                selected = id + 1
+            };
+        };
+        id = id + 1
+    }
+    selected
+}
+
+function portable_subject_parameters(state: &Slice<UnsignedWord>, signature: UnsignedWord,
+    nodes: &mutable Slice<UnsignedWord>) -> Bool effects { read(state), write(nodes) } {
+    let parameters = state[signature + 1]
+    if parameters > PORTABLE_PARAMETERS or state[signature + 5] / 8 modulo 2 != 0
+        or state[signature + FUNCTION_BORROW_PARAMETER] != 0 { return false }
+    nodes[PORTABLE_PARAMETER_COUNT] = parameters
+    let mutable at: UnsignedWord = 0
+    while at < parameters {
+        let sort = portable_parameter_sort(state[signature + 8 + at])
+        if sort == 0 or state[signature + 24 + at] / 2 modulo 2 != 0 { return false }
+        nodes[PORTABLE_PARAMETER_BASE + at] = sort
+        at = at + 1
+    }
+    true
+}
+
+function portable_export_subject(
+    state: &Slice<UnsignedWord>, input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, selection: &Slice<UInt8>,
+) -> Bool effects { host_io, read(state), read(input), read(tokens), read(selection) } {
+    let selected = portable_selected_function(state, input, tokens, selection)
+    if selected == 0 { return false }
+    let id = selected - 1
+    let proof_row = proof_function_row(state, id)
+    let signature = function_record(id)
+    let mutable nodes: [UnsignedWord; PORTABLE_WORKSPACE] = [0; PORTABLE_WORKSPACE]
+    if portable_subject_parameters(state, signature, &mutable nodes) == false { return false }
+    let mutable clause = state[proof_row + PROOF_FIRST_REQUIREMENT]
+    let mutable premises: UnsignedWord = 0
+    while clause != 0 {
+        if premises >= PORTABLE_NODES { return false }
+        let req = proof_node_row(state, clause)
+        let result = portable_project_node(state, signature, &mutable nodes, state[req + 1], 0, 0)
+        if portable_closed(&nodes, result) == false { return false }
+        nodes[PORTABLE_PREMISE_BASE + premises] = result
+        premises = premises + 1
+        clause = state[req]
+    }
+    let goal = portable_project_node(state, signature, &mutable nodes, state[proof_row + 1], 0, 0)
+    let mutable output: [UInt8; PORTABLE_JUDGMENT_MAX] = [0; PORTABLE_JUDGMENT_MAX]
+    let used = portable_encode_subject(&nodes, premises, goal, &mutable output)
+    used != 0 and filesystem_write_descriptor(1, &output, used)
+}
+
+function portable_encode_subject(
+    nodes: &Slice<UnsignedWord>, premises: UnsignedWord, goal: UnsignedWord, output: &mutable Slice<UInt8>,
+) -> UnsignedWord effects { read(nodes), write(output) } {
+    if output.len < PORTABLE_JUDGMENT_MAX or portable_closed(nodes, goal) == false
+        or premises > nodes[PORTABLE_NODE_COUNT] { return 0 }
+    let magic: [UInt8; 8] = [84, 82, 74, 68, 71, 1, 0, 0]
+    proof_cache_copy_bytes(output, 0, &magic, 8)
+    output[8] = UInt8(nodes[PORTABLE_PARAMETER_COUNT])
+    proof_cache_write_word(output, 9, 2, nodes[PORTABLE_NODE_COUNT])
+    proof_cache_write_word(output, 11, 2, premises)
+    let mutable at: UnsignedWord = 0
+    while at < nodes[PORTABLE_PARAMETER_COUNT] {
+        output[13 + at] = UInt8(nodes[PORTABLE_PARAMETER_BASE + at])
+        at = at + 1
+    }
+    let mutable cursor = 13 + nodes[PORTABLE_PARAMETER_COUNT]
+    at = 0
+    while at < nodes[PORTABLE_NODE_COUNT] {
+        let row = portable_get(nodes, at).row
+        output[cursor] = UInt8(row.rule)
+        proof_cache_write_word(output, cursor + 1, 2, row.a)
+        proof_cache_write_word(output, cursor + 3, 2, row.b)
+        proof_cache_write_word(output, cursor + 5, 2, row.c)
+        cursor = cursor + PORTABLE_ROW_BYTES
+        at = at + 1
+    }
+    at = 0
+    while at < premises {
+        let premise = nodes[PORTABLE_PREMISE_BASE + at]
+        if portable_closed(nodes, premise) == false { return 0 }
+        proof_cache_write_word(output, cursor, 2, premise)
+        cursor = cursor + 2
+        at = at + 1
+    }
+    proof_cache_write_word(output, cursor, 2, goal)
+    cursor + 2
+}
+
+function portable_source_command(argc: UnsignedWord, action: UnsignedWord) -> UInt8 effects { host_io, write_stderr } {
+    if argc != 4 { return portable_fail(&"truss: expected package path and name of a portable function\n") }
+    let mutable root: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable name: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let used = copy_argument(2, &mutable root)
+    let length = copy_argument(3, &mutable name)
+    if used <= 1 or used > root.len or length <= 1 or length > name.len {
+        return portable_fail(&"truss: invalid portable subject selection\n")
+    }
+    package_command(action, &root, &"", argc, false, false, &name[0..length - 1], false)
+}

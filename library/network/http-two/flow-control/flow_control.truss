@@ -1,0 +1,96 @@
+const MAX_FLOW_WINDOW: UInt32 = 2147483647
+const MAX_STREAM_CREDIT: Int64 = 2147483647
+const MIN_STREAM_CREDIT: Int64 = -2147483647
+const MAX_DATA_PAYLOAD: UInt32 = 16777215
+
+record DataCredit { connection: UInt32, stream: Int64 }
+enum DataReservation { DataGranted(DataCredit), DataBlocked, DataInvalid }
+
+enum WindowChange { WindowChanged(Int64), WindowOverflow, WindowInvalid }
+
+record WindowIncrement { stream: UInt32, increment: UInt32 }
+enum WindowUpdate {
+    UpdateReady(WindowIncrement), UpdateWrongKind, UpdateInvalidStream, UpdateFrameSizeError,
+    UpdateConnectionProtocolError, UpdateStreamProtocolError,
+}
+
+contract HttpTwoFlowControl {
+    function initial_window() -> UInt32
+        ensures result == 65535
+        terminates
+
+    // Outbound DATA uses its entire payload length, including padding and its
+    // length field. The frame header is excluded. Commit both returned windows
+    // together only when sending the frame.
+    function reserve_data(connection: UInt32, stream: Int64, payload: UInt32, end_stream: Bool) -> DataReservation
+        ensures match result {
+            DataGranted(next) => connection <= MAX_FLOW_WINDOW and stream <= MAX_STREAM_CREDIT
+                and stream >= MIN_STREAM_CREDIT and payload <= MAX_DATA_PAYLOAD
+                and ((payload == 0 and end_stream) or (payload <= connection and payload <= stream))
+                and next.connection == connection - payload and next.stream == stream - payload,
+            DataBlocked => connection <= MAX_FLOW_WINDOW and stream <= MAX_STREAM_CREDIT
+                and stream >= MIN_STREAM_CREDIT and payload <= MAX_DATA_PAYLOAD
+                and (payload != 0 or end_stream == false) and (payload > connection or payload > stream),
+            DataInvalid => connection > MAX_FLOW_WINDOW or stream > MAX_STREAM_CREDIT
+                or stream < MIN_STREAM_CREDIT or payload > MAX_DATA_PAYLOAD,
+        }
+        terminates
+
+    // A connection window is initially unsigned. Applying a positive
+    // increment to a nonnegative window preserves nonnegativity.
+    function apply_increment(window: Int64, increment: UInt32) -> WindowChange
+        ensures if window < MIN_STREAM_CREDIT or window > MAX_STREAM_CREDIT or increment == 0
+            or increment > MAX_FLOW_WINDOW {
+            match result { WindowChanged(_) => false, WindowOverflow => false, WindowInvalid => true, }
+        } else {
+            match result {
+                WindowChanged(next) => next == window + increment and next <= MAX_STREAM_CREDIT,
+                WindowOverflow => window + increment > MAX_STREAM_CREDIT,
+                WindowInvalid => false,
+            }
+        }
+        terminates
+
+    // A peer SETTINGS_INITIAL_WINDOW_SIZE change adjusts an active outbound
+    // stream by the signed difference. The connection window is independent.
+    function adjust_initial(window: Int64, before: UInt32, after: UInt32) -> WindowChange
+        ensures if window < MIN_STREAM_CREDIT or window > MAX_STREAM_CREDIT
+            or before > MAX_FLOW_WINDOW or after > MAX_FLOW_WINDOW {
+            match result { WindowChanged(_) => false, WindowOverflow => false, WindowInvalid => true, }
+        } else {
+            match result {
+                WindowChanged(next) => next == window + after - before
+                    and next >= MIN_STREAM_CREDIT and next <= MAX_STREAM_CREDIT,
+                WindowOverflow => window + after - before > MAX_STREAM_CREDIT,
+                WindowInvalid => window + after - before < MIN_STREAM_CREDIT,
+            }
+        }
+        terminates
+
+    // Pass an already framed payload and the 31-bit stream identifier.
+    // Frame size errors are connection scoped. The zero increment error
+    // distinguishes the connection from a specific stream.
+    function read_update(kind: UInt8, declared: UInt32, stream: UInt32, payload: &Slice<UInt8>) -> WindowUpdate
+        effects { read(payload) }
+        ensures match result {
+            UpdateReady(update) => kind == 8 and stream <= MAX_FLOW_WINDOW and declared == 4
+                and payload.len == 4 and update.stream == stream and update.increment > 0
+                and update.increment <= MAX_FLOW_WINDOW and (if payload[0] < 128 {
+                    to_natural(update.increment) == 16777216 * to_natural(payload[0])
+                        + 65536 * to_natural(payload[1]) + 256 * to_natural(payload[2]) + to_natural(payload[3])
+                } else {
+                    to_natural(update.increment) + 2147483648 == 16777216 * to_natural(payload[0])
+                        + 65536 * to_natural(payload[1]) + 256 * to_natural(payload[2]) + to_natural(payload[3])
+                }),
+            UpdateWrongKind => kind != 8,
+            UpdateInvalidStream => kind == 8 and stream > MAX_FLOW_WINDOW,
+            UpdateFrameSizeError => kind == 8 and stream <= MAX_FLOW_WINDOW
+                and (declared != 4 or payload.len != 4),
+            UpdateConnectionProtocolError => kind == 8 and stream == 0 and declared == 4 and payload.len == 4
+                and (payload[0] == 0 or payload[0] == 128) and payload[1] == 0 and payload[2] == 0 and payload[3] == 0,
+            UpdateStreamProtocolError => kind == 8 and stream > 0 and stream <= MAX_FLOW_WINDOW
+                and declared == 4 and payload.len == 4 and (payload[0] == 0 or payload[0] == 128)
+                and payload[1] == 0 and payload[2] == 0 and payload[3] == 0,
+        }
+        terminates
+}

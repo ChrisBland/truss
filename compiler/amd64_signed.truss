@@ -1,0 +1,268 @@
+// Copyright Bret Taylor
+
+// Scalar integer operands occupy 16-byte stack slots and store canonical low
+// bits. Sign extension is local to the machine operation.
+const AMD64_INT_NO_OVERFLOW: UnsignedWord = 1
+const AMD64_INT_BELOW: UnsignedWord = 2
+const AMD64_INT_NO_CARRY: UnsignedWord = 3
+const AMD64_INT_ZERO: UnsignedWord = 4
+const AMD64_INT_NOT_ZERO: UnsignedWord = 5
+const AMD64_INT_BELOW_OR_EQUAL: UnsignedWord = 6
+const AMD64_INT_NONNEGATIVE: UnsignedWord = 9
+
+record Amd64IntegerFailures {
+    typed: Bool,
+    range: UnsignedWord,
+    zero: UnsignedWord,
+}
+
+function amd64_integer_guard(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    failures: &Amd64IntegerFailures, success: UnsignedWord, zero: Bool,
+) -> () effects { write(code), read(out), write(out), read(failures) } {
+    if failures.typed {
+        let failure = if success modulo 2 == 0 { success + 1 } else { success - 1 }
+        let target = if zero { failures.zero } else { failures.range }
+        amd64_put(code, out, 2, 15 + 256 * (128 + failure)) // jcc rel32 on failure
+        amd64_put(code, out, 4, amd64_elf_rel32(out.position + 4, target))
+    } else {
+        amd64_put(code, out, 4, 112 + success + 512 + 65536 * AMD64_UD2) // jcc over ud2
+    };
+}
+
+function amd64_extend_signed(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, bits: UnsignedWord, registers: UnsignedWord,
+) -> () effects { write(code), read(out), write(out) } {
+    if bits == 8 { amd64_put(code, out, 4, 12455752 + 16777216 * registers) } // movsx byte
+    else if bits == 16 { amd64_put(code, out, 4, 12521288 + 16777216 * registers) } // movsx word
+    else if bits == 32 { amd64_put(code, out, 3, 25416 + 65536 * registers) }; // movsxd dword
+}
+
+function amd64_canonical_integer(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, bits: UnsignedWord)
+    -> () effects { write(code), read(out), write(out) } {
+    if bits == 8 { amd64_put(code, out, 3, 12629519) } // movzx eax, al
+    else if bits == 16 { amd64_put(code, out, 3, 12629775) } // movzx eax, ax
+    else if bits == 32 { amd64_put(code, out, 2, 49289) }; // zero upper 32 bits
+}
+
+function amd64_integer_fit(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, bits: UnsignedWord, signed: Bool,
+    failures: &Amd64IntegerFailures,
+) -> () effects { write(code), read(out), write(out), read(failures) } {
+    if bits == 64 { return }
+    if signed {
+        amd64_extend_signed(code, out, bits, 208) // sign-extend the low bits of RAX into RDX
+        amd64_put(code, out, 3, 13646152) // cmp rax, rdx
+    } else {
+        amd64_put(code, out, 3, 12749128) // mov rdx, rax
+        amd64_put(code, out, 3, 15384904) // shr rdx, bits
+        amd64_put(code, out, 1, bits)
+    };
+    amd64_integer_guard(code, out, failures, AMD64_INT_ZERO, false)
+}
+
+function amd64_integer_cast(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    target: UnsignedWord, source: UnsignedWord, failures: &Amd64IntegerFailures,
+) -> () effects { write(code), read(out), write(out), read(failures) } {
+    let bits = integer_bits(target)
+    let signed_source = signed_integer_type(source)
+    let signed_target = signed_integer_type(target)
+    amd64_put(code, out, 5, AMD64_POP_RAX)
+    if signed_source { amd64_extend_signed(code, out, integer_bits(source), 192) }
+    if signed_target and signed_source == false {
+        amd64_put(code, out, 2, 47688) // movabs rdx, signed maximum
+        amd64_put(code, out, 8, integer_sign_bit(bits) - 1)
+        amd64_put(code, out, 3, 13646152) // cmp rax, rdx
+        amd64_integer_guard(code, out, failures, AMD64_INT_BELOW_OR_EQUAL, false)
+    } else {
+        if signed_source and signed_target == false {
+            amd64_put(code, out, 3, 12617032) // test rax, rax
+            amd64_integer_guard(code, out, failures, AMD64_INT_NONNEGATIVE, false)
+        }
+        amd64_integer_fit(code, out, bits, signed_target, failures)
+    };
+    amd64_canonical_integer(code, out, bits)
+}
+
+function amd64_integer_alu(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, operation: UnsignedWord,
+) -> () effects { write(code), read(out), write(out) } {
+    if operation == 20 { amd64_put(code, out, 3, 13107528) } // add rax, rcx
+    else if operation == 21 { amd64_put(code, out, 3, 13117768) } // sub rax, rcx
+    else if operation == 22 { amd64_put(code, out, 4, 3249475400) } // imul rax, rcx
+    else { amd64_put(code, out, 3, 14219080) }; // neg rax
+}
+
+function amd64_integer_divide(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    operation: UnsignedWord, bits: UnsignedWord, signed: Bool, failures: &Amd64IntegerFailures,
+) -> () effects { write(code), read(out), write(out), read(failures) } {
+    amd64_put(code, out, 3, 13206856) // test rcx, rcx
+    amd64_integer_guard(code, out, failures, AMD64_INT_NOT_ZERO, true)
+    if signed == false {
+        amd64_put(code, out, 5, 1039235863089) // xor edx, edx; div rcx
+        if operation == 24 { amd64_put(code, out, 3, 13666632) }
+        return
+    }
+    if bits == 64 {
+        // IDIV faults on INT64_MIN / -1. Its modulo is defined to be zero.
+        let guard_bytes = if operation == 24 or failures.typed { 6 } else { 4 }
+        amd64_put(code, out, 4, 4294542152) // cmp rcx, -1
+        amd64_put(code, out, 2, 117 + 256 * (13 + guard_bytes)) // jne normal division
+        amd64_put(code, out, 2, 47688) // movabs rdx, INT64_MIN
+        amd64_put(code, out, 8, integer_sign_bit(64))
+        amd64_put(code, out, 3, 13646152) // cmp rax, rdx
+        if operation == 24 {
+            amd64_put(code, out, 2, 1141) // jne normal division
+            amd64_put(code, out, 4, 552321073) // zero eax; jump past the 32-byte division
+        } else { amd64_integer_guard(code, out, failures, AMD64_INT_NOT_ZERO, false) };
+    }
+    amd64_put(code, out, 5, 1073595586888) // cqo; idiv rcx
+    // A negative remainder needs correcting. The divisor's sign determines
+    // whether to subtract it and increment the quotient, or add and decrement.
+    amd64_put(code, out, 5, 83648218440) // test rdx; jns adjusted
+    amd64_put(code, out, 5, 36386211144) // test rcx; js negative divisor
+    amd64_put(code, out, 8, 498713182517985608) // add rdx, rcx; dec rax; jmp adjusted
+    amd64_put(code, out, 6, 212202670401864) // negative divisor: sub rdx, rcx; inc rax
+    if operation == 24 { amd64_put(code, out, 3, 13666632) }; // adjusted remainder
+}
+
+function amd64_integer_math(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    operation: UnsignedWord, ty: UnsignedWord, wrapping: Bool, failures: &Amd64IntegerFailures,
+) -> () effects { write(code), read(out), write(out), read(failures) } {
+    let bits = integer_bits(ty)
+    let signed = signed_integer_type(ty)
+    if operation != NATIVE_NEGATE { amd64_put(code, out, 5, AMD64_POP_RCX) }
+    amd64_put(code, out, 5, AMD64_POP_RAX)
+    if signed and wrapping == false {
+        amd64_extend_signed(code, out, bits, 192)
+        if operation != NATIVE_NEGATE { amd64_extend_signed(code, out, bits, 201) }
+    }
+    if operation == 23 or operation == 24 {
+        amd64_integer_divide(code, out, operation, bits, signed, failures)
+    } else if signed == false and wrapping == false and operation == 22 {
+        amd64_put(code, out, 3, 14808904) // unsigned mul rcx
+    } else { amd64_integer_alu(code, out, operation) };
+    if wrapping == false {
+        if operation != 23 and operation != 24 {
+            if signed == false {
+                amd64_integer_guard(code, out, failures, AMD64_INT_NO_CARRY, false)
+            } else if bits == 64 {
+                amd64_integer_guard(code, out, failures, AMD64_INT_NO_OVERFLOW, false)
+            };
+        }
+        amd64_integer_fit(code, out, bits, signed, failures)
+    };
+    amd64_canonical_integer(code, out, bits)
+}
+
+function amd64_signed_comparison(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, operation: UnsignedWord, bits: UnsignedWord,
+) -> () effects { write(code), read(out), write(out) } {
+    let condition = if operation == 32 { 156 } else if operation == 33 { 158 }
+        else if operation == 34 { 159 } else { 157 }
+    amd64_put(code, out, 5, AMD64_POP_RCX)
+    amd64_put(code, out, 5, AMD64_POP_RAX)
+    amd64_extend_signed(code, out, bits, 192)
+    amd64_extend_signed(code, out, bits, 201)
+    amd64_put(code, out, 3, 13121864) // cmp rax, rcx
+    amd64_put(code, out, 3, 12582927 + 256 * condition) // setcc al
+    amd64_canonical_integer(code, out, 8)
+    amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+}
+
+function amd64_integer_bits_operation(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, operation: UnsignedWord, ty: UnsignedWord,
+    failures: &Amd64IntegerFailures,
+) -> () effects { write(code), read(out), write(out), read(failures) } {
+    let bits = integer_bits(ty)
+    amd64_put(code, out, 5, AMD64_POP_RCX)
+    amd64_put(code, out, 5, AMD64_POP_RAX)
+    if native_shift(operation) {
+        amd64_put(code, out, 3, 16352072) // cmp rcx, width
+        amd64_put(code, out, 1, bits)
+        amd64_integer_guard(code, out, failures, AMD64_INT_BELOW, false)
+        let arithmetic = operation == SHIFT_RIGHT and signed_integer_type(ty)
+        if arithmetic { amd64_extend_signed(code, out, bits, 192) };
+        let opcode = if operation == SHIFT_LEFT { 14734152 }
+            else if arithmetic { 16307016 } else { 15258440 }
+        amd64_put(code, out, 3, opcode)
+    } else {
+        let opcode = if operation == BITWISE_AND { 13115720 }
+            else if operation == BITWISE_OR { 13109576 } else { 13119816 }
+        amd64_put(code, out, 3, opcode)
+    };
+    amd64_canonical_integer(code, out, bits)
+    amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+}
+
+function amd64_integer_body(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    operation: UnsignedWord, ty: UnsignedWord, source: UnsignedWord, failures: &Amd64IntegerFailures,
+) -> () effects { write(code), read(out), write(out), read(failures) } {
+    if operation == 36 { amd64_integer_cast(code, out, ty, source, failures) }
+    else { amd64_integer_math(code, out, operation, ty, false, failures) };
+}
+
+function amd64_checked_integer(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    operation: UnsignedWord, ty: UnsignedWord, source: UnsignedWord,
+) -> () effects { write(code), read(out), write(out) } {
+    // Size the shared body with the checked branch encoding before emitting
+    // its error targets. All guards run after consuming the input operands.
+    let mutable no_output: [UInt8; 1] = [0]
+    let mutable size = Amd64Encoder { position: 0, writing: false, exhausted: false }
+    let pending = Amd64IntegerFailures { typed: true, range: 0, zero: 0 }
+    amd64_integer_body(&mutable no_output, &mutable size, operation, ty, source, &pending)
+    let failure = out.position + size.position + 4
+    let division = operation == 23 or operation == 24
+    let zero_bytes = if division { 10 } else { 0 }
+    let failures = Amd64IntegerFailures { typed: true, range: failure, zero: failure + 12 }
+    amd64_integer_body(code, out, operation, ty, source, &failures)
+
+    // Both variants push the tag followed by the payload.
+    amd64_put(code, out, 2, 51505) // xor ecx, ecx (Success tag)
+    amd64_put(code, out, 2, 235 + 256 * (12 + zero_bytes)) // jump to the result push
+    let reason = if operation == 36 { ARITHMETIC_CONVERSION_OUT_OF_RANGE } else { ARITHMETIC_OVERFLOW }
+    amd64_put(code, out, 5, 184 + 256 * reason) // mov eax, range error
+    amd64_put(code, out, 5, 441) // mov ecx, 1 (Error tag)
+    amd64_put(code, out, 2, 235 + 256 * zero_bytes)
+    if division {
+        amd64_put(code, out, 5, 184 + 256 * ARITHMETIC_DIVISION_BY_ZERO)
+        amd64_put(code, out, 5, 441)
+    }
+    amd64_put(code, out, 2, 37192) // xchg rax, rcx (tag first)
+    amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+    amd64_put(code, out, 3, 13142344) // mov rax, rcx (payload)
+    amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+}
+
+function amd64_emit_integer_record(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    operation: UnsignedWord, first: UnsignedWord, second: UnsignedWord, third: UnsignedWord,
+) -> Bool effects { write(code), read(out), write(out) } {
+    let trap = Amd64IntegerFailures { typed: false, range: 0, zero: 0 }
+    if operation == NATIVE_WRAPPING_INTEGER and valid_integer_intrinsic(operation, first, second, third) {
+        amd64_integer_math(code, out, first, second, true, &trap)
+        amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+    } else if operation == NATIVE_CHECKED_INTEGER and valid_integer_intrinsic(operation, first, second, third) {
+        amd64_checked_integer(code, out, first, second, third)
+    } else if operation == 36 and integer_type(first) and integer_type(second) and third == 0 {
+        amd64_integer_cast(code, out, first, second, &trap)
+        amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+    } else if (operation >= 20 and operation <= 24 or operation == NATIVE_NEGATE)
+        and signed_integer_type(first) and second == 0 and third == 0 {
+        amd64_integer_math(code, out, operation, first, false, &trap)
+        amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+    } else if operation >= 32 and operation <= 35 and signed_integer_type(first) and second == 0 and third == 0 {
+        amd64_signed_comparison(code, out, operation, integer_bits(first))
+    } else if native_bit_operation(operation) and integer_type(first) and second == 0 and third == 0 {
+        amd64_integer_bits_operation(code, out, operation, first, &trap)
+    } else if operation == NATIVE_REINTERPRET and integer_type(first) and integer_type(second)
+        and integer_bits(first) == integer_bits(second) and third == 0 {
+        return true // Canonical bits have the same representation at an equal width.
+    } else { return false };
+    out.exhausted == false
+}

@@ -1,0 +1,5 @@
+# SQLite opaque owner proof fixture
+
+The provider allocates one typed session and a separate byte region, opens an in-memory SQLite database, and stores a prepared statement and its parameter count. The source proof checks that initialization follows the capacity guard and that the published statement handle is nonzero. It also checks that the standalone integer capture operation writes to an admitted byte span. Native return values enter the proof as scalars with their declared types.
+
+Both compilers author and replay the provider proof. Removing the capacity or destination guard, or publishing a zero statement handle, must fail fresh proof search and replay. The pinned Truss client runs the successful and rejected prepare paths, checks `SELECT 173` through the borrowed statement, and exercises the empty destination guard before the successful read. The self-hosted image's linked adapter check resolves the Darwin SQLite and storage adapter instructions under their caller and dylib premises.

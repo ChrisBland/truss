@@ -1,0 +1,633 @@
+implementation TcpTlsReactor of TlsReactor {
+    const WINDOW: UnsignedWord = 4096
+    const PEM_LIMIT: UnsignedWord = 65536
+    const CONFIG_LIMIT: UnsignedWord = 131084
+    const STEP_PROGRESS: UInt32 = 11
+    const STEP_READ: UInt32 = 12
+    const STEP_WRITE: UInt32 = 13
+    const STEP_AUTHENTICATED: UInt32 = 14
+    const STEP_AUTHENTICATED_WITH_PLAINTEXT: UInt32 = 15
+
+    private function endpoint_address(endpoint: &Slice<UInt8>) -> N.TcpTurnAddress
+        imports N = TcpTurn, Ip = IpAddress, B = Bytes effects { read(endpoint) }
+    {
+        let invalid = N.TcpTurnAddress { family: 0, high: 0, low: 0, scope: 0 }
+        if endpoint.len == 0 or endpoint.len > 45 { return invalid }
+        match B.find_byte(endpoint, '%') { Some(_) => { return invalid }, None => {} }
+        let address = Ip.parse(endpoint)
+        if address.kind == Ipv4Literal { return N.TcpTurnAddress { family: 4, high: 0, low: address.low, scope: 0 } }
+        if address.kind != Ipv6Literal or (address.high == 0 and address.low / 4294967296 == 65535) { return invalid }
+        N.TcpTurnAddress { family: 6, high: address.high, low: address.low, scope: 0 }
+    }
+
+    private function protocol(alpn: TlsAlpn) -> C.TlsEngineAlpn imports C = TlsEngineConfiguration terminates {
+        match alpn {
+            TlsNoAlpn => EngineNoAlpn, TlsHttpOne => EngineHttpOne,
+            TlsHttpTwo => EngineHttpTwo, TlsPostgresql => EnginePostgresql,
+        }
+    }
+
+    private function read_pem(path: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> UnsignedWord
+        imports K = TlsCredentials effects { host_io, read(path), write(output) }
+        ensures result <= output.len
+    {
+        match K.load(path, output) {
+            CredentialLoaded(count) => count, CredentialInvalidPath => 0,
+            CredentialEmpty => 0, CredentialTooLarge => 0, CredentialUnavailable => 0,
+        }
+    }
+
+    private function server_configuration(certificate: &Slice<UInt8>, key: &Slice<UInt8>, alpn: TlsAlpn,
+        output: &mutable Slice<UInt8>) -> UnsignedWord imports C = TlsEngineConfiguration
+        effects { host_io, read(certificate), read(key), write(output) }
+        ensures result <= output.len
+    {
+        let mutable chain: [UInt8; PEM_LIMIT] = [0; PEM_LIMIT]
+        let mutable private_key: [UInt8; PEM_LIMIT] = [0; PEM_LIMIT]
+        let chain_length = read_pem(certificate, &mutable chain)
+        let key_length = read_pem(key, &mutable private_key)
+        C.encode(EngineServer13, protocol(alpn), &chain[0..chain_length], &private_key[0..key_length], output)
+    }
+
+    const MAX_GENERATION: UInt64 = 18446744073709551615
+    const LANE: UInt64 = 4294967296
+    const CANCELLED: UInt64 = 9223372036854775808
+    const PRESERVE_HIGH_LANE: UInt64 = 18446744069414584320
+    const PRESERVE_LOW_LANE_AND_WAKE: UInt64 = 9223372041149743103
+    const HIGH_PEER_MASK: UInt64 = 2147483647
+    const BATCH_READY: UInt8 = 1
+    const BATCH_WAKE: UInt8 = 2
+    const BATCH_FAILED: UInt8 = 4
+    const WANT_READ: UInt32 = 1
+    const WANT_WRITE: UInt32 = 2
+    const WANT_PLAINTEXT: UInt32 = 4
+    const PEER_ACTIVE: UInt32 = 8
+    const PEER_AUTHENTICATED: UInt32 = 16
+    const RETRY_SEND: UInt32 = 32
+    const ACCEPTED_UNIT: UInt32 = 64
+
+    // Two resource owners occupy ten words. The remaining five hold each
+    // generation, each deadline, and both peer metadata lanes with the wake latch.
+    representation Reactor {
+        network: TcpTurn.ServerGroup, sessions: TlsBackend.ServerSessions,
+        first_generation: UInt64, second_generation: UInt64,
+        first_deadline: UInt64, second_deadline: UInt64, metadata: UInt64,
+    }
+
+    private record Peer { generation: UInt64, deadline: UInt64, metadata: UInt32 }
+
+    function listen(endpoint: &Slice<UInt8>, port: UInt16, certificate: &Slice<UInt8>,
+        private_key: &Slice<UInt8>, alpn: TlsAlpn) -> Reactor imports N = TcpTurn, E = TlsBackend
+    {
+        let address = endpoint_address(endpoint)
+        let mutable configuration: [UInt8; CONFIG_LIMIT] = [0; CONFIG_LIMIT]
+        let length = if address.family == 0 { 0 } else {
+            server_configuration(certificate, private_key, alpn, &mutable configuration)
+        }
+        let sessions = E.open_server_sessions(&configuration[0..length])
+        let bind_address = if E.server_configured(&sessions) { address } else {
+            N.TcpTurnAddress { family: 0, high: 0, low: 0, scope: 0 }
+        }
+        Reactor { network: N.listen_group(bind_address, port), sessions: sessions,
+            first_generation: 0, second_generation: 0, first_deadline: 0, second_deadline: 0, metadata: 0 }
+    }
+
+    function local_port(reactor: &Reactor) -> UInt16 imports N = TcpTurn {
+        N.group_port(&reactor.network)
+    }
+
+    private function read_peer(reactor: &mutable Reactor, slot: UInt8) -> Peer
+        effects { read(reactor) } terminates
+    {
+        let metadata = peer_metadata(reactor.metadata, slot)
+        if slot == 0 {
+            return Peer { generation: reactor.first_generation, deadline: reactor.first_deadline, metadata: metadata }
+        }
+        Peer { generation: reactor.second_generation, deadline: reactor.second_deadline, metadata: metadata }
+    }
+
+    private function peer_metadata(metadata: UInt64, slot: UInt8) -> UInt32 terminates {
+        if slot == 0 { return UInt32(metadata modulo LANE) }
+        UInt32((metadata / LANE) modulo 2147483648)
+    }
+
+    private function store_metadata(reactor: &mutable Reactor, slot: UInt8, metadata: UInt32) -> ()
+        effects { read(reactor), write(reactor) } terminates
+    {
+        if slot == 0 {
+            reactor.metadata = bitwise_or(bitwise_and(reactor.metadata, PRESERVE_HIGH_LANE), UInt64(metadata))
+        } else {
+            reactor.metadata = bitwise_or(bitwise_and(reactor.metadata, PRESERVE_LOW_LANE_AND_WAKE),
+                shift_left(bitwise_and(UInt64(metadata), HIGH_PEER_MASK), 32))
+        }
+    }
+
+    private function active(metadata: UInt32) -> Bool terminates {
+        metadata / PEER_ACTIVE modulo 2 == 1
+    }
+
+    private function authenticated(metadata: UInt32) -> Bool terminates {
+        metadata / PEER_AUTHENTICATED modulo 2 == 1
+    }
+
+    private function reusable(peer: Peer) -> Bool terminates {
+        active(peer.metadata) == false and peer.generation < MAX_GENERATION
+    }
+
+    private function matches_peer(peer: Peer, generation: UInt64) -> Bool terminates {
+        active(peer.metadata) and peer.generation == generation
+    }
+
+    private function retire_peer(reactor: &mutable Reactor, slot: UInt8) -> ()
+        imports N = TcpTurn, E = TlsBackend effects { host_io, read(reactor), write(reactor) }
+    {
+        E.abort_peer(&mutable reactor.sessions, slot)
+        N.group_retire(&mutable reactor.network, slot);
+        store_metadata(reactor, slot, 0)
+    }
+
+    function accept(reactor: &mutable Reactor, slot: UInt8, deadline: UInt64) -> UInt64
+        imports N = TcpTurn, E = TlsBackend
+    {
+        if slot > 1 or reactor.metadata >= CANCELLED { return 0 }
+        let peer = read_peer(reactor, slot)
+        if active(peer.metadata) or peer.generation == MAX_GENERATION { return 0 }
+        let connected = match N.group_accept(&mutable reactor.network, slot) {
+            TurnConnected => true, TurnAcceptWouldBlock => false, TurnAcceptInterrupted => false,
+            TurnIdle => false, TurnConnecting => false, TurnFailed(_) => false,
+        }
+        if connected == false { return 0 }
+        if E.start_peer(&mutable reactor.sessions, slot) == false {
+            N.group_retire(&mutable reactor.network, slot);
+            return 0
+        }
+        let generation = peer.generation + 1
+        if slot == 0 {
+            reactor.first_generation = generation
+            reactor.first_deadline = deadline
+        } else {
+            reactor.second_generation = generation
+            reactor.second_deadline = deadline
+        }
+        store_metadata(reactor, slot, PEER_ACTIVE + WANT_READ)
+        generation
+    }
+
+    private function watch(slot: UInt8, peer: Peer) -> S.Watch imports S = TlsReactorSchedule terminates {
+        S.Watch { token: S.PeerToken { slot: UInt32(slot), generation: peer.generation },
+            active: active(peer.metadata), deadline: peer.deadline }
+    }
+
+    private function socket_interest(metadata: UInt32) -> N.TcpTurnInterest imports N = TcpTurn terminates {
+        N.TcpTurnInterest { readable: metadata modulo 2 == 1, writable: metadata / WANT_WRITE modulo 2 == 1 }
+    }
+
+    private function interest(peer: Peer, now: UInt64) -> UInt32 terminates {
+        if active(peer.metadata) and now < peer.deadline { peer.metadata modulo PEER_ACTIVE } else { 0 }
+    }
+
+    private function plaintext(metadata: UInt32) -> Bool terminates {
+        metadata / WANT_PLAINTEXT modulo 2 == 1
+    }
+
+    private function event_bits(events: N.TcpTurnEvents, buffered: Bool, enabled: Bool) -> UInt8
+        imports N = TcpTurn terminates
+    {
+        if enabled == false { return 0 }
+        let read: UInt8 = if events.readable { 1 } else { 0 }
+        let write: UInt8 = if events.writable { 2 } else { 0 }
+        let plain: UInt8 = if buffered { 4 } else { 0 }
+        let end: UInt8 = if events.terminal { 8 } else { 0 }
+        read + write + plain + end
+    }
+
+    private function empty_batch(status: UInt8) -> TlsBatch terminates {
+        TlsBatch { status: status, listener_ready: false, first_generation: 0,
+            second_generation: 0, first_events: 0, second_events: 0 }
+    }
+
+    private function report_batch(first: Peer, second: Peer, listener: Bool, first_events: UInt8,
+        second_events: UInt8) -> TlsBatch terminates
+    {
+        let status: UInt8 = if listener or first_events != 0 or second_events != 0 { BATCH_READY } else { 0 }
+        TlsBatch { status: status, listener_ready: listener, first_generation: first.generation,
+            second_generation: second.generation, first_events: first_events, second_events: second_events }
+    }
+
+    private function wait_duration(first: Peer, second: Peer, now: UInt64, stop: UInt64) -> UInt32
+        imports S = TlsReactorSchedule terminates
+    {
+        let stop_wait = S.wait_deadline(stop, watch(0, first), watch(1, second))
+        S.wait_milliseconds(now, stop_wait)
+    }
+
+    private function poll_duration(first_plaintext: Bool, second_plaintext: Bool, milliseconds: UInt32) -> UInt32
+        terminates
+    {
+        if first_plaintext or second_plaintext { 0 } else { milliseconds }
+    }
+
+    private function buffered_events(buffered: Bool) -> UInt8 terminates {
+        if buffered { 4 } else { 0 }
+    }
+
+    private function poll(reactor: &mutable Reactor, first: Peer, second: Peer, first_interest: UInt32,
+        second_interest: UInt32, listener_enabled: Bool, milliseconds: UInt32) -> TlsBatch
+        imports N = TcpTurn effects { host_io, read(reactor), write(reactor) }
+    {
+        let first_plaintext = plaintext(first_interest)
+        let second_plaintext = plaintext(second_interest)
+        let timeout = poll_duration(first_plaintext, second_plaintext, milliseconds)
+        match N.group_wait(&mutable reactor.network, listener_enabled, socket_interest(first_interest),
+            socket_interest(second_interest), timeout) {
+            TurnWakeObserved => {
+                reactor.metadata = bitwise_or(reactor.metadata, CANCELLED)
+                empty_batch(BATCH_WAKE)
+            },
+            TurnGroupReady(events) => report_batch(first, second, listener_enabled and events.listener.readable,
+                event_bits(events.first, first_plaintext, first_interest != 0),
+                event_bits(events.second, second_plaintext, second_interest != 0)),
+            TurnGroupTimeout => report_batch(first, second, false,
+                buffered_events(first_plaintext), buffered_events(second_plaintext)),
+            TurnGroupInterrupted => empty_batch(3),
+            TurnGroupFailed(_) => empty_batch(BATCH_FAILED),
+        }
+    }
+
+    function wait(reactor: &mutable Reactor, now: UInt64, stop: UInt64, accept_interest: Bool) -> TlsBatch {
+        if reactor.metadata >= CANCELLED { return empty_batch(BATCH_WAKE) }
+        let first = read_peer(reactor, 0)
+        let second = read_peer(reactor, 1)
+        let listener_enabled = accept_interest and (reusable(first) or reusable(second))
+        poll(reactor, first, second, interest(first, now), interest(second, now), listener_enabled,
+            wait_duration(first, second, now, stop))
+    }
+
+    private function dispatch_interest(metadata: UInt32) -> S.Interest imports S = TlsReactorSchedule terminates {
+        S.Interest { socket_read: metadata modulo 2 == 1,
+            socket_write: metadata / WANT_WRITE modulo 2 == 1, plaintext: plaintext(metadata) }
+    }
+
+    private function observed_flags(bits: UInt8) -> S.ReadyFlags imports S = TlsReactorSchedule terminates {
+        S.ReadyFlags { socket_read: bits modulo 2 == 1, socket_write: bits / 2 modulo 2 == 1,
+            plaintext: bits / 4 modulo 2 == 1, terminal: bits / 8 modulo 2 == 1 }
+    }
+
+    private function dispatch(peer: Peer, slot: UInt8, generation: UInt64, bits: UInt8, now: UInt64) -> Bool
+        imports S = TlsReactorSchedule terminates
+    {
+        match S.dispatch(watch(slot, peer), S.PeerToken { slot: UInt32(slot), generation: generation },
+            dispatch_interest(peer.metadata), observed_flags(bits), now, false) {
+            DispatchReady(_) => true,
+            DispatchCancelled => false, DispatchStale => false, DispatchExpired => false, DispatchIdle => false,
+        }
+    }
+
+    function ready(reactor: &mutable Reactor, batch: TlsBatch, slot: UInt8, now: UInt64) -> Bool {
+        if batch.status != BATCH_READY or reactor.metadata >= CANCELLED { return false }
+        if slot == 0 { return dispatch(read_peer(reactor, slot), slot, batch.first_generation, batch.first_events, now) }
+        if slot == 1 { return dispatch(read_peer(reactor, slot), slot, batch.second_generation, batch.second_events, now) }
+        false
+    }
+
+    private function state_bits(sessions: &mutable E.ServerSessions, slot: UInt8) -> E.TlsBackendReport
+        imports E = TlsBackend effects { host_io, read(sessions), write(sessions) }
+    {
+        let mutable empty: [UInt8; 1] = [0; 1]
+        E.call_peer(sessions, slot, 5, &mutable empty[0..0])
+    }
+
+    // Preview keeps the untransmitted suffix in the engine across either a short
+    // write or a would-block result. Acknowledge only bytes accepted by TCP.
+    private function emit(network: &mutable N.ServerGroup, sessions: &mutable E.ServerSessions,
+        slot: UInt8) -> UInt32
+        imports N = TcpTurn, E = TlsBackend
+        effects { host_io, read(network), write(network), read(sessions), write(sessions) }
+    {
+        let mutable output: [UInt8; WINDOW] = [0; WINDOW]
+        let report = E.call_peer(sessions, slot, 8, &mutable output)
+        if report.status != 0 { return report.status }
+        let length = UnsignedWord(report.value)
+        if length == 0 or length > WINDOW { return 3 }
+        match N.group_send(network, slot, &output[0..length]) {
+            TurnProgress(count) => {
+                if count == 0 or count > length { return 3 }
+                let ack = E.call_peer(sessions, slot, 9, &mutable output[0..count])
+                if ack.status != 0 { return ack.status }
+                if count == length { STEP_PROGRESS } else { STEP_WRITE }
+            },
+            TurnWouldBlock => STEP_WRITE, TurnInterrupted => STEP_WRITE,
+            TurnTransferIdle => 3, TurnEnd => 9, TurnTransferFailed(_) => 3,
+        }
+    }
+
+    // A TCP EOF reaches the engine separately; only the engine can distinguish
+    // a processed close_notify from a TCP truncation.
+    private function feed(reactor: &mutable Reactor, slot: UInt8) -> UInt32
+        imports E = TlsBackend, N = TcpTurn effects { host_io, read(reactor), write(reactor) }
+    {
+        let mutable input: [UInt8; WINDOW] = [0; WINDOW]
+        match N.group_receive(&mutable reactor.network, slot, &mutable input) {
+            TurnProgress(count) => {
+                if count == 0 or count > WINDOW { return 3 }
+                let report = E.call_peer(&mutable reactor.sessions, slot, 1, &mutable input[0..count])
+                if report.status == 0 and UnsignedWord(report.value) == count { STEP_PROGRESS } else {
+                    if report.status == 0 { 3 } else { report.status }
+                }
+            },
+            TurnEnd => {
+                let report = E.call_peer(&mutable reactor.sessions, slot, 6, &mutable input[0..0])
+                if report.status == 0 { STEP_PROGRESS } else { report.status }
+            },
+            TurnWouldBlock => STEP_READ, TurnInterrupted => STEP_READ,
+            TurnTransferIdle => 3, TurnTransferFailed(_) => 3,
+        }
+    }
+
+    private function handshake_status(state: UInt32) -> UInt32 terminates {
+        if state / 2 modulo 2 == 1 { return STEP_WRITE }
+        if state / 16 modulo 2 == 1 { return 8 }
+        if state / 32 modulo 2 == 1 { return 9 }
+        if state / 4 modulo 2 == 1 {
+            if state / 8 modulo 2 == 1 { return STEP_AUTHENTICATED_WITH_PLAINTEXT }
+            return STEP_AUTHENTICATED
+        }
+        if state modulo 2 == 1 { return STEP_READ }
+        3
+    }
+
+    private function handshake_step(reactor: &mutable Reactor, slot: UInt8) -> UInt32
+        effects { host_io, read(reactor), write(reactor) }
+    {
+        let mutable steps: UInt8 = 0
+        while steps < 16 {
+            let state = state_bits(&mutable reactor.sessions, slot)
+            if state.status != 0 { return state.status }
+            let status = handshake_status(state.value)
+            let next = if status == STEP_WRITE { emit(&mutable reactor.network, &mutable reactor.sessions, slot) } else {
+                if status == STEP_READ { feed(reactor, slot) } else { return status }
+            }
+            if next != STEP_PROGRESS { return next }
+            steps = steps + 1
+        }
+        let state = state_bits(&mutable reactor.sessions, slot)
+        if state.status != 0 { return state.status }
+        handshake_status(state.value)
+    }
+
+    function advance(reactor: &mutable Reactor, slot: UInt8, generation: UInt64, now: UInt64) -> TlsHandshakeState {
+        if slot > 1 or reactor.metadata >= CANCELLED { return TlsHandshakeFailed }
+        let peer = read_peer(reactor, slot)
+        if matches_peer(peer, generation) == false or authenticated(peer.metadata) { return TlsHandshakeFailed }
+        if now >= peer.deadline { retire_peer(reactor, slot); return TlsHandshakeTimedOut }
+        let status = handshake_step(reactor, slot)
+        if status == STEP_AUTHENTICATED or status == STEP_AUTHENTICATED_WITH_PLAINTEXT {
+            let buffered = if status == STEP_AUTHENTICATED_WITH_PLAINTEXT { WANT_PLAINTEXT } else { 0 }
+            store_metadata(reactor, slot, PEER_ACTIVE + PEER_AUTHENTICATED + WANT_READ + buffered)
+            return TlsAuthenticated
+        }
+        if status == STEP_READ {
+            store_metadata(reactor, slot, PEER_ACTIVE + WANT_READ)
+            return TlsPending(TlsRead)
+        }
+        if status == STEP_WRITE {
+            store_metadata(reactor, slot, PEER_ACTIVE + WANT_WRITE)
+            return TlsPending(TlsWrite)
+        }
+        retire_peer(reactor, slot)
+        if status == 2 { return TlsInvalidConfiguration }
+        if status == 4 { return TlsIdentityRejected }
+        if status == 5 { return TlsTrustRejected }
+        if status == 6 { return TlsVersionRejected }
+        if status == 7 { return TlsAlpnRejected }
+        if status == 8 { return TlsHandshakeClosed }
+        TlsHandshakeFailed
+    }
+
+    private function flush(network: &mutable N.ServerGroup, sessions: &mutable E.ServerSessions,
+        slot: UInt8) -> UInt32
+        imports N = TcpTurn, E = TlsBackend
+        effects { host_io, read(network), write(network), read(sessions), write(sessions) }
+    {
+        let mutable steps: UInt8 = 0
+        while steps < 4 {
+            let state = state_bits(sessions, slot)
+            if state.status != 0 { return state.status }
+            if state.value / 2 modulo 2 == 0 { return 0 }
+            let report = emit(network, sessions, slot)
+            if report != STEP_PROGRESS { return report }
+            steps = steps + 1
+        }
+        let state = state_bits(sessions, slot)
+        if state.status != 0 { return state.status }
+        if state.value / 2 modulo 2 == 0 { return 0 }
+        STEP_WRITE
+    }
+
+    private function queue_close(network: &mutable N.ServerGroup, sessions: &mutable E.ServerSessions,
+        slot: UInt8) -> ()
+        imports N = TcpTurn, E = TlsBackend
+        effects { host_io, read(network), write(network), read(sessions), write(sessions) }
+    {
+        let mutable empty: [UInt8; 1] = [0; 1]
+        let queued = E.call_peer(sessions, slot, 7, &mutable empty[0..0])
+        if queued.status == 0 { flush(network, sessions, slot); }
+    }
+
+    private function transfer_failed(reactor: &mutable Reactor, slot: UInt8, status: UInt32) -> TlsTransfer
+        effects { host_io, read(reactor), write(reactor) }
+        ensures match result {
+            TlsClosed => status == 8, TlsTruncated => status == 9, TlsTransferIo => status != 8 and status != 9,
+            TlsProgress(_) => false, TlsIdle => false, TlsWouldBlock(_) => false, TlsTransferTimedOut => false,
+        }
+    {
+        if status == 8 { queue_close(&mutable reactor.network, &mutable reactor.sessions, slot) }
+        retire_peer(reactor, slot)
+        if status == 8 { return TlsClosed }
+        if status == 9 { return TlsTruncated }
+        TlsTransferIo
+    }
+
+    private function transfer_ready(reactor: &mutable Reactor, slot: UInt8) -> ()
+        effects { host_io, read(reactor), write(reactor) }
+    {
+        let state = state_bits(&mutable reactor.sessions, slot)
+        // Give terminal engine state an immediate dispatch as well. The next
+        // receive asks the engine for buffered plaintext or its final status.
+        let buffered = state.status != 0 or state.value / 8 modulo 8 != 0
+        let immediate = if buffered { WANT_PLAINTEXT } else { 0 }
+        store_metadata(reactor, slot, PEER_ACTIVE + PEER_AUTHENTICATED + WANT_READ + immediate)
+    }
+
+    private function retrying(metadata: UInt32) -> Bool terminates {
+        metadata / RETRY_SEND modulo 2 == 1
+    }
+
+    private function suspend_send(reactor: &mutable Reactor, slot: UInt8, accepted: UnsignedWord) -> TlsTransfer
+        effects { read(reactor), write(reactor) }
+        ensures match result {
+            TlsWouldBlock(_) => true,
+            TlsProgress(_) => false, TlsIdle => false, TlsTransferTimedOut => false,
+            TlsClosed => false, TlsTruncated => false, TlsTransferIo => false,
+        }
+    {
+        let count = UInt32(accepted modulo 8192)
+        store_metadata(reactor, slot, PEER_ACTIVE + PEER_AUTHENTICATED + WANT_WRITE + RETRY_SEND + count * ACCEPTED_UNIT)
+        TlsWouldBlock(TlsWrite)
+    }
+
+    private function send_staged(reactor: &mutable Reactor, slot: UInt8, metadata: UInt32,
+        scratch: &mutable Slice<UInt8>) -> TlsTransfer
+        imports E = TlsBackend effects { host_io, read(reactor), write(reactor), read(scratch), write(scratch) }
+        ensures match result {
+            TlsProgress(count) => 0 < count and count <= scratch.len,
+            TlsIdle => false,
+            TlsWouldBlock(_) => true,
+            TlsTransferTimedOut => false,
+            TlsClosed => true,
+            TlsTruncated => true,
+            TlsTransferIo => true,
+        }
+    {
+        let operation: UInt32 = if retrying(metadata) { 11 } else { 10 }
+        let retained = E.call_peer(&mutable reactor.sessions, slot, operation, scratch)
+        if retained.status != 0 { return transfer_failed(reactor, slot, retained.status) }
+        let mutable accepted = UnsignedWord(metadata / ACCEPTED_UNIT)
+        let initial = flush(&mutable reactor.network, &mutable reactor.sessions, slot)
+        if initial == STEP_WRITE { return suspend_send(reactor, slot, accepted) }
+        if initial != 0 { return transfer_failed(reactor, slot, initial) }
+        if accepted == 0 {
+            let report = E.call_peer(&mutable reactor.sessions, slot, 3, scratch)
+            if report.status == 1 { return suspend_send(reactor, slot, 0) }
+            if report.status != 0 { return transfer_failed(reactor, slot, report.status) }
+            accepted = UnsignedWord(report.value)
+            if accepted == 0 or accepted > scratch.len or accepted > WINDOW { return transfer_failed(reactor, slot, 3) }
+            let written = flush(&mutable reactor.network, &mutable reactor.sessions, slot)
+            if written == STEP_WRITE { return suspend_send(reactor, slot, accepted) }
+            if written != 0 { return transfer_failed(reactor, slot, written) }
+        }
+        if accepted > scratch.len { return transfer_failed(reactor, slot, 3) }
+        let cleared = E.call_peer(&mutable reactor.sessions, slot, 12, &mutable scratch[0..0])
+        if cleared.status != 0 { return transfer_failed(reactor, slot, cleared.status) }
+        transfer_ready(reactor, slot)
+        TlsProgress(accepted)
+    }
+
+    function send(reactor: &mutable Reactor, slot: UInt8, generation: UInt64, input: &Slice<UInt8>,
+        now: UInt64) -> TlsTransfer imports B = Bytes
+    {
+        if slot > 1 or reactor.metadata >= CANCELLED { return TlsTransferIo }
+        let peer = read_peer(reactor, slot)
+        if matches_peer(peer, generation) == false or authenticated(peer.metadata) == false { return TlsTransferIo }
+        if now >= peer.deadline { return TlsTransferTimedOut }
+        if input.len == 0 {
+            if retrying(peer.metadata) { return transfer_failed(reactor, slot, 3) }
+            return TlsIdle
+        }
+        let count = if input.len < WINDOW { input.len } else { WINDOW }
+        let mutable scratch: [UInt8; WINDOW] = [0; WINDOW]
+        B.copy(&mutable scratch, 0, input, 0, count);
+        send_staged(reactor, slot, peer.metadata, &mutable scratch[0..count])
+    }
+
+    private function suspend_receive(reactor: &mutable Reactor, slot: UInt8, direction: TlsDirection) -> TlsTransfer
+        effects { read(reactor), write(reactor) }
+    {
+        let wanted = if direction == TlsWrite { WANT_WRITE } else { WANT_READ }
+        store_metadata(reactor, slot, PEER_ACTIVE + PEER_AUTHENTICATED + wanted)
+        TlsWouldBlock(direction)
+    }
+
+    private function receive_staged(reactor: &mutable Reactor, slot: UInt8, scratch: &mutable Slice<UInt8>) -> TlsTransfer
+        imports E = TlsBackend effects { host_io, read(reactor), write(reactor), read(scratch), write(scratch) }
+    {
+        let mutable steps: UInt8 = 0
+        while steps < 8 {
+            let report = E.call_peer(&mutable reactor.sessions, slot, 4, scratch)
+            if report.status == 0 {
+                let count = UnsignedWord(report.value)
+                if count == 0 or count > scratch.len { return transfer_failed(reactor, slot, 3) }
+                transfer_ready(reactor, slot)
+                return TlsProgress(count)
+            }
+            if report.status != 1 { return transfer_failed(reactor, slot, report.status) }
+            let written = flush(&mutable reactor.network, &mutable reactor.sessions, slot)
+            if written == STEP_WRITE { return suspend_receive(reactor, slot, TlsWrite) }
+            if written != 0 { return transfer_failed(reactor, slot, written) }
+            let fed = feed(reactor, slot)
+            if fed == STEP_READ { return suspend_receive(reactor, slot, TlsRead) }
+            if fed != STEP_PROGRESS { return transfer_failed(reactor, slot, fed) }
+            steps = steps + 1
+        }
+        let state = state_bits(&mutable reactor.sessions, slot)
+        if state.status != 0 { return transfer_failed(reactor, slot, state.status) }
+        if state.value / 2 modulo 2 == 1 { return suspend_receive(reactor, slot, TlsWrite) }
+        // A bounded turn can end immediately after feeding an application record.
+        // Preserve buffered or terminal readiness even if the socket is now idle.
+        transfer_ready(reactor, slot)
+        TlsWouldBlock(TlsRead)
+    }
+
+    function receive(reactor: &mutable Reactor, slot: UInt8, generation: UInt64,
+        output: &mutable Slice<UInt8>, now: UInt64) -> TlsTransfer imports B = Bytes
+    {
+        if slot > 1 or reactor.metadata >= CANCELLED { return TlsTransferIo }
+        let peer = read_peer(reactor, slot)
+        if matches_peer(peer, generation) == false or authenticated(peer.metadata) == false { return TlsTransferIo }
+        if now >= peer.deadline { return TlsTransferTimedOut }
+        if output.len == 0 { return TlsIdle }
+        if retrying(peer.metadata) { return TlsWouldBlock(TlsWrite) }
+        let mutable scratch: [UInt8; WINDOW] = [0; WINDOW]
+        let limit = if output.len < WINDOW { output.len } else { WINDOW }
+        match receive_staged(reactor, slot, &mutable scratch[0..limit]) {
+            TlsProgress(count) => {
+                if count == 0 or count > limit { return transfer_failed(reactor, slot, 3) }
+                proof { assert same_bytes(output, count, old(output), count, output.len - count) }
+                B.copy(&mutable output[0..count], 0, &scratch, 0, count);
+                TlsProgress(count)
+            },
+            TlsWouldBlock(direction) => TlsWouldBlock(direction),
+            TlsIdle => transfer_failed(reactor, slot, 3),
+            TlsTransferTimedOut => transfer_failed(reactor, slot, 3),
+            TlsClosed => TlsClosed,
+            TlsTruncated => TlsTruncated,
+            TlsTransferIo => TlsTransferIo,
+        }
+    }
+
+    private function notify_close(network: &mutable N.ServerGroup, sessions: &mutable E.ServerSessions,
+        slot: UInt8, metadata: UInt32) -> ()
+        imports N = TcpTurn, E = TlsBackend
+        effects { host_io, read(network), write(network), read(sessions), write(sessions) }
+    {
+        if active(metadata) and authenticated(metadata) and retrying(metadata) == false {
+            queue_close(network, sessions, slot)
+        }
+    }
+
+    function retire(reactor: &mutable Reactor, slot: UInt8, generation: UInt64) -> Bool {
+        if slot > 1 { return false }
+        let peer = read_peer(reactor, slot)
+        if matches_peer(peer, generation) == false { return false }
+        notify_close(&mutable reactor.network, &mutable reactor.sessions, slot, peer.metadata)
+        retire_peer(reactor, slot)
+        true
+    }
+
+    function request_wake(reactor: &mutable Reactor) -> Bool imports N = TcpTurn {
+        match N.group_request_wake(&reactor.network) {
+            TurnWakeQueued => true, TurnWakeInterrupted => false, TurnWakeFailed(_) => false,
+        }
+    }
+
+    function close(reactor: Reactor) -> () imports E = TlsBackend, N = TcpTurn {
+        let mutable owner = reactor
+        let first = peer_metadata(owner.metadata, 0)
+        let second = peer_metadata(owner.metadata, 1)
+        // Cancellation still gives each healthy peer one bounded close turn.
+        notify_close(&mutable owner.network, &mutable owner.sessions, 0, first)
+        notify_close(&mutable owner.network, &mutable owner.sessions, 1, second)
+        E.close_server_sessions(owner.sessions)
+        N.close_group(owner.network);
+    }
+}

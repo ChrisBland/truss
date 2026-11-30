@@ -1,0 +1,85 @@
+const MAX_WORD: UInt64 = 18446744073709551615
+
+function argument(index: UInt64, output: &mutable Slice<UInt8>) -> UInt64
+    imports P = Process effects { host_io, write(output) }
+{
+    match P.copy_argument(index, output) {
+        Present(size) => if size > 0 and size <= output.len { size - 1 } else { MAX_WORD },
+        Missing => MAX_WORD, Truncated => MAX_WORD,
+    }
+}
+
+function send_request(stream: &mutable Net.Stream, deadline: UInt64) -> Bool imports Net = Tls
+    effects { host_io, read(stream), write(stream) }
+{
+    let request = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    let mutable at: UInt64 = 0
+    while at < request.len {
+        let step = Net.send_until(stream, &request[at..request.len], deadline)
+        if step.status != TlsProgress or step.count == 0 or step.count > request.len - at { return false }
+        at = at + step.count
+    }
+    true
+}
+
+function receive_response(stream: &mutable Net.Stream, deadline: UInt64) -> UInt8 imports Net = Tls, F = Files
+    effects { host_io, read(stream), write(stream) }
+{
+    let mutable response: [UInt8; 11] = [0; 11]
+    while true {
+        let step = Net.receive_until(stream, &mutable response, deadline)
+        match step.status {
+            TlsProgress => {
+                if step.count == 0 or step.count > response.len or F.write_all_output(&response[0..step.count]) == false { return 7 }
+            },
+            TlsPeerClosed => { return 0 },
+            TlsTransferTimedOut => { return 6 },
+            TlsTransferFailed => { return 7 },
+        };
+    }
+    7
+}
+
+function exchange(peer: &Slice<UInt8>, port: UInt16, anchor: &Slice<UInt8>, mode: UInt8) -> UInt8
+    imports Net = Tls, Time = Clock effects { host_io, read(peer), read(anchor) }
+{
+    let timeout: UInt32 = if mode == 'h' { 150 } else { 2000 }
+    let mutable stream = Net.connect(peer, port, anchor, timeout)
+    let result: UInt8 = match Net.connect_status(&stream) {
+        TlsEstablished => {
+            let now = match Time.monotonic_nanoseconds() {
+                Reading(value) => value, ClockUnavailable => MAX_WORD,
+            }
+            let wait: UInt64 = if mode == 'r' { 150000000 } else { 2000000000 }
+            if wait > MAX_WORD - now { 7 } else {
+                let deadline = now + wait
+                if send_request(&mutable stream, deadline) { receive_response(&mutable stream, deadline) } else { 7 }
+            }
+        },
+        TlsInvalidEndpoint => 2,
+        TlsPeerRejected => 4,
+        TlsConnectTimedOut => 5,
+        TlsConnectFailed(_) => 7,
+    }
+    Net.close(stream)
+    result
+}
+
+function main() -> UInt8 imports P = Process, N = Numbers effects { host_io } {
+    if P.argument_count() != 5 { return 2 }
+    let mutable peer: [UInt8; 256] = [0; 256]
+    let mutable port: [UInt8; 6] = [0; 6]
+    let mutable anchor: [UInt8; 4096] = [0; 4096]
+    let mutable mode: [UInt8; 2] = [0; 2]
+    let peer_len = argument(1, &mutable peer)
+    let port_len = argument(2, &mutable port)
+    let anchor_len = argument(3, &mutable anchor)
+    let mode_len = argument(4, &mutable mode)
+    if peer_len > peer.len or port_len > port.len or anchor_len > anchor.len or mode_len != 1 { return 2 }
+    let parsed = match N.parse_decimal(&port[0..port_len]) {
+        NumberParsed(value) => value,
+        NumberEmpty => { return 2 }, NumberInvalidByte(_) => { return 2 }, NumberOverflow(_) => { return 2 },
+    }
+    if parsed == 0 or parsed > 65535 { return 2 }
+    exchange(&peer[0..peer_len], UInt16(parsed), &anchor[0..anchor_len], mode[0])
+}

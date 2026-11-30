@@ -1,0 +1,230 @@
+const REQUEST_BAD: UInt8 = 0
+const REPLY_FIRST: UInt8 = 1
+const REPLY_SECOND: UInt8 = 2
+const REPLY_MISSING: UInt8 = 3
+const REPLY_METHOD: UInt8 = 4
+const REPLY_EMPTY: UInt8 = 5
+const REPLY_LARGE: UInt8 = 6
+const REQUEST_COMPRESSION: UInt8 = 255
+
+const REQUEST_BODY_QUOTA: UInt64 = 65536
+
+record RequestRoute {
+    method: UInt8, reads: UInt8, writes: UInt8,
+    body_declared: Bool, remaining_body: UInt64, valid_body: Bool,
+}
+record RequestDecision { reply: UInt8, head: Bool, body_declared: Bool, remaining_body: UInt64 }
+
+function equal_bytes(input: &Slice<UInt8>, expected: &Slice<UInt8>) -> Bool
+    imports B = Bytes effects { read(input), read(expected) } terminates
+{
+    input.len == expected.len and B.starts_with(input, 0, expected)
+}
+
+function can_end_body(declared: Bool, remaining: UInt64, ended: Bool) -> Bool
+    imports B = HttpTwoServerRequestBody terminates
+{
+    let prior = B.RequestBodyState { declared: declared, remaining: remaining, ended: ended }
+    match B.data(&prior, 0, true) {
+        BodyAccepted(_) => true,
+        BodyLengthMismatch => false,
+        BodyQuotaExceeded => false,
+        BodyAlreadyEnded => false,
+    }
+}
+
+function bad_trailer(name: &Slice<UInt8>) -> Bool effects { read(name) } terminates {
+    (name.len > 0 and name[0] == ':') or equal_bytes(name, &"content-length")
+}
+
+record BodyField { remaining: UInt64, valid: Bool }
+
+function parse_body_field(value: &Slice<UInt8>) -> BodyField
+    imports B = HttpTwoServerRequestBody effects { read(value) } terminates
+{
+    match B.declare(value, REQUEST_BODY_QUOTA) {
+        BodyDeclared(body) => BodyField { remaining: body.remaining, valid: true },
+        BodyLengthInvalid => BodyField { remaining: 0, valid: false },
+        BodyLengthExceedsQuota(_) => BodyField { remaining: 0, valid: false },
+    }
+}
+
+function route_choice(method: UInt8, path: &Slice<UInt8>, catalog: &Slice<UInt8>, entries: &Slice<R.HttpRouteEntry>)
+    -> UInt8 imports R = HttpRouter effects { read(path), read(catalog), read(entries) }
+    terminates
+{
+    match R.lookup(method, path, catalog, entries) {
+        RouteMatched(found) => entries[found.index].handler,
+        RouteMethodDenied => REPLY_METHOD,
+        RouteMissing => if method == 2 { REPLY_METHOD } else { REPLY_MISSING },
+        RouteInvalid => REQUEST_BAD,
+    }
+}
+
+function route_field(route: &mutable RequestRoute, name: &Slice<UInt8>, value: &Slice<UInt8>,
+    catalog: &Slice<UInt8>, entries: &Slice<R.HttpRouteEntry>) -> ()
+    imports R = HttpRouter
+    effects { read(name), read(value), read(route), write(route), read(catalog), read(entries) }
+    terminates
+{
+    if equal_bytes(name, &":method") { route.method = R.method(value) }
+    if equal_bytes(name, &":path") {
+        match R.origin_path_end(value) {
+            Some(end) => {
+                // HPACK may deliver :path before :method. Resolve the
+                // supported method classes while the decoded bytes are live.
+                route.reads = route_choice(1, &value[0..end], catalog, entries)
+                route.writes = route_choice(2, &value[0..end], catalog, entries)
+            },
+            None => {},
+        }
+    }
+    if equal_bytes(name, &"content-length") {
+        let body = parse_body_field(value)
+        route.valid_body = route.valid_body and route.body_declared == false and body.valid
+        route.body_declared = true
+        route.remaining_body = body.remaining
+    }
+}
+
+function decision(reply: UInt8, head: Bool) -> RequestDecision terminates {
+    RequestDecision { reply: reply, head: head, body_declared: false, remaining_body: REQUEST_BODY_QUOTA }
+}
+
+function finish_request(state: &V.RequestHeaderState, route: &RequestRoute, trailers: Bool) -> RequestDecision
+    imports V = HttpTwoRequestHeaders effects { read(state), read(route) }
+    requires state.method <= 3 and state.path <= 2 and state.authority <= 2
+    terminates
+{
+    if trailers { return decision(REPLY_FIRST, false) }
+    if route.valid_body == false { return decision(REQUEST_BAD, false) }
+    let reply = match V.finish(state) {
+        RequestOrdinary => {
+            if route.method == 1 or route.method == 3 { route.reads }
+            else if route.method == 2 { route.writes } else { REPLY_METHOD }
+        },
+        RequestConnect => REPLY_METHOD,
+        RequestMissingPseudo => REQUEST_BAD,
+        RequestBadConnect => REQUEST_BAD,
+        RequestBadAsterisk => REQUEST_BAD,
+    }
+    RequestDecision { reply: reply, head: reply != REQUEST_BAD and route.method == 3,
+        body_declared: route.body_declared, remaining_body: route.remaining_body }
+}
+
+record HeaderAdmission<State> { state: State, accepted: Bool }
+
+function validate_field(prior: V.RequestHeaderState, name: &Slice<UInt8>, value: &Slice<UInt8>,
+    limits: &V.RequestHeaderLimits) -> HeaderAdmission<V.RequestHeaderState> imports V = HttpTwoRequestHeaders
+    effects { read(name), read(value), read(limits) }
+    requires prior.fields <= limits.max_fields and prior.bytes <= limits.max_bytes
+        and prior.method <= 3 and prior.path <= 2 and prior.authority <= 2
+    ensures result.state.fields <= limits.max_fields and result.state.bytes <= limits.max_bytes
+        and result.state.method <= 3 and result.state.path <= 2 and result.state.authority <= 2
+{
+    let rejected: HeaderAdmission<V.RequestHeaderState> = HeaderAdmission { state: prior, accepted: false }
+    match V.add(&prior, name, value, limits) {
+        RequestHeaderAdded(next) => HeaderAdmission { state: next, accepted: true },
+        RequestHeaderBudget => rejected,
+        RequestFieldNameInvalid => rejected,
+        RequestFieldValueInvalid => rejected,
+        RequestPseudoUnknown => rejected,
+        RequestPseudoDuplicate => rejected,
+        RequestPseudoAfterRegular => rejected,
+        RequestPseudoValueInvalid => rejected,
+        RequestConnectionField => rejected,
+        RequestInvalidTE => rejected,
+        RequestExtendedConnectUnsupported => rejected,
+    }
+}
+
+record DecodedEntry { consumed: UnsignedWord, name_end: UnsignedWord, end: UnsignedWord, field: Bool }
+
+function no_field(consumed: UnsignedWord) -> DecodedEntry
+    ensures result.consumed == consumed and result.name_end == 0 and result.end == 0 and result.field == false
+    terminates
+{
+    DecodedEntry { consumed: consumed, name_end: 0, end: 0, field: false }
+}
+
+function decode_entry(decoder: &mutable H.HpackDecoderState, table: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> DecodedEntry imports H = HpackBlock
+    effects { read(decoder), write(decoder), read(table), write(table), read(wire), read(output), write(output) }
+    requires to_natural(decoder.table_used) <= to_natural(decoder.table_limit)
+        and to_natural(decoder.table_limit) <= to_natural(table.len) and decoder.size_updates <= 2
+    ensures to_natural(decoder.table_used) <= to_natural(decoder.table_limit)
+        and to_natural(decoder.table_limit) <= to_natural(table.len) and decoder.size_updates <= 2
+        and result.consumed <= wire.len and result.name_end <= result.end and result.end <= output.len
+{
+    match H.advance(decoder, table, wire, output, 4096, 4096) {
+        DecodedHeader(field) => DecodedEntry { consumed: field.consumed, name_end: field.name_end,
+            end: field.end, field: true },
+        DecoderTableResized(count) => no_field(count),
+        DecoderTruncated => no_field(0),
+        DecoderMalformed => no_field(0),
+        DecoderLimit => no_field(0),
+    }
+}
+
+function decode_routed_request(decoder: &mutable H.HpackDecoderState, table: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, trailers: Bool, catalog: &Slice<UInt8>, entries: &Slice<R.HttpRouteEntry>) -> RequestDecision
+    imports H = HpackBlock, V = HttpTwoRequestHeaders, B = HttpTwoServerRequestBody, R = HttpRouter
+    effects { read(decoder), write(decoder), read(table), write(table), read(wire), read(catalog), read(entries) }
+    requires to_natural(decoder.table_used) <= to_natural(decoder.table_limit)
+        and to_natural(decoder.table_limit) <= to_natural(table.len) and decoder.size_updates <= 2
+    ensures to_natural(decoder.table_used) <= to_natural(decoder.table_limit)
+        and to_natural(decoder.table_limit) <= to_natural(table.len) and decoder.size_updates <= 2
+{
+    H.begin_block(decoder)
+    let limits = V.RequestHeaderLimits { max_fields: 64, max_bytes: 8192 }
+    let mutable state = V.begin()
+    let body = B.undeclared(REQUEST_BODY_QUOTA)
+    let mutable route = RequestRoute { method: 0, reads: REQUEST_BAD, writes: REQUEST_BAD,
+        body_declared: body.declared, remaining_body: body.remaining, valid_body: true }
+    let mutable offset: UnsignedWord = 0
+    let mutable valid = true
+    let mutable output: [UInt8; 4096] = [0; 4096]
+    while offset < wire.len
+        invariant offset <= wire.len and state.fields <= limits.max_fields and state.bytes <= limits.max_bytes
+            and state.method <= 3 and state.path <= 2 and state.authority <= 2
+            and to_natural(decoder.table_used) <= to_natural(decoder.table_limit)
+            and to_natural(decoder.table_limit) <= to_natural(table.len) and decoder.size_updates <= 2
+    {
+        let entry = decode_entry(decoder, table, &wire[offset..wire.len], &mutable output)
+        if entry.consumed == 0 { return decision(REQUEST_COMPRESSION, false) }
+        offset = offset + entry.consumed
+        if entry.field and valid {
+            if trailers and bad_trailer(&output[0..entry.name_end]) {
+                valid = false
+            } else {
+                let admitted = validate_field(state, &output[0..entry.name_end],
+                    &output[entry.name_end..entry.end], &limits)
+                valid = admitted.accepted
+                state = admitted.state
+                if valid {
+                    route_field(&mutable route, &output[0..entry.name_end], &output[entry.name_end..entry.end], catalog, entries)
+                }
+            }
+        }
+    }
+    if valid == false { return decision(REQUEST_BAD, false) }
+    finish_request(&state, &route, trailers)
+}
+
+function decode_request(decoder: &mutable H.HpackDecoderState, table: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, trailers: Bool) -> RequestDecision imports H = HpackBlock, R = HttpRouter
+    effects { read(decoder), write(decoder), read(table), write(table), read(wire) }
+    requires to_natural(decoder.table_used) <= to_natural(decoder.table_limit)
+        and to_natural(decoder.table_limit) <= to_natural(table.len) and decoder.size_updates <= 2
+    ensures to_natural(decoder.table_used) <= to_natural(decoder.table_limit)
+        and to_natural(decoder.table_limit) <= to_natural(table.len) and decoder.size_updates <= 2
+{
+    let entries: [R.HttpRouteEntry; 5] = [
+        R.HttpRouteEntry { start: 0, end: 6, method: 1, handler: REPLY_FIRST },
+        R.HttpRouteEntry { start: 6, end: 7, method: 1, handler: REPLY_FIRST },
+        R.HttpRouteEntry { start: 7, end: 14, method: 1, handler: REPLY_SECOND },
+        R.HttpRouteEntry { start: 14, end: 20, method: 1, handler: REPLY_EMPTY },
+        R.HttpRouteEntry { start: 20, end: 26, method: 1, handler: REPLY_LARGE },
+    ]
+    decode_routed_request(decoder, table, wire, trailers, &"/first//second/empty/large", &entries)
+}

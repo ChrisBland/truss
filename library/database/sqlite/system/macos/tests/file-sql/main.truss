@@ -1,0 +1,160 @@
+function read_counter(connection: DB.Connection, expected: Int64, failure: UInt8)
+    -> Result<DB.Connection, UInt8> imports DB = Sql effects { host_io }
+{
+    let statement = try run_prepare(connection, &"SELECT value FROM counter", Applied, failure)
+    let row = try fetch_row(statement, failure)
+    let matches = match DB.column(&row, 0) {
+        SqlColumnInteger(value) => value == expected,
+        SqlColumnMissing => false,
+        SqlColumnNull => false,
+        SqlColumnText(_) => false,
+        SqlColumnBlob(_) => false,
+    }
+    if matches == false {
+        DB.close(row)
+        return Error(failure)
+    }
+    run_finish(row, Applied, failure)
+}
+
+function write_counter(connection: DB.Connection, value: Int64, failure: UInt8)
+    -> Result<DB.Connection, UInt8> imports DB = Sql effects { host_io }
+{
+    let statement = try run_prepare(connection, &"UPDATE counter SET value = ?1", Applied, failure)
+    let bound = try run_bind_scalar(statement, 0, SqlInteger(value), Applied, failure)
+    let complete = try run_step(bound, false, Done, failure)
+    run_finish(complete, Applied, failure)
+}
+
+function run_command(connection: DB.Connection, sql: &Slice<UInt8>, failure: UInt8)
+    -> Result<DB.Connection, UInt8> imports DB = Sql effects { host_io, read(sql) }
+{
+    let statement = try run_prepare(connection, sql, Applied, failure)
+    let complete = try run_step(statement, false, Done, failure)
+    run_finish(complete, Applied, failure)
+}
+
+
+function store(connection: DB.Connection) -> Result<DB.Connection, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    let transaction = try run_begin(connection, Applied, 3)
+    let created = try run_command(transaction, &"CREATE TABLE counter (value INTEGER NOT NULL)", 4)
+    let seeded = try run_command(created, &"INSERT INTO counter VALUES (0)", 5)
+    let changed = try write_counter(seeded, 247, 6)
+    run_commit(changed, Applied, 7)
+}
+
+function create_file_database(path: &Slice<UInt8>) -> UInt8 imports DB = Sql effects { host_io, read(path) } {
+    let connection = match DB.open(path) {
+        Success(owner) => owner,
+        Error(_) => { return 2 },
+    }
+    match store(connection) {
+        Success(owner) => { DB.close(owner); 0 },
+        Error(code) => code,
+    }
+}
+
+function column_byte_is(row: &DB.Connection, column: UInt32, offset: UInt64, expected: UInt8)
+    -> Bool imports DB = Sql effects { read(row) }
+    requires DB.row_ready(row)
+{
+    match DB.column_byte(row, column, offset) { Some(value) => value == expected, None => false }
+}
+
+function check_large_row(row: &DB.Connection) -> Bool imports DB = Sql effects { read(row) }
+    requires DB.row_ready(row)
+{
+    let text = match DB.column(row, 0) {
+        SqlColumnText(length) => length == 4095,
+        SqlColumnMissing => false,
+        SqlColumnNull => false,
+        SqlColumnInteger(_) => false,
+        SqlColumnBlob(_) => false,
+    }
+    let blob = match DB.column(row, 1) {
+        SqlColumnBlob(length) => length == 4095,
+        SqlColumnMissing => false,
+        SqlColumnNull => false,
+        SqlColumnInteger(_) => false,
+        SqlColumnText(_) => false,
+    }
+    let ended = match DB.column_byte(row, 1, 4095) { Some(_) => false, None => true }
+    text and blob and ended
+        and column_byte_is(row, 0, 7, 90) and column_byte_is(row, 0, 8, 89)
+        and column_byte_is(row, 1, 8, 0) and column_byte_is(row, 1, 4094, 88)
+}
+
+function exercise_large_row(connection: DB.Connection) -> Result<DB.Connection, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    let prepared = try run_prepare(connection, &"SELECT ?1, ?2", Applied, 12)
+    let mutable payload: [UInt8; 4095] = [65; 4095]
+    payload[7] = 90
+    payload[8] = 89
+    payload[4094] = 88
+    let text = try run_bind_bytes(prepared, 0, SqlText, &payload, Applied, 13)
+    payload[8] = 0
+    let bound = try run_bind_bytes(text, 1, SqlBlob, &payload, Applied, 14)
+    payload[4094] = 0
+    let row = try fetch_row(bound, 15)
+    if check_large_row(&row) == false { DB.close(row); return Error(16) }
+    run_finish(row, Applied, 17)
+}
+
+function exercise_oversize_row(connection: DB.Connection) -> Result<DB.Connection, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    let prepared = try run_prepare(connection, &"SELECT zeroblob(4096)", Applied, 18)
+    match DB.step(prepared, false) {
+        SqlStepRejected(owner) => run_finish(owner, Applied, 19),
+        SqlStepRow(owner) => { DB.close(owner); Error(20) },
+        SqlStepDone(owner) => { DB.close(owner); Error(20) },
+        SqlStepInvalidState(owner) => { DB.close(owner); Error(20) },
+        SqlStepNeedParameter(owner) => { DB.close(owner); Error(20) },
+        SqlStepCancelled(owner) => { DB.close(owner); Error(20) },
+        SqlStepOutcomeUnknown(owner) => { DB.close(owner); Error(20) },
+    }
+}
+
+function verify_reopened_database(connection: DB.Connection) -> Result<DB.Connection, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    let persisted = try read_counter(connection, 247, 9)
+    let after_large = try exercise_large_row(persisted)
+    exercise_oversize_row(after_large)
+}
+
+function verify_file_database(path: &Slice<UInt8>) -> UInt8 imports DB = Sql effects { host_io, read(path) } {
+    let connection = match DB.open(path) {
+        Success(owner) => owner,
+        Error(_) => { return 8 },
+    }
+    match verify_reopened_database(connection) {
+        Success(owner) => { DB.close(owner); 0 },
+        Error(code) => code,
+    }
+}
+
+function rejects_path(path: &Slice<UInt8>) -> Bool imports DB = Sql effects { host_io, read(path) } {
+    match DB.open(path) {
+        Success(owner) => { DB.close(owner); false },
+        Error(reason) => match reason { SqlInvalidTarget => true, SqlOpenFailed => false },
+    }
+}
+
+function main() -> UInt8 imports F = Files effects { host_io } {
+    if rejects_path(&"\0") == false or rejects_path(&"missing-final-nul") == false
+        or rejects_path(&"/tmp/prefix\0suffix\0") == false { return 21 }
+    let mutable path = "/tmp/truss-shared-sql-XXXXXX\0"
+    let file = F.create_temporary(&mutable path)
+    let created = F.open_error(&file) == 0
+    let closed = F.close(file)
+    if created == false { return 1 }
+    if closed == false { F.remove(&path); return 10 }
+    let written = create_file_database(&path)
+    let status = if written == 0 { verify_file_database(&path) } else { written }
+    let removed = F.remove(&path)
+    if status == 0 and removed == false { 11 } else { status }
+}

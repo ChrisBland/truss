@@ -1,0 +1,271 @@
+const BODY_DONE: UInt8 = 0
+const BODY_CLOSE: UInt8 = 2
+const BODY_CHUNK: UInt8 = 4
+const BODY_CR: UInt8 = 5
+
+function prove_chunk_payload(cursor: &mutable C.ClientBodyCursor, available: UnsignedWord, requested: UnsignedWord)
+    -> C.ClientBodyStep imports C = HttpClient, H = Http effects { read(cursor), write(cursor) }
+    requires cursor.phase == BODY_CHUNK and requested > 0 and requested <= cursor.body_left and available > 0
+    ensures result.payload == result.consumed and result.consumed <= available and result.consumed <= requested
+        and to_natural(cursor.remaining) + to_natural(result.consumed) == to_natural(requested)
+        and (result.consumed == available or cursor.remaining == 0)
+        and to_natural(cursor.body_left) + to_natural(result.consumed) == to_natural(old(cursor.body_left))
+        and cursor.framing_left == old(cursor.framing_left) and result.line_copied == false
+        and cursor.line_used == old(cursor.line_used) and cursor.line_match == old(cursor.line_match)
+        and result.consumed > 0
+        and cursor.remaining <= cursor.body_left
+        and (if cursor.remaining == 0 { cursor.phase == BODY_CR } else { cursor.phase == BODY_CHUNK })
+    terminates
+{
+    let span = H.take_payload(available, requested)
+    let count = span.consumed
+    cursor.body_left = cursor.body_left - count
+    if cursor.phase != BODY_CLOSE {
+        cursor.remaining = span.remaining
+        if cursor.remaining == 0 {
+            cursor.phase = if cursor.phase == BODY_CHUNK { BODY_CR } else { BODY_DONE }
+        }
+    };
+    C.ClientBodyStep { status: ClientBodyData, consumed: count, payload: count, line_copied: false }
+}
+
+const BODY_SIZE: UInt8 = 3
+const BODY_LF: UInt8 = 6
+const BODY_LIMIT: UInt8 = 8
+const BODY_INVALID: UInt8 = 9
+
+function prove_separator_limit(cursor: &mutable C.ClientBodyCursor) -> C.ClientBodyStep
+    imports C = HttpClient effects { write(cursor) }
+    ensures result.consumed == 0 and result.payload == 0
+        and cursor.body_left == old(cursor.body_left) and cursor.framing_left == old(cursor.framing_left)
+        and cursor.phase == BODY_LIMIT and result.line_copied == false
+    terminates
+{
+    cursor.phase = BODY_LIMIT
+    C.ClientBodyStep { status: ClientBodyLimit, consumed: 0, payload: 0, line_copied: false }
+}
+
+function prove_separator_cr(cursor: &mutable C.ClientBodyCursor, byte: UInt8) -> C.ClientBodyStep
+    imports C = HttpClient effects { read(cursor), write(cursor) }
+    requires cursor.phase == BODY_CR and cursor.framing_left > 0
+    ensures to_natural(cursor.framing_left) + to_natural(result.consumed) == to_natural(old(cursor.framing_left))
+        and (if byte == '\r' { result.consumed == 1 and cursor.phase == BODY_LF }
+            else { result.consumed == 0 and cursor.phase == BODY_INVALID })
+    terminates
+{
+    if cursor.framing_left == 0 { return prove_separator_limit(cursor) }
+    let is_cr = cursor.phase == BODY_CR
+    let expected: UInt8 = if is_cr { '\r' } else { '\n' }
+    if byte != expected {
+        cursor.phase = BODY_INVALID
+        return C.ClientBodyStep { status: ClientBodyMalformed, consumed: 0, payload: 0, line_copied: false }
+    }
+    cursor.framing_left = cursor.framing_left - 1
+    cursor.phase = if is_cr { BODY_LF } else { BODY_SIZE }
+    C.ClientBodyStep { status: ClientBodyProgress, consumed: 1, payload: 0, line_copied: false }
+}
+
+function prove_separator_lf(cursor: &mutable C.ClientBodyCursor, byte: UInt8) -> C.ClientBodyStep
+    imports C = HttpClient effects { read(cursor), write(cursor) }
+    requires cursor.phase == BODY_LF and cursor.framing_left > 0
+    ensures to_natural(cursor.framing_left) + to_natural(result.consumed) == to_natural(old(cursor.framing_left))
+        and (if byte == '\n' { result.consumed == 1 and cursor.phase == BODY_SIZE }
+            else { result.consumed == 0 and cursor.phase == BODY_INVALID })
+    terminates
+{
+    if cursor.framing_left == 0 { return prove_separator_limit(cursor) }
+    let is_cr = cursor.phase == BODY_CR
+    let expected: UInt8 = if is_cr { '\r' } else { '\n' }
+    if byte != expected {
+        cursor.phase = BODY_INVALID
+        return C.ClientBodyStep { status: ClientBodyMalformed, consumed: 0, payload: 0, line_copied: false }
+    }
+    cursor.framing_left = cursor.framing_left - 1
+    cursor.phase = if is_cr { BODY_LF } else { BODY_SIZE }
+    C.ClientBodyStep { status: ClientBodyProgress, consumed: 1, payload: 0, line_copied: false }
+}
+
+function separator_byte_at(input: &Slice<UInt8>, at: UnsignedWord) -> UInt8
+    effects { read(input) }
+    requires at < input.len
+    ensures result == input[at]
+    terminates
+{
+    input[at]
+}
+
+function byte_across_cut(input: &Slice<UInt8>, at: UnsignedWord, cut: UnsignedWord) -> UInt8
+    effects { read(input) }
+    requires at < input.len and cut <= input.len
+    ensures result == input[at]
+    terminates
+{
+    if at < cut { return separator_byte_at(&input[0..cut], at) }
+    separator_byte_at(&input[cut..input.len], at - cut)
+}
+
+function cap_offered(at: UnsignedWord, end: UnsignedWord, offered: UnsignedWord) -> UnsignedWord
+    requires at <= end
+    ensures at <= result and result <= end
+    terminates
+{
+    if offered <= at { at } else { if offered <= end { offered } else { end } }
+}
+
+record PayloadExtent { consumed: UnsignedWord, remaining: UnsignedWord }
+
+function payload_schedule(input: &Slice<UInt8>, origin: UnsignedWord, declared: UnsignedWord,
+    ends: &Slice<UnsignedWord>) -> PayloadExtent imports H = Http
+    effects { read(input), read(ends) }
+    requires origin <= input.len
+    ensures result.consumed <= input.len - origin
+        and to_natural(result.consumed) + to_natural(result.remaining) == to_natural(declared)
+        and (result.consumed == input.len - origin or result.remaining == 0)
+        and same_bytes(input, origin + result.consumed, old(input), origin + result.consumed,
+            input.len - origin - result.consumed)
+    terminates
+{
+    let mutable remaining = declared
+    let mutable next: UnsignedWord = 0
+    let mutable at = origin
+    while next < ends.len
+        invariant origin <= at and at <= input.len and next <= ends.len
+        invariant to_natural(at) - to_natural(origin) + to_natural(remaining) == to_natural(declared)
+        decreases to_natural(ends.len) - to_natural(next)
+    {
+        let end = cap_offered(at, input.len, ends[next])
+        let span = H.take_payload(end - at, remaining)
+        at = at + span.consumed
+        remaining = span.remaining
+        if remaining == 0 { return PayloadExtent { consumed: at - origin, remaining: 0 } }
+        next = next + 1
+    }
+    let span = H.take_payload(input.len - at, remaining)
+    at = at + span.consumed
+    PayloadExtent { consumed: at - origin, remaining: span.remaining }
+}
+
+function valid_separator_end(input: &Slice<UInt8>, boundary: UnsignedWord, cut: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+    requires to_natural(boundary) + 2 <= to_natural(input.len) and cut <= input.len
+    requires input[boundary] == '\r' and input[boundary + 1] == '\n'
+    ensures result == boundary + 2 and result <= input.len
+    terminates
+{
+    let cr = byte_across_cut(input, boundary, cut)
+    proof { assert cr == '\r' }
+    let lf = byte_across_cut(input, boundary + 1, cut)
+    proof { assert lf == '\n' }
+    boundary + 2
+}
+
+function payload_through_separator(input: &Slice<UInt8>, origin: UnsignedWord, length: UnsignedWord,
+    ends: &Slice<UnsignedWord>, separator_cut: UnsignedWord) -> UnsignedWord
+    effects { read(input), read(ends) }
+    requires to_natural(origin) + to_natural(length) + 2 <= to_natural(input.len)
+    requires separator_cut <= input.len
+    requires input[origin + length] == '\r' and input[origin + length + 1] == '\n'
+    ensures result == origin + length + 2 and result <= input.len
+        and same_bytes(input, result, old(input), result, input.len - result)
+    terminates
+{
+    let extent = payload_schedule(input, origin, length, ends)
+    let boundary = origin + length
+    proof {
+        assert extent.remaining == 0
+        assert origin + extent.consumed == boundary
+    }
+    valid_separator_end(input, boundary, separator_cut)
+}
+
+function check_boundary(input: &Slice<UInt8>) -> UInt8 imports C = HttpClient effects { read(input) } {
+    let mutable cursor = C.ClientBodyCursor {
+        phase: BODY_CHUNK, remaining: 5, body_left: 10, framing_left: 128, line_used: 0, line_match: 0,
+    }
+    let ends: [UnsignedWord; 4] = [0, 6, 7, 8]
+    if input.len < 11 or input[9] != '\r' or input[10] != '\n' { return 1 }
+    let boundary = payload_through_separator(input, 4, 5, &ends[0..4], 10)
+    let exact = payload_schedule(input, 4, 5, &ends[0..4])
+    if exact.consumed != 5 or exact.remaining != 0 or boundary != 11 { return 2 }
+    let step = prove_chunk_payload(&mutable cursor, 7, 5)
+    if step.consumed != exact.consumed or cursor.phase != BODY_CR { return 3 }
+    let cr = prove_separator_cr(&mutable cursor, '\r')
+    if cr.consumed != 1 or cursor.framing_left == 0 or cursor.phase != BODY_LF { return 4 }
+    let lf = prove_separator_lf(&mutable cursor, '\n')
+    if lf.consumed == 1 and cursor.phase == BODY_SIZE { 0 } else { 5 }
+}
+
+function read_head(input: &Slice<UInt8>) -> C.ClientResponse imports C = HttpClient effects { read(input) } {
+    let mutable head: [UInt8; 64] = [0; 64]
+    let mutable cursor = C.begin_head()
+    let received = C.append_head(&mutable head[0..64], &mutable cursor, input)
+    C.parse_response(&head[0..received.consumed], ClientGet)
+}
+
+function actual_schedule(wire: &Slice<UInt8>, expected: &Slice<UInt8>, first: UnsignedWord,
+    second: UnsignedWord) -> Bool imports C = HttpClient effects { read(wire), read(expected) }
+{
+    if first > second or second > wire.len { return false }
+    let response = read_head(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let mutable cursor = C.begin_body(response, expected.len, 15)
+    let mutable line: [UInt8; 3] = [165; 3]
+    let ends: [UnsignedWord; 3] = [first, second, wire.len]
+    let mutable at: UnsignedWord = 0
+    let mutable delivered: UnsignedWord = 0
+    let mutable part: UnsignedWord = 0
+    while part < 3
+    {
+        let stop = ends[part]
+        if at > stop or stop > wire.len { return false }
+        while at < stop
+        {
+            let body = C.step_body(&mutable cursor, &mutable line[0..3], &wire[at..stop], false)
+            if body.consumed == 0 or body.consumed > stop - at or body.payload > expected.len - delivered { return false }
+            let mutable offset: UnsignedWord = 0
+            while offset < body.payload
+            {
+                if wire[at + offset] != expected[delivered + offset] { return false }
+                offset = offset + 1
+            }
+            let next = at + body.consumed
+            delivered = delivered + body.payload
+            if next <= at or next > stop or delivered > expected.len { return false }
+            at = next
+            if body.status == ClientBodyFinished {
+                if at != 20 or delivered != expected.len or cursor.body_left != 0 or cursor.framing_left != 0 {
+                    return false
+                }
+                let done = C.step_body(&mutable cursor, &mutable line[0..3], &wire[at..wire.len], false)
+                return done.status == ClientBodyFinished and done.consumed == 0 and done.payload == 0
+            }
+            if body.status != ClientBodyProgress and body.status != ClientBodyData { return false }
+        }
+        let paused = C.step_body(&mutable cursor, &mutable line[0..3], &"", false)
+        if paused.status != ClientBodyWaiting or paused.consumed != 0 or paused.payload != 0 { return false }
+        part = part + 1
+        if at > wire.len or delivered > expected.len { return false }
+    }
+    false
+}
+
+function check_partitions(wire: &Slice<UInt8>) -> Bool effects { read(wire) } {
+    if wire.len >= 64 { return false }
+    let mutable first: UnsignedWord = 0
+    while first <= wire.len
+    {
+        let mutable second = first
+        while second <= wire.len
+        {
+            if actual_schedule(wire, &"\r\nxyz", first, second) == false { return false }
+            second = second + 1
+        }
+        first = first + 1
+    }
+    true
+}
+
+function main() -> UInt8 {
+    let checked = check_boundary(&"skip12345\r\nsuffix")
+    if checked != 0 { return checked }
+    if check_partitions(&"2\r\n\r\n\r\n3\r\nxyz\r\n0\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n") { 0 } else { 6 }
+}

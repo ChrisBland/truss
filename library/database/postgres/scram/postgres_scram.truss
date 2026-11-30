@@ -1,0 +1,58 @@
+const SCRAM_SHA256_VERIFIER_BYTES: UnsignedWord = 44
+
+enum ScramMechanism { ScramSha256, ScramSha256Plus, UnrecognizedScramMechanism }
+enum ScramRejection {
+    ScramMessageLimit,
+    MalformedScramAttributes,
+    MandatoryScramExtension,
+    ScramNonceMismatch,
+    ScramSaltLimit,
+    InvalidScramBase64,
+    InvalidScramIterations,
+    ScramIterationLimit,
+}
+
+record ScramSpan { start: UnsignedWord, end: UnsignedWord }
+record ScramChallenge { nonce: ScramSpan, salt: ScramSpan, iterations: UInt32 }
+enum ScramFirst { ScramFirstReady(ScramChallenge), ScramFirstRejected(ScramRejection) }
+enum ScramFinal { ScramVerifier(ScramSpan), ScramServerError(ScramSpan), ScramFinalRejected(ScramRejection) }
+
+contract PostgresScram {
+    // Recognize one complete SASL mechanism name without a C terminator.
+    function mechanism(input: &Slice<UInt8>) -> ScramMechanism effects { read(input) }
+        ensures match result {
+            ScramSha256 => input.len == 13,
+            ScramSha256Plus => input.len == 18,
+            UnrecognizedScramMechanism => true,
+        }
+        terminates
+
+    // Inspect server-first SASL data, excluding the outer wire framing.
+    // The salt limit counts encoded bytes. The nonce must extend the exact
+    // client nonce with at least one printable noncomma ASCII byte.
+    function server_first(input: &Slice<UInt8>, client_nonce: &Slice<UInt8>, max_message: UnsignedWord,
+        max_salt: UnsignedWord, max_iterations: UInt32) -> ScramFirst effects { read(input), read(client_nonce) }
+        ensures match result {
+            ScramFirstRejected(_) => true,
+            ScramFirstReady(challenge) => input.len <= max_message and client_nonce.len > 0
+                and challenge.nonce.start == 2 and challenge.nonce.end <= input.len
+                and challenge.nonce.end - challenge.nonce.start > client_nonce.len
+                and same_bytes(input, challenge.nonce.start, client_nonce, 0, client_nonce.len)
+                and challenge.nonce.end < challenge.salt.start and challenge.salt.start < challenge.salt.end
+                and challenge.salt.end <= input.len and challenge.salt.end - challenge.salt.start <= max_salt
+                and challenge.iterations > 0 and challenge.iterations <= max_iterations,
+        }
+        terminates
+
+    // Classify server-final SASL data. A verifier is only a span of encoded
+    // bytes. Authentication requires comparing the decoded verifier.
+    function server_final(input: &Slice<UInt8>, max_message: UnsignedWord) -> ScramFinal effects { read(input) }
+        ensures match result {
+            ScramFinalRejected(_) => true,
+            ScramVerifier(verifier) => input.len <= max_message and verifier.start == 2 and verifier.end <= input.len
+                and verifier.end - verifier.start == SCRAM_SHA256_VERIFIER_BYTES,
+            ScramServerError(message) => input.len <= max_message and message.start == 2
+                and message.start < message.end and message.end <= input.len,
+        }
+        terminates
+}

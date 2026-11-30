@@ -1,0 +1,129 @@
+enum ReplaceStatus { InvalidDestination, NotPublished, ReplacementCancelled, CleanupUncertain, PublishedSyncUncertain, Published }
+
+function valid_directory(directory: &Slice<UInt8>) -> Bool
+    imports B = Bytes effects { read(directory) }
+    ensures if result { directory.len >= 2 and directory[directory.len - 1] == 0 } else { true }
+    terminates
+{
+    if directory.len < 2 or directory[0] != '/' or directory[directory.len - 1] != 0 { return false }
+    match B.find_byte(directory, 0) {
+        Some(first) => first == directory.len - 1,
+        None => false,
+    }
+}
+
+function valid_leaf(leaf: &Slice<UInt8>) -> Bool imports B = Bytes, R = RelativePath effects { read(leaf) }
+    ensures if result { leaf.len > 0 } else { true }
+    terminates
+{
+    match R.component(leaf, 255) {
+        Leaf(_) => B.starts_with(leaf, 0, &".truss-replace-") == false,
+        Directory(_, _) => false,
+        InvalidComponent => false,
+    }
+}
+
+function hex_digit(value: UnsignedWord) -> UInt8
+    requires value < 16
+    terminates
+{
+    if value < 10 { UInt8(48 + value) } else { UInt8(87 + value) }
+}
+
+function prepare_stage_name(name: &mutable Slice<UInt8>, timestamp: UnsignedWord) -> ()
+    effects { write(name) }
+    requires name.len == 34
+    terminates
+{
+    let mutable digits = timestamp
+    let mutable at: UnsignedWord = 31
+    while at > 15 invariant 15 <= at and at <= 31 decreases at - 15 {
+        at = at - 1
+        name[at] = hex_digit(digits modulo 16)
+        digits = digits / 16
+    }
+}
+
+function open_staging(parent: &R.Directory, name: &mutable Slice<UInt8>) -> R.File
+    imports R = RootedDirectories effects { host_io, read(parent), read(name), write(name) }
+    requires name.len == 34
+{
+    let mutable attempt: UnsignedWord = 0
+    let mutable staging = R.create_new(parent, &name)
+    while attempt < 255 invariant attempt <= 255 {
+        if R.file_error(&staging) != 17 { return staging } // EEXIST
+        R.close_file(staging);
+        attempt = attempt + 1
+        name[32] = hex_digit(attempt / 16)
+        name[33] = hex_digit(attempt modulo 16)
+        staging = R.create_new(parent, &name)
+    }
+    staging
+}
+
+function write_staging(file: &R.File, input: &Slice<UInt8>) -> Bool
+    imports R = RootedDirectories effects { host_io, read(file), read(input) }
+{
+    let mutable at: UnsignedWord = 0
+    while at < input.len invariant at <= input.len {
+        match R.write(file, &input[at..input.len]) {
+            WriteProgress(count) => { at = at + count },
+            WriteInterrupted => {},
+            WriteFailed(_) => { return false },
+            WriteIdle => { return false },
+        }
+    }
+    true
+}
+
+function replace_file(directory: &Slice<UInt8>, leaf: &Slice<UInt8>, input: &Slice<UInt8>,
+    subscription: &S.Subscription, deadline: T.Deadline) -> ReplaceStatus
+    imports R = RootedDirectories, C = Clock, S = Signal, T = Time
+    effects { host_io, read(directory), read(leaf), read(input), read(subscription) }
+{
+    if valid_directory(directory) == false or valid_leaf(leaf) == false {
+        return InvalidDestination
+    }
+    let timestamp = match C.monotonic_nanoseconds() {
+        Reading(now) => now,
+        ClockUnavailable => { return NotPublished },
+    }
+    let mutable temporary = ".truss-replace-0000000000000000-00"
+    prepare_stage_name(&mutable temporary, timestamp);
+    let parent = R.open_root(directory)
+    if R.open_error(&parent) != 0 { R.close(parent); return NotPublished }
+    let staging = open_staging(&parent, &mutable temporary)
+    if R.file_error(&staging) != 0 {
+        R.close_file(staging);
+        R.close(parent);
+        return NotPublished
+    }
+    let safe_to_publish = write_staging(&staging, input) and R.sync_file(&staging) == 0
+    let closed = R.close_file(staging) == 0
+    let publish_status = if safe_to_publish and closed { supervisor_stop(subscription, deadline) } else { 1 }
+    if publish_status != 0 or R.rename(&parent, &temporary, leaf) != 0 {
+        let removed = R.remove(&parent, &temporary) == 0
+        R.close(parent);
+        if removed == false { return CleanupUncertain }
+        return if publish_status == 4 { ReplacementCancelled } else { NotPublished }
+    }
+    let synchronized = R.sync_directory(&parent) == 0
+    let parent_closed = R.close(parent) == 0
+    if synchronized and parent_closed { Published } else { PublishedSyncUncertain }
+}
+
+function publish_output(directory: &Slice<UInt8>, leaf: &Slice<UInt8>, bytes: &Slice<UInt8>,
+    subscription: &S.Subscription, deadline: T.Deadline) -> UInt8 imports S = Signal, T = Time
+    effects { host_io, read(directory), read(leaf), read(bytes), read(subscription) }
+{
+    let stop = supervisor_stop(subscription, deadline)
+    if stop != 0 { return stop }
+    match replace_file(directory, leaf, bytes, subscription, deadline) {
+        Published => 0,
+        InvalidDestination => 2,
+        NotPublished => 1,
+        ReplacementCancelled => 4,
+        PublishedSyncUncertain => 5,
+        CleanupUncertain => 6,
+    }
+}

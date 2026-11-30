@@ -1,0 +1,233 @@
+record ReceiveScript { next: UnsignedWord, part: UnsignedWord }
+
+function clamp_offer(available: UnsignedWord, capacity: UnsignedWord) -> UnsignedWord
+    ensures result <= available and result <= capacity
+    terminates
+{
+    if available <= capacity { available } else { capacity }
+}
+
+function copy_script_offer(input: &Slice<UInt8>, buffer: &mutable Slice<UInt8>,
+    origin: UnsignedWord, count: UnsignedWord) -> () imports X = Bytes effects { read(input), write(buffer) }
+    requires origin <= input.len and count <= input.len - origin and count <= buffer.len
+    ensures same_bytes(buffer, 0, input, origin, count)
+    terminates
+{
+    let copied = X.copy(&mutable buffer[0..count], 0, input, origin, count)
+    proof { assert copied.ok }
+}
+
+function refill_script(input: &Slice<UInt8>, widths: &Slice<UnsignedWord>, buffer: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, script: &mutable ReceiveScript)
+    -> Bool imports B = BufferedBytes
+    effects { read(input), read(widths), write(buffer), read(window), write(window), read(script), write(script) }
+    requires window.first == window.last and window.last <= buffer.len
+    requires script.next <= input.len and script.part <= widths.len
+    ensures script.next <= input.len and script.part <= widths.len and window.last <= buffer.len
+        and (if result {
+            window.first == 0 and window.last > 0
+                and to_natural(script.next) == to_natural(old(script.next)) + to_natural(window.last)
+                and same_bytes(buffer, 0, input, old(script.next), window.last)
+        } else { unchanged(window) and unchanged(script) and unchanged(buffer) })
+    terminates
+{
+    let origin = script.next
+    let part = script.part
+    let available = input.len - origin
+    let offered = if part < widths.len { offered_count(available, widths[part]) } else { available }
+    let count = clamp_offer(offered, buffer.len)
+    if count == 0 { return false }
+    copy_script_offer(input, buffer, origin, count)
+    let accepted = publish_receive(window, buffer.len, count)
+    proof { assert accepted }
+    script.next = origin + count
+    if part < widths.len { script.part = part + 1 };
+    true
+}
+
+function ensure_script_offer(input: &Slice<UInt8>, widths: &Slice<UnsignedWord>, buffer: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, script: &mutable ReceiveScript) -> Bool imports B = BufferedBytes
+    effects { read(input), read(widths), write(buffer), read(window), write(window), read(script), write(script) }
+    ensures if result { window.first < window.last and window.last <= buffer.len } else { true }
+    terminates
+{
+    if window.first > window.last or window.last > buffer.len { return false }
+    if window.first < window.last { return true }
+    if script.next > input.len or script.part > widths.len { return false }
+    if refill_script(input, widths, buffer, window, script) == false { return false }
+    if window.first >= window.last or window.last > buffer.len { return false }
+    true
+}
+
+record NativeHead { length: UnsignedWord, status: UInt8 }
+const NeedReceiveReport: UInt8 = 50
+
+function collect_scripted_head(input: &Slice<UInt8>, widths: &Slice<UnsignedWord>, buffer: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, script: &mutable ReceiveScript, head: &mutable Slice<UInt8>, delimiter: &Slice<UInt8>)
+    -> NativeHead imports H = HttpClient, B = BufferedBytes
+    effects { read(input), read(widths), read(buffer), write(buffer), read(window), write(window),
+        read(script), write(script), read(head), write(head), read(delimiter) }
+    requires delimiter.len == 4
+        and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+    ensures result.length <= head.len and (if result.status == FixedComplete {
+        result.length >= 4 and same_bytes(head, result.length - 4, delimiter, 0, 4)
+            and byte_pattern_absent(byte_window(head, 0, result.length - 1), 13, 10, 13, 10)
+    } else { true })
+{
+    let mutable used: UnsignedWord = 0
+    while true
+        invariant used <= head.len
+        invariant byte_pattern_absent(byte_window(head, 0, used), 13, 10, 13, 10)
+    {
+        if ensure_script_offer(input, widths, buffer, window, script) == false { return NativeHead { length: used, status: NeedReceiveReport } }
+        let first = window.first
+        let step = H.append_first_head(head, &buffer[first..window.last], delimiter, used)
+        B.discard(window, step.consumed)
+        used = used + step.consumed
+        if step.complete { return NativeHead { length: used, status: FixedComplete } }
+        if used == head.len { return NativeHead { length: used, status: FixedLimit } }
+        if step.consumed == 0 { return NativeHead { length: used, status: OutsideFixedMode } }
+    }
+    NativeHead { length: used, status: OutsideFixedMode }
+}
+
+function observed_wire_offset(script: &ReceiveScript, window: &B.BufferWindow)
+    -> UnsignedWord imports B = BufferedBytes effects { read(script), read(window) }
+    requires window.first <= window.last and window.last <= script.next
+    ensures result == script.next - window.last + window.first and result <= script.next
+    terminates
+{
+    script.next - window.last + window.first
+}
+
+function checked_wire_offset(input: &Slice<UInt8>, buffer: &Slice<UInt8>, script: &ReceiveScript,
+    window: &B.BufferWindow) -> UnsignedWord imports B = BufferedBytes, X = Bytes
+    effects { read(input), read(buffer), read(script), read(window) }
+{
+    if window.first > window.last or window.last > buffer.len { return 0 }
+    if window.last > script.next or script.next > input.len { return 0 }
+    let start = observed_wire_offset(script, window)
+    let tail = window.last - window.first
+    if X.matching_prefix(&buffer[window.first..window.last], 0, &input[start..script.next]) != tail { return 0 }
+    start
+}
+
+record NativeBody { delivered: UnsignedWord, status: UInt8 }
+record WireOutcome { http_status: UInt16, report: UInt8 }
+
+function read_scripted_body(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    buffer: &mutable Slice<UInt8>, window: &mutable B.BufferWindow, script: &mutable ReceiveScript,
+    body: &mutable C.ClientBodyCursor, outcome: WireOutcome)
+    -> NativeBody imports X = Bytes, C = HttpClient, B = BufferedBytes
+    effects { read(output), write(output), read(wire), read(widths), read(buffer), write(buffer),
+        read(window), write(window), read(script), write(script), read(body), write(body) }
+{
+    let mutable line: [UInt8; 16] = [0; 16]
+    let mutable delivered: UnsignedWord = 0
+    let mutable eof = false
+    while true {
+        if window.first > window.last or window.last > buffer.len {
+            return NativeBody { delivered: delivered, status: FixedNetworkFailure }
+        }
+        let first = window.first
+        let step = C.step_body(body, &mutable line, &buffer[first..window.last], eof)
+        if delivered > output.len or step.payload > output.len - delivered {
+            return NativeBody { delivered: delivered, status: FixedNetworkFailure }
+        }
+        let copied = X.copy(output, delivered, &buffer, first, step.payload)
+        if copied.ok == false { return NativeBody { delivered: delivered, status: FixedNetworkFailure } }
+        B.discard(window, step.consumed)
+        delivered = delivered + step.payload
+        match step.status {
+            ClientBodyWaiting => {
+                if eof or window.first != window.last { return NativeBody { delivered: delivered, status: OutsideFixedMode } }
+                if ensure_script_offer(wire, widths, buffer, window, script) == false {
+                    if script.next == wire.len and outcome.report == EofReport { eof = true }
+                    else {
+                        let report = if script.next == wire.len { outcome.report } else { ZeroProgressReport }
+                        return NativeBody { delivered: delivered, status: body_status(1, 0, report) }
+                    }
+                }
+            },
+            ClientBodyData => {},
+            ClientBodyProgress => {},
+            ClientBodyFinished => {
+                return NativeBody { delivered: delivered, status: body_status(0, outcome.http_status, outcome.report) }
+            },
+            ClientBodyTruncated => { return NativeBody { delivered: delivered, status: FixedTruncated } },
+            ClientBodyLimit => { return NativeBody { delivered: delivered, status: FixedLimit } },
+            ClientBodyMalformed => { return NativeBody { delivered: delivered, status: OutsideFixedMode } },
+        };
+    }
+    NativeBody { delivered: delivered, status: OutsideFixedMode }
+}
+
+record NativeResponse { head_end: UnsignedWord, end: UnsignedWord, delivered: UnsignedWord, status: UInt8 }
+
+function read_native_body(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    capacity: UnsignedWord, head_limit: UnsignedWord, limit: UnsignedWord, report: UInt8, close_mode: Bool)
+    -> NativeResponse imports C = HttpClient, B = BufferedBytes
+    effects { read(output), write(output), read(wire), read(widths) }
+{
+    let mutable input: [UInt8; 64] = [165; 64]
+    let mutable head: [UInt8; 64] = [25; 64]
+    let mutable window = B.filled(0)
+    let mutable script = ReceiveScript { next: 0, part: 0 }
+    if capacity == 0 or capacity > input.len or head_limit == 0 or head_limit > head.len {
+        return NativeResponse { head_end: 0, end: 0, delivered: 0, status: FixedNetworkFailure }
+    }
+    let collected = collect_scripted_head(wire, widths, &mutable input[0..capacity], &mutable window,
+        &mutable script, &mutable head[0..head_limit], &"\r\n\r\n")
+    let head_end = collected.length
+    if collected.status != FixedComplete or head_end > head.len {
+        let end = checked_wire_offset(wire, &input[0..capacity], &script, &window)
+        let terminal = if script.next == wire.len { report } else { ZeroProgressReport }
+        let status = if collected.status == NeedReceiveReport { body_status(1, 0, terminal) } else { collected.status }
+        return NativeResponse { head_end: end, end: end, delivered: 0, status: status }
+    }
+    let response = C.parse_response(&head[0..head_end], ClientGet)
+    if if close_mode { response.kind != ClientCloseBody } else { response.kind != ClientFixedBody } {
+        return NativeResponse { head_end: head_end, end: head_end, delivered: 0, status: OutsideFixedMode }
+    }
+    let mutable body = C.begin_body(response, limit, 4096)
+    let done = read_scripted_body(output, wire, widths, &mutable input[0..capacity], &mutable window, &mutable script,
+        &mutable body, WireOutcome { http_status: response.status, report: report })
+    NativeResponse { head_end: head_end, end: checked_wire_offset(wire, &input[0..capacity], &script, &window),
+        delivered: done.delivered, status: done.status }
+}
+
+function compare_fixed_case(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, expected: UInt8,
+    payload: &Slice<UInt8>, capacity: UnsignedWord, head_limit: UnsignedWord, limit: UnsignedWord, report: UInt8)
+    -> Bool imports X = Bytes effects { read(wire), read(widths), read(payload) }
+{
+    if wire.len > 96 or payload.len > 96 or head_limit == 0 or report > FailedReport { return false }
+    let mutable one: [UInt8; 96] = [165; 96]
+    let mutable other: [UInt8; 96] = [25; 96]
+    let mutable actual: [UInt8; 96] = [77; 96]
+    let unit: [UnsignedWord; 4] = [1, 1, 1, 1]
+    let pair = fixed_response_from_first_head(&mutable one, &mutable other, wire, widths, &unit, head_limit, limit, report)
+    let native = read_native_body(&mutable actual, wire, widths, capacity, head_limit, limit, report, false)
+    if native.head_end != pair.head_end or native.end != pair.end_one or native.delivered != pair.delivered
+        or native.status != expected or pair.status != expected or native.delivered != payload.len { return false }
+    if X.matching_prefix(&actual[0..native.delivered], 0, payload) != payload.len { return false }
+    if X.matching_prefix(&one[0..pair.delivered], 0, payload) != payload.len { return false }
+    if X.matching_prefix(&other[0..pair.delivered], 0, payload) != payload.len { return false }
+    let mutable at = payload.len
+    while at < actual.len {
+        if actual[at] != 77 or one[at] != 165 or other[at] != 25 { return false }
+        at = at + 1
+    }
+    true
+}
+
+function every_fixed_cut(wire: &Slice<UInt8>, expected: UInt8, payload: &Slice<UInt8>, limit: UnsignedWord, report: UInt8)
+    -> Bool effects { read(wire), read(payload) }
+{
+    let mutable cut: UnsignedWord = 1
+    while cut < wire.len {
+        let widths: [UnsignedWord; 2] = [cut, wire.len - cut]
+        if compare_fixed_case(wire, &widths, expected, payload, 64, 64, limit, report) == false { return false }
+        cut = cut + 1
+    }
+    true
+}

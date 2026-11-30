@@ -1,0 +1,910 @@
+// Copyright Bret Taylor
+
+const PROOF_FIXED_HISTORY_SEED: UnsignedWord = 9223372036854775808
+const PROOF_FIXED_SEED_CONTEXT_LIMIT: UnsignedWord = 4
+const PROOF_FIXED_SEED_CONTEXT_WORDS: UnsignedWord = 11
+
+const PROOF_BLOCK_HISTORY: UnsignedWord = 95
+const PROOF_BLOCK_VIEWS: UnsignedWord = 96
+const PROOF_BLOCK_CONFIG: UnsignedWord = 97
+const PROOF_PACKED_BLOCK_CONFIG: UnsignedWord = 122
+const PROOF_BLOCK_INLINE_VIEWS: UnsignedWord = 117
+const PROOF_RANGE_BLOCK_HISTORY: UnsignedWord = 318
+const PROOF_BLOCK_CONTEXT_WORDS: UnsignedWord = 19
+const PROOF_BLOCK_CONTEXT_LIMIT: UnsignedWord = 128
+
+function parse_proof_block_view(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> ProofPlace effects { read(input), read(tokens), read(state), write(state) } {
+    let name = state[0]
+    if identifier_token(input, tokens, name) == false or accept(tokens, state, 1) == false {
+        return ProofPlace { ty: 0, slot: 0, result_value: false }
+    }
+    let place = proof_place(input, tokens, &state, name)
+    if place.result_value or sequence_type(place.ty) == false {
+        return ProofPlace { ty: 0, slot: 0, result_value: false }
+    }
+    place
+}
+
+function add_proof_history_window(state: &mutable Slice<UnsignedWord>, window: &ParsedByteWindow)
+    -> UnsignedWord effects { read(state), write(state), read(window) } {
+    if window.source == 0 { return 0 }
+    let operand = proof_node_row(&state, window.source)
+    // Proof quantifiers can describe a nested initialized subview with a
+    // separate extent. A history window must use only its own start/length.
+    if state[operand + 2] < PROOF_INLINE_OWNED and state[operand + 3] != 0 { return 0 }
+    add_proof_node(state, 0, window.source, window.start, window.length)
+}
+
+function parse_proof_history_padding(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    state[0] = state[0] + 1
+    if accept(tokens, state, '(') == false { return 0 }
+    let message = parse_proof_byte_parts(input, tokens, state)
+    if message.last.source != 0 or accept(tokens, state, ',') == false { return 0 }
+    let first = add_proof_history_window(state, &message.first)
+    let length = parse_proof_expression(input, tokens, state, 0)
+    if first == 0 or length.node == 0 or length.sort != 1 or accept(tokens, state, ',') == false { return 0 }
+    let delimiter = parse_proof_expression(input, tokens, state, 0)
+    if delimiter.node == 0 or delimiter.sort != 1 or accept(tokens, state, ',') == false { return 0 }
+    let trailer = parse_proof_expression(input, tokens, state, 0)
+    if trailer.node == 0 or trailer.sort != 1 or accept(tokens, state, ',') == false { return 0 }
+    let value = parse_proof_expression(input, tokens, state, 0)
+    if value.node == 0 or value.sort != 1 or accept(tokens, state, ')') == false { return 0 }
+    let d = proof_node_row(&state, delimiter.node)
+    let n = proof_node_row(&state, trailer.node)
+    if state[d] != PROOF_LITERAL or state[d + 1] > 255 or state[d + 2] != 0
+        or state[n] != PROOF_LITERAL or state[n + 1] == 0 or state[n + 1] > 8 or state[n + 2] != 0 { return 0 }
+    let padding = add_proof_node(state, length.node, state[d + 1], state[n + 1], value.node)
+    if padding == 0 { return 0 }
+    add_proof_node(state, 0, 2, first, padding)
+}
+
+function parse_fixed_history_seed(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> ProofPlace effects { read(input), read(tokens), read(state), write(state) } {
+    let invalid = ProofPlace { ty: 0, slot: 0, result_value: false }
+    if accept(tokens, state, '[') == false { return invalid }
+    let size = parse_proof_digest_literal(input, tokens, state)
+    if size == 0 or native_width(state[size + 1]) == false
+        or accept(tokens, state, ',') == false { return invalid }
+    let width = state[size + 1]
+    let bound = shift_right(PROOF_WORD_MAX, 64 - width)
+    let mutable first: UnsignedWord = 0
+    let mutable tail: UnsignedWord = 0
+    let mutable count: UnsignedWord = 0
+    while current_token(tokens, &state) != ']' {
+        if count == 8 or current_token(tokens, &state) != 2 { return invalid }
+        let value = parse_proof_digest_literal(input, tokens, state)
+        if value == 0 or state[value + 1] > bound { return invalid }
+        let item = add_proof_node(state, 0, state[value + 1], 0, 0)
+        if item == 0 { return invalid }
+        if tail == 0 { first = item }
+        else { state[proof_node_row(&state, tail)] = item };
+        tail = item
+        count = count + 1
+        if accept(tokens, state, ',') == false and current_token(tokens, &state) != ']' { return invalid }
+    }
+    if count == 0 or accept(tokens, state, ']') == false { return invalid }
+    ProofPlace { ty: slice_code(width, false), slot: PROOF_FIXED_HISTORY_SEED + first, result_value: false }
+}
+
+function parse_proof_block_history(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    let model = state[PARSER_PROOF_MODEL_SCOPE]
+    let model_scope = if model == 0 { 0 } else { state[state[model] + 1] }
+    let active = state[SCOPE_CONTEXT]
+    let refinement = model_scope != 0 and active != 0 and active modulo 2 == 0
+        and scope_binding(model_scope) == scope_binding(active)
+    if model != 0 and refinement == false or accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let name = state[0]
+    if identifier_token(input, tokens, name) == false or accept(tokens, state, 1) == false
+        or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let output_name = state[0]
+    if identifier_token(input, tokens, output_name) == false or accept(tokens, state, 1) == false {
+        return proof_invalid(state)
+    }
+    let root = proof_place(input, tokens, &state, output_name)
+    let projected = current_token(tokens, &state) == '.'
+    let output = parse_proof_window_place(input, tokens, state, &root)
+    if output.result_value and projected == false or sequence_type(output.ty) == false
+        or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let output_operand = if projected {
+        let base = if record_reference(root.ty) { referent_type(root.ty) } else { root.ty }
+        let inline = proof_inline_owner_array(&state, base)
+        if inline == 0 or inline != output.ty or output.slot != root.slot or opaque_visible(&state, base) == false {
+            return proof_invalid(state)
+        }
+        let mode = if root.result_value { PROOF_INLINE_RESULT }
+            else if record_reference(root.ty) { PROOF_INLINE_BORROWED } else { PROOF_INLINE_OWNED }
+        mark_proof_inline_owner(state)
+        add_proof_node(state, PROOF_BYTES_OPERAND, root.slot, mode, array_length(&state, inline))
+    } else { output.slot }
+    let seed_name = state[0]
+    let seed = if current_token(tokens, &state) == '[' { parse_fixed_history_seed(input, tokens, state) }
+        else { parse_proof_block_view(input, tokens, state) }
+    if seed.ty == 0 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    if array_type(seed.ty) {
+        if state[PROOF_SIGNATURE_MODE] != 0 { return proof_invalid(state) }
+        let local = find_local(input, tokens, &state, seed_name)
+        if local == 0 or state[local_record(&state, local - 1) + 3] != 0 { return proof_invalid(state) }
+    }
+    let windowed = token_is(input, tokens, state[0], &"byte_window") or token_is(input, tokens, state[0], &"byte_concat")
+    let message = if token_is(input, tokens, state[0], &"byte_pad") {
+        parse_proof_history_padding(input, tokens, state)
+    } else if windowed {
+        let parts = parse_proof_byte_parts(input, tokens, state)
+        let first = add_proof_history_window(state, &parts.first)
+        let tail = if parts.last.source == 0 { 0 } else { add_proof_history_window(state, &parts.last) }
+        if first == 0 or parts.last.source != 0 and tail == 0 { return proof_invalid(state) }
+        add_proof_node(state, 0, 1, first, tail)
+    } else {
+        let transcript = parse_proof_block_view(input, tokens, state)
+        if transcript.ty != slice_code(8, false) { return proof_invalid(state) }
+        add_proof_node(state, 0, 0, transcript.slot, 0)
+    }
+    if message == 0 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let count = parse_proof_expression(input, tokens, state, 0)
+    if count.node == 0 or count.sort != 1 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let width = parse_proof_expression(input, tokens, state, 0)
+    if width.node == 0 or width.sort != 1 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let explicit_packing = token_is(input, tokens, state[0], &"packed_bytes")
+    if explicit_packing {
+        state[0] = state[0] + 1
+        if accept(tokens, state, '(') == false { return proof_invalid(state) }
+    }
+    let packing = parse_proof_expression(input, tokens, state, 0)
+    if packing.node == 0 or packing.sort != 1 or explicit_packing and accept(tokens, state, ')') == false
+        or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    let width_row = proof_node_row(&state, width.node)
+    let packing_row = proof_node_row(&state, packing.node)
+    if state[width_row] != PROOF_LITERAL or state[packing_row] != PROOF_LITERAL or state[width_row + 1] == 0
+        or state[width_row + 2] != 0 or state[packing_row + 2] != 0 { return proof_invalid(state) }
+    let element = sequence_element(&state, seed.ty)
+    let packed = explicit_packing or state[packing_row + 1] != 0
+    if native_width(element) == false or (seed.ty != slice_code(element, false) and array_type(seed.ty) == false)
+        or (projected and packed == false)
+        or sequence_element(&state, output.ty) != (if packed { 8 } else { element }) {
+        return proof_invalid(state)
+    }
+    let owner = if state[PROOF_SIGNATURE_MODE] != 0 { state[SCOPE_SIGNATURE_OWNER] - 1 } else { state[4] }
+    let context = if refinement { active } else { state[function_record(owner) + 7] }
+    if refinement == false and context != 0 and state[state[PARSER_PRIVATE_OFFSET] + owner] == 0 {
+        return proof_invalid(state)
+    }
+    if state[PARSER_PROOF_MODEL_VALIDATING] == 0 {
+        let tracking = proof_function_row(&state, owner)
+        state[tracking + PROOF_USES_BYTES] = PROOF_HAS_BYTE_REQUIREMENT
+        state[tracking + PROOF_USES_ELEMENTS] = 1
+        state[tracking + PROOF_INDEXED_READS] = 2
+    }
+    let views = add_proof_node(state, if projected { PROOF_BLOCK_INLINE_VIEWS } else { PROOF_BLOCK_VIEWS },
+        output_operand, seed.slot, message)
+    let config = add_proof_node(state, if explicit_packing { PROOF_PACKED_BLOCK_CONFIG } else { PROOF_BLOCK_CONFIG },
+        state[width_row + 1], state[packing_row + 1], element)
+    let operands = add_proof_node(state, PROOF_BLOCK_VIEWS, views, config, count.node)
+    let history = add_proof_node(state, PROOF_BLOCK_HISTORY, name, operands, context)
+    if history == 0 { return proof_invalid(state) }
+    // The arena also stores parser metadata with untagged first words.
+    // Only claims registered here may be treated as block history nodes.
+    if state[PARSER_PROOF_MODEL_VALIDATING] == 0 {
+        let link = add_proof_node(state, 0, history, state[PARSER_PROOF_BLOCK_HISTORIES], 0)
+        if link == 0 { return proof_invalid(state) }
+        state[PARSER_PROOF_BLOCK_HISTORIES] = link
+    }
+    ParsedProof { node: history, sort: PROOF_BYTES_SORT }
+}
+
+// A block history checks the actual operation closure. Keep provider bodies
+// available during caller-object verification, then seal them as stubs.
+function retain_block_history_bodies(state: &mutable Slice<UnsignedWord>) -> ()
+    effects { read(state), write(state) } {
+    if state[PARSER_CALLER_ONLY] == 0 { return }
+    let mutable pending = state[PARSER_PROOF_BLOCK_HISTORIES]
+    while pending != 0 {
+        let link = proof_node_row(&state, pending)
+        let row = proof_node_row(&state, state[link + 1])
+        let context = state[row + 3]
+        if scope_requests_stub(&state, context) {
+            let binding = scope_binding_row(&state, scope_binding(context))
+            state[binding + SCOPE_CHECK_DEFINITION] = 1
+        };
+        pending = state[link + 2]
+    }
+}
+
+function resolve_proof_block_histories(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let mutable pending = state[PARSER_PROOF_BLOCK_HISTORIES]
+    while pending != 0 {
+        let link = proof_node_row(&state, pending)
+        let row = proof_node_row(&state, state[link + 1])
+        let token = state[row + 1]
+        let context = state[row + 3]
+        if state[row] == PROOF_BLOCK_DIGEST and context != 0 and scope_is_contract_root(&state)
+            and scope_has_provider(&state, scope_binding(context)) == false {
+            let binding = scope_binding(context)
+            if find_function_in(input, tokens, &state, token, scope_interface(binding)) != 0
+                or find_generic_function(input, tokens, &state, token, scope_interface(binding)) != 0 {
+                parse_error_at(state, 11, token)
+                return false
+            }
+            state[row + 3] = PROOF_UNBOUND_BLOCK_DIGEST
+        } else {
+            let target = find_function_in(input, tokens, &state, token, context)
+            if target == 0 { parse_error_at(state, 11, token); return false }
+            state[row + 1] = target
+            state[row + 3] = token
+        };
+        pending = state[link + 2]
+    }
+    true
+}
+
+function proof_check_block_history_callees(words: &Slice<UnsignedWord>, parser: &mutable Slice<UnsignedWord>)
+    -> Bool effects { host_io, read(words), read(parser), write(parser) } {
+    let mutable pending = parser[PARSER_PROOF_BLOCK_HISTORIES]
+    let mutable prior: UnsignedWord = 0
+    while pending != 0 {
+        let link = proof_node_row(&parser, pending)
+        let row = proof_node_row(&parser, parser[link + 1])
+        let wire = parser[row + 1]
+        let token = parser[row + 3]
+        if token == PROOF_UNBOUND_BLOCK_DIGEST {
+            if parser[row] != PROOF_BLOCK_DIGEST or scope_is_contract_root(&parser) == false { return false }
+        } else {
+            if wire == 0 or wire > parser[3] { parse_error_at(parser, 17, token); return false }
+            let callee = wire - 1
+            let signature = function_record(callee)
+            let operands = proof_node_row(&parser, parser[row + 2])
+            let digest = parser[row] == PROOF_BLOCK_DIGEST
+            let config = proof_node_row(&parser, parser[operands + (if digest { 3 } else { 2 })])
+            let element = if digest { parser[config + 1] } else { parser[config + 3] }
+            if parser[signature + 1] != 2 or parser[signature + 2] != 1
+                or parser[signature + 8] != slice_code(element, true) or parser[signature + 9] != slice_code(8, false)
+                or proof_record_writes(&parser, signature, 0) == false or proof_record_writes(&parser, signature, 1)
+                or (prior != wire and readonly_local_closure(callee, words, &parser) == false)
+            { parse_error_at(parser, 17, token); return false }
+            let family = proof_history_family_slot(&parser, row)
+            if family != 0 {
+                parser[family] = checked_history_operation(words, &parser, wire, pending)
+            };
+            prior = wire
+        };
+        pending = parser[link + 2]
+    }
+    true
+}
+
+function proof_history_family_slot(parser: &Slice<UnsignedWord>, row: UnsignedWord)
+    -> UnsignedWord effects { read(parser) } {
+    let operands = proof_node_row(parser, parser[row + 2])
+    if parser[row] == PROOF_BLOCK_DIGEST { return proof_node_row(parser, parser[operands + 3]) }
+    let views = proof_node_row(parser, parser[operands + 1])
+    let source = proof_node_row(parser, parser[views + 3])
+    if parser[source + 1] == 2 { source } else { 0 }
+}
+
+// The body identity applies only to complete logical histories. A history
+// over physical storage must still name the actual function that ran.
+function checked_history_operation(words: &Slice<UnsignedWord>, parser: &Slice<UnsignedWord>,
+    operation: UnsignedWord, pending: UnsignedWord) -> UnsignedWord
+    effects { host_io, read(words), read(parser) } {
+    let mutable other = parser[PARSER_PROOF_BLOCK_HISTORIES]
+    while other != pending {
+        let link = proof_node_row(parser, other)
+        let row = proof_node_row(parser, parser[link + 1])
+        let family = proof_history_family_slot(parser, row)
+        if family != 0 and parser[family] != 0
+            and runtime_identical_closures(operation, parser[family], words, parser) { return parser[family] }
+        other = parser[link + 2]
+    }
+    operation
+}
+
+function proof_same_block_operation(left: UnsignedWord, right: UnsignedWord, a: UnsignedWord,
+    b: UnsignedWord) -> Bool {
+    left == right or a != 0 and a == b
+}
+
+record HistoryMessage {
+    first: SequenceAddress,
+    split: UnsignedWord,
+    tail: SequenceAddress,
+}
+
+record HistorySpan {
+    start: SequenceAddress,
+    length: UnsignedWord,
+}
+
+record HistoryPadding {
+    length: UnsignedWord,
+    extent: UnsignedWord,
+    delimiter: UnsignedWord,
+    trailer_bytes: UnsignedWord,
+    value: UnsignedWord,
+    operation: UnsignedWord,
+}
+
+function empty_history_padding() -> HistoryPadding {
+    HistoryPadding { length: 0, extent: 0, delimiter: 0, trailer_bytes: 0, value: 0, operation: 0 }
+}
+
+record BlockHistoryView {
+    output: SequenceAddress,
+    seed: SequenceAddress,
+    seed_length: UnsignedWord,
+    output_length: UnsignedWord,
+    output_capacity: UnsignedWord,
+    callee: UnsignedWord,
+    element: UnsignedWord,
+    packed: Bool,
+    count: UnsignedWord,
+    width: UnsignedWord,
+}
+
+function proof_fixed_history_seed(
+    list: UnsignedWord, width: UnsignedWord, parser: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> ProofByteWindow effects { read(parser), read(engine), write(engine) } {
+    let absent = ProofByteWindow { content: 0, start: 0, extent: 0 }
+    let mutable words: [UnsignedWord; 8] = [0; 8]
+    let mutable count: UnsignedWord = 0
+    let mutable node = list
+    while node != 0 {
+        if count == words.len { return absent }
+        let row = proof_node_row(parser, node)
+        words[count] = parser[row + 1]
+        count = count + 1
+        node = parser[row]
+    }
+    let used = engine[PROOF_FIXED_SEED_CONTEXTS]
+    let zero = proof_term_constant(0, engine)
+    let extent = proof_term_constant(count, engine)
+    if count == 0 or zero == 0 or extent == 0 { return absent }
+    let mutable known: UnsignedWord = 0
+    while known < used {
+        let row = PROOF_FIXED_SEED_CONTEXTS + 1 + PROOF_FIXED_SEED_CONTEXT_WORDS * known
+        if engine[row + 1] == width and engine[row + 2] == count {
+            let mutable i: UnsignedWord = 0
+            while i < count and words[i] == engine[row + 3 + i] { i = i + 1 }
+            if i == count { return ProofByteWindow { content: engine[row], start: zero, extent: extent } }
+        }
+        known = known + 1
+    }
+    if used >= PROOF_FIXED_SEED_CONTEXT_LIMIT or count > PROOF_SEQUENCE_CAPACITY - engine[PROOF_SEQUENCE_START] {
+        proof_budget_exhausted(engine);
+        return absent
+    }
+    let row = PROOF_FIXED_SEED_CONTEXTS + 1 + PROOF_FIXED_SEED_CONTEXT_WORDS * used
+    let content = proof_bytes_version(engine)
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let at = proof_term_constant(i, engine)
+        let word = proof_term_constant(words[i], engine)
+        if at == 0 or word == 0 or proof_remember_sequence(content, at, width, word, engine) == false {
+            return absent
+        }
+        engine[row + 3 + i] = words[i]
+        i = i + 1
+    }
+    engine[row] = content
+    engine[row + 1] = width
+    engine[row + 2] = count
+    engine[PROOF_FIXED_SEED_CONTEXTS] = used + 1
+    ProofByteWindow { content: content, start: zero, extent: extent }
+}
+
+function proof_block_history_view(row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>) -> BlockHistoryView effects { host_io, read(parser), read(flow), read(engine), write(engine) } {
+    let operands = proof_node_row(parser, parser[row + 2])
+    let views = proof_node_row(parser, parser[operands + 1])
+    let config = proof_node_row(parser, parser[operands + 2])
+    let packing = parser[config + 2]
+    let packed = packing != 0 or parser[config] == PROOF_PACKED_BLOCK_CONFIG
+    let zero = proof_term_constant(0, engine)
+    let element = parser[config + 3]
+    let seed_operand = parser[views + 2]
+    let seed = if seed_operand >= PROOF_FIXED_HISTORY_SEED {
+        proof_fixed_history_seed(seed_operand - PROOF_FIXED_HISTORY_SEED, element, parser, engine)
+    } else {
+        let slot = PROOF_LOCAL_BASE + seed_operand
+        let address = proof_bytes_address(flow[slot], zero, flow, engine, false)
+        ProofByteWindow { content: address.root, start: address.index, extent: flow[slot + 1] }
+    }
+    let length = seed.extent
+    let output_length = if packed == false { length } else {
+        proof_term_arithmetic(22, length, proof_term_constant(element / 8, engine), engine)
+    }
+    let offset = proof_term_constant(packing, engine)
+    let output = if parser[views] == PROOF_BLOCK_INLINE_VIEWS {
+        proof_bytes_window(parser[views + 1], offset, parser, flow, engine)
+    } else {
+        let slot = PROOF_LOCAL_BASE + parser[views + 1]
+        let address = proof_bytes_address(flow[slot], offset, flow, engine, false)
+        ProofByteWindow { content: address.root, start: address.index, extent: flow[slot + 1] }
+    }
+    BlockHistoryView {
+        output: SequenceAddress { root: output.content, index: output.start },
+        seed: SequenceAddress { root: seed.content, index: seed.start },
+        seed_length: length, output_length: output_length, output_capacity: output.extent,
+        callee: parser[row + 1] - 1,
+        element: element, packed: packed, count: proof_expression(parser[operands + 3], parser, flow, engine, false),
+        width: parser[config + 1],
+    }
+}
+
+function proof_block_context(view: &BlockHistoryView, message: &HistoryMessage, padding: &HistoryPadding,
+    engine: &mutable Slice<UnsignedWord>) -> UnsignedWord effects { read(view), read(message), read(padding), read(engine), write(engine) } {
+    let used = engine[PROOF_BLOCK_CONTEXTS]
+    if used >= PROOF_BLOCK_CONTEXT_LIMIT { return proof_budget_exhausted(engine) }
+    let row = PROOF_BLOCK_CONTEXTS + 1 + used * PROOF_BLOCK_CONTEXT_WORDS
+    engine[row] = view.callee
+    engine[row + 1] = view.element
+    engine[row + 2] = if view.packed { 1 } else { 0 }
+    engine[row + 3] = view.seed.root
+    engine[row + 4] = view.seed.index
+    engine[row + 5] = view.seed_length
+    engine[row + 6] = message.first.root
+    engine[row + 7] = message.first.index
+    engine[row + 8] = view.count
+    engine[row + 9] = view.width
+    engine[row + 10] = message.split
+    engine[row + 11] = message.tail.root
+    engine[row + 12] = message.tail.index
+    engine[row + 13] = padding.length
+    engine[row + 14] = padding.extent
+    engine[row + 15] = padding.delimiter
+    engine[row + 16] = padding.trailer_bytes
+    engine[row + 17] = padding.value
+    engine[row + 18] = padding.operation
+    engine[PROOF_BLOCK_CONTEXTS] = used + 1
+    row
+}
+
+function proof_history_bytes(query: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(query), read(flow), read(engine), write(engine) } {
+    proof_bytes_known(query, flow, engine) or proof_byte_frame_holds(query, PROOF_RANGE_BYTES, flow, engine)
+}
+
+function proof_history_message(context: UnsignedWord, engine: &Slice<UnsignedWord>) -> HistoryMessage
+    effects { read(engine) }
+{
+    HistoryMessage {
+        first: SequenceAddress { root: engine[context + 6], index: engine[context + 7] },
+        split: engine[context + 10],
+        tail: SequenceAddress { root: engine[context + 11], index: engine[context + 12] },
+    }
+}
+
+// Use the actual immutable version and offset of the active fragment.
+function proof_history_span(
+    message: &HistoryMessage, offset: UnsignedWord, length: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> HistorySpan effects { read(message), read(flow), read(engine), write(engine) } {
+    if message.split == 0 {
+        return HistorySpan {
+            start: SequenceAddress { root: message.first.root, index: proof_term_arithmetic(20, message.first.index, offset, engine) },
+            length: length,
+        }
+    }
+    if proof_bytes_compare(35, offset, message.split, flow, engine) {
+        let beyond = proof_term_arithmetic(21, offset, message.split, engine)
+        return HistorySpan {
+            start: SequenceAddress { root: message.tail.root, index: proof_term_arithmetic(20, message.tail.index, beyond, engine) },
+            length: length,
+        }
+    }
+    let remaining = proof_term_arithmetic(21, message.split, offset, engine)
+    let available = if proof_bytes_compare(33, length, remaining, flow, engine) { length }
+        else if proof_bytes_compare(33, remaining, length, flow, engine) { remaining } else { 0 }
+    HistorySpan {
+        start: SequenceAddress { root: message.first.root, index: proof_term_arithmetic(20, message.first.index, offset, engine) },
+        length: available,
+    }
+}
+
+function proof_history_messages_equal(
+    left: &HistoryMessage, right: &HistoryMessage, left_at: UnsignedWord, right_at: UnsignedWord, length: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(left), read(right), read(flow), read(engine), write(engine) } {
+    if left.first.root == right.first.root and proof_term_same(left.first.index, right.first.index, &engine)
+        and left.split == right.split and left.tail.root == right.tail.root and left.tail.index == right.tail.index
+        and proof_term_same(left_at, right_at, &engine) { return true }
+    if left.split == 0 and right.split == 0 {
+        let single = ProofByteRange {
+            destination: left.first.root, start: proof_term_arithmetic(20, left.first.index, left_at, engine),
+            source: right.first.root, offset: proof_term_arithmetic(20, right.first.index, right_at, engine),
+            length: length, kind: PROOF_RANGE_BYTES, guard: 0,
+        }
+        return proof_history_bytes(&single, flow, engine)
+    }
+    let zero = proof_term_constant(0, engine)
+    let mutable remaining = length
+    let mutable x = left_at
+    let mutable y = right_at
+    let mutable pieces: UnsignedWord = 0
+    // At most two cuts can split the common window.
+    while pieces < 3 {
+        if proof_bytes_compare(30, remaining, zero, flow, engine) { return true }
+        let a = proof_history_span(left, x, remaining, flow, engine)
+        let b = proof_history_span(right, y, remaining, flow, engine)
+        let overlap = if proof_bytes_compare(33, a.length, b.length, flow, engine) { a.length }
+            else if proof_bytes_compare(33, b.length, a.length, flow, engine) { b.length } else { 0 }
+        if proof_bytes_compare(35, overlap, zero, flow, engine) == false { return false }
+        let part = ProofByteRange { destination: a.start.root, start: a.start.index, source: b.start.root, offset: b.start.index,
+            length: overlap, kind: PROOF_RANGE_BYTES, guard: 0 }
+        if proof_history_bytes(&part, flow, engine) == false { return false }
+        x = proof_term_arithmetic(20, x, overlap, engine)
+        y = proof_term_arithmetic(20, y, overlap, engine)
+        remaining = proof_term_arithmetic(21, remaining, overlap, engine)
+        pieces = pieces + 1
+    }
+    proof_bytes_compare(30, remaining, zero, flow, engine)
+}
+
+function proof_same_history_transcript(
+    left: &HistoryMessage, right: &HistoryMessage, count: UnsignedWord, width: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(left), read(right), read(flow), read(engine), write(engine) } {
+    let zero = proof_term_constant(0, engine)
+    let bytes = proof_term_arithmetic(22, count, proof_term_constant(width, engine), engine)
+    proof_history_messages_equal(left, right, zero, zero, bytes, flow, engine)
+}
+
+function proof_history_codec(words: &SequenceAddress, packed: &SequenceAddress, length: UnsignedWord, element: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>) -> Bool effects { read(words), read(packed), read(flow), read(engine), write(engine) } {
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    let width = proof_term_constant(element / 8, engine)
+    let bytes = proof_term_arithmetic(22, length, width, engine)
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], &engine)
+        i = i - 1
+        if known.kind == PROOF_RANGE_FOLD_PREFIX and engine[known.source + 3] == element
+            and engine[known.source + 4] == element / 8 and engine[known.source + 5] == element / 8
+            and engine[known.source + 6] == 256 and engine[known.source + 7] == 0
+            and proof_frame_guard(known.guard, flow, engine) and proof_bytes_compare(33, length, known.length, flow, engine) {
+            let data = ProofByteRange { destination: packed.root, start: packed.index, source: known.destination,
+                offset: known.start, length: bytes, kind: PROOF_RANGE_BYTES, guard: 0 }
+            let values = ProofByteRange { destination: words.root, start: words.index, source: engine[known.source],
+                offset: engine[known.source + 1], length: length, kind: proof_elements_frame_kind(element), guard: 0 }
+            if proof_history_bytes(&data, flow, engine) and proof_elements_frame_holds(&values, flow, engine) { return true }
+        }
+    }
+    // A fixed small seed can also be paired with individual radix facts.
+    // Never guess an element that is missing in the typed seed snapshot.
+    let literal = proof_term_value(length, &engine)
+    let cells = if literal.valid {
+        if literal.high != 0 { return false }
+        literal.low
+    } else {
+        let mutable count: UnsignedWord = 1
+        while count <= PROOF_EAGER_LITERAL_READS
+            and proof_bytes_compare(30, length, proof_term_constant(count, engine), flow, engine) == false {
+            count = count + 1
+        }
+        count
+    }
+    if cells == 0 or cells > PROOF_EAGER_LITERAL_READS { return false }
+    let zero = proof_term_constant(0, engine)
+    let mutable at: UnsignedWord = 0
+    while at < cells {
+        let index = proof_term_constant(at, engine)
+        let word = proof_term_arithmetic(20, words.index, index, engine)
+        let expected = proof_observed_sequence(words.root, word, element, &engine)
+        if expected == 0 { return false }
+        let bytes_at = proof_term_arithmetic(22, index, width, engine)
+        let start = proof_term_arithmetic(20, packed.index, bytes_at, engine)
+        let range = ProofByteRange { destination: packed.root, start: start, source: 0, offset: zero,
+            length: width, kind: PROOF_RANGE_FOLD, guard: 0 }
+        let values = ProofFoldValues { initial: zero, expected: expected, radix: 256, bias: 0 }
+        if start == 0 or proof_fold_holds(&range, &values, flow, engine) == false { return false }
+        at = at + 1
+    }
+    true
+}
+
+function proof_history_seed_cells(view: &BlockHistoryView, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(view), read(flow), read(engine), write(engine) } {
+    // Each checked cell needs one observation from each exact version.
+    let cell_limit = PROOF_EAGER_LITERAL_READS / 2
+    let mutable cells: UnsignedWord = 1
+    while cells <= cell_limit and proof_bytes_compare(30, view.seed_length, proof_term_constant(cells, engine), flow, engine) == false {
+        cells = cells + 1
+    }
+    if cells > cell_limit { return false }
+    let mutable i: UnsignedWord = 0
+    while i < cells {
+        let at = proof_term_constant(i, engine)
+        let output = SequenceAddress { root: view.output.root, index: proof_term_arithmetic(20, view.output.index, at, engine) }
+        let seed = SequenceAddress { root: view.seed.root, index: proof_term_arithmetic(20, view.seed.index, at, engine) }
+        let mutable actual = proof_observed_sequence(output.root, output.index, view.element, &engine)
+        if actual == 0 { actual = proof_read_sequence_write(output, view.element, flow, engine) }
+        let expected = proof_observed_sequence(seed.root, seed.index, view.element, &engine)
+        if actual == 0 or expected == 0 or proof_bytes_compare(30, actual, expected, flow, engine) == false { return false }
+        i = i + 1
+    }
+    true
+}
+
+function proof_known_history_padding(context: UnsignedWord, engine: &Slice<UnsignedWord>) -> HistoryPadding
+    effects { read(engine) } {
+    HistoryPadding { length: engine[context + 13], extent: engine[context + 14],
+        delimiter: engine[context + 15], trailer_bytes: engine[context + 16], value: engine[context + 17], operation: engine[context + 18] }
+}
+
+function proof_history_matches_padding(physical: &HistoryMessage, logical: &HistoryMessage, pad: &HistoryPadding,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(physical), read(logical), read(pad), read(flow), read(engine), write(engine) } {
+    if physical.split == 0 { return false }
+    let tail = proof_term_arithmetic(21, pad.length, physical.split, engine)
+    let one = proof_term_constant(1, engine)
+    let zero = proof_term_constant(0, engine)
+    let after_delimiter = proof_term_arithmetic(20, tail, one, engine)
+    let width = proof_term_constant(pad.trailer_bytes, engine)
+    let suffix_extent = proof_term_arithmetic(21, pad.extent, physical.split, engine)
+    let trailer = proof_term_arithmetic(21, suffix_extent, width, engine)
+    let zeros = proof_term_arithmetic(21, trailer, after_delimiter, engine)
+    if proof_bytes_compare(33, zero, tail, flow, engine) == false
+        or proof_bytes_compare(33, zero, zeros, flow, engine) == false { return false }
+    let first_range = ProofByteRange {
+        destination: physical.first.root, source: logical.first.root, start: physical.first.index,
+        offset: logical.first.index, length: physical.split, kind: PROOF_RANGE_BYTES, guard: 0,
+    }
+    if proof_history_bytes(&first_range, flow, engine) == false { return false }
+    let pending = ProofByteRange {
+        destination: physical.tail.root, source: logical.first.root, start: physical.tail.index,
+        offset: proof_term_arithmetic(20, logical.first.index, physical.split, engine),
+        length: tail, kind: PROOF_RANGE_BYTES, guard: 0,
+    }
+    if proof_history_bytes(&pending, flow, engine) == false { return false }
+    let place = proof_term_arithmetic(20, physical.tail.index, tail, engine)
+    let actual = proof_equivalent_sequence_point(physical.tail.root, place, 8, flow, engine)
+    if proof_bytes_compare(30, actual, proof_term_constant(pad.delimiter, engine), flow, engine) == false { return false }
+    let zero_start = proof_term_arithmetic(20, physical.tail.index, after_delimiter, engine)
+    let zero_range = ProofByteRange { destination: physical.tail.root, start: zero_start, source: 8,
+        offset: zero, length: zeros, kind: 30, guard: 0 }
+    if proof_bytes_compare(30, zeros, zero, flow, engine) == false
+        and proof_prefix_coverage(&zero_range, flow, engine) == false { return false }
+    let length_start = proof_term_arithmetic(20, physical.tail.index, trailer, engine)
+    let encoding = ProofByteRange { destination: physical.tail.root, start: length_start, source: 0,
+        offset: zero, length: width, kind: PROOF_RANGE_FOLD, guard: 0 }
+    let values = ProofFoldValues { initial: zero, expected: pad.value, radix: 256, bias: 0 }
+    proof_fold_holds(&encoding, &values, flow, engine)
+}
+
+function proof_history_with_padding(left: &HistoryMessage, right: &HistoryMessage, a: &HistoryPadding,
+    b: &HistoryPadding, count: UnsignedWord, width: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(left), read(right), read(a), read(b), read(flow), read(engine), write(engine) } {
+    if a.trailer_bytes == 0 and b.trailer_bytes == 0 {
+        return proof_same_history_transcript(left, right, count, width, flow, engine)
+    }
+    if a.trailer_bytes == 0 { return proof_history_matches_padding(left, right, b, flow, engine) }
+    if b.trailer_bytes == 0 { return proof_history_matches_padding(right, left, a, flow, engine) }
+    if a.delimiter != b.delimiter or a.trailer_bytes != b.trailer_bytes
+        or proof_bytes_compare(30, a.extent, b.extent, flow, engine) == false
+        or proof_bytes_compare(30, a.length, b.length, flow, engine) == false
+        or proof_bytes_compare(30, a.value, b.value, flow, engine) == false { return false }
+    let zero = proof_term_constant(0, engine)
+    proof_history_messages_equal(left, right, zero, zero, a.length, flow, engine)
+}
+
+function proof_block_history_holds(view: &BlockHistoryView, transcript: &HistoryMessage, padding: &HistoryPadding,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(view), read(transcript), read(padding), read(flow), read(engine), write(engine) } {
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], &engine)
+        i = i - 1
+        let c = known.source
+        if known.kind == PROOF_RANGE_BLOCK_HISTORY
+            and proof_same_block_operation(engine[c] + 1, view.callee + 1, engine[c + 18], padding.operation)
+            and engine[c + 1] == view.element
+            and engine[c + 3] == view.seed.root and engine[c + 9] == view.width
+            and proof_term_same(engine[c + 4], view.seed.index, &engine)
+            and proof_frame_guard(known.guard, flow, engine)
+            and proof_bytes_compare(30, view.count, engine[c + 8], flow, engine)
+            and proof_bytes_compare(30, view.seed_length, engine[c + 5], flow, engine) {
+            let prior_message = proof_history_message(c, &engine)
+            let prior_padding = proof_known_history_padding(c, &engine)
+            if proof_history_with_padding(&prior_message, transcript, &prior_padding, padding, view.count, view.width, flow, engine) {
+                let prior = SequenceAddress { root: known.destination, index: known.start }
+                if view.packed and engine[c + 2] == 0 {
+                    if proof_history_codec(&prior, &view.output, view.seed_length, view.element, flow, engine) { return true }
+                } else if view.packed == false and engine[c + 2] != 0 {
+                    if proof_history_codec(&view.output, &prior, view.seed_length, view.element, flow, engine) { return true }
+                } else {
+                    let range = ProofByteRange { destination: view.output.root, start: view.output.index, source: prior.root,
+                        offset: prior.index, length: view.output_length,
+                        kind: if view.packed { PROOF_RANGE_BYTES } else { proof_elements_frame_kind(view.element) }, guard: 0 }
+                    if view.packed and proof_history_bytes(&range, flow, engine)
+                        or view.packed == false and proof_elements_frame_holds(&range, flow, engine) { return true }
+                }
+            }
+        }
+    }
+    if proof_bytes_compare(30, view.count, proof_term_constant(0, engine), flow, engine) {
+        if view.packed { return proof_history_codec(&view.seed, &view.output, view.seed_length, view.element, flow, engine) }
+        let zero = ProofByteRange { destination: view.output.root, start: view.output.index, source: view.seed.root,
+            offset: view.seed.index, length: view.seed_length, kind: proof_elements_frame_kind(view.element), guard: 0 }
+        return proof_elements_frame_holds(&zero, flow, engine) or proof_history_seed_cells(view, flow, engine)
+    }
+    false
+}
+
+function proof_block_history_step(view: &BlockHistoryView, transcript: &HistoryMessage, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(view), read(transcript), read(flow), read(engine), write(engine) } {
+    if view.packed { return false }
+    let call = proof_mutable_call_origin(view.output.root, &engine)
+    if call == 0 or engine[call + 1] != view.callee or engine[call + 2] != view.element
+        or proof_bytes_compare(30, view.output.index, engine[call + 3], flow, engine) == false
+        or proof_bytes_compare(30, view.seed_length, engine[call + 5], flow, engine) == false { return false }
+    let width = proof_term_constant(view.width, engine)
+    let prior_count = proof_term_arithmetic(21, view.count, proof_term_constant(1, engine), engine)
+    if proof_bytes_compare(30, width, engine[call + 8], flow, engine) == false
+        or proof_bytes_compare(35, prior_count, proof_term_constant(0, engine), flow, engine) == false { return false }
+    let before = proof_term_arithmetic(22, prior_count, width, engine)
+    let block = HistoryMessage {
+        first: SequenceAddress { root: engine[call + 6], index: engine[call + 7] },
+        split: 0, tail: SequenceAddress { root: 0, index: 0 },
+    }
+    let zero = proof_term_constant(0, engine)
+    if proof_history_messages_equal(&block, transcript, zero, before, width, flow, engine) == false { return false }
+    let prior = BlockHistoryView {
+        output: SequenceAddress { root: engine[call + 4], index: engine[call + 3] }, seed: view.seed,
+        seed_length: view.seed_length, output_length: view.output_length, output_capacity: view.output_capacity,
+        callee: view.callee, element: view.element, packed: false,
+        count: prior_count, width: view.width,
+    }
+    let padding = empty_history_padding()
+    proof_block_history_holds(&prior, transcript, &padding, flow, engine)
+}
+
+function proof_history_window(row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord) -> HistorySpan
+    effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let start = proof_expression(parser[row + 2], parser, &flow, engine, false)
+    let length = proof_expression(parser[row + 3], parser, &flow, engine, false)
+    let view = proof_bytes_window(parser[row + 1], start, parser, &flow, engine)
+    let absent = SequenceAddress { root: 0, index: 0 }
+    if view.content == 0 or view.start == 0 or start == 0 or length == 0 {
+        return HistorySpan { start: absent, length: 0 }
+    }
+    let bounded = if guard == 0 { proof_bytes_bounds(start, length, view.extent, &flow, engine) }
+        else { proof_bytes_assume_bounds(start, length, view.extent, guard, flow, engine) }
+    if bounded == false { return HistorySpan { start: absent, length: 0 } }
+    HistorySpan { start: SequenceAddress { root: view.content, index: view.start }, length: length }
+}
+
+function proof_padding_requirements(pad: &HistoryPadding, in_bytes: UnsignedWord, engine: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(pad), read(engine), write(engine) } {
+    let width = pad.trailer_bytes
+    let minimum = proof_term_arithmetic(20, pad.length, proof_term_constant(width + 1, engine), engine)
+    let maximum = if width == 8 { PROOF_WORD_MAX } else { shift_left(1, width * 8) - 1 }
+    let extent = proof_compare(30, in_bytes, pad.extent, engine)
+    let room = proof_compare(33, minimum, pad.extent, engine)
+    let low = proof_compare(33, proof_term_constant(0, engine), pad.value, engine)
+    let high = proof_compare(33, pad.value, proof_term_constant(maximum, engine), engine)
+    proof_predicate_combine(40, proof_predicate_combine(40, extent, room, engine),
+        proof_predicate_combine(40, low, high, engine), engine)
+}
+
+function proof_block_history_formula(row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let view = proof_block_history_view(row, parser, &flow, engine)
+    let mutable padding = empty_history_padding()
+    if view.output.root == 0 or view.output.index == 0 or view.seed.root == 0 or view.seed.index == 0
+        or view.count == 0 or view.output_length == 0 { return false }
+    let operands = proof_node_row(parser, parser[row + 2])
+    let views = proof_node_row(parser, parser[operands + 1])
+    let config = proof_node_row(parser, parser[operands + 2])
+    let source = proof_node_row(parser, parser[views + 3])
+    let zero = proof_term_constant(0, engine)
+    let absent = SequenceAddress { root: 0, index: 0 }
+    let mutable extent: UnsignedWord = 0
+    let mutable transcript = HistoryMessage { first: absent, split: 0, tail: absent }
+    if parser[source + 1] == 0 {
+        let slot = PROOF_LOCAL_BASE + parser[source + 2]
+        transcript.first = proof_bytes_address(flow[slot], zero, &flow, engine, false)
+        extent = flow[slot + 1]
+    } else {
+        let first = proof_node_row(parser, parser[source + 2])
+        let width = proof_history_window(first, parser, flow, engine, guard)
+        if width.length == 0 { return false }
+        extent = width.length
+        transcript.first = width.start
+        if parser[source + 1] == 2 {
+            let pad = proof_node_row(parser, parser[source + 3])
+            let padded_length = proof_expression(parser[pad], parser, &flow, engine, false)
+            let value = proof_expression(parser[pad + 3], parser, &flow, engine, false)
+            if padded_length == 0 or value == 0 { return false }
+            padding = HistoryPadding { length: extent, extent: padded_length,
+                delimiter: parser[pad + 1], trailer_bytes: parser[pad + 2], value: value, operation: parser[source] }
+            extent = padded_length
+        } else if parser[source + 3] != 0 {
+            let tail = proof_history_window(proof_node_row(parser, parser[source + 3]), parser, flow, engine, guard)
+            if tail.length == 0 { return false }
+            transcript.tail = tail.start
+            transcript.split = extent
+            extent = proof_term_arithmetic(20, extent, tail.length, engine)
+        }
+    }
+    if transcript.first.root == 0 or transcript.first.index == 0 or extent == 0 { return false }
+    let capacity = view.output_capacity
+    let in_bytes = proof_term_arithmetic(22, view.count, proof_term_constant(view.width, engine), engine)
+    let shift = proof_term_constant(parser[config + 2], engine)
+    if padding.trailer_bytes != 0 {
+        let requirements = proof_padding_requirements(&padding, in_bytes, engine)
+        if requirements == 0 { return false }
+        if guard == 0 {
+            if proof_establish(&flow, requirements, true, engine) == false { return false }
+        } else {
+            let guarded = proof_predicate_combine(41, proof_predicate_negate(guard, engine), requirements, engine)
+            if guarded == 0 or proof_fact(flow, guarded, true) == false { return false }
+        }
+    }
+    if guard == 0 {
+        return proof_bytes_bounds(zero, in_bytes, extent, &flow, engine)
+            and proof_bytes_bounds(shift, view.output_length, capacity, &flow, engine)
+            and (proof_block_history_holds(&view, &transcript, &padding, &flow, engine)
+                    or padding.trailer_bytes == 0 and proof_block_history_step(&view, &transcript, &flow, engine))
+    }
+    if proof_bytes_assume_bounds(zero, in_bytes, extent, guard, flow, engine) == false
+        or proof_bytes_assume_bounds(shift, view.output_length, capacity, guard, flow, engine) == false { return false }
+    let context = proof_block_context(&view, &transcript, &padding, engine)
+    if context == 0 { return false }
+    let fact = ProofByteRange { destination: view.output.root, start: view.output.index, source: context,
+        offset: zero, length: view.output_length, kind: PROOF_RANGE_BLOCK_HISTORY, guard: guard }
+    proof_bytes_add(&fact, flow, engine)
+}
+
+function proof_block_history_match(fact: &ProofByteRange, root: UnsignedWord, at: UnsignedWord, length: UnsignedWord,
+    kind: UnsignedWord, element: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(fact), read(flow), read(engine), write(engine) } {
+    if fact.kind != PROOF_RANGE_BLOCK_HISTORY or fact.destination != root { return false }
+    let c = fact.source
+    let expected = if engine[c + 2] != 0 { PROOF_RANGE_BYTES } else { proof_elements_frame_kind(engine[c + 1]) }
+    kind == expected and (engine[c + 2] != 0 or engine[c + 1] == element)
+        and proof_frame_guard(fact.guard, flow, engine)
+        and proof_bytes_compare(30, at, fact.start, flow, engine)
+        and proof_bytes_compare(33, length, fact.length, flow, engine)
+}
+
+function proof_block_histories_equal(query: &ProofByteRange, element: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(query), read(flow), read(engine), write(engine) } {
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let a = proof_bytes_fact(flow[base + i], &engine)
+        i = i - 1
+        if proof_block_history_match(&a, query.destination, query.start, query.length, query.kind, element, flow, engine) {
+            let mutable j = flow[base]
+            while j != 0 {
+                let b = proof_bytes_fact(flow[base + j], &engine)
+                j = j - 1
+                if proof_block_history_match(&b, query.source, query.offset, query.length, query.kind, element, flow, engine) {
+                    let x = a.source
+                    let y = b.source
+                    if proof_same_block_operation(engine[x] + 1, engine[y] + 1, engine[x + 18], engine[y + 18])
+                        and engine[x + 1] == engine[y + 1] and engine[x + 2] == engine[y + 2]
+                        and engine[x + 3] == engine[y + 3] and engine[x + 9] == engine[y + 9]
+                        and proof_term_same(engine[x + 4], engine[y + 4], &engine)
+                        and proof_bytes_compare(30, engine[x + 5], engine[y + 5], flow, engine)
+                        and proof_bytes_compare(30, engine[x + 8], engine[y + 8], flow, engine) {
+                        let left_message = proof_history_message(x, &engine)
+                        let right_message = proof_history_message(y, &engine)
+                        let left_padding = proof_known_history_padding(x, &engine)
+                        let right_padding = proof_known_history_padding(y, &engine)
+                        if proof_history_with_padding(&left_message, &right_message, &left_padding, &right_padding,
+                            engine[x + 8], engine[x + 9], flow, engine) { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}

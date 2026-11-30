@@ -1,0 +1,484 @@
+// Copyright Bret Taylor
+
+// Keep local words in caller-saved registers across the control flow of small
+// leaves. A temporary's operand slot gives its register unless the operand
+// can instead refer to an unchanged local register.
+const A64_REGISTER_LOCAL_COUNT: UnsignedWord = 8
+const A64_REGISTER_RECORD_LOCALS: UnsignedWord = 12
+const A64_REGISTER_OPERAND_COUNT: UnsignedWord = 8
+const A64_REGISTER_RECORD_LIMIT: UnsignedWord = 128
+const A64_REGISTER_NO_LENGTH: UnsignedWord = 32
+
+record A64RegisterLeaf {
+    start: UnsignedWord,
+    end: UnsignedWord,
+    depth: UnsignedWord,
+    literal16: UnsignedWord,
+    literal17: UnsignedWord,
+    bound_branch: UnsignedWord,
+    bound_index: UnsignedWord,
+    bound_length: UnsignedWord,
+    loop_header: UnsignedWord,
+    loop_exit: UnsignedWord,
+    loop_body: UnsignedWord,
+    loop_comparison: UnsignedWord,
+    loop_condition: UnsignedWord,
+    record_mode: Bool,
+}
+
+function a64_empty_register_leaf() -> A64RegisterLeaf {
+    A64RegisterLeaf {
+        start: 0, end: 0, depth: 0, literal16: 0, literal17: 0,
+        bound_branch: 0, bound_index: 0, bound_length: 0,
+        loop_header: 0, loop_exit: 0, loop_body: 0, loop_comparison: 0, loop_condition: 0, record_mode: false,
+    }
+}
+
+function a64_register_local(slot: UnsignedWord) -> UnsignedWord {
+    if slot == 0 { 8 }
+    else if slot < A64_REGISTER_LOCAL_COUNT { 10 + slot } else { 15 - slot }
+}
+
+function a64_register_move(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    destination: UnsignedWord, source: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    if destination != source { a64_write(code, state, A64_MOV_REGISTER + 65536 * source + destination) }
+}
+
+function a64_register_backedge(words: &Slice<UnsignedWord>, start: UnsignedWord, branch: UnsignedWord)
+    -> Bool effects { read(words) } {
+    let label = words[branch + 1]
+    let mutable at = start
+    while at < branch {
+        if words[at] == 7 and words[at + 1] == label { return true }
+        at = at + 4
+    }
+    false
+}
+
+function a64_register_binary(operation: UnsignedWord, first: UnsignedWord, second: UnsignedWord) -> Bool {
+    if operation == 19 or operation == NATIVE_MASKED_MODULO { return true }
+    if operation >= 20 and operation <= 24 { return native_width(first) }
+    if operation >= 30 and operation <= 35 { return signed_integer_type(first) == false }
+    if operation == NATIVE_WRAPPING_INTEGER and second != 64 { return false }
+    if operation != NATIVE_WRAPPING_INTEGER and first != 64 { return false }
+    a64_word_binary(operation, first, second) != 0
+}
+
+// Branches and labels must agree on an empty operand stack. A local store
+// consumes the sole live operand, so changing it cannot invalidate aliases.
+// A checked indexed write reserves its address, length and index while its
+// value is evaluated. Calls and local address formation use the framed path.
+function a64_register_leaf_shape(
+    words: &Slice<UnsignedWord>, start: UnsignedWord, end: UnsignedWord, records: Bool,
+) -> UnsignedWord effects { read(words) } {
+    let locals = words[start + 2]
+    let local_limit = if records { A64_REGISTER_RECORD_LOCALS } else { A64_REGISTER_LOCAL_COUNT }
+    if locals > local_limit or words[start + 3] > A64_REGISTER_LOCAL_COUNT { return start }
+    let operands = if locals > A64_REGISTER_LOCAL_COUNT { 16 - locals } else { A64_REGISTER_OPERAND_COUNT }
+    let body = start + 4
+    let mutable at = body
+    let mutable depth: UnsignedWord = 0
+    let mutable loop_found = false
+    let mutable guarded = false
+    while at < end and words[at] != 1 and (at - body) / 4 < A64_REGISTER_RECORD_LIMIT {
+        let fusion = if records and guarded == false and depth == 0 { a64_record_leaf_fusion(words, at, body, end) }
+            else { A64RecordLeafFusion { kind: 0, end: at } }
+        if fusion.kind != 0 {
+            at = fusion.end
+        } else {
+            let operation = words[at]
+            let first = words[at + 1]
+            let second = words[at + 2]
+            let available = if guarded { depth - 3 } else { depth }
+            if operation == INDEXED_STORE_GUARD {
+                if guarded or depth != 3 { return start }
+                guarded = true
+            } else if operation == 18 {
+                if guarded == false or depth != 4 or second != 0 or words[at + 3] != 0 { return start }
+                depth = 0
+                guarded = false
+            } else if operation == 3 or operation == 4 or operation == 15 {
+                if operation == 15 and available == 0 or depth == operands { return start }
+                depth = depth + 1
+            } else if operation == 5 or operation == 9 or operation == 14 {
+                if depth != 1 { return start }
+                depth = 0
+            } else if operation == 6 {
+                if available == 0 { return start }
+                depth = depth - 1
+            } else if operation == 7 or operation == 8 or operation == 13 {
+                if depth != 0 { return start }
+                if operation == 8 and loop_found == false {
+                    loop_found = a64_register_backedge(words, body, at)
+                }
+            } else if operation == 2 {
+                if first > 1 or depth != first { return start }
+                depth = 0
+            } else if operation == 17 {
+                if available < 3 { return start }
+                depth = depth - 2
+            } else if operation == 36 and second == 0 {
+                if available == 0 { return start }
+            } else if a64_register_binary(operation, first, second) {
+                if available < 2 { return start }
+                depth = depth - 1
+            } else { return start };
+            at = at + 4
+        }
+    }
+    if depth == 0 and loop_found and (at == end or words[at] == 1) { at } else { start }
+}
+
+function a64_register_leaf_end(words: &Slice<UnsignedWord>, start: UnsignedWord)
+    -> UnsignedWord effects { read(words) } {
+    let ordinary = a64_register_leaf_shape(words, start, words.len, false)
+    if ordinary != start or words[start + 2] > A64_REGISTER_RECORD_LOCALS { return ordinary }
+    let body = start + 4
+    let mutable end = body
+    while end < words.len and words[end] != 1 and (end - body) / 4 < A64_REGISTER_RECORD_LIMIT {
+        end = end + 4
+    }
+    if end < words.len and words[end] != 1 or a64_record_leaf_body(words, body, end) == false { return start }
+    a64_register_leaf_shape(words, start, end, true)
+}
+
+function a64_register_prologue(
+    words: &Slice<UnsignedWord>, start: UnsignedWord, code: &mutable Slice<UnsignedWord>,
+    state: &mutable A64Encoder, leaf: &mutable A64RegisterLeaf,
+) -> () effects { read(words), write(code), read(state), write(state), read(leaf), write(leaf) } {
+    let local_count = words[start + 2]
+    let parameters = words[start + 3]
+    leaf.start = start + 4
+    leaf.record_mode = a64_record_leaf_body(words, leaf.start, leaf.end)
+    leaf.bound_branch = 0
+    leaf.loop_body = 0
+    let mutable slot: UnsignedWord = 0
+    while slot < parameters {
+        a64_register_move(code, state, a64_register_local(slot), slot)
+        slot = slot + 1
+    }
+    leaf.literal16 = 0
+    leaf.literal17 = 0
+    if local_count >= 8 { return }
+    let mutable at = start + 4
+    while at < leaf.end and leaf.literal17 == 0 {
+        let value = words[at + 1]
+        if words[at] == 3 and value >= 65536 and value modulo 65536 != 0 and value != leaf.literal16 {
+            // Slots six and seven would otherwise occupy X16 and X17.
+            if local_count < 7 and leaf.literal16 == 0 { leaf.literal16 = value }
+            else { leaf.literal17 = value };
+        }
+        at = at + 4
+    }
+    if leaf.literal16 != 0 { a64_move_immediate(code, state, 16, leaf.literal16) }
+    if leaf.literal17 != 0 { a64_move_immediate(code, state, 17, leaf.literal17) }
+}
+
+function a64_register_index_guard(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, index: UnsignedWord, length: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, index, length))
+    a64_check(code, state, 3)
+}
+
+// The fact holds only on the comparison's fallthrough. At a join, admit
+// forward predecessors from that region and reject other entries and backedges.
+function a64_register_unbounded_predecessor(
+    words: &Slice<UnsignedWord>, leaf: &A64RegisterLeaf, cursor: UnsignedWord,
+) -> Bool effects { read(words), read(leaf) } {
+    let label = words[cursor + 1]
+    let mutable at = leaf.start
+    while at < leaf.end {
+        let operation = words[at]
+        if (at <= leaf.bound_branch or at >= cursor)
+            and (operation == 8 or operation == 9 or operation == 14) and words[at + 1] == label {
+            return true
+        }
+        at = at + 4
+    }
+    false
+}
+
+function a64_register_forget_bound(leaf: &mutable A64RegisterLeaf, destination: UnsignedWord)
+    -> () effects { read(leaf), write(leaf) } {
+    if destination == leaf.bound_index or destination == leaf.bound_length { leaf.bound_branch = 0 }
+}
+
+function a64_register_bound_increment(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, leaf: &mutable A64RegisterLeaf,
+) -> UnsignedWord effects { read(words), write(code), read(state), write(state), read(leaf), write(leaf) } {
+    let source = a64_register_local(words[cursor + 1])
+    if leaf.depth != 0 or leaf.bound_branch == 0 or source != leaf.bound_index or leaf.end - cursor < 16
+        or words[cursor + 4] != 3 or words[cursor + 5] != 1 or words[cursor + 6] != 0 { return cursor }
+    let mutable add = cursor + 8
+    if words[add] == 36 and words[add + 1] == 64 and words[add + 2] == 0 { add = add + 4 }
+    if leaf.end - add < 8 or words[add] != 20 or words[add + 1] != 64 or words[add + 4] != 5 { return cursor }
+    // index < length implies index < UInt64.max, so adding one cannot carry.
+    let destination = a64_register_local(words[add + 5])
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, destination, source, 1))
+    a64_register_forget_bound(leaf, destination)
+    add + 8
+}
+
+// Reloading locals and discarding descriptor words only changes operand
+// aliases at an empty-stack header. The same comparison can run on the
+// current local registers when taking a backedge to this header.
+function a64_register_loop_header(words: &Slice<UnsignedWord>, start: UnsignedWord, comparison: UnsignedWord)
+    -> UnsignedWord effects { read(words) } {
+    let mutable at = comparison
+    while at > start {
+        at = at - 4
+        let operation = words[at]
+        if operation == 7 { return at }
+        if operation != 4 and operation != 19 { return 0 }
+    }
+    0
+}
+
+function a64_register_rotate_backedge(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, leaf: &A64RegisterLeaf,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> Bool effects { read(words), read(leaf), write(code), read(state), write(state) } {
+    if leaf.loop_body == 0 or words[cursor + 1] != leaf.loop_header or cursor + 4 >= leaf.end
+        or words[cursor + 4] != 7 or words[cursor + 5] != leaf.loop_exit { return false }
+    let delta = a64_conditional_delta(state.position + 1, leaf.loop_body)
+    if delta == A64_IMM19_RANGE { return false }
+    a64_write(code, state, leaf.loop_comparison)
+    a64_write(code, state, A64_CONDITIONAL + 32 * delta + leaf.loop_condition)
+    true
+}
+
+function a64_register_literal_branch(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, source: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, leaf: &mutable A64RegisterLeaf,
+) -> Bool effects { read(words), read(leaf), write(leaf), read(state), write(state), write(code) } {
+    if source < A64_REGISTER_OPERAND_COUNT or leaf.end - cursor < 12
+        or words[cursor + 1] >= 4096 or words[cursor + 2] != 0
+        or words[cursor + 4] != 32 or words[cursor + 5] != 64
+        or words[cursor + 8] != 9 { return false }
+    let header = a64_register_loop_header(words, leaf.start, cursor)
+    if header == 0 { return false }
+
+    let comparison = a64_immediate(A64_SUBS_IMMEDIATE, 31, source, words[cursor + 1])
+    let exit = words[cursor + 9]
+    a64_write(code, state, comparison)
+    a64_write(code, state, A64_PENDING_CONDITIONAL + 16 * exit + 2)
+    // The unsigned fallthrough proves the counter can advance by one.
+    // A literal is not a runtime slice length register.
+    leaf.bound_branch = cursor + 8
+    leaf.bound_index = source
+    leaf.bound_length = A64_REGISTER_NO_LENGTH
+    leaf.loop_header = words[header + 1]
+    leaf.loop_exit = exit
+    leaf.loop_body = state.position
+    leaf.loop_comparison = comparison
+    leaf.loop_condition = 3
+    leaf.depth = 0
+    true
+}
+
+// The third operand is already in a local or hoisted literal register, so
+// evaluating it after the wrapping product requires no temporary.
+function a64_register_wrapping_addend(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, leaf: &A64RegisterLeaf,
+) -> UnsignedWord effects { read(words), read(leaf) } {
+    if leaf.end - cursor < 12 or words[cursor + 1] != 22 or words[cursor + 2] != 64
+        or words[cursor + 8] != NATIVE_WRAPPING_INTEGER
+        or words[cursor + 9] != 20 or words[cursor + 10] != 64 { return 0 }
+    let source = words[cursor + 4]
+    let value = words[cursor + 5]
+    if source == 4 { return a64_register_local(value) }
+    if source != 3 or value == 0 or words[cursor + 6] != 0 { return 0 }
+    if value == leaf.literal16 { return 16 }
+    if value == leaf.literal17 { return 17 }
+    0
+}
+
+function a64_register_record(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord, code: &mutable Slice<UnsignedWord>,
+    state: &mutable A64Encoder, leaf: &mutable A64RegisterLeaf, operands: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(words), write(code), read(state), write(state), read(leaf), write(leaf), read(operands), write(operands) } {
+    let operation = words[cursor]
+    let first = words[cursor + 1]
+    let depth = leaf.depth
+    if leaf.record_mode and depth == 0 {
+        let fusion = a64_record_leaf_fusion(words, cursor, leaf.start, leaf.end)
+        if fusion.kind != 0 {
+            a64_record_leaf_emit(words, cursor, &fusion, code, state)
+            leaf.bound_branch = 0
+            if fusion.kind == A64_RECORD_LEAF_LOAD {
+                return a64_record_leaf_reuse_address(words, cursor, fusion.end, leaf.start, leaf.end, code, state)
+            }
+            return fusion.end
+        }
+    }
+    if operation == 3 and first == 0 {
+        let prefix = a64_byte_count_prefix(words, cursor, code, state, leaf)
+        if prefix != cursor { return prefix }
+    }
+    if operation == 3 and depth == 1 and a64_register_literal_branch(words, cursor, operands[0], code, state, leaf) {
+        return cursor + 12
+    }
+    if operation == 3 and depth != 0 {
+        if depth >= 2 and a64_word_shifted_xor_width(words, cursor, leaf.end, 0) == 64 {
+            let destination = depth - 2
+            a64_write_shifted_xor(code, state, 64, first, false,
+                destination, operands[destination], operands[depth - 1])
+            operands[destination] = destination
+            leaf.depth = depth - 1
+            return cursor + 12
+        }
+        let width = a64_literal_modulo_width(words, cursor, leaf.end)
+        if width != 0 {
+            let destination = depth - 1
+            a64_write_modulo_mask(code, state, destination, operands[destination], width)
+            operands[destination] = destination
+            return cursor + 8
+        }
+    }
+    if operation == 4 {
+        let increment = a64_register_bound_increment(words, cursor, code, state, leaf)
+        if increment != cursor { return increment }
+    }
+    if operation == NATIVE_WRAPPING_INTEGER and depth >= 2 {
+        let addend = a64_register_wrapping_addend(words, cursor, &leaf)
+        if addend != 0 {
+            let end = cursor + 12
+            let store = depth == 2 and end < leaf.end and words[end] == 5
+            let destination = if store { a64_register_local(words[end + 1]) } else { depth - 2 }
+            a64_write(code, state, a64_three_registers(A64_MADD, destination,
+                operands[depth - 2], operands[depth - 1]) + 1024 * addend)
+            if store {
+                a64_register_forget_bound(leaf, destination)
+                leaf.depth = 0
+                return end + 4
+            }
+            operands[destination] = destination
+            leaf.depth = depth - 1
+            return end
+        }
+    }
+    if operation == 2 {
+        if first == 0 { a64_write(code, state, A64_MOVZ) }
+        else { a64_register_move(code, state, 0, operands[0]) };
+        a64_write(code, state, A64_RETURN)
+        leaf.depth = 0
+        leaf.bound_branch = 0
+    } else if operation == 3 or operation == 4 or operation == 15 {
+        if operation == 3 {
+            let register = if first == 0 { depth } else if first == leaf.literal16 { 16 }
+                else if first == leaf.literal17 { 17 } else { depth }
+            if register == depth { a64_move_immediate(code, state, depth, first) }
+            operands[depth] = register
+        } else if operation == 4 {
+            operands[depth] = a64_register_local(first)
+        } else { operands[depth] = operands[depth - 1] };
+        leaf.depth = depth + 1
+    } else if operation == 5 or operation == 6 {
+        if operation == 5 {
+            let destination = a64_register_local(first)
+            a64_register_move(code, state, destination, operands[0])
+            a64_register_forget_bound(leaf, destination)
+        }
+        leaf.depth = depth - 1
+    } else if operation == 8 or operation == 9 or operation == 14 {
+        if operation == 8 {
+            leaf.bound_branch = 0
+            if a64_register_rotate_backedge(words, cursor, &leaf, code, state) { return cursor + 4 }
+        } else {
+            let condition = if operation == 9 { A64_CBNZ } else { A64_CBZ }
+            a64_write(code, state, condition + 64 + operands[0])
+            leaf.depth = 0
+        };
+        a64_write(code, state, A64_BRANCH + first + 1)
+    } else if operation == 13 {
+        a64_write(code, state, A64_BRANCH)
+        leaf.bound_branch = 0
+    } else if operation == INDEXED_STORE_GUARD {
+        a64_register_index_guard(code, state, operands[depth - 1], operands[depth - 2])
+    } else if operation == 18 {
+        let mode = A64_STORE_INDEXED + 1073741824 * a64_element_shift(integer_bits(first))
+        a64_write(code, state, a64_three_registers(mode, operands[depth - 1], operands[depth - 4], operands[depth - 2]))
+        leaf.depth = depth - 4
+    } else if operation == 17 {
+        let destination = depth - 3
+        let base = operands[destination]
+        let length = operands[depth - 2]
+        let index = operands[depth - 1]
+        if leaf.bound_branch == 0 or index != leaf.bound_index or length != leaf.bound_length {
+            a64_register_index_guard(code, state, index, length)
+        }
+        let mode = A64_LOAD_INDEXED + 1073741824 * a64_element_shift(integer_bits(first))
+        a64_write(code, state, a64_three_registers(mode, destination, base, index))
+        operands[destination] = destination
+        leaf.depth = depth - 2
+    } else if operation == 36 {
+        a64_fit_register(code, state, first, operands[depth - 1])
+    } else if operation == 7 {
+        if leaf.bound_branch != 0 and a64_register_unbounded_predecessor(words, &leaf, cursor) {
+            leaf.bound_branch = 0
+        }
+    } else {
+        let destination = depth - 2
+        let left = operands[destination]
+        let right = operands[depth - 1]
+        let second = words[cursor + 2]
+        let mutable result = destination
+        if operation == 19 {
+            // A temporary can only be referenced at or above its home slot.
+            // Dropping a slot preserves that rule by moving its value down.
+            if right < A64_REGISTER_OPERAND_COUNT and right > destination {
+                a64_register_move(code, state, destination, right)
+            } else { result = right };
+        } else if operation >= 20 and operation <= 24 {
+            a64_unsigned_arithmetic(code, state, operation, first, destination, left, right)
+        } else if operation >= 30 and operation <= 35 {
+            let comparison = a64_three_registers(A64_SUBS, 31, left, right)
+            a64_write(code, state, comparison)
+            let inverted = a64_inverse_compare(operation)
+            if depth == 2 and cursor + 4 < leaf.end {
+                let branch = words[cursor + 4]
+                if branch == 9 or branch == 14 {
+                    let condition = a64_compare_continue(branch, inverted)
+                    let exit = words[cursor + 5]
+                    a64_write(code, state, A64_PENDING_CONDITIONAL + 16 * exit + bitwise_xor(condition, UnsignedWord(1)))
+                    // Operand aliases above the temporary registers are
+                    // locals or hoisted literals with stable register homes.
+                    if left >= A64_REGISTER_OPERAND_COUNT and right >= A64_REGISTER_OPERAND_COUNT {
+                        if condition == 3 or condition == 8 {
+                            leaf.bound_branch = cursor + 4
+                            leaf.bound_index = if condition == 3 { left } else { right }
+                            leaf.bound_length = if condition == 3 { right } else { left }
+                        }
+                        let header = a64_register_loop_header(words, leaf.start, cursor)
+                        if header != 0 {
+                            leaf.loop_header = words[header + 1]
+                            leaf.loop_exit = exit
+                            leaf.loop_body = state.position
+                            leaf.loop_comparison = comparison
+                            leaf.loop_condition = condition
+                        }
+                    }
+                    leaf.depth = 0
+                    return cursor + 8
+                }
+            }
+            a64_write(code, state, A64_CSET + 4096 * inverted + destination)
+        } else if operation == NATIVE_MASKED_MODULO {
+            a64_write_modulo_mask(code, state, destination, left, second)
+        } else {
+            if native_shift(operation) {
+                a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE, 31, right, 64))
+                a64_check(code, state, 3)
+            }
+            let opcode = a64_word_binary(operation, first, second)
+            a64_write(code, state, a64_three_registers(opcode, destination, left, right))
+        };
+        operands[destination] = result
+        leaf.depth = depth - 1
+    };
+    cursor + 4
+}

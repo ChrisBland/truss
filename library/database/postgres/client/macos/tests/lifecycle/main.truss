@@ -1,0 +1,170 @@
+function expect_integer(row: &DB.Connection, expected: Int64) -> Bool
+    imports DB = Sql effects { read(row) }
+    requires DB.row_ready(row)
+{
+    match DB.column(row, 0) {
+        SqlColumnInteger(value) => value == expected,
+        SqlColumnText(_) => false, SqlColumnBlob(_) => false,
+        SqlColumnMissing => false, SqlColumnNull => false,
+    }
+}
+
+function read_counter(connection: DB.Connection, expected: Int64, failure: UInt8)
+    -> Result<DB.Connection, UInt8> imports DB = Sql effects { host_io }
+{
+    let statement = try run_prepare(connection, &"SELECT value FROM counter WHERE id = 1", Applied, failure)
+    let row = try fetch_row(statement, failure)
+    if expect_integer(&row, expected) == false { DB.close(row); return Error(failure) }
+    let done = try run_step(row, false, Done, failure)
+    run_finish(done, Applied, failure)
+}
+
+function write_counter(connection: DB.Connection, value: Int64, failure: UInt8)
+    -> Result<DB.Connection, UInt8> imports DB = Sql effects { host_io }
+{
+    let statement = try run_prepare(connection, &"UPDATE counter SET value = $1 WHERE id = 1", Applied, failure)
+    if DB.parameter_count(&statement) != 1 { DB.close(statement); return Error(failure) }
+    let unbound = try run_step(statement, false, NeedParameter, failure)
+    let cancelled = try run_step(unbound, true, Cancelled, failure)
+    let bound = try run_bind_scalar(cancelled, 0, SqlInteger(value), Applied, failure)
+    let done = try run_step(bound, false, Done, failure)
+    run_finish(done, Applied, failure)
+}
+
+function transaction(connection: DB.Connection) -> Result<DB.Connection, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    let initial = try read_counter(connection, 0, 10)
+    let first = try run_begin(initial, Applied, 11)
+    let pending = try write_counter(first, -17, 12)
+    let visible = try read_counter(pending, -17, 13)
+    let rolled_back = try run_rollback(visible, Applied, 14)
+    let unchanged = try read_counter(rolled_back, 0, 15)
+    let second = try run_begin(unchanged, Applied, 16)
+    let changed = try write_counter(second, 42, 17)
+    let committed = try run_commit(changed, Applied, 18)
+    read_counter(committed, 42, 19)
+}
+
+function copied(row: &DB.Connection) -> Bool imports DB = Sql effects { read(row) }
+    requires DB.row_ready(row)
+{
+    let text = match DB.column(row, 0) {
+        SqlColumnText(count) => count == 3,
+        SqlColumnNull => false, SqlColumnMissing => false,
+        SqlColumnInteger(_) => false, SqlColumnBlob(_) => false,
+    }
+    let byte = match DB.column_byte(row, 0, 0) { Some(value) => value == 39, None => false }
+    let beyond = match DB.column_byte(row, 0, 3) { Some(_) => false, None => true }
+    text and byte and beyond
+}
+
+function exercise_parameters(connection: DB.Connection) -> Result<DB.Connection, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    let text = try run_prepare(connection, &"SELECT $1::text", Applied, 20)
+    let invalid = try run_bind_scalar(text, 1, SqlNull, InvalidParameter, 21)
+    let mutable input = "';x"
+    let bound = try run_bind_bytes(invalid, 0, SqlText, &input, Applied, 22)
+    input[0] = 0
+    let row = try fetch_row(bound, 23)
+    if copied(&row) == false { DB.close(row); return Error(24) }
+    let idle = try run_finish(row, Applied, 25)
+    let prepared = try run_prepare(idle, &"SELECT $1::bigint", Applied, 26)
+    let bound_null = try run_bind_scalar(prepared, 0, SqlNull, Applied, 27)
+    let next_row = try fetch_row(bound_null, 28)
+    let is_null = match DB.column(&next_row, 0) {
+        SqlColumnNull => true, SqlColumnMissing => false, SqlColumnInteger(_) => false,
+        SqlColumnText(_) => false, SqlColumnBlob(_) => false,
+    }
+    if is_null == false { DB.close(next_row); return Error(29) }
+    run_finish(next_row, Applied, 30)
+}
+
+function recover(connection: DB.Connection) -> Result<DB.Connection, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    let begun = try run_begin(connection, Applied, 31)
+    let failed = match DB.prepare(begun, &"SELECT missing FROM counter") {
+        SqlRejected(owner) => owner,
+        SqlApplied(owner) => { DB.close(owner); return Error(32) },
+        SqlInvalidState(owner) => { DB.close(owner); return Error(32) },
+        SqlInvalidParameter(owner) => { DB.close(owner); return Error(32) },
+        SqlLimit(owner) => { DB.close(owner); return Error(32) },
+        SqlOutcomeUnknown(owner) => { DB.close(owner); return Error(32) },
+    }
+    let ended = try run_rollback(failed, Applied, 33)
+    read_counter(ended, 0, 34)
+}
+
+function disconnect_during_step(connection: DB.Connection) -> Result<DB.Connection, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    let statement = try run_prepare(connection,
+        &"SELECT CASE WHEN pg_terminate_backend(pg_backend_pid()) THEN 1::bigint ELSE 0::bigint END", Applied, 35)
+    match DB.step(statement, false) {
+        SqlStepOutcomeUnknown(owner) => {
+            proof { assert DB.retired(owner) and DB.transaction_unknown(owner) }
+            run_prepare(owner, &"SELECT 1::bigint", InvalidState, 36)
+        },
+        SqlStepRow(owner) => { DB.close(owner); Error(37) },
+        SqlStepDone(owner) => { DB.close(owner); Error(37) },
+        SqlStepInvalidState(owner) => { DB.close(owner); Error(37) },
+        SqlStepNeedParameter(owner) => { DB.close(owner); Error(37) },
+        SqlStepCancelled(owner) => { DB.close(owner); Error(37) },
+        SqlStepRejected(owner) => { DB.close(owner); Error(37) },
+    }
+}
+
+function operate(target: &Slice<UInt8>, mode: UInt8) -> UInt8
+    imports DB = Sql effects { host_io, read(target) }
+{
+    let connection = match DB.open(target) {
+        Success(owner) => owner,
+        Error(error) => {
+            if error == SqlInvalidTarget { return if mode == 'i' { 0 } else { 2 } }
+            return if mode == 'f' { 0 } else { 3 }
+        },
+    }
+    if mode == 'f' or mode == 'i' { DB.close(connection); return 4 }
+    if mode == 'a' {
+        let status = cancel_dispatch(target, &connection)
+        DB.close(connection);
+        return status
+    }
+    let result = if mode == 'r' { read_counter(connection, 42, 5) }
+        else if mode == 'd' { disconnect_during_step(connection) }
+        else if mode == 'c' { column_cases(connection) }
+        else if mode == 'l' or mode == 'm' or mode == 'n' or mode == 't' or mode == 'v' { column_limit_case(connection, mode) }
+        else if mode == 'p' { portal_cases(connection) }
+        else if mode == 'k' { retire_portal(connection) } else {
+            match recover(connection) {
+                Success(idle) => {
+                    match exercise_parameters(idle) {
+                        Success(ready) => transaction(ready),
+                        Error(code) => Error(code),
+                    }
+                },
+                Error(code) => Error(code),
+            }
+        }
+    match result {
+        Success(owner) => { DB.close(owner); 0 },
+        Error(code) => code,
+    }
+}
+
+function main() -> UInt8 imports P = Process effects { host_io } {
+    let mutable target: [UInt8; 1685] = [0; 1685]
+    let count = match P.copy_argument(1, &mutable target) {
+        Present(length) => length,
+        Missing => { return 1 }, Truncated => { return 1 },
+    }
+    if count < 2 or count > target.len { return 1 }
+    let mutable mode: [UInt8; 2] = [0; 2]
+    match P.copy_argument(2, &mutable mode) {
+        Present(length) => if length != 2 { return 1 },
+        Missing => { return 1 }, Truncated => { return 1 },
+    }
+    operate(&target[0..count - 1], mode[0])
+}

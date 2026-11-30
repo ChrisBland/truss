@@ -1,0 +1,104 @@
+// Copyright Bret Taylor
+
+// The second offset table is separate from provider frames. A declaration
+// can only be replayed after its own selected implementation dependencies.
+function package_proof_interface_at(frame: &Slice<UInt8>, bindings: UnsignedWord, binding: UnsignedWord)
+    -> UnsignedWord effects { read(frame) } {
+    if binding >= bindings or frame.len < 8 or bindings > (frame.len - 8) / 16 { return 0 }
+    proof_cache_read_word(frame, 8 * (bindings + 1 + binding), 8)
+}
+
+function package_proof_attach_interfaces(root: &Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+    initial: ByteRegion, length: UnsignedWord) -> Result<PackageProofImports, UInt8> imports Storage = Memory
+    effects { host_io, read(root), read(state), read(data), write_stderr } {
+    let mutable offsets = match workspace_words(state[0]) {
+        Success(values) => values, Error(_) => { Storage.release(initial); return Error(UInt8(1)) },
+    }
+    defer release_storage(offsets)
+    let mutable frame = initial
+    let mutable used = length
+    let bindings = state[1]
+    let mutable then_binding: UnsignedWord = 0
+    while then_binding < bindings {
+        let row = resolution_binding_row(then_binding, state)
+        let scope = state[row + 3]
+        let interface = resolution_package_row(scope)
+        let table = 8 * (bindings + 1 + then_binding)
+        if state[interface + 6] != 0 and state[interface + RESOLUTION_PACKAGE_PROOF_PRESENT] != 0 {
+            if offsets[scope] == 0 {
+                let proof_bytes = match package_proof_read_import(root, state, data, scope) {
+                    Success(bytes) => bytes, Error(status) => { Storage.release(frame); return Error(status) },
+                }
+                defer Storage.release(proof_bytes)
+                let end = package_size_add(package_size_add(used, PACKAGE_PROOF_FRAME_HEADER), proof_bytes.len)
+                if end == FILE_FAILURE { Storage.release(frame); return Error(UInt8(1)) }
+                if end > frame.len {
+                    let doubled = package_grow_size(frame.len)
+                    frame = Storage.grow(frame, used, if doubled >= end { doubled } else { end })
+                }
+                let start = scope * RESOLUTION_PACKAGE_DIGEST_BYTES + 32
+                if frame.len < end or start > data.len or data.len - start < 32 {
+                    Storage.release(frame)
+                    return Error(UInt8(1))
+                }
+                proof_cache_write_word(&mutable frame, used, 8, scope)
+                proof_cache_copy_bytes(&mutable frame, used + 8 + 32, &data[start..start + 32], 32)
+                proof_cache_write_word(&mutable frame, used + 72, 8, proof_bytes.len)
+                let body = used + PACKAGE_PROOF_FRAME_HEADER
+                if filesystem_append(&mutable frame, body, &proof_bytes, 0, proof_bytes.len) != end {
+                    Storage.release(frame)
+                    return Error(UInt8(1))
+                }
+                offsets[scope] = used
+                used = end
+            };
+            proof_cache_write_word(&mutable frame, table, 8, offsets[scope])
+        } else { proof_cache_write_word(&mutable frame, table, 8, 0) };
+        then_binding = then_binding + 1
+    }
+    Success(PackageProofImports { bytes: frame, length: used })
+}
+
+function package_proof_linked_interface(state: &Slice<UnsignedWord>, input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    chosen: UnsignedWord) -> Bool effects { read(state), read(input), read(tokens) } {
+    let row = scope_binding_row(state, chosen)
+    let mutable at = state[row + 5]
+    let end = state[row + 6]
+    if at >= end { return false }
+    while at < end {
+        // Bound provider layouts cannot stand in for a standalone digest
+        // declaration's compressor slot. The checked theorem bodies may still
+        // use a separately pinned computed-byte producer.
+        if token_is(input, tokens, at, &"block_digest") { return false }
+        at = at + 1
+    }
+    true
+}
+
+function package_proof_replay_linked_interface(state: &mutable Slice<UnsignedWord>, words: &Slice<UnsignedWord>,
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, frame: &Slice<UInt8>, at: UnsignedWord,
+    chosen: UnsignedWord) -> UnsignedWord effects { host_io, read(state), write(state), read(words), read(input), read(tokens), read(frame) } {
+    if at == 0 or at > frame.len or PACKAGE_PROOF_FRAME_HEADER > frame.len - at { return PACKAGE_PROOF_INVALID }
+    let row = scope_binding_row(&state, chosen)
+    let owner = state[row + 3]
+    let size = proof_cache_read_word(frame, at + 72, 8)
+    let first = at + PACKAGE_PROOF_FRAME_HEADER
+    if size > frame.len - first or proof_cache_read_word(frame, at, 8) != owner
+        or package_proof_linked_interface(&state, input, tokens, chosen) == false { return PACKAGE_PROOF_UNSUPPORTED }
+    let mutable binding: UnsignedWord = 1
+    while binding <= state[SCOPE_BINDING_COUNT] {
+        if state[scope_binding_row(&state, binding)] == owner
+            and (scope_provider_published(&state, scope_provider(binding)) == false
+                    or scope_interface_published(&state, scope_interface(binding)) == false) { return PACKAGE_PROOF_UNSUPPORTED }
+        binding = binding + 1
+    }
+    let count = state[PARSER_FUNCTION_COUNT]
+    if count > WORKSPACE_MAX_WORDS / PACKAGE_PROOF_ORDER_WORDS { return PACKAGE_PROOF_INVALID }
+    let mutable plan = match workspace_words(count * PACKAGE_PROOF_ORDER_WORDS) {
+        Success(rows) => rows, Error(_) => { return PACKAGE_PROOF_INVALID },
+    }
+    defer release_storage(plan)
+    let used = package_declaration_plan_for_scope(&state, words, input, tokens, &mutable plan, scope_interface(chosen))
+    if used == FILE_FAILURE { return PACKAGE_PROOF_UNSUPPORTED }
+    package_proof_replay(state, words, input, tokens, &frame[at + 8..at + 72], &frame[first..first + size], &plan[0..used])
+}

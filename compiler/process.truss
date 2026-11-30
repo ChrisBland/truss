@@ -1,0 +1,323 @@
+// Copyright Bret Taylor
+
+// Darwin CRT process argument adapters. Only the adapters can use the
+// pointer-returning CRT imports. The public ABI exposes a count and byte copy.
+const HOST_NS_GET_ARGC: UnsignedWord = 13
+const HOST_NS_GET_ARGV: UnsignedWord = 14
+const HOST_POSIX_SPAWN: UnsignedWord = 15
+const HOST_WAITPID: UnsignedWord = 16
+const HOST_NS_GET_ENVIRON: UnsignedWord = 17
+const HOST_ERRNO: UnsignedWord = 18
+const HOST_PROCESS_ARGC: UnsignedWord = 101
+const HOST_PROCESS_COPY_ARG: UnsignedWord = 102
+const HOST_PROCESS_RUN: UnsignedWord = 103
+const HOST_PROCESS_IMAGE_UUID: UnsignedWord = 115
+
+external function host_process_image_uuid(output: &mutable Slice<UInt8>) -> UnsignedWord
+    effects { host_io, write(output) } = "process_image_uuid";
+
+// Dyld supplies the mapped Mach-O header of the running main image. Its load
+// command extent is readable and immutable for the lifetime of the process.
+// The adapter copies only an in-bounds, nonzero 16-byte LC_UUID payload.
+function compiler_running_identity(output: &mutable Slice<UInt8>) -> Bool
+    effects { host_io, write(output) } {
+    host_process_image_uuid(output) == 1
+}
+
+const A64_LOAD_WORD: UnsignedWord = 3107979264 // B9400000 LDR Wt, [Xn]
+const A64_LOAD_INDEXED_WORD: UnsignedWord = 4167071744 // F8607800 LDR Xt, [Xn, Xm, LSL #3]
+
+function a64_process_call(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    relocations: &mutable Slice<UnsignedWord>, binding: UnsignedWord, checked_path: Bool,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    if binding == HOST_PROCESS_RUN {
+        a64_run_process(code, state, relocations, checked_path)
+        return
+    }
+    if binding == HOST_PROCESS_IMAGE_UUID {
+        a64_process_image_uuid(code, state, relocations)
+        return
+    }
+    if binding == HOST_PROCESS_ARGC {
+        a64_external_call(code, state, relocations, HOST_NS_GET_ARGC)
+        a64_write(code, state, A64_LOAD_WORD) // ldr w0, [x0]
+        return
+    }
+    // x0 = index, x1 = buffer pointer, x2 = buffer length. Preserve them
+    // over the two CRT calls. argc is nonnegative and includes argv[0].
+    a64_push(code, state, 0)
+    a64_push(code, state, 1)
+    a64_push(code, state, 2)
+    a64_external_call(code, state, relocations, HOST_NS_GET_ARGC)
+    a64_write(code, state, A64_LOAD_WORD)
+    a64_write(code, state, a64_immediate(A64_LOAD, 9, 31, 4)) // ldr x9, [sp, #32]
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, 9, 0))
+    a64_write(code, state, A64_CONDITIONAL + 18 * 32 + 2) // b.hs absent
+
+    a64_external_call(code, state, relocations, HOST_NS_GET_ARGV)
+    a64_write(code, state, A64_LOAD) // ldr x0, [x0]
+    a64_pop(code, state, 2)
+    a64_pop(code, state, 1)
+    a64_pop(code, state, 9)
+    a64_write(code, state, a64_three_registers(A64_LOAD_INDEXED_WORD, 3, 0, 9))
+    a64_write(code, state, A64_MOVZ + 4) // mov x4, #0
+
+    // copy:
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, 4, 2))
+    a64_write(code, state, A64_CONDITIONAL + 7 * 32 + 2) // b.hs truncated
+    a64_write(code, state, a64_three_registers(A64_LOAD_INDEXED, 5, 3, 4))
+    a64_write(code, state, a64_three_registers(A64_STORE_INDEXED, 5, 1, 4))
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 4, 4, 1))
+    a64_write(code, state, A64_CBNZ + (A64_IMM19_RANGE - 5) * 32 + 5) // cbnz x5, copy
+
+    // Success returns the copied length, including the terminating NUL.
+    a64_write(code, state, A64_MOV_REGISTER + 65536 * 4) // mov x0, x4
+    a64_write(code, state, A64_CBZ + 5 * 32 + 31) // cbz xzr, done
+
+    // truncated: the copied prefix fills the buffer.
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 0, 2, 1))
+    a64_write(code, state, A64_CBZ + 3 * 32 + 31) // cbz xzr, done
+
+    // absent: unwind the unconsumed saves and return zero.
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 31, 31, 48))
+    a64_write(code, state, A64_MOVZ)
+}
+
+function emit_process_call(binding: UnsignedWord, checked_path: Bool) -> () effects { write_stdout } {
+    if binding == HOST_PROCESS_RUN {
+        emit_run_process(checked_path)
+        return
+    }
+    if binding == HOST_PROCESS_IMAGE_UUID {
+        emit_process_image_uuid()
+        return
+    }
+    if binding == HOST_PROCESS_ARGC {
+        emit_assembly_text(&"    bl __NSGetArgc\n    ldr w0, [x0]\n")
+        return
+    }
+    emit_assembly_text(&"    str x0, [sp, #-16]!\n    str x1, [sp, #-16]!\n    str x2, [sp, #-16]!\n")
+    emit_assembly_text(&"    bl __NSGetArgc\n    ldr w0, [x0]\n    ldr x9, [sp, #32]\n    cmp x9, x0\n    b.hs 3f\n")
+    emit_assembly_text(&"    bl __NSGetArgv\n    ldr x0, [x0]\n    ldr x2, [sp], #16\n    ldr x1, [sp], #16\n    ldr x9, [sp], #16\n")
+    emit_assembly_text(&"    ldr x3, [x0, x9, lsl #3]\n    mov x4, #0\n")
+    emit_assembly_text(&"1:\n    cmp x4, x2\n    b.hs 2f\n    ldrb w5, [x3, x4, lsl #0]\n    strb w5, [x1, x4, lsl #0]\n")
+    emit_assembly_text(&"    add x4, x4, #1\n    cbnz x5, 1b\n    mov x0, x4\n    cbz xzr, 4f\n")
+    emit_assembly_text(&"2:\n    add x0, x2, #1\n    cbz xzr, 4f\n3:\n    add sp, sp, #48\n    mov x0, #0\n4:\n")
+}
+
+// The bytes match the audited adapter in process_image_uuid.s. Its sole
+// relocation targets Darwin's loader. Relative branches stay local.
+function a64_process_image_uuid(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    relocations: &mutable Slice<UnsignedWord>,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    let instructions: [UnsignedWord; 46] = [
+        4043325503, // cmp x1, #16
+        1409287555, // b.lo 4f
+        4162785248, // str x0, [sp, #-16]!
+        1384120320, // movz w0, #0
+        A64_CALL + MACHO_DYLD_GET_IMAGE_HEADER, // bl __dyld_get_image_header
+        4165011430, // ldr x6, [sp], #16
+        3019900128, // cbz x0, 4f
+        3107979271, // ldr w7, [x0]
+        1386174952, // movz w8, #64207
+        1925176744, // movk w8, #65261, lsl #16
+        1795686655, // cmp w7, w8
+        1409287233, // b.ne 4f
+        3107982343, // ldr w7, [x0, #12]
+        1895827711, // cmp w7, #2
+        1409287137, // b.ne 4f
+        3107983361, // ldr w1, [x0, #16]
+        3107984386, // ldr w2, [x0, #20]
+        2432729088, // add x0, x0, #32
+        872416097, // cbz w1, 4f
+        1895833695, // cmp w2, #8
+        1409286947, // b.lo 4f
+        3107979267, // ldr w3, [x0]
+        3107980292, // ldr w4, [x0, #4]
+        1895833759, // cmp w4, #8
+        1409286819, // b.lo 4f
+        1795293343, // cmp w4, w2
+        1409286760, // b.hi 4f
+        2453670024, // and x8, x4, #7
+        3036676648, // cbnz x8, 4f
+        1895853183, // cmp w3, #27
+        1409286304, // b.eq 2f
+        2332295168, // add x0, x0, x4
+        1258553410, // sub w2, w2, w4
+        1358955553, // sub w1, w1, #1
+        3036675615, // cbz xzr, 1b
+        1895850143, // cmp w4, #24
+        1409286433, // b.ne 4f
+        4181722115, // ldr x3, [x0, #8]
+        4181723140, // ldr x4, [x0, #16]
+        2852388968, // orr x8, x3, x4
+        3019899048, // cbz x8, 4f
+        4177526979, // str x3, [x6]
+        4177528004, // str x4, [x6, #8]
+        1384120352, // movz w0, #1
+        3019898975, // cbz xzr, 5f
+        1384120320, // movz w0, #0
+    ]
+    let mutable index: UnsignedWord = 0
+    while index < instructions.len {
+        let instruction = instructions[index]
+        if instruction == A64_CALL + MACHO_DYLD_GET_IMAGE_HEADER {
+            a64_external_call(code, state, relocations, MACHO_DYLD_GET_IMAGE_HEADER)
+        } else {
+            a64_write(code, state, instruction)
+        };
+        index = index + 1
+    }
+}
+
+function emit_process_image_uuid() -> () effects { write_stdout } {
+    emit_assembly_text(&"    cmp x1, #16\n    b.lo 4f\n    str x0, [sp, #-16]!\n    movz w0, #0\n")
+    emit_assembly_text(&"    bl __dyld_get_image_header\n    ldr x6, [sp], #16\n    cbz x0, 4f\n    ldr w7, [x0]\n")
+    emit_assembly_text(&"    movz w8, #64207\n    movk w8, #65261, lsl #16\n    cmp w7, w8\n    b.ne 4f\n")
+    emit_assembly_text(&"    ldr w7, [x0, #12]\n    cmp w7, #2\n    b.ne 4f\n    ldr w1, [x0, #16]\n")
+    emit_assembly_text(&"    ldr w2, [x0, #20]\n    add x0, x0, #32\n1:\n    cbz w1, 4f\n")
+    emit_assembly_text(&"    cmp w2, #8\n    b.lo 4f\n    ldr w3, [x0]\n    ldr w4, [x0, #4]\n")
+    emit_assembly_text(&"    cmp w4, #8\n    b.lo 4f\n    cmp w4, w2\n    b.hi 4f\n")
+    emit_assembly_text(&"    and x8, x4, #7\n    cbnz x8, 4f\n    cmp w3, #27\n    b.eq 2f\n")
+    emit_assembly_text(&"    add x0, x0, x4\n    sub w2, w2, w4\n    sub w1, w1, #1\n    cbz xzr, 1b\n")
+    emit_assembly_text(&"2:\n    cmp w4, #24\n    b.ne 4f\n    ldr x3, [x0, #8]\n")
+    emit_assembly_text(&"    ldr x4, [x0, #16]\n    orr x8, x3, x4\n    cbz x8, 4f\n    str x3, [x6]\n")
+    emit_assembly_text(&"    str x4, [x6, #8]\n    movz w0, #1\n    cbz xzr, 5f\n4:\n")
+    emit_assembly_text(&"    movz w0, #0\n5:\n")
+}
+
+// Keep the byte stream in sync with the reference adapter in process_run.s.
+// Local branches are already relative. Only the four libSystem calls get
+// relocations. The adapter validates and counts packed arguments, then
+// probes a runtime-sized, aligned stack extent for PID, status, and argv.
+// It preserves the two callee-saved registers used to restore that extent.
+function a64_run_process(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    relocations: &mutable Slice<UnsignedWord>, checked_path: Bool,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    if checked_path == false { a64_require_path(code, state, 0, 1) }
+    a64_write(code, state, A64_MOV_REGISTER + 65536 * 2 + 1)
+    a64_write(code, state, A64_MOV_REGISTER + 65536 * 3 + 2)
+    let instructions: [UnsignedWord; 86] = [
+        3506471935, // sub sp, sp, #32
+        4177527795, // str x19, [sp]
+        4177528820, // str x20, [sp, #8]
+        4177529824, // str x0, [sp, #16]
+        2432697331, // mov x19, sp
+        3531604010, // mov x10, #1
+        3531603979, // mov x11, #0
+        3019899202, // cbz x2, 3f
+        2969568586, // adds x10, x10, #1
+        1409288066, // b.cs 6f
+        3942777215, // cmp x11, x2
+        1409288002, // b.hs 6f
+        946563117, // ldrb w13, [x1, x11]
+        2432697707, // add x11, x11, #1
+        905969549, // cbnz w13, 2b
+        3942777215, // cmp x11, x2
+        1426063107, // b.lo 1b
+        2969571660, // adds x12, x10, #4
+        1409287778, // b.cs 6f
+        3548249485, // lsr x13, x12, #61
+        3036677677, // cbnz x13, 6f
+        3531604237, // mov x13, #8
+        2601352596, // mul x20, x12, x13
+        3544514196, // lsr x20, x20, #4
+        3531604493, // mov x13, #16
+        2601352852, // mul x20, x20, x13
+        2853438444, // mov x12, x20
+        3531735053, // mov x13, #4096
+        3943498143, // cmp x12, x13
+        1409286307, // b.lo 10f
+        3510634495, // sub sp, sp, #1, lsl #12
+        4177527807, // str xzr, [sp]
+        3406627212, // sub x12, x12, x13
+        3036675967, // cbz xzr, 9b (local branch, outside symbol fixups)
+        3408684031, // sub sp, sp, x12
+        4177527807, // str xzr, [sp]
+        2432713705, // add x9, sp, #16
+        4177527072, // str x0, [x9]
+        3531604010, // mov x10, #1
+        3531603979, // mov x11, #0
+        3019899170, // cbz x2, 13f
+        2332753964, // add x12, x1, x11
+        4163533100, // str x12, [x9, x10, lsl #3]
+        2432697674, // add x10, x10, #1
+        946563117, // ldrb w13, [x1, x11]
+        2432697707, // add x11, x11, #1
+        905969613, // cbnz w13, 12b
+        3942777215, // cmp x11, x2
+        1426063139, // b.lo 11b
+        4163533119, // str xzr, [x9, x10, lsl #3]
+        A64_CALL + HOST_NS_GET_ENVIRON, // bl __NSGetEnviron
+        4181721093, // ldr x5, [x0]
+        2432697312, // mov x0, sp
+        4181723745, // ldr x1, [x19, #16]
+        3531603970, // mov x2, #0
+        3531603971, // mov x3, #0
+        2432713700, // add x4, sp, #16
+        A64_CALL + HOST_POSIX_SPAWN, // bl _posix_spawn
+        889192800, // cbnz w0, 6f
+        3107980256, // ldr w0, [sp]
+        2432701409, // add x1, sp, #4
+        3531603970, // mov x2, #0
+        A64_CALL + HOST_WAITPID, // bl _waitpid
+        1895825439, // cmp w0, #0
+        1409286378, // b.ge 5f
+        A64_CALL + HOST_ERRNO, // bl ___error
+        3107979264, // ldr w0, [x0]
+        1895829535, // cmp w0, #4
+        1426063072, // b.eq 4b
+        1384128512, // mov w0, #256
+        3019899295, // cbz xzr, 8f
+        3107981280, // ldr w0, [sp, #4]
+        1392999433, // lsr w9, w0, #7
+        1258888201, // sub w9, w0, w9, lsl #7
+        1895955775, // cmp w9, #127
+        1426062848, // b.eq 4b
+        889192617, // cbnz w9, 7f
+        1393064960, // lsr w0, w0, #8
+        1393064969, // lsr w9, w0, #8
+        1258889216, // sub w0, w0, w9, lsl #8
+        3019898975, // cbz xzr, 8f
+        285344032, // add w0, w9, #128
+        2432696959, // mov sp, x19
+        4181722099, // ldr x19, [sp]
+        4181723124, // ldr x20, [sp, #8]
+        2432730111, // add sp, sp, #32
+    ]
+    let mutable i: UnsignedWord = 0
+    while i < instructions.len {
+        let instruction = instructions[i]
+        if instruction >= A64_CALL + HOST_POSIX_SPAWN and instruction <= A64_CALL + HOST_ERRNO {
+            a64_external_call(code, state, relocations, instruction - A64_CALL)
+        } else {
+            a64_write(code, state, instruction)
+        };
+        i = i + 1
+    }
+}
+
+function emit_run_process(checked_path: Bool) -> () effects { write_stdout } {
+    if checked_path == false { emit_native_path(0, 1) }
+    emit_assembly_text(&"    mov x1, x2\n    mov x2, x3\n")
+    emit_assembly_text(&"    sub sp, sp, #32\n    str x19, [sp]\n    str x20, [sp, #8]\n    str x0, [sp, #16]\n    mov x19, sp\n    mov x10, #1\n")
+    emit_assembly_text(&"    mov x11, #0\n    cbz x2, 3f\n1:\n    adds x10, x10, #1\n    b.cs 6f\n2:\n")
+    emit_assembly_text(&"    cmp x11, x2\n    b.hs 6f\n    ldrb w13, [x1, x11]\n    add x11, x11, #1\n    cbnz w13, 2b\n    cmp x11, x2\n")
+    emit_assembly_text(&"    b.lo 1b\n3:\n    adds x12, x10, #4\n    b.cs 6f\n    lsr x13, x12, #61\n    cbnz x13, 6f\n")
+    emit_assembly_text(&"    mov x13, #8\n    mul x20, x12, x13\n    lsr x20, x20, #4\n    mov x13, #16\n    mul x20, x20, x13\n    mov x12, x20\n")
+    emit_assembly_text(&"    mov x13, #4096\n9:\n    cmp x12, x13\n    b.lo 10f\n    sub sp, sp, #1, lsl #12\n    str xzr, [sp]\n")
+    emit_assembly_text(&"    sub x12, x12, x13\n    cbz xzr, 9b\n10:\n    sub sp, sp, x12\n    str xzr, [sp]\n    add x9, sp, #16\n")
+    emit_assembly_text(&"    str x0, [x9]\n    mov x10, #1\n    mov x11, #0\n    cbz x2, 13f\n11:\n    add x12, x1, x11\n")
+    emit_assembly_text(&"    str x12, [x9, x10, lsl #3]\n    add x10, x10, #1\n12:\n    ldrb w13, [x1, x11]\n    add x11, x11, #1\n    cbnz w13, 12b\n")
+    emit_assembly_text(&"    cmp x11, x2\n    b.lo 11b\n13:\n    str xzr, [x9, x10, lsl #3]\n    bl __NSGetEnviron\n    ldr x5, [x0]\n")
+    emit_assembly_text(&"    mov x0, sp\n    ldr x1, [x19, #16]\n    mov x2, #0\n    mov x3, #0\n    add x4, sp, #16\n    bl _posix_spawn\n")
+    emit_assembly_text(&"    cbnz w0, 6f\n4:\n    ldr w0, [sp]\n    add x1, sp, #4\n    mov x2, #0\n    bl _waitpid\n")
+    emit_assembly_text(&"    cmp w0, #0\n    b.ge 5f\n    bl ___error\n    ldr w0, [x0]\n    cmp w0, #4\n    b.eq 4b\n")
+    emit_assembly_text(&"6:\n    mov w0, #256\n    cbz xzr, 8f\n5:\n    ldr w0, [sp, #4]\n    lsr w9, w0, #7\n")
+    emit_assembly_text(&"    sub w9, w0, w9, lsl #7\n    cmp w9, #127\n    b.eq 4b\n    cbnz w9, 7f\n    lsr w0, w0, #8\n    lsr w9, w0, #8\n")
+    emit_assembly_text(&"    sub w0, w0, w9, lsl #8\n    cbz xzr, 8f\n7:\n    add w0, w9, #128\n8:\n    mov sp, x19\n")
+    emit_assembly_text(&"    ldr x19, [sp]\n    ldr x20, [sp, #8]\n    add sp, sp, #32\n")
+}

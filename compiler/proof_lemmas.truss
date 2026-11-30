@@ -1,0 +1,293 @@
+// Copyright Bret Taylor
+
+// Lemmas have a proof-only body. Their calling proof checks the established
+// hypotheses, then instantiates the already checked conclusion.
+const PROOF_LEMMA_APPLICATION: UnsignedWord = 29
+const PROOF_LEMMA_PREMISE_COUNT: UnsignedWord = 34
+const PROOF_LEMMA_REFERENCE: UnsignedWord = 324
+
+function proof_lemma_reference(state: &Slice<UnsignedWord>, application: UnsignedWord) -> UnsignedWord
+    effects { read(state) } {
+    let reference = state[application + 3]
+    if reference == 0 or reference > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+    let row = proof_node_row(state, reference)
+    if state[row] == PROOF_LEMMA_REFERENCE { row } else { 0 }
+}
+
+function proof_lemma_rank(state: &Slice<UnsignedWord>, application: UnsignedWord) -> UnsignedWord
+    effects { read(state) } {
+    let row = proof_lemma_reference(state, application)
+    if row == 0 { 0 } else { state[row + 2] }
+}
+
+record LemmaClauses { requirements: UnsignedWord, guarantee: UnsignedWord, rank: UnsignedWord, premises: UnsignedWord }
+
+// Only the exact checked declaring scope and public model body may supply
+// this theorem. A provider-refined declaration has a different model row.
+function proof_lemma_is_published(state: &Slice<UnsignedWord>, application: UnsignedWord) -> Bool
+    effects { read(state) } {
+    let reference = proof_lemma_reference(state, application)
+    if reference == 0 or state[reference + 2] != 0 { return false }
+    let model = state[reference + 1]
+    let context = state[model + 1]
+    if scope_interface_published(state, context) == false { return false }
+    let mutable id = state[PARSER_LEMMA_FIRST_FUNCTION]
+    while id < state[PARSER_FUNCTION_COUNT] {
+        let signature = function_record(id)
+        if state[signature] == state[model + 2] and state[signature + 7] == context {
+            return state[proof_function_row(state, id) + PROOF_PUBLIC_MODEL_BODY] == PROOF_MODEL_LEMMA_BODY
+        }
+        id = id + 1
+    }
+    false
+}
+
+function parse_lemma_clauses(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> LemmaClauses effects { read(input), read(tokens), read(state), write(state) } {
+    let invalid = LemmaClauses { requirements: 0, guarantee: 0, rank: 0, premises: 0 }
+    let mutable requirements: UnsignedWord = 0
+    let mutable premises: UnsignedWord = 0
+    while token_is(input, tokens, state[0], &"requires") {
+        state[0] = state[0] + 1
+        let premise = parse_proof_expression(input, tokens, state, 0)
+        if premise.node == 0 or (premise.sort != 2 and premise.sort != PROOF_BYTES_SORT)
+            or premise.sort == PROOF_BYTES_SORT and proof_prefix_requirement(&state, premise.node, 0) == false
+        { return invalid }
+        requirements = proof_conjoin(state, requirements, premise.node)
+        if requirements == 0 { return invalid }
+        premises = premises + 1
+    }
+    if token_is(input, tokens, state[0], &"ensures") == false { return invalid }
+    state[0] = state[0] + 1
+    let guarantee = parse_proof_expression(input, tokens, state, 0)
+    if guarantee.node == 0 or (guarantee.sort != 2 and guarantee.sort != PROOF_BYTES_SORT) { return invalid }
+    let mutable rank: UnsignedWord = 0
+    if token_is(input, tokens, state[0], &"decreases") {
+        state[0] = state[0] + 1
+        let measure = parse_proof_expression(input, tokens, state, 0)
+        if measure.node == 0 or measure.sort != 1 { return invalid }
+        rank = measure.node
+    }
+    LemmaClauses { requirements: requirements, guarantee: guarantee.node, rank: rank, premises: premises }
+}
+
+function parse_proof_lemma_application(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    recursive_allowed: Bool,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let scope = state[PARSER_PROOF_MODEL_SCOPE]
+    let active = state[PARSER_ACTIVE_LEMMA]
+    if scope != 0 and (active == 0 or state[scope] != active) { return parse_error(state, 11) }
+    let name = state[0]
+    if identifier_token(input, tokens, name) == false or accept(tokens, state, 1) == false {
+        return parse_error(state, 11)
+    }
+    let qualified = current_token(tokens, &state) == '.'
+    if qualified and identifier_token(input, tokens, state[0] + 1) == false {
+        return parse_error(state, 11)
+    }
+    let model = find_called_model(input, tokens, state, name, qualified)
+    if model == 0 or model_is_lemma(input, tokens, &state, model) == false { return parse_error(state, 11) }
+    let recursive = active == model
+    if recursive and recursive_allowed == false
+        or active != 0 and recursive == false
+        and (state[model + 1] != state[active + 1] or state[model + 2] >= state[active + 2]) {
+        return parse_error(state, 11)
+    }
+    let row = enter_proof_model(input, tokens, state, model, false)
+    if row == 0 { return 0 }
+    let clauses = parse_lemma_clauses(input, tokens, state)
+    let mutable requirements = clauses.requirements
+    let mutable valid = clauses.guarantee != 0 and (recursive == false or clauses.rank != 0)
+    let end = row + 5 + 4 * state[row + 3]
+    let mutable argument = row + 5
+    while valid and argument < end {
+        let actual = state[argument + 2]
+        let form = state[argument + 3]
+        let scalar = form == 3 and state[proof_node_row(&state, actual)] == PROOF_LOGIC_TYPED_TERM
+        let sequence = form == 2 and proof_model_sequence_fits_word(&state, actual) == false
+        if scalar or sequence {
+            let term = if scalar { actual } else {
+                let length = add_proof_node(state, PROOF_LOGIC_SEQUENCE_LENGTH, actual, 0, 0)
+                if length == 0 { 0 } else { add_proof_node(state, PROOF_LOGIC_TYPED_TERM, length, 64, 0) }
+            }
+            let equal = if term == 0 { 0 } else { add_proof_node(state, 30, term, term, 0) }
+            let defined = if equal == 0 { 0 } else { add_proof_node(state, PROOF_LOGIC_TERM_CLAIM, equal, 0, 0) }
+            if defined != 0 { requirements = proof_conjoin(state, requirements, defined) }
+            valid = defined != 0 and requirements != 0
+        }
+        argument = argument + 4
+    }
+    if valid == false { parse_error(state, 11); }
+    leave_proof_model(state, row);
+    if valid == false { return 0 }
+    let recursive_rank = if recursive { clauses.rank } else { 0 }
+    // The model row identifies the declaration independently of substitutions.
+    let reference = add_proof_node(state, PROOF_LEMMA_REFERENCE, model, recursive_rank, 0)
+    if reference == 0 { return 0 }
+    add_proof_node(state, PROOF_LEMMA_APPLICATION, requirements, clauses.guarantee, reference)
+}
+
+// The ordinary block parser computes the scalar locals and forward branches.
+// Audit the entire resulting block, including unreachable instructions.
+function ranked_lemma_code(words: &Slice<UnsignedWord>, first: UnsignedWord, end: UnsignedWord) -> Bool
+    effects { read(words) }
+{
+    let mutable cursor = first
+    while cursor < end {
+        let operation = words[cursor]
+        if (operation >= 2 and operation <= 9) or (operation >= 14 and operation <= 16)
+            or (operation >= 19 and operation <= 24) or (operation >= 30 and operation <= 36)
+            or operation == NATIVE_NEGATE or operation == NATIVE_REINTERPRET
+            or operation == PROOF_ASSERT_INSTRUCTION
+        { cursor = cursor + 4 }
+        else { return false }
+    }
+    true
+}
+
+function compile_ranked_lemma_body(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    model: UnsignedWord, body: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(words), write(words), read(state), write(state) } {
+    let id = state[4]
+    let signature = function_record(id)
+    let code = state[2]
+    let context = state[SCOPE_CONTEXT]
+    state[SCOPE_CONTEXT] = state[model + 1]
+    state[PARSER_ACTIVE_LEMMA] = model
+    state[PARSER_GENERIC_FUNCTION] = 0
+    state[SCOPE_SIGNATURE_OWNER] = id + 1
+    pop_locals(state, 0)
+    state[6] = 0
+    let mutable index: UnsignedWord = 0
+    while index < state[signature + 1] {
+        let name = state[signature + 16 + index]
+        if add_local(state, name, state[signature + 8 + index], false, local_name_hash(input, tokens, name)) == 0 {
+            return false
+        }
+        index = index + 1
+    }
+    state[0] = body + 1
+    state[7] = 1
+    let ty = parse_block(input, tokens, words, state)
+    state[PARSER_ACTIVE_LEMMA] = 0
+    state[SCOPE_CONTEXT] = context
+    if (ty != 1 and ty != 3) or state[13] != 0 or ranked_lemma_code(&words, code, state[2]) == false {
+        return false
+    }
+    if ty == 1 { instruction(words, state, 2, 0, 0, 0) }
+    words[code - 2] = state[6]
+    accept(tokens, state, ';');
+    state[13] == 0
+}
+
+// Give the proof walker the same argument frame and unit return as a normal
+// checked function. The core suffix is removed before native lowering.
+function compile_proof_lemma(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    model: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(words), write(words), read(state), write(state) } {
+    let id = state[3]
+    if id == state[PARSER_FUNCTION_CAPACITY] { parser_capacity_error(state, 1); return false }
+    let header = proof_node_row(&state, state[model + 3])
+    let name = state[model + 2]
+    let signature = function_record(id)
+    state[signature] = name
+    state[signature + 1] = state[header + 3]
+    state[signature + 2] = 1
+    state[signature + 7] = state[model + 1]
+    let mutable parameter = state[header + 2]
+    let mutable index: UnsignedWord = 0
+    let mutable slots: UnsignedWord = 0
+    while parameter != 0 {
+        let row = proof_node_row(&state, parameter)
+        let ty = state[row + 2]
+        state[signature + 8 + index] = ty
+        state[signature + 16 + index] = state[row + 1]
+        slots = slots + value_words(ty)
+        index = index + 1
+        parameter = state[row]
+    }
+    state[3] = id + 1
+    state[4] = id
+    let proof_row = proof_function_row(&state, id)
+    state[proof_row + 3] = 1
+    state[proof_row + 4] = state[2]
+    state[proof_row + 5] = 1
+    state[proof_row + 6] = name
+    instruction(words, state, 1, wire_function(id, state[11]), slots, slots)
+    if proof_ranked_model(&state, model) {
+        state[proof_row + PROOF_PUBLIC_MODEL_BODY] = PROOF_MODEL_RANKED_BODY
+        return compile_ranked_definition(input, tokens, words, state, model, id)
+    }
+    let abstract_lemma = provider_lemma_marker(input, tokens, state[header], state[header + 1])
+    if abstract_lemma == false { state[proof_row + PROOF_PUBLIC_MODEL_BODY] = PROOF_MODEL_LEMMA_BODY };
+    let refinement = if abstract_lemma {
+        paired_opaque_refinement(input, tokens, &state, model)
+    } else { 0 }
+    let saved_context = state[SCOPE_CONTEXT]
+    if refinement != 0 {
+        state[proof_row + PROOF_PUBLIC_MODEL_BODY] = PROOF_MODEL_PROVIDER_BODY
+        state[signature + 7] = state[refinement + 1]
+        state[SCOPE_CONTEXT] = state[model + 1]
+    }
+    let scope = enter_proof_model(input, tokens, state, model, true)
+    if scope == 0 { return false }
+    let clauses = parse_lemma_clauses(input, tokens, state)
+    let body = state[0]
+    let mutable valid = clauses.guarantee != 0 and token_is(input, tokens, body, &"proof")
+    if clauses.rank == 0 {
+        state[PARSER_ACTIVE_LEMMA] = model
+        if refinement != 0 {
+            let end = state[header + 1]
+            valid = valid and (body + 4 == end or body + 5 == end and tokens[3 * (end - 1)] == ';')
+            let proof_header = proof_node_row(&state, state[refinement + 3])
+            state[SCOPE_CONTEXT] = state[refinement + 1]
+            state[scope] = refinement
+            state[0] = state[proof_header] - 2
+            valid = valid and parse_proof_assertions(input, tokens, words, state) != 0
+                and state[0] == state[proof_header + 1] + 1
+            state[scope] = model
+        } else {
+            valid = valid and parse_proof_assertions(input, tokens, words, state) != 0
+                and state[0] == state[header + 1]
+        };
+        state[PARSER_ACTIVE_LEMMA] = 0
+        if valid == false { parse_error(state, 11); }
+        leave_proof_model(state, scope);
+        instruction(words, state, 2, 0, 0, 0)
+    } else {
+        leave_proof_model(state, scope);
+        valid = valid and compile_ranked_lemma_body(input, tokens, words, state, model, body)
+            and state[0] == state[header + 1]
+        if valid == false { parse_error_at(state, 11, body); }
+    }
+    state[SCOPE_CONTEXT] = saved_context
+    if valid == false { return false }
+    state[proof_row] = clauses.requirements
+    state[proof_row + 1] = clauses.guarantee
+    state[proof_row + 7] = state[2]
+    state[proof_row + PROOF_LEMMA_RANK] = clauses.rank
+    state[proof_row + PROOF_LEMMA_PREMISE_COUNT] = clauses.premises
+    state[13] == 0
+}
+
+function compile_proof_lemmas(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(input), read(tokens), read(words), write(words), read(state), write(state) } {
+    state[PARSER_LEMMA_CODE_START] = state[2]
+    state[PARSER_LEMMA_FIRST_FUNCTION] = state[3]
+    let mutable node = state[PARSER_PROOF_MODEL_HEAD]
+    while node != 0 {
+        let model = proof_node_row(&state, node)
+        if state[model + 1] modulo 2 != 0 and (model_is_lemma(input, tokens, &state, model) or proof_ranked_model(&state, model))
+            and compile_proof_lemma(input, tokens, words, state, model) == false { return false }
+        node = state[model]
+    }
+    true
+}

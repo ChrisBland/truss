@@ -1,0 +1,150 @@
+implementation InlineHttpTwoSettings of HttpTwoSettings {
+    function initial(peer_is_server: Bool) -> PeerSettings {
+        PeerSettings { header_table_size: 4096, push_allowed: peer_is_server == false, has_concurrent_limit: false,
+            max_concurrent_streams: 0, initial_window_size: 65535, max_frame_size: MIN_FRAME_SIZE,
+            has_header_list_limit: false, max_header_list_size: 0 }
+    }
+
+    function split_flags(flags: UInt8) -> SettingsFlags {
+        let upper = flags / 2
+        SettingsFlags { upper: upper, ack: flags - 2 * upper }
+    }
+
+    function apply_entry(state: &mutable PeerSettings, identifier: UInt16, value: UInt32,
+        peer_is_server: Bool) -> EntryOutcome {
+        if identifier == 1 {
+            state.header_table_size = value
+        } else if identifier == 2 {
+            if value > 1 or (peer_is_server and value != 0) { return EntryProtocolError }
+            state.push_allowed = value == 1
+        } else if identifier == 3 {
+            state.has_concurrent_limit = true
+            state.max_concurrent_streams = value
+        } else if identifier == 4 {
+            if value > MAX_INITIAL_WINDOW { return EntryFlowControlError }
+            state.initial_window_size = value
+        } else if identifier == 5 {
+            if value < MIN_FRAME_SIZE or value > MAX_FRAME_SIZE { return EntryProtocolError }
+            state.max_frame_size = value
+        } else if identifier == 6 {
+            state.has_header_list_limit = true
+            state.max_header_list_size = value
+        } else { return EntryIgnored };
+        EntryApplied
+    }
+
+    function apply_frame(state: &mutable PeerSettings, kind: UInt8, flags: UInt8, stream_id: UInt32,
+        declared_length: UInt32, payload: &Slice<UInt8>, peer_is_server: Bool) -> SettingsOutcome
+    {
+        if kind != 4 { return WrongFrameType }
+        if stream_id != 0 { return InvalidSettingsStream }
+        if declared_length > MAX_FRAME_SIZE or UnsignedWord(declared_length) != payload.len {
+            return InvalidSettingsSize
+        }
+        if split_flags(flags).ack != 0 {
+            if payload.len == 0 { return SettingsAck }
+            return InvalidSettingsSize
+        }
+        let entries = payload.len / 6
+        if entries * 6 != payload.len { return InvalidSettingsSize }
+        apply_payload(state, payload, entries, peer_is_server)
+    }
+
+    private function apply_payload(state: &mutable PeerSettings, payload: &Slice<UInt8>, entries: UnsignedWord,
+        peer_is_server: Bool) -> SettingsOutcome
+        effects { read(state), write(state), read(payload) }
+        requires state.initial_window_size <= MAX_INITIAL_WINDOW
+            and state.max_frame_size >= MIN_FRAME_SIZE and state.max_frame_size <= MAX_FRAME_SIZE
+        requires to_natural(payload.len) == 6 * to_natural(entries)
+        ensures state.initial_window_size <= MAX_INITIAL_WINDOW
+            and state.max_frame_size >= MIN_FRAME_SIZE and state.max_frame_size <= MAX_FRAME_SIZE
+            and (match result {
+                SettingsApplied(count) => count == entries,
+                InvalidSettingsSize => unchanged(state),
+                SettingsProtocolError => unchanged(state),
+                SettingsFlowControlError => unchanged(state),
+                SettingsAck => false,
+                WrongFrameType => false,
+                InvalidSettingsStream => false,
+            })
+        terminates
+    {
+        let mutable candidate = PeerSettings { header_table_size: state.header_table_size,
+            push_allowed: state.push_allowed, has_concurrent_limit: state.has_concurrent_limit,
+            max_concurrent_streams: state.max_concurrent_streams, initial_window_size: state.initial_window_size,
+            max_frame_size: state.max_frame_size, has_header_list_limit: state.has_header_list_limit,
+            max_header_list_size: state.max_header_list_size }
+        let outcome = process_entries(&mutable candidate, payload, entries, peer_is_server)
+        match outcome {
+            SettingsApplied(_) => {},
+            SettingsAck => { return outcome },
+            WrongFrameType => { return outcome },
+            InvalidSettingsStream => { return outcome },
+            InvalidSettingsSize => { return outcome },
+            SettingsProtocolError => { return outcome },
+            SettingsFlowControlError => { return outcome },
+        }
+        state.header_table_size = candidate.header_table_size
+        state.push_allowed = candidate.push_allowed
+        state.has_concurrent_limit = candidate.has_concurrent_limit
+        state.max_concurrent_streams = candidate.max_concurrent_streams
+        state.initial_window_size = candidate.initial_window_size
+        state.max_frame_size = candidate.max_frame_size
+        state.has_header_list_limit = candidate.has_header_list_limit
+        state.max_header_list_size = candidate.max_header_list_size
+        SettingsApplied(entries)
+    }
+
+    private function process_entries(candidate: &mutable PeerSettings, payload: &Slice<UInt8>, entries: UnsignedWord,
+        peer_is_server: Bool) -> SettingsOutcome
+        effects { read(candidate), write(candidate), read(payload) }
+        requires candidate.initial_window_size <= MAX_INITIAL_WINDOW
+            and candidate.max_frame_size >= MIN_FRAME_SIZE and candidate.max_frame_size <= MAX_FRAME_SIZE
+        requires to_natural(payload.len) == 6 * to_natural(entries)
+        ensures candidate.initial_window_size <= MAX_INITIAL_WINDOW
+            and candidate.max_frame_size >= MIN_FRAME_SIZE and candidate.max_frame_size <= MAX_FRAME_SIZE
+            and (match result {
+                SettingsApplied(count) => count == entries,
+                InvalidSettingsSize => true,
+                SettingsProtocolError => true,
+                SettingsFlowControlError => true,
+                SettingsAck => false,
+                WrongFrameType => false,
+                InvalidSettingsStream => false,
+            })
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        while at < payload.len
+            invariant at <= payload.len
+            invariant candidate.initial_window_size <= MAX_INITIAL_WINDOW
+                and candidate.max_frame_size >= MIN_FRAME_SIZE and candidate.max_frame_size <= MAX_FRAME_SIZE
+            decreases payload.len - at
+        {
+            if payload.len - at < 6 { return InvalidSettingsSize }
+            match process_entry(candidate, &payload[at..at + 6], peer_is_server) {
+                EntryApplied => {},
+                EntryIgnored => {},
+                EntryProtocolError => { return SettingsProtocolError },
+                EntryFlowControlError => { return SettingsFlowControlError },
+            }
+            at = at + 6
+        }
+        SettingsApplied(entries)
+    }
+
+    private function process_entry(candidate: &mutable PeerSettings, bytes: &Slice<UInt8>, peer_is_server: Bool)
+        -> EntryOutcome imports E = ByteOrder
+        effects { read(candidate), write(candidate), read(bytes) }
+        requires bytes.len == 6
+        requires candidate.initial_window_size <= MAX_INITIAL_WINDOW
+            and candidate.max_frame_size >= MIN_FRAME_SIZE and candidate.max_frame_size <= MAX_FRAME_SIZE
+        ensures candidate.initial_window_size <= MAX_INITIAL_WINDOW
+            and candidate.max_frame_size >= MIN_FRAME_SIZE and candidate.max_frame_size <= MAX_FRAME_SIZE
+        terminates
+    {
+        let identifier = E.read_big_16(&bytes[0..2])
+        let value = E.read_big_32(&bytes[2..6])
+        apply_entry(candidate, identifier, value, peer_is_server)
+    }
+}

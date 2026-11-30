@@ -1,0 +1,78 @@
+function clock() -> UInt64 imports C = Clock effects { host_io } {
+    match C.monotonic_nanoseconds() {
+        Reading(value) => value,
+        ClockUnavailable => 18446744073709551615,
+    }
+}
+
+function can_retry(readiness: T.TlsReadiness) -> Bool imports T = TlsStream terminates {
+    match readiness {
+        TlsReady(_) => true,
+        TlsWaitTimeout => true,
+        TlsWaitInterrupted => true,
+        TlsWaitFailed => false,
+    }
+}
+
+function wait_transfer(channel: &T.ChannelSession, direction: T.TlsDirection, reading: Bool) -> Bool
+    imports T = TlsStream effects { host_io, read(channel) }
+{
+    let socket_read = direction == TlsRead
+    let interest = T.TlsInterest { socket_read: socket_read, socket_write: direction == TlsWrite,
+        plaintext: reading and socket_read }
+    can_retry(T.wait(channel, interest, 5))
+}
+
+function request_available(input: &Slice<UInt8>) -> Bool imports H = HttpTest
+    effects { read(input) } terminates
+{
+    match H.read_request(input, 4096, 128, false) {
+        RequestReady(_) => true,
+        RequestRejected(_) => true,
+        RequestChunked => true,
+        RequestTruncated => true,
+        RequestEnd => false,
+        RequestHeadPending => false,
+        RequestBodyPending => false,
+    }
+}
+
+function read_http(channel: &mutable T.ChannelSession, input: &mutable Slice<UInt8>, deadline: UInt64)
+    -> UnsignedWord imports T = TlsStream effects { host_io, read(channel), write(channel), read(input), write(input) }
+    ensures result <= input.len
+{
+    let mutable used: UnsignedWord = 0
+    while used < input.len invariant used <= input.len {
+        match T.receive(channel, &mutable input[used..input.len], clock(), deadline) {
+            TlsProgress(count) => {
+                used = used + count
+                if request_available(&input[0..used]) { return used }
+            },
+            TlsWouldBlock(direction) => { if wait_transfer(&channel, direction, true) == false { return 0 } },
+            TlsIdle => { return 0 },
+            TlsTransferTimedOut => { return 0 },
+            TlsClosed => { return 0 },
+            TlsTruncated => { return 0 },
+            TlsTransferIo => { return 0 },
+        }
+    }
+    0
+}
+
+function write_http(channel: &mutable T.ChannelSession, data: &Slice<UInt8>, deadline: UInt64) -> Bool
+    imports T = TlsStream effects { host_io, read(channel), write(channel), read(data) }
+{
+    let mutable sent: UnsignedWord = 0
+    while sent < data.len invariant sent <= data.len {
+        match T.send(channel, &data[sent..data.len], clock(), deadline) {
+            TlsProgress(count) => { sent = sent + count },
+            TlsWouldBlock(direction) => { if wait_transfer(&channel, direction, false) == false { return false } },
+            TlsIdle => { return false },
+            TlsTransferTimedOut => { return false },
+            TlsClosed => { return false },
+            TlsTruncated => { return false },
+            TlsTransferIo => { return false },
+        }
+    }
+    true
+}

@@ -1,0 +1,343 @@
+const ChunkWriteStopped: UInt8 = 9
+const ChunkReceiveTimedOut: UInt8 = 10
+const ChunkReceiveFailed: UInt8 = 11
+const ScriptReceiveEof: UInt8 = 0
+const ScriptReceiveTimeout: UInt8 = 1
+const ScriptReceiveFailure: UInt8 = 2
+
+record ChunkWindowReceipt {
+    committed: UnsignedWord, logical: UnsignedWord, acknowledged: UnsignedWord, status: UInt8,
+}
+
+function acknowledge_chunk_output(output: &mutable Slice<UInt8>, input: &Slice<UInt8>, destination: UnsignedWord,
+    first: UnsignedWord, count: UnsignedWord) -> () imports X = Bytes
+    effects { read(output), write(output), read(input) }
+    requires to_natural(destination) + count <= output.len and to_natural(first) + count <= input.len
+    ensures same_bytes(output, destination, input, first, count)
+        and same_bytes(output, 0, old(output), 0, destination)
+        and same_bytes(output, destination + count, old(output), destination + count, output.len - destination - count)
+    terminates
+{
+    let end = destination + count
+    proof {
+        assert same_bytes(output, 0, old(output), 0, destination)
+        assert same_bytes(output, end, old(output), end, output.len - end)
+    }
+    X.copy(&mutable output[destination..end], 0, input, first, count);
+    proof {
+        assert same_bytes(output, destination, input, first, count)
+        assert same_bytes(output, 0, old(output), 0, destination)
+        assert same_bytes(output, end, old(output), end, output.len - end)
+    }
+}
+
+// The staged receive publishes an exact immutable wire prefix. Dispatch it
+// through the same state transition as the client loop.
+function step_scripted_chunk_body(cursor: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>,
+    input: &Slice<UInt8>, wire: &Slice<UInt8>, committed: UnsignedWord, eof: Bool)
+    -> C.ClientBodyStep imports C = HttpClient
+    effects { read(cursor), write(cursor), read(line), write(line), read(input), read(wire) }
+    requires cursor.line_used <= line.len and cursor.line_used <= committed
+    requires to_natural(committed) + input.len <= wire.len
+    requires byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+    requires same_bytes(line, 0, wire, committed - cursor.line_used, cursor.line_used)
+    requires same_bytes(input, 0, wire, committed, input.len)
+    ensures result.payload <= result.consumed and result.consumed <= input.len
+        and cursor.line_used <= line.len and cursor.line_used <= committed + result.consumed
+        and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+        and same_bytes(line, 0, wire, committed + result.consumed - cursor.line_used, cursor.line_used)
+    terminates
+{
+    let mutable delimiter: [UInt8; 2] = [0; 2]
+    delimiter[0] = '\r'
+    delimiter[1] = '\n'
+    let published = committed + input.len
+    proof {
+        assert capture_bytes(history, byte_window(wire, 0, published))
+        assert same_sequence(byte_window(line, 0, cursor.line_used),
+            byte_window(captured_bytes(history), committed - cursor.line_used, cursor.line_used))
+        assert same_sequence(byte_window(input, 0, input.len), byte_window(captured_bytes(history), committed, input.len))
+    }
+    let step = with_erased(dispatch_aligned_chunk_body(cursor, line, input, committed, eof, &delimiter), erased_in(history))
+    let end = committed + step.consumed
+    let retained = end - cursor.line_used
+    proof {
+        assert same_sequence(byte_window(captured_bytes(history), 0, published), byte_window(wire, 0, published))
+        assert same_sequence(byte_window(captured_bytes(history), retained, cursor.line_used),
+            byte_window(line, 0, cursor.line_used))
+    }
+    with_erased(follow_captured_wire(&line[0..cursor.line_used], wire, retained, published), erased_in(history))
+    proof { assert same_bytes(line, 0, wire, retained, cursor.line_used) }
+    step
+}
+
+function drive_chunk_window(output: &mutable Slice<UInt8>, input: &Slice<UInt8>, wire: &Slice<UInt8>, window: &mutable B.BufferWindow,
+    cursor: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>, position: ChunkTranscriptPosition, eof: Bool)
+    -> ChunkWindowReceipt imports B = BufferedBytes, C = HttpClient
+    effects { read(output), write(output), read(input), read(wire), read(window), write(window), read(cursor), write(cursor),
+        read(line), write(line) }
+    requires window.first <= window.last and window.last <= input.len
+    requires position.acknowledged <= position.writable
+    requires position.committed <= position.published and position.published <= wire.len
+    requires window.last - window.first == position.published - position.committed
+    requires window.last - window.first <= output.len
+    requires same_bytes(input, window.first, wire, position.committed, window.last - window.first)
+    requires cursor.line_used <= position.committed
+    requires same_bytes(line, 0, wire, position.committed - cursor.line_used, cursor.line_used)
+    requires cursor.line_used <= line.len and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+    ensures (if result.status == ChunkOfferExhausted {
+        cursor.line_used <= position.committed + result.committed
+            and same_bytes(line, 0, wire, position.committed + result.committed - cursor.line_used, cursor.line_used)
+    } else { true })
+    and window.last == old(window.last) and old(window.first) <= window.first and window.first <= window.last
+    and to_natural(window.first) == to_natural(old(window.first)) + result.committed
+    and result.committed <= result.logical and result.logical <= old(window.last) - old(window.first)
+    and result.acknowledged <= result.logical and result.acknowledged <= position.writable - position.acknowledged
+    and (if result.status == ChunkWriteStopped {
+        window.first < window.last and result.acknowledged == position.writable - position.acknowledged and result.logical < old(window.last) - old(window.first)
+    } else { result.logical == result.committed })
+    and (if result.status == ChunkOfferExhausted { window.first == window.last and eof == false } else { true })
+    and result.status <= ChunkWriteStopped
+    and cursor.line_used <= line.len and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+    and same_bytes(output, result.acknowledged, old(output), result.acknowledged, output.len - result.acknowledged)
+    terminates
+{
+    let start = window.first
+    let accepted = position.writable - position.acknowledged
+    let mutable written: UnsignedWord = 0
+    while true
+        invariant start <= window.first and window.first <= window.last and window.last == old(window.last)
+        invariant position.committed + (window.first - start) <= position.published
+        invariant cursor.line_used <= position.committed + (window.first - start)
+        invariant same_bytes(line, 0, wire, position.committed + (window.first - start) - cursor.line_used, cursor.line_used)
+        invariant written <= window.first - start and written <= accepted
+        invariant cursor.line_used <= line.len and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+        invariant same_bytes(output, written, old(output), written, output.len - written)
+        decreases window.last - window.first
+    {
+        let first = window.first
+        let at = position.committed + (first - start)
+        proof { assert same_bytes(input, first, wire, at, window.last - first) }
+        let step = step_scripted_chunk_body(cursor, line, &input[first..window.last], wire, at, eof)
+        let count = fixed_offer(step.payload, accepted - written)
+        let next = written + count
+        proof { assert same_bytes(output, next, old(output), next, output.len - next) }
+        acknowledge_chunk_output(output, input, written, first, count)
+        proof { assert same_bytes(output, next, old(output), next, output.len - next) }
+        if count < step.payload {
+            let physical = first - start
+            let logical = physical + count
+            proof { assert logical == to_natural(physical) + count }
+            return ChunkWindowReceipt {
+                committed: physical, logical: logical, acknowledged: next, status: ChunkWriteStopped,
+            }
+        }
+        let dropped = step.consumed
+        B.discard(window, dropped)
+        proof {
+            assert at + dropped == position.committed + (window.first - start)
+            assert same_bytes(line, 0, wire, position.committed + (window.first - start) - cursor.line_used, cursor.line_used)
+        }
+        written = next
+        let advance = next_chunk_advance(step)
+        if advance != ChunkAdvanceProgress {
+            let status = match advance {
+                ChunkAdvanceReceive => if window.first == window.last and eof == false {
+                    ChunkOfferExhausted
+                } else { ChunkMalformed },
+                ChunkAdvanceFinished => ChunkComplete,
+                ChunkAdvanceTruncated => ChunkTruncated,
+                ChunkAdvanceLimit => ChunkLimit,
+                ChunkAdvanceProgress => ChunkMalformed,
+                ChunkAdvanceMalformed => ChunkMalformed,
+            }
+            return ChunkWindowReceipt {
+                committed: window.first - start, logical: window.first - start, acknowledged: written, status: status,
+            }
+        }
+    }
+    ChunkWindowReceipt { committed: 0, logical: 0, acknowledged: 0, status: ChunkMalformed }
+}
+
+record ChunkTransportScript {
+    prefetched: UnsignedWord, writable: UnsignedWord, terminal: UInt8,
+    decoded: UnsignedWord, framing: UnsignedWord,
+}
+
+record ChunkTransportReceipt {
+    committed: UnsignedWord, logical: UnsignedWord, acknowledged: UnsignedWord,
+    published: UnsignedWord, status: UInt8,
+}
+
+function publish_chunk_script(input: &mutable Slice<UInt8>, wire: &Slice<UInt8>, window: &mutable B.BufferWindow,
+    first: UnsignedWord, count: UnsignedWord) -> () imports X = Bytes, B = BufferedBytes
+    effects { read(input), write(input), read(wire), read(window), write(window) }
+    requires window.first == window.last and window.last <= input.len
+    requires 0 < count and count <= input.len and to_natural(first) + count <= wire.len
+    ensures window.first == 0 and window.last == count and same_bytes(input, 0, wire, first, count)
+    terminates
+{
+    X.copy(&mutable input[0..count], 0, wire, first, count);
+    let published = publish_receive(window, input.len, count)
+    proof { assert published }
+}
+
+record ChunkTranscriptPosition {
+    committed: UnsignedWord, acknowledged: UnsignedWord, published: UnsignedWord, writable: UnsignedWord,
+}
+
+function drain_published_chunk_script(output: &mutable Slice<UInt8>, input: &Slice<UInt8>, wire: &Slice<UInt8>,
+    window: &mutable B.BufferWindow, cursor: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>,
+    position: ChunkTranscriptPosition, eof: Bool) -> ChunkTransportReceipt imports B = BufferedBytes, C = HttpClient
+    effects { read(output), write(output), read(input), read(wire), read(window), write(window), read(cursor),
+        write(cursor), read(line), write(line) }
+    requires position.acknowledged <= position.committed and position.acknowledged <= position.writable
+    requires position.committed <= position.published and position.published <= wire.len and wire.len <= output.len
+    requires window.first <= window.last and window.last <= input.len
+    requires position.published - position.committed == window.last - window.first
+    requires same_bytes(input, window.first, wire, position.committed, window.last - window.first)
+    requires cursor.line_used <= line.len and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+    requires cursor.line_used <= position.committed
+    requires same_bytes(line, 0, wire, position.committed - cursor.line_used, cursor.line_used)
+    ensures (if result.status == ChunkOfferExhausted {
+        cursor.line_used <= result.committed
+            and same_bytes(line, 0, wire, result.committed - cursor.line_used, cursor.line_used)
+    } else { true })
+    and result.committed <= result.logical and result.logical <= result.published
+    and result.published == position.published and result.acknowledged <= result.logical
+    and result.acknowledged <= position.writable
+    and result.published - result.committed == window.last - window.first
+    and window.first <= window.last and window.last <= input.len
+    and same_bytes(input, window.first, wire, result.committed, window.last - window.first)
+    and (if result.status == ChunkWriteStopped {
+        result.logical < result.published and result.acknowledged == position.writable
+    } else { result.logical == result.committed })
+    and (if result.status == ChunkOfferExhausted { eof == false and window.first == window.last } else { true })
+    and cursor.line_used <= line.len and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+    and result.status <= ChunkWriteStopped
+    terminates
+{
+    let start = position.acknowledged
+    let offered = drive_chunk_window(&mutable output[start..output.len], input, wire, window, cursor, line, position, eof)
+    let committed = position.committed + offered.committed
+    proof { assert same_bytes(input, window.first, wire, committed, window.last - window.first) }
+    ChunkTransportReceipt {
+        committed: committed, logical: position.committed + offered.logical, acknowledged: start + offered.acknowledged,
+        published: position.published, status: offered.status,
+    }
+}
+
+function simulate_chunked_reads(output: &mutable Slice<UInt8>, input: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, window: &mutable B.BufferWindow,
+    script: ChunkTransportScript) -> ChunkTransportReceipt imports C = HttpClient, B = BufferedBytes
+    effects { read(output), write(output), read(input), write(input), read(wire), read(widths), read(window), write(window) }
+    requires input.len > 0 and input.len <= READ_BYTES and wire.len <= output.len
+    requires window.first == 0 and window.last == 0
+    requires script.prefetched <= wire.len and script.prefetched <= input.len and script.terminal <= ScriptReceiveFailure
+    ensures result.committed <= result.logical and result.logical <= result.published and result.published <= wire.len
+        and result.acknowledged <= result.logical and result.acknowledged <= script.writable
+        and window.first <= window.last and window.last <= input.len
+        and result.published - result.committed == window.last - window.first
+        and same_bytes(input, window.first, wire, result.committed, window.last - window.first)
+        and (if result.status == ChunkWriteStopped {
+            result.logical < result.published and result.acknowledged == script.writable
+        } else { result.logical == result.committed })
+    and (if result.status == ChunkReceiveTimedOut or result.status == ChunkReceiveFailed {
+        result.committed == wire.len and window.first == window.last
+    } else { true })
+    terminates
+{
+    if script.prefetched > 0 { publish_chunk_script(input, wire, window, 0, script.prefetched) }
+    let response = C.ClientResponse { kind: ClientChunkedBody, status: 200, minor: 1, length: 0 }
+    let mutable cursor = C.begin_body(response, script.decoded, script.framing)
+    let mutable line: [UInt8; LINE_BYTES] = [0; LINE_BYTES]
+    let mutable committed: UnsignedWord = 0
+    let mutable acknowledged: UnsignedWord = 0
+    let mutable published = script.prefetched
+    let mutable next: UnsignedWord = 0
+    while true
+        invariant acknowledged <= committed and acknowledged <= script.writable
+        invariant committed <= published and published <= wire.len
+        invariant window.first <= window.last and window.last <= input.len
+        invariant published - committed == window.last - window.first
+        invariant same_bytes(input, window.first, wire, committed, window.last - window.first)
+        invariant cursor.line_used <= line.len and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+        invariant cursor.line_used <= committed
+        invariant same_bytes(line, 0, wire, committed - cursor.line_used, cursor.line_used)
+        invariant next <= widths.len
+        decreases wire.len - published
+    {
+        let position = ChunkTranscriptPosition {
+            committed: committed, acknowledged: acknowledged, published: published, writable: script.writable,
+        }
+        let drained = drain_published_chunk_script(output, &input, wire, window, &mutable cursor, &mutable line, position, false)
+        if drained.status != ChunkOfferExhausted { return drained }
+        committed = drained.committed
+        acknowledged = drained.acknowledged
+        if published == wire.len {
+            if script.terminal == ScriptReceiveEof {
+                let final = ChunkTranscriptPosition {
+                    committed: committed, acknowledged: acknowledged, published: published, writable: script.writable,
+                }
+                return drain_published_chunk_script(output, &input, wire, window, &mutable cursor, &mutable line, final, true)
+            }
+            let status = if script.terminal == ScriptReceiveTimeout { ChunkReceiveTimedOut } else { ChunkReceiveFailed }
+            return ChunkTransportReceipt {
+                committed: committed, logical: committed, acknowledged: acknowledged, published: published, status: status,
+            }
+        }
+        let width = if next == widths.len { input.len } else { widths[next] }
+        if next < widths.len { next = next + 1 }
+        let positive = if width == 0 { 1 } else { width }
+        let offer = fixed_offer(input.len, positive)
+        let count = fixed_offer(wire.len - published, offer)
+        publish_chunk_script(input, wire, window, published, count)
+        published = published + count
+    }
+    ChunkTransportReceipt { committed: 0, logical: 0, acknowledged: 0, published: 0, status: ChunkMalformed }
+}
+
+record ExpectedChunkReceipt {
+    committed: UnsignedWord, logical: UnsignedWord, status: UInt8, unread: UInt8,
+}
+
+function check_scripted_chunk(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, bytes: &Slice<UInt8>,
+    script: ChunkTransportScript, expected: ExpectedChunkReceipt) -> Bool
+    imports B = BufferedBytes, X = Bytes
+    effects { read(wire), read(widths), read(bytes) }
+{
+    if wire.len > 64 or script.prefetched > wire.len or script.prefetched > 32
+        or script.terminal > ScriptReceiveFailure { return false }
+    let mutable output: [UInt8; 64] = [99; 64]
+    let mutable input: [UInt8; 32] = [99; 32]
+    let mutable window = B.BufferWindow { first: 0, last: 0 }
+    let result = simulate_chunked_reads(&mutable output, &mutable input, wire, widths, &mutable window, script)
+    if result.status != expected.status or result.committed != expected.committed or result.logical != expected.logical
+        or result.acknowledged != bytes.len or X.matching_prefix(&output, 0, bytes) != bytes.len { return false }
+    if expected.unread == 0 { return window.first == window.last }
+    window.first < window.last and input[window.first] == expected.unread
+}
+
+function check_live_chunk_transport() -> Bool {
+    let wire = "4\r\nabcd\r\n0\r\n\r\nNEXT"
+    let coalesced: [UnsignedWord; 1] = [32]
+    let split: [UnsignedWord; 3] = [4, 1, 32]
+    let full = ChunkTransportScript { prefetched: 7, writable: 4, terminal: ScriptReceiveEof, decoded: 4, framing: 64 }
+    let complete = ExpectedChunkReceipt { committed: 14, logical: 14, status: ChunkComplete, unread: 'N' }
+    if check_scripted_chunk(&wire, &coalesced, &"abcd", full, complete) == false { return false }
+    let short = ChunkTransportScript { prefetched: 0, writable: 2, terminal: ScriptReceiveEof, decoded: 4, framing: 64 }
+    let early = ExpectedChunkReceipt { committed: 3, logical: 5, status: ChunkWriteStopped, unread: 'a' }
+    let later = ExpectedChunkReceipt { committed: 5, logical: 5, status: ChunkWriteStopped, unread: 'c' }
+    if check_scripted_chunk(&wire, &coalesced, &"ab", short, early) == false
+        or check_scripted_chunk(&wire, &split, &"ab", short, later) == false { return false }
+    let prefix = "4\r\nab"
+    let eof = ExpectedChunkReceipt { committed: 5, logical: 5, status: ChunkTruncated, unread: 0 }
+    let timeout = ExpectedChunkReceipt { committed: 5, logical: 5, status: ChunkReceiveTimedOut, unread: 0 }
+    let failure = ExpectedChunkReceipt { committed: 5, logical: 5, status: ChunkReceiveFailed, unread: 0 }
+    let ended = ChunkTransportScript { prefetched: 0, writable: 2, terminal: ScriptReceiveEof, decoded: 4, framing: 64 }
+    let timed = ChunkTransportScript { prefetched: 0, writable: 2, terminal: ScriptReceiveTimeout, decoded: 4, framing: 64 }
+    let failed = ChunkTransportScript { prefetched: 0, writable: 2, terminal: ScriptReceiveFailure, decoded: 4, framing: 64 }
+    check_scripted_chunk(&prefix, &split, &"ab", ended, eof)
+        and check_scripted_chunk(&prefix, &split, &"ab", timed, timeout)
+        and check_scripted_chunk(&prefix, &split, &"ab", failed, failure)
+}

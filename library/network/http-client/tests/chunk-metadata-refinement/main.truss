@@ -1,0 +1,111 @@
+record LiveMetadataReceipt {
+    consumed: UnsignedWord, complete: Bool, action: UInt8, length: UnsignedWord,
+}
+
+function classify_live_metadata_offer(cursor: &mutable C.ClientBodyCursor, storage: &mutable Slice<UInt8>,
+    offer: &Slice<UInt8>, wire: &Slice<UInt8>, delimiter: &Slice<UInt8>) -> LiveMetadataReceipt imports C = HttpClient
+    effects { read(cursor), write(cursor), read(storage), write(storage), read(offer), read(wire), read(delimiter) }
+    requires cursor.phase == 3 or cursor.phase == 7
+    requires cursor.line_used < storage.len and cursor.line_used <= wire.len
+    requires offer.len > 0 and offer.len <= wire.len - cursor.line_used and cursor.framing_left > 0
+    requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+    requires byte_pattern_absent(byte_window(storage, 0, cursor.line_used), 13, 10)
+    requires same_bytes(storage, 0, wire, 0, cursor.line_used)
+    requires same_bytes(offer, 0, wire, cursor.line_used, offer.len)
+    ensures 0 < result.consumed and result.consumed <= offer.len
+        and to_natural(cursor.framing_left) + result.consumed == old(cursor.framing_left)
+        and to_natural(old(cursor.line_used)) + result.consumed <= storage.len
+        and same_bytes(storage, 0, wire, 0, old(cursor.line_used) + result.consumed)
+        and cursor.body_left == old(cursor.body_left)
+        and result.action <= 3 and result.length <= cursor.body_left
+        and (if result.complete {
+            cursor.line_used == 0 and cursor.line_match == 0
+                and to_natural(old(cursor.line_used)) + result.consumed >= 2
+                and same_bytes(wire, old(cursor.line_used) + result.consumed - 2, delimiter, 0, 2)
+                and byte_pattern_absent(byte_window(wire, 0, old(cursor.line_used) + result.consumed - 1), 13, 10)
+                and (if result.length > 0 { cursor.remaining == result.length and cursor.phase == 4 }
+                    else { cursor.remaining == old(cursor.remaining) })
+        } else {
+            cursor.line_used == to_natural(old(cursor.line_used)) + result.consumed
+                and cursor.remaining == old(cursor.remaining)
+                and byte_pattern_absent(byte_window(storage, 0, cursor.line_used), 13, 10)
+                and byte_pattern_absent(byte_window(wire, 0, cursor.line_used), 13, 10)
+        })
+    terminates
+{
+    let used = cursor.line_used
+    let appended = C.append_chunk_metadata_offer(storage, offer, delimiter, used, cursor.framing_left)
+    let end = used + appended.consumed
+    proof {
+        assert same_bytes(storage, 0, wire, 0, used)
+        assert same_bytes(storage, used, wire, used, appended.consumed)
+        assert same_bytes(storage, 0, wire, 0, end)
+    }
+    cursor.framing_left = cursor.framing_left - appended.consumed
+    if appended.complete {
+        proof {
+            assert same_bytes(wire, end - 2, delimiter, 0, 2)
+            assert byte_pattern_absent(byte_window(wire, 0, end - 1), 13, 10)
+        }
+        let decision = C.decide_chunk_metadata(&storage[0..end], cursor.body_left, cursor.phase)
+        let paired = C.decide_chunk_metadata(&wire[0..end], cursor.body_left, cursor.phase)
+        proof {
+            assert decision.phase == paired.phase
+            assert decision.length == paired.length
+            assert decision.action == paired.action
+        }
+        cursor.line_used = 0
+        cursor.line_match = 0
+        let action = C.apply_chunk_metadata(cursor, decision)
+        return LiveMetadataReceipt { consumed: appended.consumed, complete: true, action: action, length: decision.length }
+    }
+    proof { assert byte_pattern_absent(byte_window(wire, 0, end), 13, 10) }
+    cursor.line_used = end
+    cursor.line_match = if storage[end - 1] == '\r' { 1 } else { 0 }
+    if end == storage.len or cursor.framing_left == 0 {
+        cursor.phase = 8
+        return LiveMetadataReceipt { consumed: appended.consumed, complete: false, action: 3, length: 0 }
+    }
+    LiveMetadataReceipt { consumed: appended.consumed, complete: false, action: 0, length: 0 }
+}
+
+function check_size_metadata() -> Bool imports C = HttpClient {
+    let wire = "3;note=x\r\nabc"
+    let delimiter = "\r\n"
+    let mutable storage: [UInt8; 16] = [47; 16]
+    let mutable cursor = C.ClientBodyCursor { phase: 3, remaining: 0, body_left: 8,
+        framing_left: 16, line_used: 0, line_match: 0 }
+    let first = classify_live_metadata_offer(&mutable cursor, &mutable storage, &wire[0..9], &wire, &delimiter)
+    if first.complete or first.consumed != 9 or cursor.phase != 3 or cursor.framing_left == 0 { return false }
+    let second = classify_live_metadata_offer(&mutable cursor, &mutable storage, &wire[9..wire.len], &wire, &delimiter)
+    second.complete and second.consumed == 1 and second.action == 0 and second.length == 3
+        and cursor.phase == 4 and cursor.remaining == 3 and cursor.framing_left == 6
+}
+
+function check_terminal_metadata() -> Bool imports C = HttpClient {
+    let wire = "\r\nHTTP"
+    let delimiter = "\r\n"
+    let mutable storage: [UInt8; 8] = [47; 8]
+    let mutable cursor = C.ClientBodyCursor { phase: 7, remaining: 0, body_left: 8,
+        framing_left: 2, line_used: 0, line_match: 0 }
+    let step = classify_live_metadata_offer(&mutable cursor, &mutable storage, &wire, &wire, &delimiter)
+    step.complete and step.consumed == 2 and step.action == 1
+        and cursor.phase == 0 and cursor.framing_left == 0 and storage[2] == 47
+}
+
+function check_published_metadata_dispatch() -> Bool imports C = HttpClient {
+    let mutable storage: [UInt8; 16] = [47; 16]
+    let mutable cursor = C.ClientBodyCursor { phase: 3, remaining: 0, body_left: 8,
+        framing_left: 16, line_used: 0, line_match: 0 }
+    let step = C.step_chunk_body(&mutable cursor, &mutable storage, &"3;note=x\r\nabc", false)
+    step.status == ClientBodyProgress and step.consumed == 10 and step.payload == 0
+        and cursor.phase == 4 and cursor.remaining == 3 and cursor.framing_left == 6 and storage[10] == 47
+}
+
+function main() -> UInt8 {
+    if check_size_metadata() == false { return 1 }
+    if check_terminal_metadata() == false { return 2 }
+    if check_published_metadata_dispatch() == false { return 3 }
+    if check_captured_metadata_offer() == false { return 4 }
+    0
+}

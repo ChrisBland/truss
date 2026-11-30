@@ -1,0 +1,226 @@
+implementation LinuxRootedDirectories of RootedDirectories {
+    external function host_open_at(parent: UInt32, path: &Slice<UInt8>, flags: UInt32, mode: UInt16) -> UInt32
+        effects { host_io, read(path) } = "store_open_at";
+    external function host_close(descriptor: UInt32) -> UInt32 effects { host_io } = "close";
+    external function host_regular_length(descriptor: UInt32) -> UnsignedWord
+        effects { host_io } = "regular_file_length";
+    external function host_read_at(descriptor: UInt32, output: &mutable Slice<UInt8>, offset: UnsignedWord) -> UnsignedWord
+        effects { host_io, write(output) } = "file_read_at";
+    external function host_write(descriptor: UInt32, input: &Slice<UInt8>) -> UnsignedWord
+        effects { host_io, read(input) } = "write";
+    external function host_sync(descriptor: UInt32) -> UInt32 effects { host_io } = "file_sync";
+    external function host_rename(parent: UInt32, source: &Slice<UInt8>, destination: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(source), read(destination) } = "store_rename_at";
+    external function host_remove(parent: UInt32, path: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(path) } = "store_unlink_at";
+
+    const AT_FDCWD: UInt32 = 4294967196
+    const NEGATIVE_INT: UInt32 = 2147483648
+    const NEGATIVE_WORD: UnsignedWord = 9223372036854775808
+    const WORD_MAX: UnsignedWord = 18446744073709551615
+    const INTERRUPTED: UInt32 = 4
+    const INVALID_PATH: UInt32 = 4294967295
+    const DIRECTORY_FLAGS: UInt32 = 573440 // O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW
+    const FILE_FLAGS: UInt32 = 559360 // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_RDONLY
+    const NEW_FILE_FLAGS: UInt32 = FILE_FLAGS + 194 // O_CREAT | O_EXCL | O_RDWR
+    const NAME_LIMIT: UnsignedWord = 255
+
+    representation Directory { descriptor: UInt32, error: UInt32 }
+    representation File { descriptor: UInt32, error: UInt32 }
+
+    function open_root(path: &Slice<UInt8>) -> Directory imports B = Bytes {
+        if path.len < 2 or path[0] != '/' or path[path.len - 1] != 0 { return failed_directory(INVALID_PATH) }
+        match B.find_byte(path, 0) {
+            Some(last) => {
+                if last == path.len - 1 { return open_at(AT_FDCWD, path) }
+            },
+            None => {},
+        }
+        failed_directory(INVALID_PATH)
+    }
+
+    function open_child(parent: &Directory, name: &Slice<UInt8>) -> Directory {
+        if parent.error != 0 { return failed_directory(parent.error) }
+        let mutable path: [UInt8; 256] = [0; 256]
+        match copy_name(name, &mutable path) {
+            Some(length) => open_at(parent.descriptor, &path[0..length]),
+            None => failed_directory(INVALID_PATH),
+        }
+    }
+
+    function open_error(directory: &Directory) -> UInt32 { directory.error }
+
+    function close(directory: Directory) -> UInt32 {
+        let status = close_if_open(directory.descriptor, directory.error)
+        consume(directory)
+        status
+    }
+
+    function open_file(parent: &Directory, name: &Slice<UInt8>) -> File {
+        if parent.error != 0 { return failed_file(parent.error) }
+        let mutable path: [UInt8; 256] = [0; 256]
+        let length = match copy_name(name, &mutable path) {
+            Some(length) => length,
+            None => { return failed_file(INVALID_PATH) },
+        }
+        let descriptor = host_open_at(parent.descriptor, &path[0..length], FILE_FLAGS, 0)
+        if descriptor >= NEGATIVE_INT { return failed_file(status_error(descriptor)) }
+        if host_regular_length(descriptor) >= NEGATIVE_WORD {
+            let closed = close_if_open(descriptor, 0)
+            return failed_file(if closed == 0 { INVALID_PATH } else { closed })
+        }
+        File { descriptor: descriptor, error: 0 }
+    }
+
+    function file_error(file: &File) -> UInt32 { file.error }
+
+    function read_at(file: &File, offset: UnsignedWord, output: &mutable Slice<UInt8>) -> RootedRead {
+        if file.error != 0 { return ReadFailed(file.error) }
+        if offset >= NEGATIVE_WORD { return ReadFailed(INVALID_PATH) }
+        if output.len == 0 { return ReadIdle }
+        let count = host_read_at(file.descriptor, &mutable output, offset)
+        if count == 0 { return ReadEnd }
+        if count >= NEGATIVE_WORD {
+            let error = transfer_error(count)
+            if error == INTERRUPTED { return ReadInterrupted }
+            return ReadFailed(error)
+        }
+        if count > output.len { return ReadFailed(INVALID_PATH) }
+        ReadProgress(count)
+    }
+
+    function read_chunk(file: &File, offset: UnsignedWord, output: &mutable Slice<UInt8>) -> RootedRead imports B = Bytes {
+        let offered = if output.len < 4096 { output.len } else { 4096 }
+        let mutable scratch: [UInt8; 4096] = [0; 4096]
+        match read_at(file, offset, &mutable scratch[0..offered]) {
+            ReadProgress(count) => {
+                proof { assert same_bytes(output, count, old(output), count, output.len - count) }
+                B.copy(&mutable output[0..count], 0, &scratch, 0, count);
+                ReadProgress(count)
+            },
+            ReadEnd => ReadEnd,
+            ReadIdle => ReadIdle,
+            ReadInterrupted => ReadInterrupted,
+            ReadFailed(error) => ReadFailed(error),
+        }
+    }
+
+    function close_file(file: File) -> UInt32 {
+        let status = close_if_open(file.descriptor, file.error)
+        consume(file)
+        status
+    }
+
+    function create_new(parent: &Directory, name: &Slice<UInt8>) -> File {
+        if parent.error != 0 { return failed_file(parent.error) }
+        let mutable path: [UInt8; 256] = [0; 256]
+        let length = match copy_name(name, &mutable path) {
+            Some(length) => length,
+            None => { return failed_file(INVALID_PATH) },
+        }
+        let descriptor = host_open_at(parent.descriptor, &path[0..length], NEW_FILE_FLAGS, 384)
+        if descriptor >= NEGATIVE_INT { return failed_file(status_error(descriptor)) }
+        File { descriptor: descriptor, error: 0 }
+    }
+
+    function write(file: &File, input: &Slice<UInt8>) -> RootedWrite {
+        if file.error != 0 { return WriteFailed(file.error) }
+        if input.len == 0 { return WriteIdle }
+        let count = host_write(file.descriptor, input)
+        if count >= NEGATIVE_WORD {
+            let error = transfer_error(count)
+            if error == INTERRUPTED { return WriteInterrupted }
+            return WriteFailed(error)
+        }
+        if count == 0 or count > input.len { return WriteFailed(INVALID_PATH) }
+        WriteProgress(count)
+    }
+
+    function sync_file(file: &File) -> UInt32 { sync_if_open(file.descriptor, file.error) }
+    function sync_directory(directory: &Directory) -> UInt32 { sync_if_open(directory.descriptor, directory.error) }
+
+    function rename(parent: &Directory, source: &Slice<UInt8>, destination: &Slice<UInt8>) -> UInt32 {
+        if parent.error != 0 { return parent.error }
+        let mutable source_path: [UInt8; 256] = [0; 256]
+        let mutable destination_path: [UInt8; 256] = [0; 256]
+        let first = match copy_name(source, &mutable source_path) {
+            Some(length) => length,
+            None => { return INVALID_PATH },
+        }
+        let second = match copy_name(destination, &mutable destination_path) {
+            Some(length) => length,
+            None => { return INVALID_PATH },
+        }
+        status_error(host_rename(parent.descriptor, &source_path[0..first], &destination_path[0..second]))
+    }
+
+    function remove(parent: &Directory, name: &Slice<UInt8>) -> UInt32 {
+        if parent.error != 0 { return parent.error }
+        let mutable path: [UInt8; 256] = [0; 256]
+        let length = match copy_name(name, &mutable path) {
+            Some(length) => length,
+            None => { return INVALID_PATH },
+        }
+        status_error(host_remove(parent.descriptor, &path[0..length]))
+    }
+
+    private function copy_name(name: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> Option<UnsignedWord>
+        imports B = Bytes, P = RelativePath effects { read(name), write(output) }
+        requires output.len > NAME_LIMIT
+        ensures match result {
+            Some(length) => length > 0 and length <= output.len and output[length - 1] == 0,
+            None => true,
+        }
+    {
+        match P.component(name, NAME_LIMIT) {
+            Leaf(end) => {
+                let copied = B.copy(output, 0, name, 0, end)
+                if copied.ok {
+                    output[end] = 0
+                    return Some(end + 1)
+                }
+            },
+            Directory(_, _) => {},
+            InvalidComponent => {},
+        }
+        None
+    }
+
+    private function open_at(parent: UInt32, path: &Slice<UInt8>) -> Directory
+        effects { host_io, read(path) }
+        requires path.len > 0 and path[path.len - 1] == 0
+    {
+        let descriptor = host_open_at(parent, path, DIRECTORY_FLAGS, 0)
+        if descriptor >= NEGATIVE_INT { return failed_directory(status_error(descriptor)) }
+        Directory { descriptor: descriptor, error: 0 }
+    }
+
+    private function failed_directory(error: UInt32) -> Directory {
+        Directory { descriptor: 0, error: error }
+    }
+
+    private function failed_file(error: UInt32) -> File {
+        File { descriptor: 0, error: error }
+    }
+
+    private function close_if_open(descriptor: UInt32, error: UInt32) -> UInt32 effects { host_io } {
+        if error != 0 { return 0 }
+        status_error(host_close(descriptor))
+    }
+
+    private function sync_if_open(descriptor: UInt32, error: UInt32) -> UInt32 effects { host_io } {
+        if error != 0 { return error }
+        status_error(host_sync(descriptor))
+    }
+
+    private function status_error(status: UInt32) -> UInt32 {
+        if status == 0 { return 0 }
+        let distance = INVALID_PATH - status
+        if distance < 4095 { distance + 1 } else { INVALID_PATH }
+    }
+
+    private function transfer_error(status: UnsignedWord) -> UInt32 {
+        let distance = WORD_MAX - status
+        if distance < 4095 { UInt32(distance + 1) } else { INVALID_PATH }
+    }
+}

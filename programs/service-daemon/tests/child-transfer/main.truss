@@ -1,0 +1,107 @@
+function send_fixture(writer: &P.Endpoints, deadline: T.Deadline) -> Bool
+    imports P = Pipe, T = Time effects { host_io, read(writer) }
+{
+    let bytes: [UInt8; 4096] = [65; 4096]
+    let mutable chunk: UnsignedWord = 0
+    while chunk < 32 invariant chunk <= 32 decreases 32 - chunk {
+        if write_chunk(writer, &bytes, deadline) == false { return false }
+        chunk = chunk + 1
+    }
+    write_chunk(writer, &"end", deadline)
+}
+
+function matches_file(file: &F.File) -> Bool
+    imports F = Files, B = Bytes effects { host_io, read(file) }
+{
+    match F.regular_length(file) {
+        Regular(length) => { if length != 131075 { return false } },
+        LengthUnavailable => { return false },
+    }
+    let expected: [UInt8; 4096] = [65; 4096]
+    let mutable buffer: [UInt8; 4096] = [0; 4096]
+    let mutable at: UnsignedWord = 0
+    while at < 131072 invariant at <= 131072 {
+        let remaining = 131072 - at
+        let offer = if remaining < buffer.len { remaining } else { buffer.len }
+        match F.read_at(file, at, &mutable buffer[0..offer]) {
+            Progress(count) => {
+                if count == 0 or count > offer or B.starts_with(&buffer, 0, &expected[0..count]) == false {
+                    return false
+                }
+                at = at + count
+            },
+            Interrupted => {},
+            EndOfInput => { return false },
+            Failed(_) => { return false },
+        }
+    }
+    let mutable end: [UInt8; 3] = [0; 3]
+    match F.read_at(file, 131072, &mutable end) {
+        Progress(count) => count == 3 and B.starts_with(&end, 0, &"end"),
+        EndOfInput => false, Interrupted => false, Failed(_) => false,
+    }
+}
+
+function check_published(path: &Slice<UInt8>) -> Bool imports F = Files effects { host_io, read(path) } {
+    let file = F.open_read(path)
+    let exact = matches_file(&file)
+    let closed = F.close(file)
+    exact and closed
+}
+
+function check_transfer(endpoints: P.Endpoints, path: &Slice<UInt8>, deadline: T.Deadline) -> UInt8
+    imports P = Pipe, W = ProcessWorkers, F = Files, T = Time effects { host_io, read(path) }
+    requires path.len > 13
+{
+    let mutable pipe = endpoints
+    let mutable pool = W.begin()
+    match W.start_worker(&mutable pool) {
+        Child => {
+            let ready = P.close_reader(&mutable pipe) == 0
+            let written = ready and send_fixture(&pipe, deadline)
+            let pipe_closed = P.close(pipe) == 0
+            let retired = W.close(pool)
+            if written and pipe_closed and retired { 0 } else { 5 }
+        },
+        Started => {
+            let ready = P.close_writer(&mutable pipe) == 0
+            let status: UInt8 = if ready {
+                supervise(pool, pipe, &"/private/tmp\0", &path[13..path.len - 1], deadline)
+            } else {
+                P.close(pipe);
+                W.close(pool);
+                6
+            }
+            let complete = status == 0 and check_published(path)
+            let removed = F.remove(path)
+            if complete and removed { 0 } else { 7 }
+        },
+        WorkerLimit => {
+            P.close(pipe); W.close(pool); F.remove(path); 8
+        },
+        SpawnFailed(_) => {
+            P.close(pipe); W.close(pool); F.remove(path); 9
+        },
+    }
+}
+
+function exercise_transfer(path: &Slice<UInt8>) -> UInt8
+    imports P = Pipe, F = Files effects { host_io, read(path) }
+    requires path.len > 13
+{
+    let deadline = child_deadline()
+    if deadline.valid == false { F.remove(path); return 3 }
+    let pipe = P.open()
+    if P.open_error(&pipe) != 0 { P.close(pipe); F.remove(path); return 4 }
+    check_transfer(pipe, path, deadline.deadline)
+}
+
+function main() -> UInt8 imports F = Files effects { host_io } {
+    let mutable path = "/private/tmp/truss-daemon-child-XXXXXX\0"
+    let file = F.create_temporary(&mutable path)
+    let opened = F.open_error(&file) == 0
+    let closed = F.close(file)
+    if opened == false { return 1 }
+    if closed == false { F.remove(&path); return 2 }
+    exercise_transfer(&path)
+}

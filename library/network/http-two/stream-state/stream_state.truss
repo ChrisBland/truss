@@ -1,0 +1,97 @@
+const STREAM_STATE_MAX_ID: UInt32 = 2147483647
+
+record StreamState { opened: Bool, local_closed: Bool, remote_closed: Bool }
+
+enum StreamStep {
+    StreamApplied(StreamState), StreamDiscarded, StreamClosedError, StreamProtocolError, StreamLocalError,
+}
+
+enum HeaderSequenceStep {
+    HeaderUnrelated, HeaderBlockSingle, HeaderBlockStarted(UInt32), HeaderBlockContinued(UInt32),
+    HeaderBlockFinished, HeaderSequenceProtocolError,
+}
+
+contract HttpTwoStreamState {
+    function idle() -> StreamState
+        ensures result.opened == false and result.local_closed == false and result.remote_closed == false
+        terminates
+
+    // Start a regular client-initiated stream, or apply HEADERS on an open side.
+    // A closed-stream discard still requires connection-level HPACK processing.
+    function headers(prior: &StreamState, inbound: Bool, local_is_server: Bool, end_stream: Bool)
+        -> StreamStep effects { read(prior) }
+        requires prior.opened or (prior.local_closed == false and prior.remote_closed == false)
+        ensures match result {
+            StreamApplied(next) => (prior.opened or inbound == local_is_server)
+                and (if inbound { prior.remote_closed == false } else { prior.local_closed == false })
+                and next.opened and next.local_closed == (prior.local_closed or (inbound == false and end_stream))
+                and next.remote_closed == (prior.remote_closed or (inbound and end_stream)),
+            StreamDiscarded => inbound and prior.opened and prior.local_closed and prior.remote_closed,
+            StreamClosedError => inbound and prior.opened and prior.local_closed == false and prior.remote_closed,
+            StreamProtocolError => inbound and prior.opened == false and local_is_server == false,
+            StreamLocalError => inbound == false and (prior.local_closed or (prior.opened == false and local_is_server)),
+        }
+        terminates
+
+    // An inbound closed-stream discard or stream error still uses connection flow credit.
+    function data(prior: &StreamState, inbound: Bool, end_stream: Bool) -> StreamStep effects { read(prior) }
+        requires prior.opened or (prior.local_closed == false and prior.remote_closed == false)
+        ensures match result {
+            StreamApplied(next) => prior.opened
+                and (if inbound { prior.remote_closed == false } else { prior.local_closed == false })
+                and next.opened and next.local_closed == (prior.local_closed or (inbound == false and end_stream))
+                and next.remote_closed == (prior.remote_closed or (inbound and end_stream)),
+            StreamDiscarded => inbound and prior.opened and prior.local_closed and prior.remote_closed,
+            StreamClosedError => inbound and prior.opened and prior.local_closed == false and prior.remote_closed,
+            StreamProtocolError => inbound and prior.opened == false,
+            StreamLocalError => inbound == false and (prior.opened == false or prior.local_closed),
+        }
+        terminates
+
+    function reset(prior: &StreamState, inbound: Bool) -> StreamStep effects { read(prior) }
+        requires prior.opened or (prior.local_closed == false and prior.remote_closed == false)
+        ensures match result {
+            StreamApplied(next) => prior.opened and (prior.local_closed == false or prior.remote_closed == false)
+                and next.opened and next.local_closed and next.remote_closed,
+            StreamDiscarded => inbound and prior.opened and prior.local_closed and prior.remote_closed,
+            StreamClosedError => false,
+            StreamProtocolError => inbound and prior.opened == false,
+            StreamLocalError => inbound == false and (prior.opened == false or (prior.local_closed and prior.remote_closed)),
+        }
+        terminates
+
+    // Ignore inbound stream credit when local DATA has already ended.
+    function window_update(prior: &StreamState, inbound: Bool) -> StreamStep effects { read(prior) }
+        requires prior.opened or (prior.local_closed == false and prior.remote_closed == false)
+        ensures match result {
+            StreamApplied(next) => prior.opened
+                and (if inbound { prior.local_closed == false } else {
+                    prior.local_closed == false or prior.remote_closed == false
+                })
+                and next.opened == prior.opened and next.local_closed == prior.local_closed
+                and next.remote_closed == prior.remote_closed,
+            StreamDiscarded => inbound and prior.opened and prior.local_closed,
+            StreamClosedError => false,
+            StreamProtocolError => inbound and prior.opened == false,
+            StreamLocalError => inbound == false and (prior.opened == false or (prior.local_closed and prior.remote_closed)),
+        }
+        terminates
+
+    // Track one field block on the connection. Zero means no pending block.
+    // Call this for every frame before dispatching by kind or stream.
+    function header_sequence(pending_stream: UInt32, kind: UInt8, stream_id: UInt32, end_headers: Bool)
+        -> HeaderSequenceStep
+        requires pending_stream <= STREAM_STATE_MAX_ID and stream_id <= STREAM_STATE_MAX_ID
+        ensures match result {
+            HeaderUnrelated => pending_stream == 0 and kind != 1 and kind != 5 and kind != 9,
+            HeaderBlockSingle => pending_stream == 0 and (kind == 1 or kind == 5) and stream_id > 0 and end_headers,
+            HeaderBlockStarted(next) => pending_stream == 0 and (kind == 1 or kind == 5)
+                and next == stream_id and next > 0 and end_headers == false,
+            HeaderBlockContinued(next) => pending_stream > 0 and kind == 9 and stream_id == pending_stream
+                and next == pending_stream and end_headers == false,
+            HeaderBlockFinished => pending_stream > 0 and kind == 9 and stream_id == pending_stream and end_headers,
+            HeaderSequenceProtocolError => (pending_stream > 0 and (kind != 9 or stream_id != pending_stream))
+                or (pending_stream == 0 and (kind == 9 or ((kind == 1 or kind == 5) and stream_id == 0))),
+        }
+        terminates
+}

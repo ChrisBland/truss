@@ -1,0 +1,228 @@
+function connect(handshake: &mutable T.Handshake, deadline: UInt64) -> UInt8
+    imports T = TlsStream effects { host_io, read(handshake), write(handshake) }
+{
+    while true {
+        match T.advance(handshake, clock(), deadline) {
+            TlsPending(direction) => {
+                if match T.wait_handshake(&handshake, direction, 5) {
+                    TlsWaitFailed => true,
+                    TlsReady(_) => false,
+                    TlsWaitTimeout => false,
+                    TlsWaitInterrupted => false,
+                } { return 16 }
+            },
+            TlsAuthenticated => { return 0 },
+            TlsVersionRejected => { return 11 },
+            TlsIdentityRejected => { return 12 },
+            TlsTrustRejected => { return 13 },
+            TlsAlpnRejected => { return 14 },
+            TlsInvalidConfiguration => { return 15 },
+            TlsHandshakeFailed => { return 16 },
+            TlsHandshakeTimedOut => { return 17 },
+            TlsHandshakeClosed => { return 18 },
+        }
+    }
+    19
+}
+
+function wait_transfer(channel: &T.ChannelSession, direction: T.TlsDirection, receive: Bool) -> Bool
+    imports T = TlsStream effects { host_io, read(channel) }
+{
+    let read_socket = direction == TlsRead
+    let interest = T.TlsInterest { socket_read: read_socket, socket_write: direction == TlsWrite,
+        plaintext: receive and read_socket }
+    match T.wait(channel, interest, 5) {
+        TlsWaitFailed => false,
+        TlsReady(_) => true,
+        TlsWaitTimeout => true,
+        TlsWaitInterrupted => true,
+    }
+}
+
+function send_ping(channel: &mutable T.ChannelSession, deadline: UInt64) -> Bool
+    imports T = TlsStream, P = StreamPump effects { host_io, read(channel), write(channel) }
+{
+    let input = "ping"
+    let mutable first: UnsignedWord = 0
+    let mutable turns: UnsignedWord = 0
+    while first < input.len invariant first <= input.len and turns <= first {
+        let end = offer_end(first, input.len, 2)
+        let outcome = tls_write(channel, &input[first..end], clock(), deadline, false)
+        let booked = record_write(P.PumpWindow { first: first, last: input.len }, end, outcome)
+        if booked.accepted == false { return false }
+        match outcome {
+            SocketProgress(count) => {
+                if count == 0 or count > end - first or booked.next.first != first + count { return false }
+                first = booked.next.first
+                turns = turns + 1
+            },
+            SocketWaitRead => {
+                if booked.next.first != first or wait_transfer(&channel, TlsRead, false) == false { return false }
+            },
+            SocketWaitWrite => {
+                if booked.next.first != first or wait_transfer(&channel, TlsWrite, false) == false { return false }
+            },
+            SocketReadEnd => { return false }, SocketIdle => { return false },
+            SocketExpired => { return false }, SocketCancelled => { return false },
+            SocketTruncated => { return false }, SocketFailed(_) => { return false },
+        };
+    }
+    turns >= 2
+}
+
+function read_pong(channel: &mutable T.ChannelSession, deadline: UInt64) -> Bool
+    imports T = TlsStream, P = StreamPump effects { host_io, read(channel), write(channel) }
+{
+    let expected = "pong"
+    let mutable at: UnsignedWord = 0
+    let mutable short = false
+    while at < expected.len invariant at <= expected.len {
+        let mutable output: [UInt8; 8] = [165; 8]
+        let outcome = tls_read(channel, &mutable output[0..3], clock(), deadline, false)
+        let chunk = record_read(P.PumpWindow { first: 0, last: 0 }, 3, outcome)
+        if chunk.accepted == false { return false }
+        match outcome {
+            SocketProgress(count) => {
+                if count > expected.len - at or count != chunk.next.last
+                    or match_received(&output, &expected, at, count) == false { return false }
+                if count < 3 { short = true }
+                at = at + count
+            },
+            SocketWaitRead => {
+                if chunk.next.last != 0 or unchanged_tail(&output, 0, 165) == false
+                    or wait_transfer(&channel, TlsRead, true) == false { return false }
+            },
+            SocketWaitWrite => {
+                if chunk.next.last != 0 or unchanged_tail(&output, 0, 165) == false
+                    or wait_transfer(&channel, TlsWrite, true) == false { return false }
+            },
+            SocketReadEnd => { return false }, SocketIdle => { return false },
+            SocketExpired => { return false }, SocketCancelled => { return false },
+            SocketTruncated => { return false }, SocketFailed(_) => { return false },
+        };
+    }
+    short
+}
+
+function control_frames(channel: &mutable T.ChannelSession, deadline: UnsignedWord) -> Bool
+    imports T = TlsStream, P = StreamPump effects { host_io, read(channel), write(channel) }
+{
+    let mutable output: [UInt8; 4] = [165; 4]
+    let mutable control: UInt8 = 0
+    while control < 3 invariant control <= 3 {
+        let size: UnsignedWord = if control == 2 { 0 } else { output.len }
+        let now = if control == 1 { deadline } else { clock() }
+        let outcome = tls_read(channel, &mutable output[0..size], now, deadline, control == 0)
+        let expected = if control == 0 { CANCELLED_OFFER } else {
+            if control == 1 { EXPIRED_OFFER } else { IDLE_OFFER }
+        }
+        let accounted = record_read(P.PumpWindow { first: 4, last: 4 }, size, outcome)
+        if transfer_kind(outcome) != expected or accounted.accepted == false
+            or accounted.next.first != 4 or accounted.next.last != 4 or unchanged_tail(&output, 0, 165) == false {
+            return false
+        }
+        control = control + 1
+    }
+    true
+}
+
+function receive_end(channel: &mutable T.ChannelSession, deadline: UInt64) -> UInt8
+    imports T = TlsStream, P = StreamPump effects { host_io, read(channel), write(channel) }
+{
+    let mutable output: [UInt8; 3] = [165; 3]
+    while true {
+        let outcome = tls_read(channel, &mutable output, clock(), deadline, false)
+        let accounted = record_read(P.PumpWindow { first: 4, last: 4 }, output.len, outcome)
+        if accounted.next.first != 4 or accounted.next.last != 4 or unchanged_tail(&output, 0, 165) == false {
+            return 24
+        }
+        match outcome {
+            SocketWaitRead => { if wait_transfer(&channel, TlsRead, true) == false { return 29 } },
+            SocketWaitWrite => { if wait_transfer(&channel, TlsWrite, true) == false { return 29 } },
+            SocketReadEnd => { return if accounted.accepted { 0 } else { 24 } },
+            SocketTruncated => { return if accounted.accepted { 28 } else { 24 } },
+            SocketProgress(_) => { return 25 },
+            SocketIdle => { return 26 },
+            SocketExpired => { return 27 },
+            SocketCancelled => { return 29 }, SocketFailed(_) => { return 29 },
+        };
+    }
+    30
+}
+function verify_channel(channel: T.ChannelSession, alpn: T.TlsAlpn, deadline: UInt64) -> UInt8
+    imports T = TlsStream effects { host_io }
+{
+    let mutable session = channel
+    if T.channel_state(&session) != TlsChannelAuthenticated or T.application_protocol(&session) != alpn {
+        T.close(session);
+        return 21
+    }
+    if control_frames(&mutable session, deadline) == false or send_ping(&mutable session, deadline) == false {
+        T.close(session);
+        return 22
+    }
+    if read_pong(&mutable session, deadline) == false {
+        T.close(session);
+        return 23
+    }
+    let status = receive_end(&mutable session, deadline)
+    let retired = T.channel_state(&session) == TlsChannelClosed
+    T.close(session)
+    if (status == 0 or status == 28) and retired == false { 31 } else { status }
+}
+
+function use_session(endpoint: &Slice<UInt8>, port: UInt16, name: &Slice<UInt8>, anchors: &Slice<UInt8>,
+    alpn: T.TlsAlpn) -> UInt8 imports T = TlsStream effects { host_io, read(endpoint), read(name), read(anchors) }
+{
+    let start = clock()
+    if start > 18446744069709551615 { return 70 }
+    let deadline = start + 4000000000
+    let mutable handshake = T.start_client(endpoint, port, name, anchors, Tls13Only, alpn, deadline)
+    let status = connect(&mutable handshake, deadline)
+    if status != 0 { T.close_handshake(handshake); return status }
+    verify_channel(T.finish(handshake), alpn, deadline)
+}
+
+function argument(index: UnsignedWord, output: &mutable Slice<UInt8>) -> UnsignedWord
+    imports P = Process effects { host_io, write(output) }
+    ensures result <= output.len
+{
+    match P.copy_argument(index, output) {
+        Present(count) => if count > 1 and count <= output.len { count - 1 } else { 0 },
+        Missing => 0,
+        Truncated => 0,
+    }
+}
+
+function main() -> UInt8 imports P = Process, T = TlsStream, N = Numbers effects { host_io } {
+    let arguments = P.argument_count()
+    if arguments != 5 and arguments != 6 { return 2 }
+    let mutable port_text: [UInt8; 8] = [0; 8]
+    let mutable name: [UInt8; 256] = [0; 256]
+    let mutable anchors: [UInt8; 4096] = [0; 4096]
+    let mutable protocol: [UInt8; 8] = [0; 8]
+    let port_length = argument(1, &mutable port_text)
+    let name_length = argument(2, &mutable name)
+    let anchor_length = argument(3, &mutable anchors)
+    let protocol_length = argument(4, &mutable protocol)
+    if name_length == 0 or anchor_length == 0 or protocol_length != 1 or protocol[0] < '0' or protocol[0] > '2' {
+        return 2
+    }
+    let port = match N.parse_decimal(&port_text[0..port_length]) {
+        NumberParsed(value) => value,
+        NumberEmpty => { return 2 },
+        NumberInvalidByte(_) => { return 2 },
+        NumberOverflow(_) => { return 2 },
+    }
+    if port == 0 or port > 65535 { return 2 }
+    let alpn: T.TlsAlpn = if protocol[0] == '2' { TlsHttpTwo } else {
+        if protocol[0] == '1' { TlsHttpOne } else { TlsNoAlpn }
+    }
+    if arguments == 5 {
+        return use_session(&"127.0.0.1", UInt16(port), &name[0..name_length], &anchors[0..anchor_length], alpn)
+    }
+    let mutable endpoint: [UInt8; 46] = [0; 46]
+    let endpoint_length = argument(5, &mutable endpoint)
+    if endpoint_length == 0 { return 2 }
+    use_session(&endpoint[0..endpoint_length], UInt16(port), &name[0..name_length], &anchors[0..anchor_length], alpn)
+}

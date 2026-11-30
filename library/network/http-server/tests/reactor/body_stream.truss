@@ -1,0 +1,279 @@
+const INGEST_LIMIT: UnsignedWord = 262144
+const INGEST_FRAMING: UnsignedWord = 8192
+const QUEUE_LIMIT: UnsignedWord = 98304
+const PIPE_OUT_OFFER: UnsignedWord = 127
+const PIPE_IN_OFFER: UnsignedWord = 256
+
+record IngestState<Window> {
+    active: Bool, remaining: UnsignedWord, accepted: UnsignedWord, drained: UnsignedWord,
+    window: Window, reading: Bool, ended: Bool, blocked: Bool,
+}
+
+function empty_ingest() -> IngestState<S.HttpBodyWindow> imports S = HttpBodySink {
+    IngestState { active: false, remaining: 0, accepted: 0, drained: 0, reading: false, ended: false, blocked: false,
+        window: S.HttpBodyWindow { first: 0, last: 0, wire: 0 } }
+}
+
+// Preserve the small aggregate paths. A complete head selects the opt-in
+// streaming handler before the existing HttpDispatch waits for the body.
+function stream_head(peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>,
+    output: &mutable Slice<UInt8>) -> Option<HttpAction>
+    imports C = HttpChunkedBody, H = Http, S = HttpServer
+    effects { read(peer), write(peer), read(input), write(input), write(output) }
+{
+    if peer.used > input.len { return Some(HttpRetire) }
+    let limit = if peer.used < HEAD_LIMIT { peer.used } else { HEAD_LIMIT }
+    let head = H.framing_head_end(&input[0..limit])
+    if head == 0 { return None }
+    let plan = S.inspect_head(&input[0..head], HEAD_LIMIT, 18446744073709551615)
+    if plan.status != 0 or plan.method != 2 or plan.asterisk { return None }
+    let route = reactor_route(plan.method, &input[plan.path_start..plan.path_end])
+    if route.handler != HANDLER_INGEST { return None }
+    if plan.minor != 1 { return Some(request_action(reject_peer(peer, input, output, 505))) }
+    if plan.expect_continue { return Some(request_action(reject_peer(peer, input, output, 417))) }
+    if plan.chunked == false and plan.body_remaining > INGEST_LIMIT {
+        return Some(request_action(reject_peer(peer, input, output, 413)))
+    }
+    if consume_input(peer, input, head) == false { return Some(HttpRetire) }
+    let progress = ChunkProgress { keep_alive: plan.keep_alive, decoded: plan.body_remaining }
+    peer.payload = if plan.chunked { StreamChunks(progress) } else { StreamFixed(progress) }
+    if plan.chunked { peer.decoder = C.begin(INGEST_LIMIT, INGEST_FRAMING) }
+    Some(HttpContinue)
+}
+
+function ingest_work(peer: &Peer<C.ChunkRequestCursor>, state: &IngestState<S.HttpBodyWindow>) -> Bool
+    imports C = HttpChunkedBody, S = HttpBodySink effects { read(peer), read(state) }
+{
+    match peer.payload {
+        StreamFixed(_) => state.active == false or state.remaining == 0 or peer.used != 0
+            or state.window.last != 0 or state.ended or (state.reading and state.accepted > state.drained),
+        StreamChunks(_) => state.active == false or peer.used != 0 or state.window.last != 0
+            or state.ended or (state.reading and state.accepted > state.drained),
+        NoPayload => state.active,
+        ChunkedInput(_) => state.active,
+        StaticOutput(_) => state.active,
+    }
+}
+
+function discard_sink(pipe: &P.Endpoints, amount: UnsignedWord) -> Bool imports P = Pipe
+    effects { host_io, read(pipe) }
+{
+    if amount > QUEUE_LIMIT { return false }
+    let mutable bytes: [UInt8; PIPE_IN_OFFER] = [0; PIPE_IN_OFFER]
+    let mutable remaining = amount
+    let mutable retries: UInt8 = 0
+    while remaining > 0 {
+        let count = if remaining < bytes.len { remaining } else { bytes.len }
+        match P.read(pipe, &mutable bytes[0..count]) {
+            ReadProgress(got) => {
+                if got == 0 or got > count or got > remaining { return false }
+                remaining = remaining - got
+                retries = 0
+            },
+            ReadInterrupted => {
+                if retries == 3 { return false }
+                retries = retries + 1
+            },
+            ReadWouldBlock => { return false },
+            ReadIdle => { return false },
+            ReadEnd => { return false },
+            ReadFailed(_) => { return false },
+        }
+    }
+    true
+}
+
+function reset_ingest(state: &mutable IngestState<S.HttpBodyWindow>, pipe: &P.Endpoints) -> Bool
+    imports S = HttpBodySink, P = Pipe effects { host_io, read(state), write(state), read(pipe) }
+{
+    if state.active == false { return true }
+    if state.drained > state.accepted or discard_sink(pipe, state.accepted - state.drained) == false { return false }
+    state.active = false
+    true
+}
+
+enum SinkRead { SinkReadOk, SinkMismatch, SinkReadFailed }
+
+function matches_upload(bytes: &Slice<UInt8>, start: UnsignedWord) -> Bool effects { read(bytes) }
+{
+    if start > INGEST_LIMIT or bytes.len > INGEST_LIMIT - start { return false }
+    let mutable index: UnsignedWord = 0
+    while index < bytes.len invariant index <= bytes.len {
+        if bytes[index] != UInt8((start + index) modulo 251) { return false }
+        index = index + 1
+    }
+    true
+}
+
+function drain_ingest(state: &mutable IngestState<S.HttpBodyWindow>, pipe: &P.Endpoints) -> SinkRead
+    imports P = Pipe, S = HttpBodySink effects { host_io, read(state), write(state), read(pipe) }
+{
+    if state.drained > state.accepted or state.accepted > INGEST_LIMIT { return SinkReadFailed }
+    let waiting = state.accepted - state.drained
+    if waiting == 0 { return SinkReadOk }
+    let mutable bytes: [UInt8; PIPE_IN_OFFER] = [0; PIPE_IN_OFFER]
+    let count = if waiting < bytes.len { waiting } else { bytes.len }
+    match P.read(pipe, &mutable bytes[0..count]) {
+        ReadProgress(got) => {
+            let first = state.drained
+            if got == 0 or got > count or got > waiting { return SinkReadFailed }
+            state.drained = first + got
+            if matches_upload(&bytes[0..got], first) { SinkReadOk } else { SinkMismatch }
+        },
+        ReadInterrupted => SinkReadOk,
+        ReadWouldBlock => SinkReadFailed,
+        ReadIdle => SinkReadFailed,
+        ReadEnd => SinkReadFailed,
+        ReadFailed(_) => SinkReadFailed,
+    }
+}
+
+record SinkReport { status: UInt8, count: UnsignedWord, error: UInt32 }
+
+function send_to_sink(pipe: &P.Endpoints, input: &Slice<UInt8>) -> SinkReport
+    imports P = Pipe effects { host_io, read(pipe), read(input) }
+{
+    match P.write(pipe, input) {
+        WriteProgress(count) => SinkReport { status: 0, count: count, error: 0 },
+        WriteIdle => SinkReport { status: 2, count: 0, error: 0 },
+        WriteInterrupted => SinkReport { status: 3, count: 0, error: 0 },
+        WriteWouldBlock => SinkReport { status: 4, count: 0, error: 0 },
+        WriteFailed(error) => SinkReport { status: 5, count: 0, error: error },
+    }
+}
+
+// A decoder can advance provisionally, but the source bytes stay at the
+// start of the retained input until the pipe acknowledges the full payload.
+function deliver_ingest(peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>,
+    state: &mutable IngestState<S.HttpBodyWindow>, pipe: &P.Endpoints, chunked: Bool) -> Bool
+    imports C = HttpChunkedBody, S = HttpBodySink, P = Pipe
+    effects { host_io, read(peer), write(peer), read(input), write(input), read(state), write(state), read(pipe) }
+{
+    let window = state.window
+    if window.first >= window.last or window.last > window.wire or window.wire > peer.used
+        or peer.used > input.len or state.drained > state.accepted or state.accepted > INGEST_LIMIT {
+        return false
+    }
+    let live = state.accepted - state.drained
+    if live >= QUEUE_LIMIT { state.reading = true; return true }
+    let room = QUEUE_LIMIT - live
+    let budget = if room < PIPE_OUT_OFFER { room } else { PIPE_OUT_OFFER }
+    let available = window.last - window.first
+    let count = if available < budget { available } else { budget }
+    if count > INGEST_LIMIT - state.accepted { return false }
+    let end = window.first + count
+    let report = send_to_sink(pipe, &input[window.first..end])
+    let update = S.commit(window, peer.used, end, report.status, report.count, report.error)
+    if update.accepted == false or report.status >= 5 or report.count > INGEST_LIMIT - state.accepted { return false }
+    state.accepted = state.accepted + report.count
+    state.window = update.next
+    if report.status == 4 { state.reading = true; state.blocked = true }
+    if update.consume != 0 {
+        if chunked == false {
+            if update.consume > state.remaining { return false }
+            state.remaining = state.remaining - update.consume
+        }
+        return consume_input(peer, input, update.consume)
+    }
+    true
+}
+
+function stage_wire(state: &mutable IngestState<S.HttpBodyWindow>, buffered: UnsignedWord, wire: UnsignedWord,
+    payload: UnsignedWord) -> Bool imports S = HttpBodySink effects { read(state), write(state) }
+{
+    match S.stage(buffered, wire, payload) {
+        Some(window) => { state.window = window; true },
+        None => false,
+    }
+}
+
+function finish_ingest(peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>,
+    output: &mutable Slice<UInt8>, state: &mutable IngestState<S.HttpBodyWindow>, keep: Bool) -> HttpAction
+    imports C = HttpChunkedBody, S = HttpBodySink
+    effects { read(peer), write(peer), read(input), write(input), write(output), read(state), write(state) }
+{
+    if state.drained != state.accepted { return HttpContinue }
+    let response = if state.blocked { reply(output, 200, keep, &"streamed\n", false) }
+        else { reply(output, 200, keep, &"verified\n", false) }
+    state.active = false
+    request_action(queue(peer, input, output.len, &response, 0))
+}
+
+function reject_ingest(peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>,
+    output: &mutable Slice<UInt8>, state: &mutable IngestState<S.HttpBodyWindow>, pipe: &P.Endpoints,
+    status: UInt16) -> HttpAction imports C = HttpChunkedBody, S = HttpBodySink, P = Pipe
+    effects { host_io, read(peer), write(peer), read(input), write(input), write(output),
+        read(state), write(state), read(pipe) }
+{
+    if reset_ingest(state, pipe) == false { return HttpRetire }
+    request_action(reject_peer(peer, input, output, status))
+}
+
+function ingest_turn(peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>,
+    chunk_storage: &mutable Slice<UInt8>, state: &mutable IngestState<S.HttpBodyWindow>, pipe: &P.Endpoints)
+    -> HttpAction imports C = HttpChunkedBody, S = HttpBodySink, P = Pipe, H = Http
+    effects { host_io, read(peer), write(peer), read(input), write(input), write(output),
+        read(chunk_storage), write(chunk_storage), read(state), write(state), read(pipe) }
+{
+    let setup = match peer.payload {
+        StreamFixed(progress) => progress,
+        StreamChunks(progress) => progress,
+        NoPayload => { return request_action(reset_ingest(state, pipe)) },
+        ChunkedInput(_) => { return request_action(reset_ingest(state, pipe)) },
+        StaticOutput(_) => { return request_action(reset_ingest(state, pipe)) },
+    }
+    let chunked = match peer.payload {
+        StreamChunks(_) => true, StreamFixed(_) => false, NoPayload => false, ChunkedInput(_) => false, StaticOutput(_) => false,
+    }
+    if state.active == false {
+        state.active = true
+        state.remaining = setup.decoded
+        state.accepted = 0
+        state.drained = 0
+        state.window = S.HttpBodyWindow { first: 0, last: 0, wire: 0 }
+        state.reading = false
+        state.ended = false
+        state.blocked = false
+    }
+    if peer.used > input.len or chunk_storage.len < CHUNK_LINE_LIMIT { return HttpRetire }
+    if state.reading {
+        match drain_ingest(state, pipe) {
+            SinkReadOk => {},
+            SinkReadFailed => { return HttpRetire },
+            SinkMismatch => { return reject_ingest(peer, input, output, state, pipe, 400) },
+        }
+    }
+    if state.ended { return finish_ingest(peer, input, output, state, setup.keep_alive) }
+    if state.window.last != 0 { return request_action(deliver_ingest(peer, input, state, pipe, chunked)) }
+    if chunked == false {
+        if state.remaining == 0 {
+            state.ended = true
+            state.reading = true
+        } else if peer.used != 0 {
+            let span = H.take_payload(peer.used, state.remaining)
+            if stage_wire(state, peer.used, span.consumed, span.consumed) == false { return HttpRetire }
+        }
+        return HttpContinue
+    }
+    if peer.used == 0 { return HttpContinue }
+    let extent = peer.used
+    let step = C.step(&mutable peer.decoder, &mutable chunk_storage[0..CHUNK_LINE_LIMIT], &input[0..extent], false)
+    match step.status {
+        ChunkPayload => request_action(stage_wire(state, extent, step.consumed, step.payload)),
+        ChunkFraming => if step.consumed == 0 { HttpRetire } else {
+            request_action(consume_input(peer, input, step.consumed))
+        },
+        ChunkWaiting => if step.consumed == 0 { HttpRetire } else {
+            request_action(consume_input(peer, input, step.consumed))
+        },
+        ChunkComplete => {
+            if consume_input(peer, input, step.consumed) == false { return HttpRetire }
+            state.ended = true
+            state.reading = true
+            HttpContinue
+        },
+        ChunkMalformed => reject_ingest(peer, input, output, state, pipe, 400),
+        ChunkTruncated => reject_ingest(peer, input, output, state, pipe, 400),
+        ChunkLimit => reject_ingest(peer, input, output, state, pipe, 413),
+    }
+}

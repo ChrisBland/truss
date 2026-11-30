@@ -1,0 +1,125 @@
+// Copyright Bret Taylor
+
+enum ImportStatus { ImportCommitted, ImportMalformed, ImportOversized }
+record ImportOutcome { status: ImportStatus, rows: UInt8 }
+
+function create_schema(connection: DB.Connection) -> Result<DB.Connection, UInt8> imports DB = Sql effects { host_io } {
+    let statement = try run_prepare(connection,
+        &"CREATE TABLE csv_records (id INTEGER PRIMARY KEY, label TEXT NOT NULL)", Applied, 2)
+    let done = try run_step(statement, false, Done, 2)
+    run_finish(done, Applied, 2)
+}
+
+function insert_row(connection: DB.Connection, id: Int64, label: &Slice<UInt8>)
+    -> Result<DB.Connection, UInt8> imports DB = Sql effects { host_io, read(label) }
+{
+    let statement = try run_prepare(connection, &"INSERT INTO csv_records (id, label) VALUES (?1, ?2)", Applied, 4)
+    let key = try run_bind_scalar(statement, 0, SqlInteger(id), Applied, 5)
+    let bound = try run_bind_bytes(key, 1, SqlText, label, Applied, 6)
+    let done = try run_step(bound, false, Done, 7)
+    run_finish(done, Applied, 8)
+}
+
+function finish_import(connection: DB.Connection, status: ImportStatus, rows: UInt8)
+    -> Result<ImportOutcome, UInt8> imports DB = Sql effects { host_io }
+{
+    let finished = if status == ImportStatus.ImportCommitted {
+        try run_commit(connection, Applied, 9)
+    } else {
+        try run_rollback(connection, Applied, 10)
+    }
+    DB.close(finished)
+    Success(ImportOutcome { status: status, rows: rows })
+}
+
+function import_csv(connection: DB.Connection, input: &Slice<UInt8>) -> Result<ImportOutcome, UInt8>
+    imports DB = Sql, R = CsvStream effects { host_io, read(input) }
+{
+    let mutable owner = try run_begin(connection, Applied, 3)
+    let mutable window = R.empty()
+    let mutable text: [UInt8; 32] = [0; 32]
+    let mutable rows: UInt8 = 0
+    while rows <= 8 invariant rows <= 9 {
+        match import_row(input, &mutable window, &mutable text) {
+            InputRow(row) => {
+                if rows == 8 { return finish_import(owner, ImportOversized, rows) }
+                owner = try insert_row(owner, row.id, &text[0..row.text_length])
+                rows = rows + 1
+            },
+            EndOfRows => { return finish_import(owner, ImportCommitted, rows) },
+            BadRow(issue) => {
+                let status = if issue == InputIssue.OversizedField { ImportOversized } else { ImportMalformed }
+                return finish_import(owner, status, rows)
+            },
+        };
+    }
+    finish_import(owner, ImportOversized, rows)
+}
+
+function open_database() -> Result<DB.Connection, UInt8> imports DB = Sql effects { host_io } {
+    match DB.open(&"csv-records.sqlite\0") {
+        Success(owner) => Success(owner),
+        Error(_) => Error(1),
+    }
+}
+
+function initialize() -> Result<(), UInt8> imports DB = Sql effects { host_io } {
+    let initialized = try create_schema(try open_database())
+    DB.close(initialized)
+    Success(())
+}
+
+function import_expected(input: &Slice<UInt8>, expected: ImportStatus, rows: UInt8, fault: UInt8)
+    -> Result<(), UInt8> effects { host_io, read(input) }
+{
+    let actual = try import_csv(try open_database(), input)
+    if actual.rows == rows and actual.status == expected { Success(()) } else { Error(fault) }
+}
+
+function export_records(connection: DB.Connection, output: &mutable Slice<UInt8>)
+    -> Result<UnsignedWord, UInt8> imports DB = Sql effects { host_io, write(output) }
+    ensures match result { Success(count) => count <= output.len, Error(_) => true }
+{
+    let mutable statement = try run_prepare(connection, &"SELECT id, label FROM csv_records ORDER BY id", Applied, 34)
+    let mutable sent: UnsignedWord = 0
+    while true invariant sent <= output.len {
+        match DB.step(statement, false) {
+            SqlStepRow(row) => {
+                match export_row(&row, &mutable output[sent..output.len]) {
+                    Success(count) => { statement = row; sent = sent + count },
+                    Error(fault) => { DB.close(row); return Error(fault) },
+                };
+            },
+            SqlStepDone(owner) => {
+                let closed = try run_finish(owner, Applied, 35)
+                DB.close(closed)
+                return Success(sent)
+            },
+            SqlStepInvalidState(owner) => { DB.close(owner); return Error(36) },
+            SqlStepNeedParameter(owner) => { DB.close(owner); return Error(36) },
+            SqlStepCancelled(owner) => { DB.close(owner); return Error(36) },
+            SqlStepRejected(owner) => { DB.close(owner); return Error(36) },
+            SqlStepOutcomeUnknown(owner) => { DB.close(owner); return Error(36) },
+        };
+    }
+    DB.close(statement)
+    Error(36)
+}
+
+function exercise() -> Result<(), UInt8> imports B = Bytes effects { host_io } {
+    try initialize()
+    try import_expected(&"-42,\"O'Reilly, \"\"a\"\"\nline\"\r\n7,\r\n\0", ImportCommitted, 2, 11)
+    try import_expected(&"42,earlier ok\r\n43,\"unterminated\0", ImportMalformed, 1, 12)
+    try import_expected(&"8,first\r\n9,012345678901234567890123456789012\r\n\0", ImportOversized, 1, 13)
+    try import_expected(&"9,early\r\n2.5,second\r\n\0", ImportMalformed, 1, 14)
+    let mutable output: [UInt8; 128] = [0; 128]
+    let sent = try export_records(try open_database(), &mutable output)
+    let expected = "\"-42\",\"O'Reilly, \"\"a\"\"\nline\"\r\n\"7\",\"\"\r\n"
+    if sent != expected.len { return Error(37) }
+    if B.starts_with(&output[0..sent], 0, &expected) == false { return Error(38) }
+    Success(())
+}
+
+function main() -> UInt8 effects { host_io } {
+    match exercise() { Success(_) => 0, Error(code) => code }
+}

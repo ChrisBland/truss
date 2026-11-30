@@ -1,0 +1,242 @@
+function byte_equal(left: &Slice<UInt8>, right: &Slice<UInt8>) -> Bool effects { read(left), read(right) } {
+    if left.len != right.len { return false }
+    let mutable at: UnsignedWord = 0
+    while at < left.len {
+        if left[at] != right[at] { return false }
+        at = at + 1
+    }
+    true
+}
+
+function sentinel_bytes(input: &Slice<UInt8>) -> Bool effects { read(input) } {
+    let mutable at: UnsignedWord = 0
+    while at < input.len {
+        if input[at] != 165 { return false }
+        at = at + 1
+    }
+    true
+}
+
+function document_write(
+    input: &Slice<UInt8>, stack: &mutable Slice<UInt8>, status: J.JsonValidation,
+) -> Bool imports J = Json effects { read(input), read(stack), write(stack) } {
+    let mutable output: [UInt8; 4100] = [165; 4100]
+    let written = J.write_document(input, stack, &mutable output)
+    if status.valid {
+        if written.written != input.len or written.invalid or written.depth_limit { return false }
+        if byte_equal(input, &output[0..input.len]) == false { return false }
+        if sentinel_bytes(&output[input.len..output.len]) == false { return false }
+        let mutable short: [UInt8; 1] = [165; 1]
+        let stopped = J.write_document(input, stack, &mutable short[0..0])
+        return stopped.written == 0 and stopped.invalid == false and stopped.depth_limit == false and short[0] == 165
+    }
+    written.written == 0 and written.invalid == (status.depth_limit == false)
+        and written.depth_limit == status.depth_limit and sentinel_bytes(&output)
+}
+
+function write_short(value: UnsignedWord) -> () effects { write_stdout } {
+    write_byte(UInt8(value / 256))
+    write_byte(UInt8(value modulo 256))
+}
+
+function write_scalar(value: UInt32) -> () effects { write_stdout } {
+    write_short(UnsignedWord(value) / 65536)
+    write_short(UnsignedWord(value) modulo 65536)
+}
+
+function string_payload(token: &Slice<UInt8>) -> Bool imports J = Json effects { read(token), write_stdout } {
+    let content = token.len - 2
+    let mutable at: UnsignedWord = 0
+    while at < content {
+        let step = J.next_string_scalar(&token[1..token.len - 1], at)
+        if step.valid == false { return false }
+        let mutable output: [UInt8; 6] = [165; 6]
+        let count = J.write_string_scalar(step.scalar, &mutable output)
+        if count == 0 or sentinel_bytes(&output[count..6]) == false { return false }
+        let roundtrip = J.next_string_scalar(&output[0..count], 0)
+        if roundtrip.valid == false or roundtrip.scalar != step.scalar or roundtrip.next != count { return false }
+        write_scalar(step.scalar)
+        at = step.next
+    }
+    write_scalar(4294967295)
+    true
+}
+
+function number_payload(token: &Slice<UInt8>) -> Bool imports J = Json effects { read(token) } {
+    let mutable output: [UInt8; 4100] = [165; 4100]
+    let count = J.write_number(token, &mutable output)
+    count == token.len and byte_equal(token, &output[0..count]) and sentinel_bytes(&output[count..output.len])
+}
+
+function rejected_atoms() -> Bool imports J = Json {
+    let mutable short: [UInt8; 1] = [165; 1]
+    if J.write_string_scalar(31, &mutable short) != 0 or short[0] != 165 { return false }
+    if J.write_string_scalar(55296, &mutable short) != 0 or short[0] != 165 { return false }
+    if J.write_string_scalar(1114112, &mutable short) != 0 or short[0] != 165 { return false }
+    if J.write_number(&"12", &mutable short) != 0 or short[0] != 165 { return false }
+    let mutable output: [UInt8; 6] = [165; 6]
+    if J.write_number(&"1e", &mutable output) != 0 { return false }
+    if J.write_number(&"+1", &mutable output) != 0 { return false }
+    if J.write_number(&"01", &mutable output) != 0 { return false }
+    if J.write_number(&"1 ", &mutable output) != 0 { return false }
+    sentinel_bytes(&output)
+}
+
+function event_label(found: J.JsonEvent) -> UInt8 imports J = Json {
+    match found.kind {
+        JsonObject => if found.closing { 'o' } else { 'O' },
+        JsonArray => if found.closing { 'a' } else { 'A' },
+        JsonKey => 'K',
+        JsonString => 'S',
+        JsonNumber => 'N',
+        JsonBoolean => 'B',
+        JsonNull => 'Z',
+        JsonEnd => 'E',
+        JsonMalformed => 'I',
+        JsonDepthLimit => 'D',
+    }
+}
+
+function print_events(
+    input: &Slice<UInt8>, stack: &mutable Slice<UInt8>, status: J.JsonValidation,
+) -> Bool imports J = Json effects { read(input), read(stack), write(stack), write_stdout } {
+    if stack.len > 64 { return false }
+    let mutable cursor = J.begin()
+    let mutable previous: [UInt8; 64] = [0; 64]
+    while true {
+        let before = cursor
+        let mutable at: UnsignedWord = 0
+        while at < stack.len {
+            previous[at] = stack[at]
+            at = at + 1
+        }
+        let found = J.next(input, &mutable cursor, stack)
+        let label = event_label(found)
+        if found.start == found.end {
+            if found.start != status.offset or cursor.offset != before.offset or cursor.depth != before.depth
+                or cursor.started != before.started
+                or byte_equal(&previous[0..stack.len], &stack[0..stack.len]) == false { return false }
+            if status.valid { return label == 'E' and cursor.depth == 0 }
+            return if status.depth_limit { label == 'D' } else { label == 'I' }
+        }
+        if found.start < before.offset or found.end != cursor.offset or cursor.offset > input.len { return false }
+        if status.valid {
+            write_byte(label)
+            write_short(found.start)
+            write_short(found.end)
+            if label == 'K' or label == 'S' {
+                if string_payload(&input[found.start..found.end]) == false { return false }
+            }
+            if label == 'N' {
+                if number_payload(&input[found.start..found.end]) == false { return false }
+            }
+        }
+    }
+    false
+}
+
+function scalar_write_result() -> UInt8 imports J = Json effects { read_stdin, write_stdout } {
+    let capacity = UnsignedWord(read_byte())
+    if capacity > 6 { return 2 }
+    let mutable scalar: UInt32 = 0
+    let mutable at: UnsignedWord = 0
+    while at < 4 {
+        let byte = read_byte()
+        if byte >= 256 { return 2 }
+        scalar = scalar * 256 + UInt32(byte)
+        at = at + 1
+    }
+    let mutable output: [UInt8; 8] = [165; 8]
+    let count = J.write_string_scalar(scalar, &mutable output[1..1 + capacity])
+    write_byte(UInt8(count))
+    at = 0
+    while at < output.len {
+        write_byte(output[at])
+        at = at + 1
+    }
+    0
+}
+
+function check_codec() -> UInt8 imports J = Json {
+    let valid = "{\"value\":[12,\"\\uD800\\uDC00\",true]}"
+    let invalid = "[01]"
+    let mutable stack: [UInt8; 8] = [165; 8]
+    let accepted = J.validate(&valid, &mutable stack)
+    if accepted.valid == false or accepted.offset != valid.len { return 5 }
+    if document_write(&valid, &mutable stack, accepted) == false { return 6 }
+    let rejected = J.validate(&invalid, &mutable stack)
+    if rejected.valid or rejected.depth_limit { return 7 }
+    if document_write(&invalid, &mutable stack, rejected) == false { return 8 }
+    if check_unicode_scalars() == false { return 9 }
+    if check_canonical_control() == false { return 10 }
+    0
+}
+
+function check_canonical_control() -> Bool imports J = Json {
+    let mutable control: [UInt8; 6] = [0; 6]
+    J.write_escaped_control(31, &mutable control)
+    let canonical = J.read_escaped_control(&control[0..6], 0)
+    canonical.valid and canonical.next == 6 and canonical.scalar == 31
+}
+
+function main() -> UInt8 imports J = Json, P = Process effects { host_io, read_stdin, write_stdout } {
+    if rejected_atoms() == false { return 1 }
+    if P.argument_count() == 1 { return check_codec() }
+    let depth = UnsignedWord(read_byte())
+    if depth == 255 { return scalar_write_result() }
+    let size = UnsignedWord(read_byte()) * 256 + UnsignedWord(read_byte())
+    if depth > 64 or size > 4096 { return 2 }
+    let mutable input: [UInt8; 4096] = [0; 4096]
+    let mutable stack: [UInt8; 64] = [165; 64]
+    let mutable at: UnsignedWord = 0
+    while at < size {
+        let byte = read_byte()
+        if byte >= 256 { return 2 }
+        input[at] = UInt8(byte)
+        at = at + 1
+    }
+    let status = J.validate(&input[0..size], &mutable stack[0..depth])
+    if document_write(&input[0..size], &mutable stack[0..depth], status) == false { return 3 }
+    write_byte(if status.valid { 'V' } else if status.depth_limit { 'D' } else { 'I' })
+    write_short(status.offset)
+    if print_events(&input[0..size], &mutable stack[0..depth], status) == false { return 4 }
+    0
+}
+
+function check_escape(content: &Slice<UInt8>, at: UInt64, width: UInt64, scalar: UInt32) -> Bool
+    imports J = Json effects { read(content) }
+{
+    let step = J.next_string_scalar(content, at)
+    step.valid and step.next == at + width and step.scalar == scalar
+}
+
+function check_invalid_escape(content: &Slice<UInt8>, at: UInt64) -> Bool
+    imports J = Json effects { read(content) }
+{
+    let step = J.next_string_scalar(content, at)
+    step.valid == false and step.next == at and step.scalar == 0
+}
+
+function check_unicode_scalars() -> Bool {
+    if check_escape(&"skip\\uAbCd!", 4, 6, 43981) == false
+        or check_escape(&"\\u0000", 0, 6, 0) == false
+        or check_escape(&"\\ud7FF", 0, 6, 55295) == false
+        or check_escape(&"\\ue000", 0, 6, 57344) == false
+        or check_escape(&"\\uFFFF", 0, 6, 65535) == false { return false }
+    if check_escape(&"\\uD800\\udc00", 0, 12, 65536) == false
+        or check_escape(&"\\udBFF\\udFfF", 0, 12, 1114111) == false
+        or check_escape(&"_\\ud83D\\uDe00!", 1, 12, 128512) == false { return false }
+    if check_escape(&"\\b", 0, 2, 8) == false or check_escape(&"\\f", 0, 2, 12) == false
+        or check_escape(&"\\n", 0, 2, 10) == false or check_escape(&"\\r", 0, 2, 13) == false
+        or check_escape(&"\\t", 0, 2, 9) == false or check_escape(&"\\/", 0, 2, 47) == false
+        or check_escape(&"\\\\", 0, 2, 92) == false or check_escape(&"\\\"", 0, 2, 34) == false { return false }
+    if check_invalid_escape(&"\\ug001", 0) == false
+        or check_invalid_escape(&"\\u0G01", 0) == false
+        or check_invalid_escape(&"\\u00/1", 0) == false
+        or check_invalid_escape(&"\\u000:", 0) == false
+        or check_invalid_escape(&"\\u000", 0) == false { return false }
+    check_invalid_escape(&"\\uDC00", 0) and check_invalid_escape(&"\\uD800", 0)
+        and check_invalid_escape(&"_\\uD800\\vDC00", 1) and check_invalid_escape(&"\\uD800!uDC00", 0)
+        and check_invalid_escape(&"\\uD800\\uDBFF", 0) and check_invalid_escape(&"\\uD800\\uE000", 0)
+        and check_invalid_escape(&"\\uD800\\uDC0g", 0) and check_invalid_escape(&"\\uD800\\uDC0", 0)
+}

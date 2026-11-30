@@ -1,0 +1,797 @@
+implementation InlineDeflate of Deflate {
+    const MAX_INPUT: UnsignedWord = 2305843009213693951
+    const BLOCK_DONE: UInt8 = 0
+    const NEED_INPUT: UInt8 = 1
+    const BAD_CODE: UInt8 = 2
+    const NEED_OUTPUT: UInt8 = 3
+    const TOKEN_LITERAL: UInt8 = 4
+    const TOKEN_MATCH: UInt8 = 5
+
+    private record Bits { next: UnsignedWord, value: UInt16, available: Bool }
+    private record Symbol { next: UnsignedWord, value: UInt16, state: UInt8 }
+    private record Block { next: UnsignedWord, written: UnsignedWord, state: UInt8 }
+
+    private function bit(input: &Slice<UInt8>, at: UnsignedWord) -> UInt16
+        effects { read(input) }
+        requires input.len <= MAX_INPUT and at < input.len * 8
+        ensures result <= 1 terminates
+    {
+        UInt16(shift_right(input[at / 8], at modulo 8) modulo 2)
+    }
+
+    private function bits(input: &Slice<UInt8>, at: UnsignedWord, count: UnsignedWord) -> Bits
+        effects { read(input) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8 and count <= 16
+        ensures result.next <= input.len * 8 and (if result.available { result.next == at + count } else { result.next == at })
+        terminates
+    {
+        if count > input.len * 8 - at { return Bits { next: at, value: 0, available: false } }
+        let mutable index: UnsignedWord = 0
+        let mutable value: UInt16 = 0
+        while index < count invariant index <= count decreases count - index {
+            value = bitwise_or(value, shift_left(bit(input, at + index), index))
+            index = index + 1
+        }
+        Bits { next: at + count, value: value, available: true }
+    }
+
+    // A table holds the 16 length counts followed by symbols sorted by length and value.
+    // Allow a lone one-bit code for dynamic symbol alphabets and an empty distance alphabet.
+    private function table(lengths: &Slice<UInt8>, output: &mutable Slice<UInt16>, allow: UInt8) -> Bool
+        effects { read(lengths), read(output), write(output) }
+        requires lengths.len <= 288 and output.len == 304
+        terminates
+    {
+        let mutable counts: [UInt16; 16] = [0; 16]
+        let mutable index: UnsignedWord = 0
+        while index < lengths.len invariant index <= lengths.len decreases lengths.len - index {
+            let width = UnsignedWord(lengths[index])
+            if width > 15 { return false }
+            if width != 0 {
+                if counts[width] >= 288 { return false }
+                counts[width] = counts[width] + 1
+            }
+            index = index + 1
+        }
+
+        let mutable offsets: [UInt16; 16] = [0; 16]
+        let mutable width: UnsignedWord = 1
+        let mutable unused: UnsignedWord = 1
+        let mutable total: UInt16 = 0
+        while width <= 15 invariant 1 <= width and width <= 16 and unused <= 32768 and total <= 288
+            decreases 16 - width {
+            let count = counts[width]
+            if UInt64(count) > 2 * unused or count > 288 - total { return false }
+            unused = 2 * unused - UInt64(count)
+            if unused > 32768 { return false }
+            offsets[width] = total
+            output[width] = count
+            total = total + count
+            width = width + 1
+        }
+        if unused != 0 and (allow == 0 or (total != 1 or counts[1] != 1)) {
+            if allow != 2 or total != 0 { return false }
+        }
+        output[0] = total
+
+        index = 0
+        while index < lengths.len invariant index <= lengths.len decreases lengths.len - index {
+            let length = UnsignedWord(lengths[index])
+            if length > 15 { return false }
+            if length != 0 {
+                let slot = offsets[length]
+                if slot >= total or slot >= 288 { return false }
+                output[16 + UInt64(slot)] = UInt16(index)
+                offsets[length] = slot + 1
+            }
+            index = index + 1
+        }
+        true
+    }
+
+    private function symbol(input: &Slice<UInt8>, at: UnsignedWord, codes: &Slice<UInt16>) -> Symbol
+        effects { read(input), read(codes) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8 and codes.len == 304
+        ensures at <= result.next and result.next <= input.len * 8 and result.state <= BAD_CODE
+            and (if result.state == BLOCK_DONE { result.next > at and result.value < 288 } else { true })
+        terminates
+    {
+        if codes[0] == 0 { return Symbol { next: at, value: 0, state: BAD_CODE } }
+        let mutable cursor = at
+        let mutable width: UnsignedWord = 1
+        let mutable first: UnsignedWord = 0
+        let mutable code: UnsignedWord = 0
+        let mutable offset: UnsignedWord = 0
+        while width <= 15
+            invariant 1 <= width and width <= 16 and at <= cursor and cursor <= input.len * 8
+            invariant first <= 65536 and code <= 32767 and offset <= 288
+            decreases 16 - width
+        {
+            if cursor == input.len * 8 { return Symbol { next: cursor, value: 0, state: NEED_INPUT } }
+            code = 2 * code + UInt64(bit(input, cursor))
+            cursor = cursor + 1
+            let count = UInt64(codes[width])
+            if count > 288 - offset { return Symbol { next: cursor, value: 0, state: BAD_CODE } }
+            if code >= first and code - first < count {
+                let value = codes[16 + offset + (code - first)]
+                if value >= 288 { return Symbol { next: cursor, value: 0, state: BAD_CODE } }
+                return Symbol { next: cursor, value: value, state: BLOCK_DONE }
+            }
+            first = 2 * (first + count)
+            if first > 65536 or code > 32767 { return Symbol { next: cursor, value: 0, state: BAD_CODE } }
+            offset = offset + count
+            width = width + 1
+        }
+        Symbol { next: cursor, value: 0, state: BAD_CODE }
+    }
+
+    private function fixed(literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>) -> Bool
+        effects { read(literals), write(literals), read(distances), write(distances) }
+        requires literals.len == 304 and distances.len == 304 terminates
+    {
+        let mutable lengths: [UInt8; 288] = [8; 288]
+        let mutable at: UnsignedWord = 144
+        while at < 280 invariant 144 <= at and at <= 280 decreases 280 - at {
+            lengths[at] = if at < 256 { 9 } else { 7 }
+            at = at + 1
+        }
+        let widths: [UInt8; 32] = [5; 32]
+        table(&lengths, literals, 0) and table(&widths, distances, 0)
+    }
+
+    private function fill_lengths(output: &mutable Slice<UInt8>, at: UnsignedWord, count: UnsignedWord, value: UInt8)
+        -> () effects { write(output) }
+        requires at <= output.len and count <= output.len - at terminates
+    {
+        let mutable index: UnsignedWord = 0
+        while index < count invariant index <= count decreases count - index {
+            output[at + index] = value
+            index = index + 1
+        }
+    }
+
+    private function code_widths(input: &Slice<UInt8>, at: UnsignedWord, count: UnsignedWord, widths: &mutable Slice<UInt8>)
+        -> Symbol effects { read(input), write(widths) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8 and count <= 19 and widths.len == 19
+        ensures at <= result.next and result.next <= input.len * 8 and result.state <= BAD_CODE terminates
+    {
+        let order: [UInt8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+        let mutable cursor = at
+        let mutable index: UnsignedWord = 0
+        while index < count
+            invariant index <= count and at <= cursor and cursor <= input.len * 8
+            decreases count - index
+        {
+            let width = bits(input, cursor, 3)
+            if width.available == false { return Symbol { next: cursor, value: 0, state: NEED_INPUT } }
+            let which = UnsignedWord(order[index])
+            if which >= 19 { return Symbol { next: cursor, value: 0, state: BAD_CODE } }
+            widths[which] = UInt8(width.value modulo 8)
+            cursor = width.next
+            index = index + 1
+        }
+        Symbol { next: cursor, value: 0, state: BLOCK_DONE }
+    }
+
+    private function code_lengths(input: &Slice<UInt8>, at: UnsignedWord, commands: &Slice<UInt16>, lengths: &mutable Slice<UInt8>)
+        -> Symbol effects { read(input), read(commands), read(lengths), write(lengths) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8 and commands.len == 304
+        ensures at <= result.next and result.next <= input.len * 8 and result.state <= BAD_CODE terminates
+    {
+        let mutable index: UnsignedWord = 0
+        let mutable cursor = at
+        while index < lengths.len
+            invariant index <= lengths.len and at <= cursor and cursor <= input.len * 8
+            decreases lengths.len - index
+        {
+            let command = symbol(input, cursor, commands)
+            if command.state != BLOCK_DONE { return Symbol { next: command.next, value: 0, state: command.state } }
+            if command.value <= 15 {
+                lengths[index] = UInt8(command.value)
+                index = index + 1
+                cursor = command.next
+            } else {
+                if command.value > 18 or (command.value == 16 and index == 0) {
+                    return Symbol { next: command.next, value: 0, state: BAD_CODE }
+                }
+                let width: UnsignedWord = if command.value == 16 { 2 } else { if command.value == 17 { 3 } else { 7 } }
+                let extra = bits(input, command.next, width)
+                if extra.available == false { return Symbol { next: command.next, value: 0, state: NEED_INPUT } }
+                let base: UnsignedWord = if command.value == 18 { 11 } else { 3 }
+                let count = base + UInt64(extra.value)
+                if count > lengths.len - index { return Symbol { next: extra.next, value: 0, state: BAD_CODE } }
+                let value: UInt8 = if command.value == 16 { lengths[index - 1] } else { 0 }
+                fill_lengths(lengths, index, count, value)
+                index = index + count
+                cursor = extra.next
+            }
+        }
+        Symbol { next: cursor, value: 0, state: BLOCK_DONE }
+    }
+
+    // Decode the code-length alphabet, then expand it over the two symbol alphabets.
+    private function dynamic(input: &Slice<UInt8>, at: UnsignedWord, literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>)
+        -> Symbol effects { read(input), read(literals), write(literals), read(distances), write(distances) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8 and literals.len == 304 and distances.len == 304
+        ensures at <= result.next and result.next <= input.len * 8 and result.state <= BAD_CODE terminates
+    {
+        let head = bits(input, at, 14)
+        if head.available == false { return Symbol { next: at, value: 0, state: NEED_INPUT } }
+        let fields = UInt64(head.value)
+        let literal_count = 257 + fields modulo 32
+        if literal_count > 286 { return Symbol { next: head.next, value: 0, state: BAD_CODE } }
+        let distance_count = 1 + (fields / 32) modulo 32
+        let width_count = 4 + (fields / 1024) modulo 16
+        let mutable widths: [UInt8; 19] = [0; 19]
+        let code = code_widths(input, head.next, width_count, &mutable widths)
+        if code.state != BLOCK_DONE { return code }
+        let mutable commands: [UInt16; 304] = [0; 304]
+        if table(&widths, &mutable commands, 0) == false { return Symbol { next: code.next, value: 0, state: BAD_CODE } }
+        let total = literal_count + distance_count
+        let mutable lengths: [UInt8; 318] = [0; 318]
+        let expanded = code_lengths(input, code.next, &commands, &mutable lengths[0..total])
+        if expanded.state != BLOCK_DONE { return expanded }
+        if lengths[256] == 0 or table(&lengths[0..literal_count], literals, 1) == false
+            or table(&lengths[literal_count..total], distances, 2) == false {
+            return Symbol { next: expanded.next, value: 0, state: BAD_CODE }
+        }
+        expanded
+    }
+
+    private function number(input: &Slice<UInt8>, at: UnsignedWord, base: UInt16, width: UInt8) -> Symbol
+        effects { read(input) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8 and width <= 13
+        ensures at <= result.next and result.next <= input.len * 8 and result.state <= BAD_CODE terminates
+    {
+        let read = bits(input, at, UInt64(width))
+        if read.available == false { return Symbol { next: at, value: 0, state: NEED_INPUT } }
+        if read.value > 65535 - base { return Symbol { next: read.next, value: 0, state: BAD_CODE } }
+        Symbol { next: read.next, value: base + read.value, state: BLOCK_DONE }
+    }
+
+    private function length(input: &Slice<UInt8>, at: UnsignedWord, code: UInt16) -> Symbol
+        effects { read(input) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8 and 257 <= code and code <= 285
+        ensures at <= result.next and result.next <= input.len * 8 and result.state <= BAD_CODE terminates
+    {
+        let base: [UInt16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+            35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+        let widths: [UInt8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+            3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+        let index = UnsignedWord(code - 257)
+        let width = widths[index]
+        if width > 13 { return Symbol { next: at, value: 0, state: BAD_CODE } }
+        number(input, at, base[index], width)
+    }
+
+    private function distance(input: &Slice<UInt8>, at: UnsignedWord, code: UInt16) -> Symbol
+        effects { read(input) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8 and code < 30
+        ensures at <= result.next and result.next <= input.len * 8 and result.state <= BAD_CODE terminates
+    {
+        let base: [UInt16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+            257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+        let index = UInt64(code)
+        let width: UInt16 = if code < 4 { 0 } else { code / 2 - 1 }
+        if width > 13 { return Symbol { next: at, value: 0, state: BAD_CODE } }
+        number(input, at, base[index], UInt8(width))
+    }
+
+    private function compressed_start(input: &Slice<UInt8>, at: UnsignedWord, kind: UInt16,
+        literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>) -> Symbol
+        effects { read(input), read(literals), write(literals), read(distances), write(distances) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8 and literals.len == 304 and distances.len == 304
+        ensures at <= result.next and result.next <= input.len * 8 and result.state <= BAD_CODE
+        terminates
+    {
+        if kind == 1 {
+            let valid = fixed(literals, distances)
+            return Symbol { next: at, value: 0, state: if valid { BLOCK_DONE } else { BAD_CODE } }
+        }
+        if kind == 2 { return dynamic(input, at, literals, distances) }
+        Symbol { next: at, value: 0, state: BAD_CODE }
+    }
+
+    private record Token { next: UnsignedWord, value: UInt16, back: UInt16, state: UInt8 }
+
+    // Parse a whole literal, end marker, or length/distance pair as one unit.
+    // The caller chooses when to commit this token's bit cursor.
+    private function token(input: &Slice<UInt8>, at: UnsignedWord, literals: &Slice<UInt16>, distances: &Slice<UInt16>)
+        -> Token effects { read(input), read(literals), read(distances) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8 and literals.len == 304 and distances.len == 304
+        ensures at <= result.next and result.next <= input.len * 8
+            and result.state <= TOKEN_MATCH and result.state != NEED_OUTPUT
+            and (if result.state == TOKEN_LITERAL { result.next > at and result.value < 256 } else { true })
+            and (if result.state == TOKEN_MATCH { result.next > at and 3 <= result.value and result.value <= 258
+                    and 1 <= result.back and result.back <= 32768 } else { true })
+            and (if result.state == BLOCK_DONE { result.next > at } else { true })
+        terminates
+    {
+        let value = symbol(input, at, literals)
+        if value.state != BLOCK_DONE { return Token { next: value.next, value: 0, back: 0, state: value.state } }
+        if value.value == 256 { return Token { next: value.next, value: 0, back: 0, state: BLOCK_DONE } }
+        if value.value < 256 { return Token { next: value.next, value: value.value, back: 0, state: TOKEN_LITERAL } }
+        if value.value > 285 { return Token { next: value.next, value: 0, back: 0, state: BAD_CODE } }
+        let run = length(input, value.next, value.value)
+        if run.state != BLOCK_DONE { return Token { next: run.next, value: 0, back: 0, state: run.state } }
+        if run.value < 3 or run.value > 258 { return Token { next: run.next, value: 0, back: 0, state: BAD_CODE } }
+        let code = symbol(input, run.next, distances)
+        if code.state != BLOCK_DONE { return Token { next: code.next, value: 0, back: 0, state: code.state } }
+        if code.value >= 30 { return Token { next: code.next, value: 0, back: 0, state: BAD_CODE } }
+        let back = distance(input, code.next, code.value)
+        if back.state != BLOCK_DONE { return Token { next: back.next, value: 0, back: 0, state: back.state } }
+        if back.value == 0 or back.value > 32768 { return Token { next: back.next, value: 0, back: 0, state: BAD_CODE } }
+        Token { next: back.next, value: run.value, back: back.value, state: TOKEN_MATCH }
+    }
+
+    private function copy_match(output: &mutable Slice<UInt8>, written: UnsignedWord, count: UnsignedWord, back: UnsignedWord)
+        -> () effects { read(output), write(output) }
+        requires 0 < back and back <= written and written <= output.len and count <= output.len - written
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        while at < count invariant at <= count decreases count - at {
+            output[written + at] = output[written + at - back]
+            at = at + 1
+        }
+    }
+
+    private function compressed(input: &Slice<UInt8>, at: UnsignedWord, output: &mutable Slice<UInt8>, written: UnsignedWord,
+        literals: &Slice<UInt16>, distances: &Slice<UInt16>, window: UInt16) -> Block
+        effects { read(input), read(output), write(output), read(literals), read(distances) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8 and written <= output.len
+            and literals.len == 304 and distances.len == 304
+        ensures at <= result.next and result.next <= input.len * 8 and written <= result.written and result.written <= output.len
+            and (if result.state == BLOCK_DONE { result.next > at } else { true })
+            and (if result.state == NEED_OUTPUT { result.written == output.len } else { true })
+        terminates
+    {
+        let mutable cursor = at
+        let mutable made = written
+        while cursor < input.len * 8
+            invariant at <= cursor and cursor <= input.len * 8 and written <= made and made <= output.len
+            decreases input.len * 8 - cursor
+        {
+            let value = token(input, cursor, literals, distances)
+            if value.state == TOKEN_LITERAL {
+                if made == output.len { return Block { next: value.next, written: made, state: NEED_OUTPUT } }
+                output[made] = UInt8(value.value)
+                made = made + 1
+                cursor = value.next
+            } else if value.state == TOKEN_MATCH {
+                if value.back > window or UInt64(value.back) > made {
+                    return Block { next: value.next, written: made, state: BAD_CODE }
+                }
+                let room = output.len - made
+                let need = UInt64(value.value)
+                let count = if need < room { need } else { room }
+                copy_match(output, made, count, UInt64(value.back))
+                made = made + count
+                if count < need { return Block { next: value.next, written: made, state: NEED_OUTPUT } }
+                cursor = value.next
+            } else {
+                return Block { next: value.next, written: made, state: value.state }
+            }
+        }
+        Block { next: cursor, written: made, state: NEED_INPUT }
+    }
+
+    private record StoredStart { start: UnsignedWord, count: UnsignedWord, state: UInt8 }
+
+    private function stored_start(input: &Slice<UInt8>, at: UnsignedWord) -> StoredStart effects { read(input) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8
+        ensures if result.state == BLOCK_DONE {
+            at < 8 * result.start and result.start <= input.len and result.count <= 65535
+        } else { result.state == NEED_INPUT or result.state == BAD_CODE }
+        terminates
+    {
+        let cursor = (at + 7) / 8
+        if input.len - cursor < 4 { return StoredStart { start: 0, count: 0, state: NEED_INPUT } }
+        let count = UInt64(input[cursor]) + 256 * UInt64(input[cursor + 1])
+        let inverse = UInt64(input[cursor + 2]) + 256 * UInt64(input[cursor + 3])
+        if count + inverse != 65535 { return StoredStart { start: 0, count: 0, state: BAD_CODE } }
+        StoredStart { start: cursor + 4, count: count, state: BLOCK_DONE }
+    }
+
+    private function copy_stored(input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> ()
+        effects { read(input), write(output) }
+        requires output.len == input.len
+        ensures same_bytes(output, 0, input, 0, input.len)
+        terminates
+    {
+        let mutable index: UnsignedWord = 0
+        while index < input.len
+            invariant index <= input.len
+            invariant same_bytes(output, 0, input, 0, index)
+            decreases input.len - index
+        {
+            output[index] = input[index]
+            proof { assert same_bytes(output, 0, input, 0, index + 1) }
+            index = index + 1
+        }
+    }
+
+    private function stored(input: &Slice<UInt8>, at: UnsignedWord, output: &mutable Slice<UInt8>, written: UnsignedWord) -> Block
+        effects { read(input), write(output) }
+        requires input.len <= MAX_INPUT and at <= input.len * 8 and written <= output.len
+        ensures at <= result.next and result.next <= input.len * 8 and written <= result.written and result.written <= output.len
+            and (if result.state == BLOCK_DONE { result.next > at } else { true })
+            and (if result.state == NEED_OUTPUT { result.written == output.len } else { true })
+        terminates
+    {
+        let header = stored_start(input, at)
+        if header.state != BLOCK_DONE { return Block { next: at, written: written, state: header.state } }
+        let start = header.start
+        let count = header.count
+        if count > input.len - start { return Block { next: at, written: written, state: NEED_INPUT } }
+        let room = output.len - written
+        let copied = if count < room { count } else { room }
+        copy_stored(&input[start..start + copied], &mutable output[written..written + copied]);
+        let state = if copied == count { BLOCK_DONE } else { NEED_OUTPUT }
+        Block { next: 8 * (start + copied), written: written + copied, state: state }
+    }
+
+    function inflate(input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> DeflateRead {
+        inflate_window(input, output, 32768)
+    }
+
+    function inflate_window(input: &Slice<UInt8>, output: &mutable Slice<UInt8>, window: UInt16) -> DeflateRead {
+        if input.len > MAX_INPUT { return DeflateMalformed(0) }
+        let mutable cursor: UnsignedWord = 0
+        let mutable written: UnsignedWord = 0
+        while cursor < input.len * 8 invariant cursor <= input.len * 8 and written <= output.len
+            decreases input.len * 8 - cursor
+        {
+            let header = bits(input, cursor, 3)
+            if header.available == false { return DeflateInputEnd(written) }
+            let kind = header.value / 2
+            let block = if kind == 0 { stored(input, header.next, output, written) } else {
+                let mutable literals: [UInt16; 304] = [0; 304]
+                let mutable distances: [UInt16; 304] = [0; 304]
+                let setup = compressed_start(input, header.next, kind, &mutable literals, &mutable distances)
+                if setup.state == NEED_INPUT { return DeflateInputEnd(written) }
+                if setup.state != BLOCK_DONE { return DeflateMalformed(written) }
+                compressed(input, setup.next, output, written, &literals, &distances, window)
+            }
+            if block.state == NEED_INPUT { return DeflateInputEnd(block.written) }
+            if block.state == NEED_OUTPUT { return DeflateOutputLimit(block.written) }
+            if block.state != BLOCK_DONE { return DeflateMalformed(block.written) }
+            cursor = block.next
+            written = block.written
+            if header.value modulo 2 != 0 {
+                return DeflateDecoded(DeflateExtent { consumed: (cursor + 7) / 8, written: written })
+            }
+        }
+        DeflateInputEnd(written)
+    }
+
+    const INFLATE_ADVANCE: UInt8 = 0
+    const INFLATE_NEED_INPUT: UInt8 = 1
+    const INFLATE_NEED_OUTPUT: UInt8 = 2
+    const INFLATE_FINISHED: UInt8 = 3
+    const INFLATE_INVALID: UInt8 = 4
+
+    private record StreamStep { event: UInt8, consumed: UnsignedWord, written: UnsignedWord }
+
+    const STREAM_HEADER: UInt8 = 0
+    const STREAM_STORED: UInt8 = 1
+    const STREAM_CODES: UInt8 = 2
+    const STREAM_MATCH: UInt8 = 3
+    const STREAM_DONE: UInt8 = 4
+    const HISTORY_SIZE: UnsignedWord = 32768
+
+    function begin_inflate(window: UInt16) -> InflateCursor {
+        InflateCursor { phase: STREAM_HEADER, bit: 0, final_block: false, next: 0,
+            history: 0, remaining: 0, back: 0, window: window }
+    }
+
+    private function idle_chunk(event: UInt8) -> StreamStep
+        ensures result.consumed == 0 and result.written == 0 and result.event == event terminates
+    {
+        StreamStep { event: event, consumed: 0, written: 0 }
+    }
+
+    private function ring_write(history: &mutable Slice<UInt8>, at: UnsignedWord, value: UInt8) -> UnsignedWord
+        effects { write(history) }
+        requires history.len == HISTORY_SIZE and at < HISTORY_SIZE
+        ensures result < HISTORY_SIZE
+        terminates
+    {
+        history[at] = value
+        if at + 1 == HISTORY_SIZE { 0 } else { at + 1 }
+    }
+
+    private function extend_history(previous: UnsignedWord, count: UnsignedWord) -> UnsignedWord
+        requires previous <= HISTORY_SIZE
+        ensures result <= HISTORY_SIZE
+        terminates
+    {
+        if count < HISTORY_SIZE - previous { previous + count } else { HISTORY_SIZE }
+    }
+
+    private function begin_block(input: &Slice<UInt8>, cursor: &mutable InflateCursor,
+        literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>) -> StreamStep
+        effects { read(input), read(cursor), write(cursor), read(literals), write(literals), read(distances), write(distances) }
+        requires input.len <= MAX_INPUT and cursor.bit <= input.len * 8 and literals.len == 304 and distances.len == 304
+        ensures result.consumed <= input.len and result.written == 0
+            and (if result.event != INFLATE_ADVANCE { result.consumed == 0 } else { true })
+        terminates
+    {
+        let header = bits(input, cursor.bit, 3)
+        if header.available == false { return idle_chunk(INFLATE_NEED_INPUT) }
+        let kind = header.value / 2
+        let final_block = header.value modulo 2 != 0
+        if kind == 0 {
+            let stored = stored_start(input, header.next)
+            if stored.state == NEED_INPUT { return idle_chunk(INFLATE_NEED_INPUT) }
+            if stored.state != BLOCK_DONE { return idle_chunk(INFLATE_INVALID) }
+            cursor.phase = STREAM_STORED
+            cursor.bit = 0
+            cursor.remaining = stored.count
+            cursor.final_block = final_block
+            return StreamStep { event: INFLATE_ADVANCE, consumed: stored.start, written: 0 }
+        }
+        let setup = compressed_start(input, header.next, kind, literals, distances)
+        if setup.state == NEED_INPUT { return idle_chunk(INFLATE_NEED_INPUT) }
+        if setup.state != BLOCK_DONE { return idle_chunk(INFLATE_INVALID) }
+        cursor.phase = STREAM_CODES
+        cursor.bit = setup.next modulo 8
+        cursor.final_block = final_block
+        StreamStep { event: INFLATE_ADVANCE, consumed: setup.next / 8, written: 0 }
+    }
+
+    private function append_stored(input: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+        history: &mutable Slice<UInt8>, next: UnsignedWord, count: UnsignedWord) -> UnsignedWord
+        effects { read(input), write(output), write(history) }
+        requires history.len == HISTORY_SIZE and count <= input.len and count <= output.len and next < HISTORY_SIZE
+        ensures result < HISTORY_SIZE
+            and same_bytes(output, 0, input, 0, count)
+        terminates
+    {
+        let mutable at = next
+        let mutable index: UnsignedWord = 0
+        while index < count
+            invariant index <= count and at < HISTORY_SIZE
+            invariant same_bytes(output, 0, input, 0, index)
+            decreases count - index
+        {
+            let byte = input[index]
+            output[index] = byte
+            proof { assert same_bytes(output, 0, input, 0, index + 1) }
+            at = ring_write(history, at, byte)
+            index = index + 1
+        }
+        at
+    }
+
+    private function stored_step(input: &Slice<UInt8>, output: &mutable Slice<UInt8>, cursor: &mutable InflateCursor,
+        history: &mutable Slice<UInt8>) -> StreamStep
+        effects { read(input), write(output), read(cursor), write(cursor), write(history) }
+        requires cursor.next < HISTORY_SIZE and cursor.history <= HISTORY_SIZE and history.len == HISTORY_SIZE
+        ensures result.consumed <= input.len and result.written <= output.len
+            and (if result.event == INFLATE_NEED_INPUT or result.event == INFLATE_NEED_OUTPUT or result.event == INFLATE_INVALID {
+                result.consumed == 0 and result.written == 0
+            } else { true })
+            and same_bytes(output, result.written, old(output), result.written, output.len - result.written)
+            and (if result.event != INFLATE_ADVANCE { result.written == 0 } else { true })
+            and result.consumed == result.written
+            and same_bytes(output, 0, input, 0, result.written)
+        terminates
+    {
+        let remaining = cursor.remaining
+        if remaining == 0 {
+            let final_block = cursor.final_block
+            cursor.phase = if final_block { STREAM_DONE } else { STREAM_HEADER }
+            return idle_chunk(if final_block { INFLATE_FINISHED } else { INFLATE_ADVANCE })
+        }
+        if input.len == 0 { return idle_chunk(INFLATE_NEED_INPUT) }
+        if output.len == 0 { return idle_chunk(INFLATE_NEED_OUTPUT) }
+        let available = if remaining < input.len { remaining } else { input.len }
+        let count = if available < output.len { available } else { output.len }
+        let at = append_stored(input, &mutable output[0..count], history, cursor.next, count)
+        let retained = extend_history(cursor.history, count)
+        cursor.next = at
+        cursor.history = retained
+        cursor.remaining = remaining - count
+        StreamStep { event: INFLATE_ADVANCE, consumed: count, written: count }
+    }
+
+    private function history_index(at: UnsignedWord, back: UnsignedWord) -> UnsignedWord
+        requires at < HISTORY_SIZE and 1 <= back and back <= HISTORY_SIZE
+        ensures result < HISTORY_SIZE
+        terminates
+    {
+        if at >= back { at - back } else { HISTORY_SIZE - (back - at) }
+    }
+
+    private function append_match(output: &mutable Slice<UInt8>, history: &mutable Slice<UInt8>,
+        next: UnsignedWord, back: UnsignedWord, count: UnsignedWord) -> UnsignedWord
+        effects { write(output), read(history), write(history) }
+        requires history.len == HISTORY_SIZE and count <= output.len
+            and next < HISTORY_SIZE and 1 <= back and back <= HISTORY_SIZE
+        ensures result < HISTORY_SIZE
+        terminates
+    {
+        let mutable at = next
+        let mutable index: UnsignedWord = 0
+        while index < count
+            invariant index <= count and at < HISTORY_SIZE
+            decreases count - index
+        {
+            let behind = history_index(at, back)
+            let byte = history[behind]
+            output[index] = byte
+            at = ring_write(history, at, byte)
+            index = index + 1
+        }
+        at
+    }
+
+    private function match_step(output: &mutable Slice<UInt8>, cursor: &mutable InflateCursor,
+        history: &mutable Slice<UInt8>) -> StreamStep
+        effects { write(output), read(cursor), write(cursor), read(history), write(history) }
+        requires cursor.next < HISTORY_SIZE and cursor.history <= HISTORY_SIZE and history.len == HISTORY_SIZE
+            and 1 <= cursor.back and cursor.back <= cursor.history and cursor.remaining > 0
+        ensures result.consumed == 0 and result.written <= output.len
+            and (if result.event != INFLATE_ADVANCE { result.written == 0 } else { true })
+            and same_bytes(output, result.written, old(output), result.written, output.len - result.written)
+            and (if result.event != INFLATE_ADVANCE { result.written == 0 } else { true })
+        terminates
+    {
+        if output.len == 0 { return idle_chunk(INFLATE_NEED_OUTPUT) }
+        let remaining = cursor.remaining
+        let back = cursor.back
+        let count = if remaining < output.len { remaining } else { output.len }
+        let at = append_match(&mutable output[0..count], history, cursor.next, back, count)
+        let retained = extend_history(cursor.history, count)
+        cursor.next = at
+        cursor.history = retained
+        cursor.remaining = remaining - count
+        if count == remaining {
+            cursor.phase = STREAM_CODES
+            cursor.back = 0
+        }
+        StreamStep { event: INFLATE_ADVANCE, consumed: 0, written: count }
+    }
+
+    private function codes_step(input: &Slice<UInt8>, output: &mutable Slice<UInt8>, cursor: &mutable InflateCursor,
+        history: &mutable Slice<UInt8>, literals: &Slice<UInt16>, distances: &Slice<UInt16>) -> StreamStep
+        effects { read(input), write(output), read(cursor), write(cursor), write(history), read(literals), read(distances) }
+        requires input.len <= MAX_INPUT and cursor.bit <= input.len * 8 and literals.len == 304 and distances.len == 304
+            and cursor.next < HISTORY_SIZE and cursor.history <= HISTORY_SIZE and history.len == HISTORY_SIZE
+        ensures result.consumed <= input.len and result.written <= output.len
+            and (if result.event == INFLATE_NEED_INPUT or result.event == INFLATE_NEED_OUTPUT or result.event == INFLATE_INVALID {
+                result.consumed == 0 and result.written == 0
+            } else { true })
+            and same_bytes(output, result.written, old(output), result.written, output.len - result.written)
+            and (if result.event != INFLATE_ADVANCE { result.written == 0 } else { true })
+        terminates
+    {
+        let value = token(input, cursor.bit, literals, distances)
+        if value.state == NEED_INPUT { return idle_chunk(INFLATE_NEED_INPUT) }
+        if value.state == BAD_CODE { return idle_chunk(INFLATE_INVALID) }
+        if value.state == TOKEN_LITERAL {
+            if output.len == 0 { return idle_chunk(INFLATE_NEED_OUTPUT) }
+            let byte = UInt8(value.value)
+            proof { assert same_bytes(output, 1, old(output), 1, output.len - 1) }
+            output[0] = byte
+            let at = ring_write(history, cursor.next, byte)
+            let retained = extend_history(cursor.history, 1)
+            cursor.next = at
+            cursor.history = retained
+            cursor.bit = value.next modulo 8
+            return StreamStep { event: INFLATE_ADVANCE, consumed: value.next / 8, written: 1 }
+        }
+        if value.state == TOKEN_MATCH {
+            if value.back > cursor.window or UInt64(value.back) > cursor.history { return idle_chunk(INFLATE_INVALID) }
+            cursor.remaining = UInt64(value.value)
+            cursor.back = UInt64(value.back)
+            cursor.phase = STREAM_MATCH
+            cursor.bit = value.next modulo 8
+            return StreamStep { event: INFLATE_ADVANCE, consumed: value.next / 8, written: 0 }
+        }
+        if value.state != BLOCK_DONE { return idle_chunk(INFLATE_INVALID) }
+        let final_block = cursor.final_block
+        cursor.phase = if final_block { STREAM_DONE } else { STREAM_HEADER }
+        cursor.bit = if final_block { 0 } else { value.next modulo 8 }
+        let consumed = if final_block { (value.next + 7) / 8 } else { value.next / 8 }
+        StreamStep { event: if final_block { INFLATE_FINISHED } else { INFLATE_ADVANCE }, consumed: consumed, written: 0 }
+    }
+
+    private function stream_step(input: &Slice<UInt8>, output: &mutable Slice<UInt8>, cursor: &mutable InflateCursor,
+        history: &mutable Slice<UInt8>, literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>) -> StreamStep
+        effects { read(input), write(output), read(cursor), write(cursor), read(history), write(history),
+            read(literals), write(literals), read(distances), write(distances) }
+        ensures result.consumed <= input.len and result.written <= output.len
+            and same_bytes(output, result.written, old(output), result.written, output.len - result.written)
+            and (if result.event != INFLATE_ADVANCE { result.written == 0 } else { true })
+            and (if old(cursor.phase) == STREAM_STORED and result.event == INFLATE_ADVANCE {
+                result.consumed == result.written and same_bytes(output, 0, input, 0, result.written)
+            } else { true })
+        terminates
+    {
+        if input.len > MAX_INPUT or history.len != HISTORY_SIZE or literals.len != 304 or distances.len != 304
+            or cursor.bit >= 8 or cursor.window == 0 or cursor.window > 32768
+            or cursor.next >= HISTORY_SIZE or cursor.history > HISTORY_SIZE { return idle_chunk(INFLATE_INVALID) }
+        if cursor.phase == STREAM_DONE { return idle_chunk(INFLATE_FINISHED) }
+        if cursor.phase == STREAM_STORED {
+            if cursor.bit != 0 or cursor.remaining > 65535 { return idle_chunk(INFLATE_INVALID) }
+            return stored_step(input, output, cursor, history)
+        }
+        if cursor.phase == STREAM_MATCH {
+            if cursor.remaining == 0 or cursor.remaining > 258 or cursor.back == 0
+                or cursor.back > cursor.history or cursor.back > UInt64(cursor.window) { return idle_chunk(INFLATE_INVALID) }
+            return match_step(output, cursor, history)
+        }
+        if cursor.bit > input.len * 8 { return idle_chunk(INFLATE_NEED_INPUT) }
+        if cursor.phase == STREAM_HEADER { return begin_block(input, cursor, literals, distances) }
+        if cursor.phase == STREAM_CODES { return codes_step(input, output, cursor, history, &literals, &distances) }
+        idle_chunk(INFLATE_INVALID)
+    }
+
+    function inflate_step(input: &Slice<UInt8>, output: &mutable Slice<UInt8>, cursor: &mutable InflateCursor,
+        history: &mutable Slice<UInt8>, literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>) -> InflateChunk {
+        let step = stream_step(input, output, cursor, history, literals, distances)
+        if step.event == INFLATE_ADVANCE {
+            return InflateAdvance(DeflateExtent { consumed: step.consumed, written: step.written })
+        }
+        if step.event == INFLATE_FINISHED { return InflateFinished(step.consumed) }
+        if step.event == INFLATE_NEED_INPUT { return InflateNeedInput }
+        if step.event == INFLATE_NEED_OUTPUT { return InflateNeedOutput }
+        InflateInvalid
+    }
+
+    private function write_stored(input: &Slice<UInt8>, output: &mutable Slice<UInt8>, final_block: Bool)
+        -> () effects { read(input), write(output) }
+        requires input.len <= 65535 and output.len == input.len + 5 terminates
+    {
+        let count = input.len
+        let inverse = 65535 - count
+        output[0] = if final_block { 1 } else { 0 }
+        output[1] = UInt8(count modulo 256)
+        output[2] = UInt8(count / 256)
+        output[3] = UInt8(inverse modulo 256)
+        output[4] = UInt8(inverse / 256)
+        let mutable index: UnsignedWord = 0
+        while index < count invariant index <= count decreases count - index {
+            output[5 + index] = input[index]
+            index = index + 1
+        }
+    }
+
+    function encode_stored(input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> DeflateStore {
+        let end = output.len
+        encode_stored_window(input, output, 0, end)
+    }
+
+    function encode_stored_window(input: &Slice<UInt8>, output: &mutable Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+        -> DeflateStore {
+        let blocks = if input.len == 0 { 1 } else { (input.len - 1) / 65535 + 1 }
+        let capacity = end - start
+        if input.len > capacity { return DeflateStoreNoSpace }
+        if blocks > (capacity - input.len) / 5 { return DeflateStoreNoSpace }
+        let mutable at: UnsignedWord = 0
+        let mutable made: UnsignedWord = 0
+        let mutable left = blocks
+        while left > 0
+            invariant at <= input.len and made <= capacity and left <= blocks
+            invariant to_natural(made) == to_natural(at) + 5 * (to_natural(blocks) - to_natural(left))
+            invariant to_natural(input.len) + 5 * to_natural(blocks) <= to_natural(capacity)
+            invariant to_natural(input.len) - to_natural(at) <= 65535 * to_natural(left)
+            decreases left
+        {
+            let remaining = input.len - at
+            let count = if remaining < 65535 { remaining } else { 65535 }
+            proof {
+                assert to_natural(at) + to_natural(count) <= to_natural(input.len) and count <= 65535
+                assert to_natural(made) + 5 + to_natural(count) <= to_natural(capacity)
+            }
+            let destination = start + made
+            write_stored(&input[at..at + count], &mutable output[destination..destination + 5 + count], left == 1)
+            at = at + count
+            made = made + 5 + count
+            left = left - 1
+        }
+        DeflateStored(made, blocks)
+    }
+}

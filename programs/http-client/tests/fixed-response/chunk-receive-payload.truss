@@ -1,0 +1,108 @@
+record ChunkReceivePayload {
+    receipt: ChunkPayloadAcknowledgement, published: UnsignedWord, offers: UnsignedWord,
+}
+
+function receive_scheduled_chunk_payload(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    widths: &Slice<UnsignedWord>, initial: C.ClientBodyCursor, writable: UnsignedWord,
+    prefetched: UnsignedWord, capacity: UnsignedWord) -> ChunkReceivePayload imports C = HttpClient
+    effects { read(output), write(output), read(wire), read(widths) }
+    requires wire.len <= output.len and initial.remaining <= initial.body_left
+    requires if initial.remaining == 0 { initial.phase == 5 } else { initial.phase == 4 }
+    requires prefetched <= wire.len and prefetched <= capacity and capacity > 0
+    ensures result.receipt.committed <= result.receipt.acknowledged and result.receipt.acknowledged <= result.published
+        and result.published <= wire.len and result.published - result.receipt.committed <= capacity
+        and result.receipt.acknowledged <= initial.remaining and result.receipt.acknowledged <= writable
+        and result.offers <= widths.len
+        and (if result.receipt.failed {
+            result.receipt.acknowledged == writable and result.receipt.acknowledged < wire.len
+                and result.receipt.acknowledged < initial.remaining
+        } else {
+            result.receipt.committed == result.receipt.acknowledged
+                and to_natural(result.receipt.remaining) + result.receipt.acknowledged == initial.remaining
+                and (if result.receipt.remaining > 0 { result.receipt.acknowledged == wire.len } else { true })
+        })
+    and same_bytes(output, 0, wire, 0, result.receipt.acknowledged)
+    terminates
+{
+    let mutable cursor = initial
+    let mutable used: UnsignedWord = 0
+    let mutable published = prefetched
+    let mutable next: UnsignedWord = 0
+    while used < wire.len and cursor.remaining > 0
+        invariant next <= widths.len and used <= published and published <= wire.len
+        invariant published - used <= capacity and used <= writable
+        invariant to_natural(cursor.remaining) + used == initial.remaining
+        invariant cursor.remaining <= cursor.body_left
+        invariant if cursor.remaining == 0 { cursor.phase == 5 } else { cursor.phase == 4 }
+        invariant same_bytes(output, 0, wire, 0, used)
+        decreases wire.len - used
+    {
+        if used == published {
+            let width = if next == widths.len { capacity } else { widths[next] }
+            if next < widths.len { next = next + 1 }
+            published = published + client_receive_width(wire.len - published, capacity, width)
+        }
+        let receipt = acknowledge_live_payload_offer(output, wire, &mutable cursor, used, published - used, writable)
+        if receipt.failed {
+            return ChunkReceivePayload { receipt: receipt, published: published, offers: next }
+        }
+        proof { assert receipt.committed > used }
+        used = receipt.committed
+    }
+    let receipt = ChunkPayloadAcknowledgement { committed: used, acknowledged: used, remaining: cursor.remaining, failed: false }
+    ChunkReceivePayload { receipt: receipt, published: published, offers: next }
+}
+
+record PairedReceivedPayload {
+    acknowledgement: PairedPayloadAcknowledgement,
+    left_published: UnsignedWord, right_published: UnsignedWord,
+    left_offers: UnsignedWord, right_offers: UnsignedWord,
+}
+
+function pair_scheduled_chunk_payload(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, left_widths: &Slice<UnsignedWord>, right_widths: &Slice<UnsignedWord>,
+    initial: C.ClientBodyCursor, writable: UnsignedWord, setup: ClientReceiveSetup)
+    -> PairedReceivedPayload imports C = HttpClient
+    effects { read(left), write(left), read(right), write(right), read(wire), read(left_widths), read(right_widths) }
+    requires wire.len <= left.len and wire.len <= right.len and initial.remaining <= initial.body_left
+    requires if initial.remaining == 0 { initial.phase == 5 } else { initial.phase == 4 }
+    requires setup.left_prefetched <= wire.len and setup.right_prefetched <= wire.len
+    requires setup.left_prefetched <= setup.capacity and setup.right_prefetched <= setup.capacity and setup.capacity > 0
+    ensures result.acknowledgement.left_committed <= result.acknowledgement.acknowledged
+        and result.acknowledgement.right_committed <= result.acknowledgement.acknowledged
+        and result.acknowledgement.acknowledged <= result.left_published and result.left_published <= wire.len
+        and result.acknowledgement.acknowledged <= result.right_published and result.right_published <= wire.len
+        and result.left_published - result.acknowledgement.left_committed <= setup.capacity
+        and result.right_published - result.acknowledgement.right_committed <= setup.capacity
+        and result.acknowledgement.acknowledged <= initial.remaining and result.acknowledgement.acknowledged <= writable
+        and result.left_offers <= left_widths.len and result.right_offers <= right_widths.len
+        and (if result.acknowledgement.failed {
+            result.acknowledgement.acknowledged == writable
+                and result.acknowledgement.acknowledged < wire.len
+                and result.acknowledgement.acknowledged < initial.remaining
+        } else {
+            result.acknowledgement.left_committed == result.acknowledgement.acknowledged
+                and result.acknowledgement.right_committed == result.acknowledgement.acknowledged
+                and (result.acknowledgement.acknowledged == wire.len or result.acknowledgement.acknowledged == initial.remaining)
+        })
+    and same_bytes(left, 0, wire, 0, result.acknowledgement.acknowledged)
+    and same_bytes(right, 0, wire, 0, result.acknowledgement.acknowledged)
+    and same_bytes(left, 0, right, 0, result.acknowledgement.acknowledged)
+    terminates
+{
+    let a = receive_scheduled_chunk_payload(left, wire, left_widths, initial, writable, setup.left_prefetched, setup.capacity)
+    let b = receive_scheduled_chunk_payload(right, wire, right_widths, initial, writable, setup.right_prefetched, setup.capacity)
+    proof {
+        assert a.receipt.acknowledged == b.receipt.acknowledged
+        assert a.receipt.failed == b.receipt.failed
+        assert same_bytes(left, 0, right, 0, a.receipt.acknowledged)
+    }
+    let acknowledged = PairedPayloadAcknowledgement {
+        left_committed: a.receipt.committed, right_committed: b.receipt.committed,
+        acknowledged: a.receipt.acknowledged, failed: a.receipt.failed,
+    }
+    PairedReceivedPayload {
+        acknowledgement: acknowledged, left_published: a.published, right_published: b.published,
+        left_offers: a.offers, right_offers: b.offers,
+    }
+}

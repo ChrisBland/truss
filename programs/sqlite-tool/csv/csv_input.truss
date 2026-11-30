@@ -1,0 +1,121 @@
+enum InputIssue { MalformedInput, OversizedField }
+record CsvRow { id: Int64, text_length: UnsignedWord }
+enum RowInput { InputRow(CsvRow), EndOfRows, BadRow(InputIssue) }
+
+function reveal_csv(buffer_length: UnsignedWord, window: &mutable R.CsvReadWindow)
+    -> Bool imports R = CsvStream, S = Stream effects { read(window), write(window) }
+{
+    if buffer_length == 0 { return false }
+    let extent = buffer_length - 1
+    let last = window.last
+    if last > extent { return false }
+    if last == extent {
+        let end = S.report(End, 0, 0)
+        return R.commit_input(window, buffer_length, buffer_length, end.status, end.count, end.error)
+    }
+    let room = extent - last
+    let count = if room > 3 { 3 } else { room }
+    let progress = S.report(Progress, count, 0)
+    R.commit_input(window, buffer_length, last + count, progress.status, progress.count, progress.error)
+}
+
+function input_field(input: &Slice<UInt8>, window: &mutable R.CsvReadWindow)
+    -> R.CsvReadResult imports R = CsvStream effects { read(input), read(window), write(window) }
+{
+    let mutable attempts: UInt8 = 0
+    while attempts < 96 invariant attempts <= 96 {
+        let ready = R.next(input, window)
+        match ready {
+            CsvInputRequired => {
+                if reveal_csv(input.len, window) == false { return CsvWindowInvalid }
+            },
+            CsvSpanReady(_) => { return ready },
+            CsvWindowFull => { return ready },
+            CsvInputEnd => { return ready },
+            CsvInputSyntax(_) => { return ready },
+            CsvWindowInvalid => { return ready },
+        };
+        attempts = attempts + 1
+    }
+    CsvWindowInvalid
+}
+
+function decode_field(input: &Slice<UInt8>, span: R.CsvReadSpan, output: &mutable Slice<UInt8>)
+    -> Result<UnsignedWord, InputIssue> imports R = CsvStream, C = Csv effects { read(input), write(output) }
+    ensures match result { Success(count) => count <= output.len, Error(_) => true }
+{
+    if span.start > span.end or span.end > input.len { return Error(MalformedInput) }
+    let mutable cursor = span.start
+    let mutable written: UnsignedWord = 0
+    while cursor < span.end invariant cursor <= span.end and written <= output.len decreases span.end - cursor {
+        if written >= output.len { return Error(OversizedField) }
+        match C.value_unit(input, cursor, span.end, span.quoted) {
+            CsvByte(unit) => {
+                output[written] = unit.byte
+                written = written + 1
+                cursor = unit.next
+            },
+            CsvValueEnd => { return Error(MalformedInput) },
+            CsvInvalidValue => { return Error(MalformedInput) },
+        };
+    }
+    Success(written)
+}
+
+function read_id(input: &Slice<UInt8>, span: R.CsvReadSpan)
+    -> Result<Int64, InputIssue> imports R = CsvStream, D = DecimalCodec effects { read(input) }
+{
+    if span.more_fields == false { return Error(MalformedInput) }
+    let mutable digits: [UInt8; 20] = [0; 20]
+    let count = try decode_field(input, span, &mutable digits)
+    match D.parse(&digits[0..count]) {
+        DecimalParsed(value) => if value.scale == 0 { Success(value.coefficient) } else { Error(MalformedInput) },
+        DecimalMalformed(_) => Error(MalformedInput),
+        DecimalTooPrecise(_) => Error(MalformedInput),
+        DecimalOutOfRange(_) => Error(MalformedInput),
+    }
+}
+
+function valid_label(input: &Slice<UInt8>) -> Bool
+    imports U = Utf8, B = Bytes effects { read(input) }
+{
+    if U.validate(input).valid == false { return false }
+    match B.find_byte(input, 0) { None => true, Some(_) => false }
+}
+
+function read_label(input: &Slice<UInt8>, span: R.CsvReadSpan, output: &mutable Slice<UInt8>)
+    -> Result<UnsignedWord, InputIssue> imports R = CsvStream effects { read(input), read(output), write(output) }
+    ensures match result { Success(count) => count <= output.len, Error(_) => true }
+{
+    if span.more_fields { return Error(MalformedInput) }
+    let count = try decode_field(input, span, output)
+    if valid_label(&output[0..count]) { Success(count) } else { Error(MalformedInput) }
+}
+
+function import_row(input: &Slice<UInt8>, window: &mutable R.CsvReadWindow, label: &mutable Slice<UInt8>)
+    -> RowInput imports R = CsvStream effects { read(input), read(window), write(window), read(label), write(label) }
+    ensures match result { InputRow(row) => row.text_length <= label.len, EndOfRows => true, BadRow(_) => true }
+{
+    let id = match input_field(input, window) {
+        CsvSpanReady(span) => match read_id(input, span) {
+            Success(value) => value,
+            Error(issue) => { return BadRow(issue) },
+        },
+        CsvInputEnd => { return EndOfRows },
+        CsvWindowFull => { return BadRow(OversizedField) },
+        CsvInputRequired => { return BadRow(MalformedInput) },
+        CsvInputSyntax(_) => { return BadRow(MalformedInput) },
+        CsvWindowInvalid => { return BadRow(MalformedInput) },
+    }
+    match input_field(input, window) {
+        CsvSpanReady(span) => match read_label(input, span, label) {
+            Success(count) => InputRow(CsvRow { id: id, text_length: count }),
+            Error(issue) => BadRow(issue),
+        },
+        CsvWindowFull => BadRow(OversizedField),
+        CsvInputEnd => BadRow(MalformedInput),
+        CsvInputRequired => BadRow(MalformedInput),
+        CsvInputSyntax(_) => BadRow(MalformedInput),
+        CsvWindowInvalid => BadRow(MalformedInput),
+    }
+}

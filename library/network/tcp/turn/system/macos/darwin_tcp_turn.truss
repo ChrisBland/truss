@@ -1,0 +1,660 @@
+implementation DarwinTcpTurn of TcpTurn {
+    const INVALID: UInt32 = 4294967295
+    const INT_LIMIT: UInt32 = 2147483648
+    const WORD_LIMIT: UnsignedWord = 9223372036854775808
+    const AF_INET: UInt32 = 2
+    const AF_INET6: UInt32 = 30
+    const EINTR: UInt32 = 4
+    const EINVAL: UInt32 = 22
+    const EAGAIN: UInt32 = 35
+    const EINPROGRESS: UInt32 = 36
+    const EALREADY: UInt32 = 37
+    const ECONNABORTED: UInt32 = 53
+    const POLLIN: UInt16 = 1
+    const POLLOUT: UInt16 = 4
+    const TERMINAL: UInt32 = 56
+    const MAX_TRANSFER: UnsignedWord = 4096
+    const PHASE_IDLE: UInt8 = 0
+    const PHASE_CONNECTING: UInt8 = 1
+    const PHASE_CONNECTED: UInt8 = 2
+    const PHASE_ACCEPT_BLOCKED: UInt8 = 3
+    const PHASE_ACCEPT_INTERRUPTED: UInt8 = 4
+    const PHASE_FAILED: UInt8 = 5
+
+    representation Listener { fd: UInt32, port: UInt16, error: UInt32 }
+    representation Stream { fd: UInt32, phase: UInt8, error: UInt32 }
+    representation Wake { reader: UInt32, writer: UInt32, error: UInt32, latched: Bool }
+    representation ServerGroup {
+        listener: UInt32, port_error: UInt32, first: UInt32, second: UInt32,
+        wake_reader: UInt32, wake_writer: UInt32, latched: Bool,
+    }
+    private record ListenerSocket { fd: UInt32, port: UInt16, error: UInt32 }
+    private record AcceptedSocket { fd: UInt32, phase: UInt8, error: UInt32 }
+    private record WakePipe { reader: UInt32, writer: UInt32, error: UInt32 }
+    private record PollGroup { count: UInt32, listener: UInt8, first: UInt8, second: UInt8, wake: UInt8 }
+
+    external function socket(domain: UInt32, kind: UInt32, protocol: UInt32) -> UInt32
+        effects { host_io } = "socket";
+    external function bind_four(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "bind_ipv4";
+    external function bind_six(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "bind_ipv6";
+    external function connect_four(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "connect_ipv4";
+    external function connect_six(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "connect_ipv6";
+    external function name_four(fd: UInt32, address: &mutable Slice<UInt8>) -> UInt32
+        effects { host_io, write(address) } = "getsockname_ipv4";
+    external function name_six(fd: UInt32, address: &mutable Slice<UInt8>) -> UInt32
+        effects { host_io, write(address) } = "getsockname_ipv6";
+    external function pending_error(fd: UInt32, bytes: &mutable Slice<UInt8>) -> UInt32
+        effects { host_io, write(bytes) } = "socket_pending_error";
+    external function listen_fd(fd: UInt32, backlog: UInt32) -> UInt32 effects { host_io } = "listen";
+    external function accept_fd(fd: UInt32) -> UInt32 effects { host_io } = "accept";
+    external function receive_bytes(fd: UInt32, bytes: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { host_io, write(bytes) } = "recv";
+    external function send_bytes(fd: UInt32, bytes: &Slice<UInt8>) -> UnsignedWord
+        effects { host_io, read(bytes) } = "send_no_signal";
+    external function poll_socket(fd: UInt32, events: UInt16, milliseconds: UInt32) -> UInt32
+        effects { host_io } = "socket_poll";
+    external function poll_rows(rows: &mutable Slice<UInt8>, milliseconds: UInt32) -> UInt32
+        effects { host_io, read(rows), write(rows) } = "darwin_poll_batch";
+    external function open_pipe() -> UnsignedWord effects { host_io } = "pipe_create";
+    external function read_wake(fd: UInt32, output: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { host_io, write(output) } = "read";
+    external function write_wake(fd: UInt32, input: &Slice<UInt8>) -> UnsignedWord
+        effects { host_io, read(input) } = "write";
+    external function no_pipe_signal(fd: UInt32) -> UInt32 effects { host_io } = "pipe_no_signal";
+    external function stop_sending(fd: UInt32) -> UInt32 effects { host_io } = "socket_shutdown_write";
+    external function close_fd(fd: UInt32) -> UInt32 effects { host_io } = "close";
+    external function reuse_address(fd: UInt32) -> UInt32 effects { host_io } = "set_socket_reuse";
+    external function ipv6_only(fd: UInt32) -> UInt32 effects { host_io } = "set_ipv6_only";
+    external function close_on_exec(fd: UInt32) -> UInt32 effects { host_io } = "set_close_on_exec";
+    external function set_nonblocking(fd: UInt32) -> UInt32 effects { host_io } = "set_socket_nonblocking";
+    external function last_error() -> UInt32 effects { host_io } = "host_errno";
+
+    private function descriptor_error(status: UInt32) -> UInt32 effects { host_io } {
+        let error = last_error()
+        if error == 0 { INVALID } else { error }
+    }
+
+    private function transfer_error(status: UnsignedWord) -> UInt32 effects { host_io } {
+        descriptor_error(UInt32(status modulo 4294967296))
+    }
+
+    private function configure_fd(fd: UInt32) -> UInt32 effects { host_io } {
+        let marked = close_on_exec(fd)
+        if marked != 0 { return descriptor_error(marked) }
+        let nonblocking = set_nonblocking(fd)
+        if nonblocking != 0 { descriptor_error(nonblocking) } else { 0 }
+    }
+
+    private function encode(address: TcpTurnAddress, port: UInt16, destination: &mutable Slice<UInt8>) -> ()
+        imports E = ByteOrder effects { write(destination) }
+        requires destination.len == 28
+        terminates
+    {
+        E.write_big_16(&mutable destination[2..4], port)
+        if address.family == 4 {
+            destination[0] = 16
+            destination[1] = 2
+            E.write_big_32(&mutable destination[4..8], UInt32(address.low modulo 4294967296))
+        } else {
+            destination[0] = 28
+            destination[1] = 30
+            E.write_big_32(&mutable destination[4..8], 0)
+            E.write_big_64(&mutable destination[8..16], address.high)
+            E.write_big_64(&mutable destination[16..24], address.low)
+            E.write_little_32(&mutable destination[24..28], address.scope)
+        }
+    }
+
+    private function family(address: TcpTurnAddress) -> UInt32 {
+        if address.family == 4 and address.high == 0 and address.low <= 4294967295 and address.scope == 0 { return AF_INET }
+        if address.family == 6 { return AF_INET6 }
+        0
+    }
+
+    private function same_binding(expected: &Slice<UInt8>, observed: &Slice<UInt8>, v6: Bool) -> Bool
+        effects { read(expected), read(observed) }
+        requires expected.len == 28 and observed.len == 28
+        terminates
+    {
+        if expected[0] != observed[0] or expected[1] != observed[1] { return false }
+        let mutable index: UnsignedWord = if v6 { 8 } else { 4 }
+        let end: UnsignedWord = if v6 { 28 } else { 8 }
+        while index < end
+            invariant index <= end and end <= 28
+            decreases end - index
+        {
+            if expected[index] != observed[index] { return false }
+            index = index + 1
+        }
+        true
+    }
+
+    private function listener_failure(error: UInt32) -> ListenerSocket {
+        ListenerSocket { fd: INVALID, port: 0, error: error }
+    }
+
+    private function stream_owner(fd: UInt32, phase: UInt8, error: UInt32) -> Stream {
+        Stream { fd: fd, phase: phase, error: error }
+    }
+
+    private function listener_socket(address: TcpTurnAddress, port: UInt16) -> ListenerSocket
+        imports E = ByteOrder effects { host_io }
+    {
+        let domain = family(address)
+        if domain == 0 { return listener_failure(EINVAL) }
+        let fd = socket(domain, 1, 0)
+        if fd >= INT_LIMIT { return listener_failure(descriptor_error(fd)) }
+        let configured = configure_fd(fd)
+        if configured != 0 { close_fd(fd); return listener_failure(configured) }
+        let mutable native: [UInt8; 28] = [0; 28]
+        let mutable bound: [UInt8; 28] = [0; 28]
+        encode(address, port, &mutable native)
+        let isolated = if domain == AF_INET6 { ipv6_only(fd) } else { 0 }
+        let reused = if isolated == 0 { reuse_address(fd) } else { isolated }
+        let bound_status = if reused != 0 { reused } else {
+            if domain == AF_INET6 { bind_six(fd, &native) } else { bind_four(fd, &native[0..16]) }
+        }
+        let listening = if bound_status == 0 { listen_fd(fd, 32) } else { bound_status }
+        let named = if listening != 0 { listening } else {
+            if domain == AF_INET6 { name_six(fd, &mutable bound) } else { name_four(fd, &mutable bound[0..16]) }
+        }
+        if named != 0 {
+            let error = descriptor_error(named)
+            close_fd(fd);
+            return listener_failure(error)
+        }
+        let bound_port = E.read_big_16(&bound[2..4])
+        if bound_port == 0 or (port != 0 and bound_port != port)
+            or same_binding(&native, &bound, domain == AF_INET6) == false {
+            close_fd(fd);
+            return listener_failure(INVALID)
+        }
+        ListenerSocket { fd: fd, port: bound_port, error: 0 }
+    }
+
+    function listen(address: TcpTurnAddress, port: UInt16) -> Listener {
+        let opened = listener_socket(address, port)
+        Listener { fd: opened.fd, port: opened.port, error: opened.error }
+    }
+
+    function local_port(listener: &Listener) -> UInt16 { listener.port }
+    function listener_error(listener: &Listener) -> UInt32 { listener.error }
+
+    private function accept_connection(listener_fd: UInt32, listener_error: UInt32) -> AcceptedSocket effects { host_io } {
+        if listener_fd >= INT_LIMIT { return AcceptedSocket { fd: INVALID, phase: PHASE_FAILED, error: listener_error } }
+        let fd = accept_fd(listener_fd)
+        if fd >= INT_LIMIT {
+            let error = descriptor_error(fd)
+            if error == EAGAIN or error == ECONNABORTED { return AcceptedSocket { fd: INVALID, phase: PHASE_ACCEPT_BLOCKED, error: 0 } }
+            if error == EINTR { return AcceptedSocket { fd: INVALID, phase: PHASE_ACCEPT_INTERRUPTED, error: 0 } }
+            return AcceptedSocket { fd: INVALID, phase: PHASE_FAILED, error: error }
+        }
+        let configured = configure_fd(fd)
+        if configured != 0 { close_fd(fd); return AcceptedSocket { fd: INVALID, phase: PHASE_FAILED, error: configured } }
+        AcceptedSocket { fd: fd, phase: PHASE_CONNECTED, error: 0 }
+    }
+
+    function accept(listener: &mutable Listener) -> Stream {
+        let accepted = accept_connection(listener.fd, listener.error)
+        Stream { fd: accepted.fd, phase: accepted.phase, error: accepted.error }
+    }
+
+    function idle() -> Stream { Stream { fd: INVALID, phase: PHASE_IDLE, error: 0 } }
+
+    function start(address: TcpTurnAddress, port: UInt16) -> Stream {
+        let domain = family(address)
+        if domain == 0 or port == 0 { return stream_owner(INVALID, PHASE_FAILED, EINVAL) }
+        let fd = socket(domain, 1, 0)
+        if fd >= INT_LIMIT { return stream_owner(INVALID, PHASE_FAILED, descriptor_error(fd)) }
+        let configured = configure_fd(fd)
+        if configured != 0 { close_fd(fd); return stream_owner(INVALID, PHASE_FAILED, configured) }
+        let mutable native: [UInt8; 28] = [0; 28]
+        encode(address, port, &mutable native)
+        let started = if domain == AF_INET6 { connect_six(fd, &native) } else { connect_four(fd, &native[0..16]) }
+        if started == 0 { return stream_owner(fd, PHASE_CONNECTED, 0) }
+        let error = descriptor_error(started)
+        if error == EINPROGRESS or error == EALREADY { return stream_owner(fd, PHASE_CONNECTING, 0) }
+        close_fd(fd);
+        stream_owner(INVALID, PHASE_FAILED, error)
+    }
+
+    private function stream_state(phase: UInt8, error: UInt32) -> TcpTurnState terminates {
+        if phase == PHASE_IDLE { return TurnIdle }
+        if phase == PHASE_CONNECTING { return TurnConnecting }
+        if phase == PHASE_CONNECTED { return TurnConnected }
+        if phase == PHASE_ACCEPT_BLOCKED { return TurnAcceptWouldBlock }
+        if phase == PHASE_ACCEPT_INTERRUPTED { return TurnAcceptInterrupted }
+        TurnFailed(error)
+    }
+
+    function state(stream: &Stream) -> TcpTurnState {
+        stream_state(stream.phase, stream.error)
+    }
+
+    private function connection_error(fd: UInt32) -> UInt32 imports E = ByteOrder effects { host_io } {
+        let mutable bytes: [UInt8; 4] = [255; 4]
+        let status = pending_error(fd, &mutable bytes)
+        if status != 0 { return descriptor_error(status) }
+        E.read_little_32(&bytes)
+    }
+
+    function advance(stream: &mutable Stream) -> TcpTurnState {
+        if stream.phase != PHASE_CONNECTING { return state(&stream) }
+        let interest = TcpTurnInterest { readable: false, writable: true }
+        let error = match wait_descriptor(stream.fd, interest, 0) {
+            TurnReady(_) => connection_error(stream.fd),
+            TurnWaitTimeout => { return TurnConnecting },
+            TurnWaitInterrupted => { return TurnConnecting },
+            TurnWaitFailed(error) => error,
+        }
+        if error == 0 { stream.phase = PHASE_CONNECTED; return TurnConnected }
+        close_fd(stream.fd);
+        stream.fd = INVALID
+        stream.phase = PHASE_FAILED
+        stream.error = error
+        TurnFailed(error)
+    }
+
+    private function wait_descriptor(fd: UInt32, interest: TcpTurnInterest, milliseconds: UInt32) -> TcpTurnWait
+        effects { host_io }
+        ensures match result {
+            TurnReady(events) => milliseconds <= 50 and (events.readable or events.writable or events.terminal)
+                and (events.readable == false or interest.readable) and (events.writable == false or interest.writable),
+            TurnWaitTimeout => milliseconds <= 50,
+            TurnWaitInterrupted => milliseconds <= 50,
+            TurnWaitFailed(_) => true,
+        }
+    {
+        if milliseconds > 50 or fd >= INT_LIMIT or (interest.readable == false and interest.writable == false) {
+            return TurnWaitFailed(EINVAL)
+        }
+        let read_bit: UInt16 = if interest.readable { POLLIN } else { 0 }
+        let write_bit: UInt16 = if interest.writable { POLLOUT } else { 0 }
+        let observed = poll_socket(fd, read_bit + write_bit, milliseconds)
+        if observed >= INT_LIMIT {
+            let error = descriptor_error(observed)
+            if error == EINTR { return TurnWaitInterrupted }
+            return TurnWaitFailed(error)
+        }
+        let readable = interest.readable and bitwise_and(observed, UInt32(POLLIN)) != 0
+        let writable = interest.writable and bitwise_and(observed, UInt32(POLLOUT)) != 0
+        let terminal = bitwise_and(observed, TERMINAL) != 0
+        if readable or writable or terminal {
+            return TurnReady(TcpTurnEvents { readable: readable, writable: writable, terminal: terminal })
+        }
+        TurnWaitTimeout
+    }
+
+    function wait_stream(stream: &Stream, interest: TcpTurnInterest, milliseconds: UInt32) -> TcpTurnWait {
+        wait_descriptor(stream.fd, interest, milliseconds)
+    }
+
+    function wait_listener(listener: &Listener, milliseconds: UInt32) -> TcpTurnWait {
+        wait_descriptor(listener.fd, TcpTurnInterest { readable: true, writable: false }, milliseconds)
+    }
+
+    function idle_wake() -> Wake {
+        Wake { reader: INVALID, writer: INVALID, error: 0, latched: false }
+    }
+
+    private function wake_pipe() -> WakePipe effects { host_io } {
+        let packed = open_pipe()
+        if packed == 18446744073709551615 {
+            return WakePipe { reader: INVALID, writer: INVALID, error: descriptor_error(INVALID) }
+        }
+        let reader = UInt32(packed modulo 4294967296)
+        let writer = UInt32(packed / 4294967296)
+        let reader_configuration = configure_fd(reader)
+        let writer_configuration = if reader_configuration == 0 { configure_fd(writer) } else { reader_configuration }
+        let safe = if writer_configuration == 0 { no_pipe_signal(writer) } else { 0 }
+        if writer_configuration != 0 or safe != 0 {
+            let error = if writer_configuration != 0 { writer_configuration } else { descriptor_error(safe) }
+            close_fd(reader);
+            close_fd(writer);
+            return WakePipe { reader: INVALID, writer: INVALID, error: error }
+        }
+        WakePipe { reader: reader, writer: writer, error: 0 }
+    }
+
+    function open_wake() -> Wake {
+        let pipe = wake_pipe()
+        Wake { reader: pipe.reader, writer: pipe.writer, error: pipe.error, latched: false }
+    }
+
+    function wake_error(wake: &Wake) -> UInt32 { wake.error }
+
+    private function wake_descriptor(writer: UInt32, error_value: UInt32) -> TcpTurnWakeRequest effects { host_io } {
+        if writer >= INT_LIMIT { return TurnWakeFailed(if error_value != 0 { error_value } else { EINVAL }) }
+        let written = write_wake(writer, &"w")
+        if written == 1 { return TurnWakeQueued }
+        if written < WORD_LIMIT { return TurnWakeFailed(INVALID) }
+        let error = transfer_error(written)
+        if error == EAGAIN { return TurnWakeQueued }
+        if error == EINTR { return TurnWakeInterrupted }
+        TurnWakeFailed(error)
+    }
+
+    function request_wake(wake: &Wake) -> TcpTurnWakeRequest {
+        wake_descriptor(wake.writer, wake.error)
+    }
+
+    function close_wake(wake: Wake) -> Bool {
+        let reader = wake.reader >= INT_LIMIT or close_fd(wake.reader) == 0
+        let writer = wake.writer >= INT_LIMIT or close_fd(wake.writer) == 0
+        consume(wake);
+        reader and writer
+    }
+
+    private function poll_row(row: &mutable Slice<UInt8>, fd: UInt32, interest: TcpTurnInterest) -> ()
+        imports E = ByteOrder effects { write(row) }
+        requires row.len == 8
+        terminates
+    {
+        let readable: UInt16 = if interest.readable { POLLIN } else { 0 }
+        let writable: UInt16 = if interest.writable { POLLOUT } else { 0 }
+        let enabled = fd < INT_LIMIT and readable + writable != 0
+        E.write_little_32(&mutable row[0..4], if enabled { fd } else { INVALID })
+        E.write_little_16(&mutable row[4..6], if enabled { readable + writable } else { 0 })
+        E.write_little_16(&mutable row[6..8], 0)
+    }
+
+    private function row_events(observed: UInt8, interest: TcpTurnInterest) -> TcpTurnEvents
+        ensures (interest.readable or result.readable == false) and (interest.writable or result.writable == false)
+            and (interest.readable or interest.writable or result.terminal == false)
+        terminates
+    {
+        TcpTurnEvents {
+            readable: interest.readable and bitwise_and(observed, UInt8(POLLIN)) != 0,
+            writable: interest.writable and bitwise_and(observed, UInt8(POLLOUT)) != 0,
+            terminal: (interest.readable or interest.writable) and bitwise_and(observed, UInt8(TERMINAL)) != 0,
+        }
+    }
+
+    private function observe_wake(reader: UInt32, milliseconds: UInt32) -> TcpTurnGroupWait effects { host_io }
+        requires milliseconds <= 50
+        ensures match result {
+            TurnGroupReady(_) => false,
+            TurnWakeObserved => milliseconds <= 50,
+            TurnGroupTimeout => milliseconds <= 50,
+            TurnGroupInterrupted => milliseconds <= 50,
+            TurnGroupFailed(_) => true,
+        }
+    {
+        let mutable byte: [UInt8; 1] = [0]
+        let count = read_wake(reader, &mutable byte)
+        if count == 1 { return TurnWakeObserved }
+        if count < WORD_LIMIT { return TurnGroupFailed(INVALID) }
+        let error = transfer_error(count)
+        if error == EAGAIN { return TurnGroupTimeout }
+        if error == EINTR { return TurnGroupInterrupted }
+        TurnGroupFailed(error)
+    }
+
+    private function wait_rows(listener: UInt32, listening: TcpTurnInterest, first: UInt32,
+        first_interest: TcpTurnInterest, second: UInt32, second_interest: TcpTurnInterest,
+        wake: UInt32, milliseconds: UInt32) -> PollGroup effects { host_io }
+    {
+        let waking = TcpTurnInterest { readable: wake < INT_LIMIT, writable: false }
+        let mutable rows: [UInt8; 32] = [0; 32]
+        poll_row(&mutable rows[0..8], listener, listening)
+        poll_row(&mutable rows[8..16], first, first_interest)
+        poll_row(&mutable rows[16..24], second, second_interest)
+        poll_row(&mutable rows[24..32], wake, waking)
+        let ready = poll_rows(&mutable rows, milliseconds)
+        PollGroup { count: ready, listener: if listener < INT_LIMIT { rows[6] } else { 0 },
+            first: if first < INT_LIMIT { rows[14] } else { 0 },
+            second: if second < INT_LIMIT { rows[22] } else { 0 },
+            wake: if waking.readable { rows[30] } else { 0 } }
+    }
+
+    private function project_group(observed: PollGroup, listener_enabled: Bool, first_interest: TcpTurnInterest,
+        second_interest: TcpTurnInterest) -> TcpTurnGroupEvents
+        ensures result.listener.writable == false
+            and (listener_enabled or (result.listener.readable == false and result.listener.terminal == false))
+            and (first_interest.readable or result.first.readable == false)
+            and (first_interest.writable or result.first.writable == false)
+            and (first_interest.readable or first_interest.writable or result.first.terminal == false)
+            and (second_interest.readable or result.second.readable == false)
+            and (second_interest.writable or result.second.writable == false)
+            and (second_interest.readable or second_interest.writable or result.second.terminal == false)
+        terminates
+    {
+        let listener = row_events(observed.listener, TcpTurnInterest { readable: listener_enabled, writable: false })
+        let first = row_events(observed.first, first_interest)
+        let second = row_events(observed.second, second_interest)
+        TcpTurnGroupEvents { listener: listener, first: first, second: second }
+    }
+
+    private function wait_descriptors(listener: UInt32, listener_enabled: Bool, first: UInt32,
+        first_interest: TcpTurnInterest, second: UInt32, second_interest: TcpTurnInterest,
+        wake_reader: UInt32, milliseconds: UInt32) -> TcpTurnGroupWait effects { host_io }
+        requires milliseconds <= 50
+        ensures match result {
+            TurnGroupReady(events) => milliseconds <= 50 and events.listener.writable == false
+                and (listener_enabled or (events.listener.readable == false and events.listener.terminal == false))
+                and (first_interest.readable or events.first.readable == false)
+                and (first_interest.writable or events.first.writable == false)
+                and (first_interest.readable or first_interest.writable or events.first.terminal == false)
+                and (second_interest.readable or events.second.readable == false)
+                and (second_interest.writable or events.second.writable == false)
+                and (second_interest.readable or second_interest.writable or events.second.terminal == false),
+            TurnWakeObserved => milliseconds <= 50,
+            TurnGroupTimeout => milliseconds <= 50,
+            TurnGroupInterrupted => milliseconds <= 50,
+            TurnGroupFailed(_) => true,
+        }
+    {
+        let listening = TcpTurnInterest { readable: listener_enabled, writable: false }
+        let observed = wait_rows(listener, listening, first, first_interest, second, second_interest, wake_reader, milliseconds)
+        if observed.count == 0 { return TurnGroupTimeout }
+        if observed.count > 4 {
+            let error = descriptor_error(observed.count)
+            if error == EINTR { return TurnGroupInterrupted }
+            return TurnGroupFailed(error)
+        }
+        if observed.wake != 0 { return observe_wake(wake_reader, milliseconds) }
+        TurnGroupReady(project_group(observed, listener_enabled, first_interest, second_interest))
+    }
+
+    function wait_group(listener: &Listener, listener_enabled: Bool, first: &Stream, first_interest: TcpTurnInterest,
+        second: &Stream, second_interest: TcpTurnInterest, wake: &mutable Wake, milliseconds: UInt32) -> TcpTurnGroupWait
+    {
+        if milliseconds > 50 { return TurnGroupFailed(EINVAL) }
+        if wake.error != 0 { return TurnGroupFailed(wake.error) }
+        if wake.latched { return TurnWakeObserved }
+        let result = wait_descriptors(listener.fd, listener_enabled, first.fd, first_interest,
+            second.fd, second_interest, wake.reader, milliseconds)
+        match result {
+            TurnWakeObserved => { wake.latched = true },
+            TurnGroupReady(_) => (), TurnGroupTimeout => (), TurnGroupInterrupted => (), TurnGroupFailed(_) => (),
+        };
+        result
+    }
+
+    private function transfer_result(count: UnsignedWord, offered: UnsignedWord) -> TcpTurnTransfer effects { host_io }
+        requires offered > 0
+        ensures match result {
+            TurnProgress(actual) => actual > 0 and actual <= offered,
+            TurnTransferIdle => false, TurnEnd => false, TurnWouldBlock => true,
+            TurnInterrupted => true, TurnTransferFailed(_) => true,
+        }
+    {
+        if count >= WORD_LIMIT {
+            let error = transfer_error(count)
+            if error == EAGAIN { return TurnWouldBlock }
+            if error == EINTR { return TurnInterrupted }
+            return TurnTransferFailed(error)
+        }
+        if count == 0 or count > offered { return TurnTransferFailed(INVALID) }
+        TurnProgress(count)
+    }
+
+    private function receive_descriptor(fd: UInt32, output: &mutable Slice<UInt8>) -> TcpTurnTransfer
+        imports B = Bytes effects { host_io, write(output) }
+        ensures match result {
+            TurnProgress(count) => count > 0 and count <= output.len and count <= 4096
+                and same_bytes(output, count, old(output), count, output.len - count),
+            TurnTransferIdle => output.len == 0 and unchanged(output),
+            TurnWouldBlock => output.len > 0 and unchanged(output),
+            TurnInterrupted => output.len > 0 and unchanged(output),
+            TurnEnd => output.len > 0 and unchanged(output),
+            TurnTransferFailed(_) => unchanged(output),
+        }
+    {
+        if fd >= INT_LIMIT { return TurnTransferFailed(EINVAL) }
+        if output.len == 0 { return TurnTransferIdle }
+        let offered = if output.len < MAX_TRANSFER { output.len } else { MAX_TRANSFER }
+        let mutable stage: [UInt8; MAX_TRANSFER] = [0; MAX_TRANSFER]
+        let count = receive_bytes(fd, &mutable stage[0..offered])
+        if count == 0 { return TurnEnd }
+        match transfer_result(count, offered) {
+            TurnProgress(actual) => {
+                B.copy(&mutable output[0..actual], 0, &stage, 0, actual);
+                TurnProgress(actual)
+            },
+            TurnTransferIdle => TurnTransferFailed(INVALID), TurnEnd => TurnTransferFailed(INVALID),
+            TurnWouldBlock => TurnWouldBlock, TurnInterrupted => TurnInterrupted,
+            TurnTransferFailed(error) => TurnTransferFailed(error),
+        }
+    }
+
+    private function send_descriptor(fd: UInt32, input: &Slice<UInt8>) -> TcpTurnTransfer effects { host_io, read(input) }
+        ensures match result {
+            TurnProgress(count) => count > 0 and count <= input.len and count <= 4096,
+            TurnTransferIdle => input.len == 0,
+            TurnWouldBlock => input.len > 0,
+            TurnInterrupted => input.len > 0,
+            TurnEnd => false,
+            TurnTransferFailed(_) => true,
+        }
+    {
+        if fd >= INT_LIMIT { return TurnTransferFailed(EINVAL) }
+        if input.len == 0 { return TurnTransferIdle }
+        let offered = if input.len < MAX_TRANSFER { input.len } else { MAX_TRANSFER }
+        transfer_result(send_bytes(fd, &input[0..offered]), offered)
+    }
+
+    function receive(stream: &mutable Stream, output: &mutable Slice<UInt8>) -> TcpTurnTransfer {
+        receive_descriptor(if stream.phase == PHASE_CONNECTED { stream.fd } else { INVALID }, &mutable output)
+    }
+
+    function send(stream: &mutable Stream, input: &Slice<UInt8>) -> TcpTurnTransfer {
+        send_descriptor(if stream.phase == PHASE_CONNECTED { stream.fd } else { INVALID }, input)
+    }
+
+    function shutdown_write(stream: &mutable Stream) -> Bool {
+        stream.phase == PHASE_CONNECTED and stop_sending(stream.fd) == 0
+    }
+
+    private function close_if_open(fd: UInt32) -> Bool effects { host_io } {
+        fd >= INT_LIMIT or close_fd(fd) == 0
+    }
+
+    function abort_stream(stream: &mutable Stream) -> Bool {
+        let fd = stream.fd
+        stream.fd = INVALID
+        stream.phase = PHASE_IDLE
+        stream.error = 0
+        close_if_open(fd)
+    }
+
+    function close_stream(stream: Stream) -> Bool {
+        let closed = close_if_open(stream.fd)
+        consume(stream);
+        closed
+    }
+
+    function close_listener(listener: Listener) -> Bool {
+        let closed = listener.fd >= INT_LIMIT or close_fd(listener.fd) == 0
+        consume(listener);
+        closed
+    }
+
+    private function group_failure(error: UInt32) -> ServerGroup {
+        ServerGroup { listener: INVALID, port_error: error, first: INVALID, second: INVALID,
+            wake_reader: INVALID, wake_writer: INVALID, latched: false }
+    }
+
+    function listen_group(address: TcpTurnAddress, port: UInt16) -> ServerGroup {
+        let listener = listener_socket(address, port)
+        if listener.fd >= INT_LIMIT { return group_failure(listener.error) }
+        let wake = wake_pipe()
+        if wake.error != 0 {
+            close_if_open(listener.fd);
+            return group_failure(wake.error)
+        }
+        ServerGroup { listener: listener.fd, port_error: UInt32(listener.port), first: INVALID, second: INVALID,
+            wake_reader: wake.reader, wake_writer: wake.writer, latched: false }
+    }
+
+    function group_port(group: &ServerGroup) -> UInt16 {
+        if group.listener < INT_LIMIT { UInt16(group.port_error modulo 65536) } else { 0 }
+    }
+
+    function group_error(group: &ServerGroup) -> UInt32 {
+        if group.listener < INT_LIMIT { 0 } else { group.port_error }
+    }
+
+    private function group_peer(group: &ServerGroup, slot: UInt8) -> UInt32 effects { read(group) } {
+        if slot == 0 { return group.first }
+        if slot == 1 { return group.second }
+        INVALID
+    }
+
+    function group_accept(group: &mutable ServerGroup, slot: UInt8) -> TcpTurnState {
+        if slot > 1 or group_peer(&group, slot) < INT_LIMIT { return TurnFailed(EINVAL) }
+        let accepted = accept_connection(group.listener, group.port_error)
+        if accepted.fd < INT_LIMIT {
+            if slot == 0 { group.first = accepted.fd } else { group.second = accepted.fd };
+        };
+        stream_state(accepted.phase, accepted.error)
+    }
+
+    function group_receive(group: &mutable ServerGroup, slot: UInt8, output: &mutable Slice<UInt8>) -> TcpTurnTransfer {
+        receive_descriptor(group_peer(&group, slot), &mutable output)
+    }
+
+    function group_send(group: &mutable ServerGroup, slot: UInt8, input: &Slice<UInt8>) -> TcpTurnTransfer {
+        send_descriptor(group_peer(&group, slot), input)
+    }
+
+    function group_wait(group: &mutable ServerGroup, listener_enabled: Bool, first_interest: TcpTurnInterest,
+        second_interest: TcpTurnInterest, milliseconds: UInt32) -> TcpTurnGroupWait
+    {
+        if milliseconds > 50 { return TurnGroupFailed(EINVAL) }
+        if group.listener >= INT_LIMIT { return TurnGroupFailed(group.port_error) }
+        if group.latched { return TurnWakeObserved }
+        let result = wait_descriptors(group.listener, listener_enabled, group.first, first_interest,
+            group.second, second_interest, group.wake_reader, milliseconds)
+        match result {
+            TurnWakeObserved => { group.latched = true },
+            TurnGroupReady(_) => (), TurnGroupTimeout => (), TurnGroupInterrupted => (), TurnGroupFailed(_) => (),
+        };
+        result
+    }
+
+    function group_request_wake(group: &ServerGroup) -> TcpTurnWakeRequest {
+        wake_descriptor(group.wake_writer, if group.listener < INT_LIMIT { 0 } else { group.port_error })
+    }
+
+    function group_retire(group: &mutable ServerGroup, slot: UInt8) -> Bool {
+        let fd = group_peer(&group, slot)
+        if fd >= INT_LIMIT { return false }
+        if slot == 0 { group.first = INVALID } else { group.second = INVALID };
+        close_if_open(fd)
+    }
+
+    function close_group(group: ServerGroup) -> Bool {
+        let first = close_if_open(group.first)
+        let second = close_if_open(group.second)
+        let listener = close_if_open(group.listener)
+        let reader = close_if_open(group.wake_reader)
+        let writer = close_if_open(group.wake_writer)
+        consume(group);
+        first and second and listener and reader and writer
+    }
+}

@@ -1,0 +1,435 @@
+// Copyright Bret Taylor
+
+const STANDALONE_SOURCE_INITIAL_CAPACITY: UnsignedWord = 16384
+
+record Compilation { status: UInt8, length: UnsignedWord }
+record CompiledProgram { status: UInt8, words: Storage<UnsignedWord>, length: UnsignedWord }
+record EncodedProgram { code: Storage<UnsignedWord>, relocations: Storage<UnsignedWord>, length: UnsignedWord }
+record BuiltExecutable { image: ByteRegion, length: UnsignedWord }
+
+function main() -> UInt8 effects { host_io, write_stderr } {
+    let argc = argument_count()
+    if argc > 1 { return compiler_command(argc) }
+    compile_standalone()
+}
+
+function compile_standalone() -> UInt8 imports Storage = Memory effects { host_io, write_stderr } {
+    let mutable source = Storage.reserve(STANDALONE_SOURCE_INITIAL_CAPACITY)
+    if source.len == 0 { return standalone_source_failure(source, &"truss: could not allocate source storage\n") }
+    let mutable length: UnsignedWord = 0
+    while true {
+        let capacity = source.len
+        if length == capacity {
+            let mutable probe: [UInt8; 1] = [0]
+            let count = file_read(0, &mutable probe)
+            if count == 0 {
+                let status = compile_standalone_source(&mutable source, length)
+                Storage.release(source)
+                return status
+            }
+            if count != 1 or capacity > STORAGE_MAP_LIMIT / 2 {
+                return standalone_source_failure(source, &"truss: could not grow source storage\n")
+            }
+            let requested = 2 * capacity
+            source = Storage.grow(source, length, requested)
+            if source.len != requested { return standalone_source_failure(source, &"truss: could not grow source storage\n") }
+            if filesystem_append(&mutable source, length, &probe, 0, 1) != length + 1 {
+                return standalone_source_failure(source, &"truss: could not extend source\n")
+            }
+            length = length + 1
+        } else {
+            let count = file_read(0, &mutable source[length..capacity])
+            if count > capacity - length { return standalone_source_failure(source, &"truss: could not read source\n") }
+            if count == 0 {
+                let status = compile_standalone_source(&mutable source, length)
+                Storage.release(source)
+                return status
+            }
+            length = length + count
+        }
+    }
+    Storage.release(source)
+    2
+}
+
+function standalone_source_failure(source: ByteRegion, message: &Slice<UInt8>) -> UInt8
+    imports Storage = Memory effects { host_io, read(message), write_stderr } {
+    Storage.release(source)
+    compiler_error_text(message)
+    2
+}
+
+function compile_standalone_source(source: &mutable Slice<UInt8>, length: UnsignedWord)
+    -> UInt8 effects { host_io, read(source), write(source), write_stderr } {
+    let ends: [UnsignedWord; 1] = [length]
+    let count = lex_bundle_count(&source, length, &ends, 1)
+    if count == 0 { compiler_error_text(&"truss: malformed source input\n"); return 3 }
+    let mutable tokens = match workspace_words(3 * count) {
+        Success(region) => region,
+        Error(_) => { compiler_error_text(&"truss: could not allocate token workspace\n"); return 3 },
+    }
+    defer release_storage(tokens)
+    if lex_bundle(&source, length, &mutable tokens, &ends, 1) != count { return 3 }
+    let metadata: [UnsignedWord; 3] = [count, 0, 0]
+    let compiled = match compile_growing_program(source, &tokens, &metadata) {
+        Success(value) => value,
+        Error(status) => { compiler_error_text(&"truss: could not allocate compiler workspace\n"); return status },
+    }
+    let status = compiled.status
+    let used = compiled.length
+    let words = compiled.words
+    defer release_storage(words)
+    if status != 0 { compiler_error_at(&source, words[0], words[1], words[3]); return status }
+    write_standalone_executable(&words, used)
+}
+
+function compile_growing_program(
+    input: &mutable Slice<UInt8>, tokens: &Slice<UnsignedWord>, metadata: &Slice<UnsignedWord>,
+) -> Result<CompiledProgram, UInt8> effects { host_io, read(input), write(input), read(tokens), read(metadata) } {
+    let mutable hints: [UInt8; 1] = [0]
+    compile_growing_selected(input, tokens, metadata, &"", &"", &mutable hints, false)
+}
+
+function compile_growing_selected(
+    input: &mutable Slice<UInt8>, tokens: &Slice<UnsignedWord>, metadata: &Slice<UnsignedWord>, selection: &Slice<UInt8>,
+    portable_identities: &Slice<UInt8>, hints: &mutable Slice<UInt8>, audit: Bool,
+) -> Result<CompiledProgram, UInt8>
+    effects { host_io, read(input), write(input), read(tokens), read(metadata), read(selection), read(portable_identities),
+        read(hints), write(hints) } {
+    let mode = if audit { COMPILE_PROOF_AUDIT } else { COMPILE_PROOF_ORDINARY }
+    compile_growing_mode(input, tokens, metadata, selection, portable_identities, hints, mode)
+}
+
+// Only the package resolver supplies approvals after validating the pinned
+// source closure and the compiler's independent verification record.
+function compile_growing_mode(
+    input: &mutable Slice<UInt8>, tokens: &Slice<UnsignedWord>, metadata: &Slice<UnsignedWord>, selection: &Slice<UInt8>,
+    portable_identities: &Slice<UInt8>, hints: &mutable Slice<UInt8>, proof_mode: UnsignedWord,
+) -> Result<CompiledProgram, UInt8>
+    effects { host_io, read(input), write(input), read(tokens), read(metadata), read(selection), read(portable_identities),
+        read(hints), write(hints) } {
+    let mutable capacity = if metadata.len > 0 and metadata[0] <= WORKSPACE_MAX_WORDS / 4 { 4 * metadata[0] } else { 0 }
+    if capacity < 64 { capacity = 64 }
+    while true {
+        let mutable words = match workspace_words(capacity) {
+            Success(region) => region,
+            Error(_) => { return Error(UInt8(3)) },
+        }
+        let length = compile_package_selected(input, tokens, &mutable words, metadata, selection, portable_identities,
+            hints, proof_mode)
+        if length != 0 { return Success(CompiledProgram { status: 0, words: words, length: length }) }
+        if words[0] != 9 { return Success(CompiledProgram { status: 4, words: words, length: 0 }) }
+        if capacity > WORKSPACE_MAX_WORDS / 2 { release_storage(words); return Error(UInt8(3)) }
+        release_storage(words)
+        capacity = 2 * capacity
+    }
+    Error(UInt8(3))
+}
+
+// Compatibility for callers supplying their own instruction workspace.
+function compile_source_words(
+    source: &mutable Slice<UInt8>, length: UnsignedWord, ends: &Slice<UnsignedWord>, files: UnsignedWord,
+    words: &mutable Slice<UnsignedWord>,
+) -> Compilation effects { host_io, read(source), write(source), read(ends), read(words), write(words), write_stderr } {
+    let count = lex_bundle_count(&source, length, ends, files)
+    if count == 0 { return Compilation { status: 3, length: 0 } }
+    let mutable tokens = match workspace_words(3 * count) {
+        Success(region) => region,
+        Error(_) => { return Compilation { status: 3, length: 0 } },
+    }
+    defer release_storage(tokens)
+    if lex_bundle(&source, length, &mutable tokens, ends, files) != count { return Compilation { status: 3, length: 0 } }
+    let emitted = compile_program(source, &tokens, count, words)
+    if emitted == 0 {
+        let end = if words.len >= 4 { words[3] } else { 0 }
+        compiler_error_at(&source, words[0], words[1], end)
+        return Compilation { status: 4, length: 0 }
+    }
+    Compilation { status: 0, length: emitted }
+}
+
+function encode_sized_program(words: &Slice<UnsignedWord>, length: UnsignedWord, debug_traps: Bool, linux: Bool) -> Result<EncodedProgram, UInt8>
+    effects { host_io, read(words), write_stderr } {
+    let uses = match native_branch_uses(words, length) {
+        Success(owner) => owner,
+        Error(_) => {
+            let empty: [UnsignedWord; 1] = [0]
+            return encode_sized_with_branches(words, length, &empty[0..0], debug_traps, linux)
+        },
+    }
+    defer release_storage(uses)
+    encode_sized_with_branches(words, length, &uses, debug_traps, linux)
+}
+
+function encode_sized_with_branches(words: &Slice<UnsignedWord>, length: UnsignedWord, uses: &Slice<UnsignedWord>, debug_traps: Bool, linux: Bool)
+    -> Result<EncodedProgram, UInt8> effects { host_io, read(words), read(uses), write_stderr } {
+    let size = native_program_size(words, length, 0, uses, debug_traps, linux)
+    if size.code == 0 { return Error(UInt8(5)) }
+    let mutable code = match workspace_words(size.code) { Success(owner) => owner, Error(_) => { return Error(UInt8(5)) } }
+    let mutable relocations = match workspace_words(size.relocations) {
+        Success(owner) => owner,
+        Error(_) => { release_storage(code); return Error(UInt8(5)) },
+    }
+    let encoded = encode_program(words, length, 0, uses, &mutable code, &mutable relocations, debug_traps, linux)
+    if encoded != size.code {
+        release_storage(code)
+        release_storage(relocations)
+        compiler_error_text(&"truss: could not encode ARM64 instructions\n")
+        return Error(UInt8(5))
+    }
+    Success(EncodedProgram { code: code, relocations: relocations, length: encoded })
+}
+
+function build_sized_executable(
+    words: &Slice<UnsignedWord>, length: UnsignedWord, identities: &Slice<UInt8>, source: &Slice<UInt8>,
+    debug_traps: Bool, candidate: Bool,
+) -> BuiltExecutable imports Storage = Memory effects { host_io, read(words), read(identities), read(source), write_stderr } {
+    let symbol_start = if source.len == 0 { 0 } else { length + 1 }
+    if symbol_start > words.len { return BuiltExecutable { image: Storage.reserve(0), length: 0 } }
+    let symbol_count = if symbol_start == 0 { 0 } else { words[length] }
+    if symbol_count > (words.len - symbol_start) / NATIVE_SYMBOL_WORDS {
+        return BuiltExecutable { image: Storage.reserve(0), length: 0 }
+    }
+    let symbol_end = symbol_start + symbol_count * NATIVE_SYMBOL_WORDS
+    let encoded = match encode_sized_program(words, length, debug_traps, false) {
+        Success(value) => value,
+        Error(_) => { return BuiltExecutable { image: Storage.reserve(0), length: 0 } },
+    }
+    let used = encoded.length
+    let code = encoded.code
+    let relocations = encoded.relocations
+    defer release_storage(code)
+    defer release_storage(relocations)
+    let capacity = macho_image_capacity(used, &relocations, identities, source, &words[symbol_start..symbol_end])
+    let mutable image = Storage.reserve(capacity)
+    if capacity == 0 or image.len != capacity { return BuiltExecutable { image: image, length: 0 } }
+    let size = link_macho(&code[0..used], &relocations, identities, source,
+        &words[symbol_start..symbol_end], &mutable image, candidate)
+    BuiltExecutable { image: image, length: size }
+}
+
+function write_standalone_executable(words: &Slice<UnsignedWord>, length: UnsignedWord)
+    -> UInt8 imports Storage = Memory effects { host_io, read(words), write_stderr } {
+    let built = build_sized_executable(words, length, &"", &"", false, false)
+    let used = built.length
+    let image = built.image
+    defer Storage.release(image)
+    if used == 0 { return 5 }
+    if filesystem_write_descriptor(1, &image, used) { return 0 }
+    compiler_error_text(&"truss: could not write executable to standard output\n")
+    5
+}
+
+function build_executable(
+    words: &Slice<UnsignedWord>, length: UnsignedWord, identities: &Slice<UInt8>, image: &mutable Slice<UInt8>,
+) -> UnsignedWord effects { host_io, read(words), read(identities), read(image), write(image), write_stderr } {
+    let encoded = match encode_sized_program(words, length, false, false) { Success(value) => value, Error(_) => { return 0 } }
+    let used = encoded.length
+    let code = encoded.code
+    let relocations = encoded.relocations
+    defer release_storage(code)
+    defer release_storage(relocations)
+    link_macho(&code[0..used], &relocations, identities, &"", &words[0..0], image, false)
+}
+
+function compiler_error_text(text: &Slice<UInt8>) -> () effects { read(text), write_stderr } {
+    let mutable i: UnsignedWord = 0
+    while i < text.len {
+        write_error_byte(text[i])
+        i = i + 1
+    }
+}
+
+function compiler_error_number(value: UnsignedWord) -> () effects { write_stderr } {
+    if value >= 10 { compiler_error_number(value / 10) }
+    write_error_byte(UInt8(value modulo 10) + '0')
+}
+
+function compiler_error_at(input: &Slice<UInt8>, code: UnsignedWord, offset: UnsignedWord, end: UnsignedWord) -> ()
+    effects { read(input), write_stderr }
+{
+    compiler_error_text(&"truss: ")
+    compiler_error_location(input, code, offset, end)
+}
+
+function compiler_error_location(input: &Slice<UInt8>, code: UnsignedWord, offset: UnsignedWord, end: UnsignedWord) -> ()
+    effects { read(input), write_stderr }
+{
+    compiler_error_line_column(input, offset)
+    compiler_error_text(&": ")
+    if code == PROOF_CALL_PRECONDITION_FAILURE { compiler_error_text(&"source verification failed: ") }
+    compiler_error_message(code)
+    write_error_byte('\n')
+    compiler_error_excerpt(input, offset, end)
+}
+
+record SourcePosition { line: UnsignedWord, column: UnsignedWord }
+
+function compiler_error_position(input: &Slice<UInt8>, offset: UnsignedWord) -> SourcePosition
+    effects { read(input) }
+{
+    let mutable i: UnsignedWord = 0
+    let mutable line: UnsignedWord = 1
+    let mutable column: UnsignedWord = 1
+    while i < offset and i < input.len {
+        if input[i] == '\n' {
+            line = line + 1
+            column = 1
+        } else {
+            column = column + 1
+        };
+        i = i + 1
+    }
+    SourcePosition { line: line, column: column }
+}
+
+function compiler_error_line_column(input: &Slice<UInt8>, offset: UnsignedWord) -> ()
+    effects { read(input), write_stderr }
+{
+    let position = compiler_error_position(input, offset)
+    compiler_error_number(position.line)
+    write_error_byte(':')
+    compiler_error_number(position.column)
+}
+
+// These static messages are also emitted inside JSON strings. Keep their
+// characters free of quotes, backslashes, and control bytes.
+function compiler_error_message(code: UnsignedWord) -> () effects { write_stderr } {
+    if code >= PACKAGE_PROOF_UNSUPPORTED and code <= PACKAGE_PROOF_WRONG_RESULT {
+        package_proof_error_message(code)
+    } else if code == 1 {
+        compiler_error_text(&"invalid token stream")
+    } else if code == 2 {
+        compiler_error_text(&"invalid function declaration")
+    } else if code == INVALID_ENTRY_POINT {
+        compiler_error_text(&"expected a main() -> UInt8 entry point")
+    } else if code == 6 {
+        compiler_error_text(&"unknown local or function")
+    } else if code == 7 {
+        compiler_error_text(&"type mismatch or integer literal out of range")
+    } else if code == 8 or code == SOURCE_UNDECLARED_EFFECT or code == SOURCE_LOAN_CONFLICT {
+        compiler_error_text(&"undeclared effect or conflicting borrow")
+    } else if code == SOURCE_ELF_HOST_OPERATION {
+        compiler_error_text(&"Linux packages do not support host I/O beyond byte I/O, memory allocation, clocks, checked file and process operations, TCP, entropy, and pipes")
+    } else if code == 9 {
+        compiler_error_text(&"instruction storage exhausted")
+    } else if code == 10 {
+        compiler_error_text(&"nesting or local storage limit exceeded")
+    } else if code == 11 {
+        compiler_error_text(&"malformed or unsupported proof expression")
+    } else if code == 12 {
+        compiler_error_text(&"invalid or recursive aggregate layout")
+    } else if code == 13 {
+        compiler_error_text(&"ambiguous variant or invalid match")
+    } else if code == 14 {
+        compiler_error_text(&"invalid constant expression, arithmetic overflow, or dependency cycle")
+    } else if code == 15 {
+        compiler_error_text(&"invalid external function declaration or unaudited host binding")
+    } else if code == 16 {
+        compiler_error_text(&"invalid package binding or provider signature")
+    } else if code == 17 {
+        compiler_error_text(&"source verification failed to establish a proof obligation")
+    } else if code == 18 {
+        compiler_error_text(&"recursive termination claim requires a checked recursion measure")
+    } else if code == 19 {
+        compiler_error_text(&"invalid opaque layout or access to a private representation")
+    } else if code == 20 {
+        compiler_error_text(&"value or field may be uninitialized after a move")
+    } else if code == 21 {
+        compiler_error_text(&"call with split slice borrows requires simple arguments")
+    } else if code == 22 {
+        compiler_error_text(&"owned resource must be released or transferred before it is discarded")
+    } else if code == 23 {
+        compiler_error_text(&"invalid typed core layout, control flow, or call signature")
+    } else if code == 24 {
+        compiler_error_text(&"invalid or missing generic type arguments")
+    } else if code == 25 {
+        compiler_error_text(&"source verification failed to prove this assertion")
+    } else if code == PROOF_LOOP_INVARIANT_ENTRY_FAILURE {
+        compiler_error_text(&"source verification failed: loop invariant is not established at entry")
+    } else if code == 27 {
+        compiler_error_text(&"consume requires a resource belonging to this provider")
+    } else if code == 28 {
+        compiler_error_text(&"proof receipt exceeds byte, certificate, or step capacity")
+    } else if code == 29 {
+        compiler_error_text(&"borrow requires a copyable field of an owning record")
+    } else if code == 30 {
+        compiler_error_text(&"moving an owned field requires a named record local")
+    } else if code == 31 {
+        compiler_error_text(&"reassign the whole record to replace an owned field")
+    } else if code == 32 {
+        compiler_error_text(&"defer requires a cleanup returning () and taking one named owned local by value")
+    } else if code == 33 {
+        compiler_error_text(&"cannot move, reassign, or defer a local with a pending cleanup")
+    } else if code == 34 {
+        compiler_error_text(&"try requires a Result with the same error type as this function's result")
+    } else if code == 35 {
+        compiler_error_text(&"invalid typed heap storage type or operation")
+    } else if code == 36 {
+        compiler_error_text(&"spawn requires a terminating function taking one transferable input without preconditions")
+    } else if code == 37 {
+        compiler_error_text(&"join requires one scoped task")
+    } else if code == 40 {
+        compiler_error_text(&"invalid bounded channel type or endpoint operation")
+    } else if code == 38 {
+        compiler_error_text(&"invalid cancellation token or scoped task")
+    } else if code == 39 {
+        compiler_error_text(&"invalid mutex state, handle, or callback")
+    } else if code == 41 {
+        compiler_error_text(&"could not allocate proof workspace")
+    } else if code == 42 {
+        compiler_error_text(&"parallel_each requires a terminating worker with a mutable slice and optional shared slice")
+    } else if code == 44 {
+        compiler_error_text(&"source verification exhausted its proof-search budget")
+    } else if code == 45 {
+        compiler_error_text(&"generic recursion expands type arguments without bound")
+    } else if code == PROOF_LOOP_INVARIANT_BACK_FAILURE {
+        compiler_error_text(&"source verification failed: loop invariant is not preserved")
+    } else if code == PROOF_LOOP_MEASURE_MISSING {
+        compiler_error_text(&"source verification failed: terminating function needs a decreases clause on reachable loops")
+    } else if code == PROOF_LOOP_MEASURE_NEGATIVE {
+        compiler_error_text(&"source verification failed: loop decreases measure may be negative")
+    } else if code == PROOF_LOOP_MEASURE_NOT_DECREASING {
+        compiler_error_text(&"source verification failed: loop decreases measure does not strictly decrease")
+    } else if code == PROOF_LOOP_MEASURE_UNEVALUABLE {
+        compiler_error_text(&"source verification failed: could not evaluate loop decreases measure")
+    } else if code == PROOF_POSTCONDITION_FAILURE {
+        compiler_error_text(&"source verification failed: postcondition is not established on every return")
+    } else if code == PROOF_UNSUPPORTED_ARITHMETIC {
+        compiler_error_text(&"source verification failed: contract arithmetic requires affine multiplication for these operands")
+    } else if code == PROOF_PRODUCT_RANGE_FAILURE {
+        compiler_error_text(&"source verification failed: cannot prove unsigned multiplication fits the result type")
+    } else if code == PROOF_CALL_PRECONDITION_FAILURE {
+        compiler_error_text(&"call precondition is not established")
+    } else if code == PROOF_REPLAY_INPUT_FAILURE {
+        compiler_error_text(&"retained proof evidence has an invalid or unsupported format")
+    } else if code == PROOF_STALE_REPLAY_FAILURE or code == PROOF_STALE_CALL_REPLAY_FAILURE {
+        compiler_error_text(&"no replayable certificate for affine obligation")
+    } else if code == PROOF_AUDIT_UNSUPPORTED {
+        compiler_error_text(&"expected a unique source function with a postcondition and a checkable call closure")
+    } else if code == STDOUT_FRAME_FAILURE {
+        compiler_error_text(&"preserves_stdout cannot establish the host call effects")
+    } else if code == INVALID_VIEW_SIGNATURE {
+        compiler_error_text(&"a borrowed result requires a shared slice and a matching borrows parameter")
+    } else if code == INVALID_VIEW_ORIGIN {
+        compiler_error_text(&"returned view must come from the declared borrowed input")
+    } else {
+        compiler_error_text(&"invalid expression or statement")
+    }
+}
+
+function compiler_error_excerpt(input: &Slice<UInt8>, offset: UnsignedWord, end: UnsignedWord) -> ()
+    effects { read(input), write_stderr }
+{
+    if offset < end and end <= input.len {
+        let truncated = end - offset > 240
+        let mutable limit = if truncated { offset + 240 } else { end }
+        if truncated {
+            while continuation(input[limit]) { limit = limit - 1 }
+        }
+        compiler_error_text(&"  ")
+        compiler_error_text(&input[offset..limit])
+        if truncated { compiler_error_text(&"...") }
+        write_error_byte('\n')
+    }
+}

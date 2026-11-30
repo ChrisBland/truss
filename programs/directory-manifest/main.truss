@@ -1,0 +1,83 @@
+// Copyright Bret Taylor
+
+record PathArgument { bytes: ByteRegion, count: UnsignedWord }
+
+function read_path_argument(index: UnsignedWord) -> Result<PathArgument, ManifestError>
+    imports P = Process, M = Memory effects { host_io }
+{
+    let mutable capacity: UnsignedWord = 256
+    while true {
+        let mutable bytes = M.reserve(capacity)
+        if bytes.len != capacity {
+            M.release(bytes)
+            return Error(MemoryExhausted)
+        }
+        match P.copy_argument(index, &mutable bytes) {
+            Present(count) => {
+                if count < 2 or count > bytes.len {
+                    M.release(bytes)
+                    return Error(InvalidInput)
+                }
+                return Success(PathArgument { bytes: bytes, count: count })
+            },
+            Truncated => {
+                M.release(bytes)
+                if capacity > 4611686018427387903 { return Error(MemoryExhausted) }
+                capacity = capacity * 2
+            },
+            Missing => { M.release(bytes); return Error(InvalidInput) },
+        }
+    }
+    Error(InvalidInput)
+}
+
+function scan(path: &Slice<UInt8>) -> Result<(), ManifestError>
+    imports M = Memory effects { host_io, read(path) }
+{
+    let state = try collect_manifest(path)
+    let rows = state.rows
+    let paths = state.paths
+    defer release_storage(rows)
+    defer M.release(paths)
+    if write_manifest(&rows, &paths) { Success(()) } else { Error(IoFailure) }
+}
+
+function invoke() -> Result<(), ManifestError> imports P = Process, B = Bytes, M = Memory effects { host_io } {
+    let count = P.argument_count()
+    if count != 3 and count != 4 { return Error(InvalidInput) }
+    let mutable command: [UInt8; 5] = [0; 5]
+    let command_size = match P.copy_argument(1, &mutable command) {
+        Present(size) => size,
+        Missing => { return Error(InvalidInput) },
+        Truncated => { return Error(InvalidInput) },
+    }
+    if command_size != 5 { return Error(InvalidInput) }
+    let scan_command = B.starts_with(&command, 0, &"scan\0")
+    let diff_command = B.starts_with(&command, 0, &"diff\0")
+    if (scan_command == false or count != 3) and (diff_command == false or count != 4) {
+        return Error(InvalidInput)
+    }
+    let one = try read_path_argument(2)
+    let one_path = one.bytes
+    defer M.release(one_path)
+    if scan_command { return scan(&one_path[0..one.count]) }
+    let two = try read_path_argument(3)
+    let two_path = two.bytes
+    defer M.release(two_path)
+    diff_manifests(&one_path[0..one.count], &two_path[0..two.count])
+}
+
+function main() -> UInt8 imports F = Files effects { host_io } {
+    match invoke() {
+        Success(_) => 0,
+        Error(reason) => match reason {
+            InvalidInput => {
+                F.write_all_error(&"Expected scan ROOT or diff LEFT RIGHT with canonical manifest files.\n");
+                2
+            },
+            IoFailure => { F.write_all_error(&"Manifest I/O failed.\n"); 3 },
+            MemoryExhausted => { F.write_all_error(&"Manifest storage exhausted.\n"); 4 },
+            InconsistentTree => { F.write_all_error(&"Could not capture a consistent regular file or directory entry.\n"); 5 },
+        },
+    }
+}

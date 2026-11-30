@@ -1,0 +1,419 @@
+// Copyright Bret Taylor
+
+// An application of a checked nominal declaration uses the ordinary affine
+// call frame. The provider body has its own independently checked claim.
+const PACKAGE_BOUNDED_PENDING_CALL: UnsignedWord = FILE_FAILURE
+const PACKAGE_BOUNDED_CALL_VISITS: UnsignedWord = 128
+const PACKAGE_BOUNDED_CALL_WORDS: UnsignedWord = 2 * PACKAGE_BOUNDED_CALL_VISITS
+const PACKAGE_BOUNDED_CALL_ACTIVE: UnsignedWord = 1
+const PACKAGE_BOUNDED_CALL_CHECKED: UnsignedWord = 2
+
+record PackageBoundedCallSyntax { types_end: UnsignedWord, end: UnsignedWord }
+
+function package_bounded_call_syntax(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    first: UnsignedWord, end: UnsignedWord) -> PackageBoundedCallSyntax effects { read(input), read(tokens) } {
+    let bad = PackageBoundedCallSyntax { types_end: 0, end: 0 }
+    if end - first < 6 or package_storage_token(tokens, first + 1) != '<' { return bad }
+    let mutable at = first + 2
+    while end - at >= 3 {
+        if identifier_token(input, tokens, at) == false { return bad }
+        at = at + 1
+        if package_storage_token(tokens, at) == '>' and package_storage_token(tokens, at + 1) == '(' {
+            let close = package_bounded_next(input, tokens, at + 2, end, ')')
+            if close == end { return bad }
+            return PackageBoundedCallSyntax { types_end: at, end: close + 1 }
+        }
+        if package_storage_token(tokens, at) != ',' { return bad }
+        at = at + 1
+    }
+    bad
+}
+
+function package_bounded_selected_call(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    first: UnsignedWord, current: UnsignedWord) -> UnsignedWord effects { read(input), read(tokens), read(state) } {
+    let context = state[current + 1]
+    let candidate = find_generic_function(input, tokens, state, first, context)
+    if candidate == 0 { return 0 }
+    let body = generic_function_row(state, candidate - 1)
+    let interface = state[body + GENERIC_FUNCTION_INTERFACE]
+    if state[body + 1] != context or state[body + GENERIC_FUNCTION_DOMAINS] == 0 { return 0 }
+    if state[body + GENERIC_FUNCTION_PRIVATE] != 0 {
+        return if interface == 0 { body } else { 0 }
+    }
+    if interface == 0 { return 0 }
+    let declared = generic_function_row(state, interface - 1)
+    if state[declared + 1] != scope_interface(scope_binding(context))
+        or state[declared + GENERIC_FUNCTION_DOMAINS] != state[body + GENERIC_FUNCTION_DOMAINS] { return 0 }
+    body
+}
+
+function package_bounded_call_types(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    span: &PackageAllocationRange, caller: UnsignedWord, callee: UnsignedWord, types: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(input), read(tokens), read(state), read(span), write(types) } {
+    let arity = state[callee + 4]
+    if arity == 0 or arity > types.len or span.end - span.first != 2 * arity - 1 { return false }
+    let domains = state[callee + GENERIC_FUNCTION_DOMAINS]
+    let caller_domains = state[caller + GENERIC_FUNCTION_DOMAINS]
+    let mutable ordinal: UnsignedWord = 0
+    while ordinal < arity {
+        let actual = package_bounded_named_type(input, tokens, &state[caller..caller + GENERIC_FUNCTION_WORDS], span.first + 2 * ordinal)
+        if actual == 0 or actual == 1 { return false }
+        let expected = generic_parameter_domain(domains, ordinal)
+        if expected != 0 {
+            if declaration_type_parameter(actual) {
+                let observed = generic_parameter_domain(caller_domains, actual - DECLARATION_TYPE_PARAMETER_BASE)
+                if observed == 0 or observed != expected and expected != GENERIC_DOMAIN_EQUATABLE
+                    and (expected != GENERIC_DOMAIN_INTEGER or observed != GENERIC_DOMAIN_UNSIGNED_INTEGER) { return false }
+            } else if (integer_type(actual) == false and (actual != 2 or expected != GENERIC_DOMAIN_EQUATABLE))
+                or expected == GENERIC_DOMAIN_UNSIGNED_INTEGER and signed_integer_type(actual) { return false };
+        };
+        types[ordinal] = actual
+        ordinal = ordinal + 1
+    }
+    true
+}
+
+function package_bounded_substitute(ty: UnsignedWord, arguments: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(arguments) } {
+    if declaration_type_parameter(ty) { arguments[ty - DECLARATION_TYPE_PARAMETER_BASE] }
+    else if package_bounded_copy_type(ty) { arguments[ty - PACKAGE_BOUNDED_COPY_BASE] }
+    else { ty }
+}
+
+function package_bounded_call_view(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, scope: &Slice<UnsignedWord>,
+    term: &PackageBoundedPart, shape: &Slice<UnsignedWord>, types: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    writing: Bool) -> UnsignedWord effects { read(input), read(tokens), read(scope), read(term), read(shape), read(types), write(plan) } {
+    let reborrow = package_storage_token(tokens, term.first) == '&'
+    let place = term.first + (if reborrow { 1 } else { 0 })
+    if term.end - place != 1 { return 0 }
+    let slot = package_bounded_lookup(input, tokens, scope, place, term.slots)
+    if slot >= term.slots { return 0 }
+    let ty = scope[slot * 2 + 1]
+    if package_bounded_record_view(ty) == false or (if writing {
+        reborrow or package_bounded_mutable_record_view(ty) == false or scope[PACKAGE_BOUNDED_WRITES + slot] == 0
+    } else { package_bounded_mutable_record_view(ty) != reborrow }) { return 0 }
+    let row = PACKAGE_BOUNDED_AUX + 1 + package_bounded_record_view_slot(ty) * PACKAGE_BOUNDED_VIEW_WORDS
+    let width = scope[row + 1]
+    if width != shape[1] or scope[row] != shape[0] { return 0 }
+    let mutable field: UnsignedWord = 0
+    while field < width {
+        if scope[row + 2 + 2 * field] != shape[2 + 2 * field]
+            or scope[row + 3 + 2 * field] != package_bounded_substitute(shape[3 + 2 * field], types) { return 0 }
+        field = field + 1
+    }
+    let arity = shape[PACKAGE_BOUNDED_VIEW_ARGUMENTS]
+    if arity != scope[row + PACKAGE_BOUNDED_VIEW_ARGUMENTS] { return 0 }
+    let mutable argument: UnsignedWord = 0
+    while argument < arity {
+        let lane = PACKAGE_BOUNDED_VIEW_ARGUMENTS + 1 + argument
+        if scope[row + lane] != package_bounded_substitute(shape[lane], types) { return 0 }
+        argument = argument + 1
+    }
+    package_bounded_view_argument(plan, term.used, slot)
+}
+
+function package_bounded_call_expression(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    scope: &mutable Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>, part: &PackageBoundedPart,
+    syntax: &PackageBoundedCallSyntax) -> PackageBoundedValue
+    effects { read(input), read(tokens), read(state), read(scope), write(scope), read(plan), write(plan), read(part), read(syntax) } {
+    if part.mode != PACKAGE_BOUNDED_BODY { return package_bounded_bad() }
+    if scope[PACKAGE_BOUNDED_AUX] == PACKAGE_BOUNDED_PLAIN {
+        return package_bounded_plain_call(input, tokens, state, scope, plan, part, syntax)
+    }
+    let callee = package_bounded_selected_call(input, tokens, state, part.first, part.template_row)
+    if callee == 0 { return package_bounded_bad() }
+    let private = state[callee + GENERIC_FUNCTION_PRIVATE] != 0
+    let declaration = if private { callee } else { generic_function_row(state, state[callee + GENERIC_FUNCTION_INTERFACE] - 1) }
+    let mutable views: [UnsignedWord; PACKAGE_BOUNDED_VIEW_TABLE] = [0; PACKAGE_BOUNDED_VIEW_TABLE]
+    let interface = package_bounded_signature(input, tokens, state, &state[declaration..declaration + GENERIC_FUNCTION_WORDS],
+        &mutable views, scope_interface(scope_binding(state[declaration + 1])))
+    let record_option = package_bounded_record_option(interface.result)
+    let writing = private and interface.result == 1
+    if (if private { interface.result != 64 and writing == false } else { interface.result != PACKAGE_BOUNDED_INDEX_OPTION and record_option == false })
+        or private == false and package_bounded_has_records(&interface) == false { return package_bounded_bad() }
+    let caller_return = PACKAGE_BOUNDED_AUX + 1 + PACKAGE_BOUNDED_RETURN_SHAPE
+    if record_option and (interface.result != part.result or package_bounded_views_match(
+        &views[PACKAGE_BOUNDED_RETURN_SHAPE..PACKAGE_BOUNDED_VIEW_TABLE],
+        &scope[caller_return..caller_return + PACKAGE_BOUNDED_VIEW_WORDS]) == false) { return package_bounded_bad() }
+    let mutable types: [UnsignedWord; GENERIC_TYPE_ARITY] = [0; GENERIC_TYPE_ARITY]
+    let type_span = PackageAllocationRange { first: part.first + 2, end: syntax.types_end }
+    if package_bounded_call_types(input, tokens, state, &type_span, part.template_row, declaration, &mutable types) == false {
+        return package_bounded_bad()
+    }
+    if record_option {
+        if state[part.template_row + GENERIC_FUNCTION_DOMAINS] != state[declaration + GENERIC_FUNCTION_DOMAINS] { return package_bounded_bad() }
+        let mutable binder: UnsignedWord = 0
+        while binder < state[declaration + 4] {
+            if types[binder] != DECLARATION_TYPE_PARAMETER_BASE + binder { return package_bounded_bad() }
+            binder = binder + 1
+        }
+    };
+    let last = syntax.end - 1
+    let mutable at = syntax.types_end + 2
+    let mutable used = part.used
+    let mutable slot: UnsignedWord = 0
+    let mutable parameter: UnsignedWord = 0
+    let mutable origins: UnsignedWord = 0
+    while parameter < interface.count {
+        let end = package_bounded_next(input, tokens, at, last, ',')
+        if end <= at { return package_bounded_bad() }
+        let argument = package_bounded_part(part, at, end, used)
+        let formal = package_bounded_type(interface.types[parameter])
+        if package_bounded_record_view(formal) {
+            let mutable_view = package_bounded_mutable_record_view(formal)
+            if mutable_view and writing == false { return package_bounded_bad() }
+            if writing {
+                let ampersand = package_storage_token(tokens, argument.first) == '&'
+                let place = argument.first + (if ampersand { 1 } else { 0 })
+                let origin = package_bounded_lookup(input, tokens, &scope, place, argument.slots)
+                if origin >= argument.slots or origin >= 64 { return package_bounded_bad() }
+                let bit = shift_left(1, origin)
+                if bitwise_and(origins, bit) != 0 { return package_bounded_bad() }
+                origins = bitwise_or(origins, bit)
+            };
+            let row = parameter * PACKAGE_BOUNDED_VIEW_WORDS
+            used = package_bounded_call_view(input, tokens, &scope, &argument, &views[row..row + PACKAGE_BOUNDED_VIEW_WORDS], &types, plan, mutable_view)
+            slot = slot + 2
+        } else {
+            let ty = package_bounded_substitute(formal, &types)
+            let value = package_bounded_expression(input, tokens, state, scope, plan, &argument, ty)
+            used = if value.ty == ty { value.used } else { 0 }
+            slot = slot + 1
+        };
+        if used == 0 { return package_bounded_bad() }
+        parameter = parameter + 1
+        at = if end < last { end + 1 } else { end }
+    }
+    if at != last or slot > PACKAGE_AFFINE_LOCAL_LIMIT { return package_bounded_bad() }
+    let patched = package_bounded_value(plan, used, PACKAGE_BOUNDED_PENDING_CALL, callee, interface.result)
+    if patched.used != 0 { plan[used + 2] = slot }
+    patched
+}
+
+function package_bounded_visit_calls(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    visited: &mutable Slice<UnsignedWord>, row: UnsignedWord, depth: UnsignedWord) -> Bool
+    effects { read(input), read(tokens), read(state), read(visited), write(visited) } {
+    if depth >= PACKAGE_AFFINE_GHOST_DEPTH { return false }
+    let mutable slot: UnsignedWord = 0
+    while slot < PACKAGE_BOUNDED_CALL_VISITS and visited[slot] != 0 and visited[slot] != row { slot = slot + 1 }
+    if slot == PACKAGE_BOUNDED_CALL_VISITS or visited[PACKAGE_BOUNDED_CALL_VISITS + slot] == PACKAGE_BOUNDED_CALL_ACTIVE {
+        return false
+    }
+    if visited[PACKAGE_BOUNDED_CALL_VISITS + slot] == PACKAGE_BOUNDED_CALL_CHECKED { return true }
+    visited[slot] = row
+    visited[PACKAGE_BOUNDED_CALL_VISITS + slot] = PACKAGE_BOUNDED_CALL_ACTIVE
+    let plain = package_bounded_plain_candidate(input, tokens, state, row)
+    let mutable at = state[row + GENERIC_FUNCTION_BODY]
+    let end = state[row + 3]
+    while at < end {
+        if identifier_token(input, tokens, at) and (at == 0 or package_storage_token(tokens, at - 1) != '.')
+            and package_bounded_call_syntax(input, tokens, at, end).types_end != 0 {
+            let target = if plain { package_bounded_plain_target(input, tokens, state, at, row) }
+                else { package_bounded_selected_call(input, tokens, state, at, row) }
+            if target != 0 and package_bounded_visit_calls(input, tokens, state, visited, target, depth + 1) == false {
+                return false
+            }
+        };
+        at = at + 1
+    }
+    visited[PACKAGE_BOUNDED_CALL_VISITS + slot] = PACKAGE_BOUNDED_CALL_CHECKED
+    true
+}
+
+function package_bounded_index_tags(plan: &mutable Slice<UnsignedWord>, first: UnsignedWord) -> UnsignedWord
+    effects { read(plan), write(plan) } {
+    let cases = package_affine_instruction(plan, first, PACKAGE_AFFINE_CALL_TAGGED, 2)
+    if cases == 0 or plan.len - cases < 24 { return 0 }
+    plan[first + 2] = 12
+    let end = cases + 24
+    let mutable start = cases
+    let mutable tag: UnsignedWord = 0
+    while tag < 2 {
+        let value = package_affine_instruction(plan, start, PACKAGE_AFFINE_CALL_FIXED, tag)
+        let field = package_affine_instruction(plan, value, if tag == 0 { PACKAGE_AFFINE_CALL_FIXED } else { PACKAGE_AFFINE_CALL_FIELD },
+            if tag == 0 { 0 } else { 64 })
+        start = package_affine_instruction(plan, field, 8, end)
+        tag = tag + 1
+    }
+    start
+}
+
+function package_bounded_record_option_tags(plan: &mutable Slice<UnsignedWord>, first: UnsignedWord,
+    signature: &Slice<UnsignedWord>, shape: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(plan), write(plan), read(signature), read(shape) } {
+    let fields = shape[1]
+    if fields == 0 or fields + 1 > MAX_AGGREGATE_WORDS { return 0 }
+    let cases = package_affine_instruction(plan, first, PACKAGE_AFFINE_CALL_TAGGED, 2)
+    let stride = 4 * (fields + 2)
+    if cases == 0 or 2 * stride > plan.len - cases { return 0 }
+    let end = cases + 2 * stride
+    plan[first + 2] = stride
+    let mutable used = cases
+    let mutable tag: UnsignedWord = 0
+    while tag < 2 {
+        used = package_affine_instruction(plan, used, PACKAGE_AFFINE_CALL_FIXED, tag)
+        if used == 0 { return 0 }
+        let mutable field: UnsignedWord = 0
+        while field < fields {
+            let ty = shape[3 + 2 * field]
+            let domain = package_bounded_domain(signature, ty)
+            let carrier = if domain == GENERIC_DOMAIN_INTEGER or domain == GENERIC_DOMAIN_EQUATABLE {
+                PACKAGE_AFFINE_ABSTRACT_INTEGER
+            } else { package_bounded_carrier(signature, ty) }
+            used = if tag == 0 { package_affine_instruction(plan, used, PACKAGE_AFFINE_CALL_FIXED, 0) }
+            else { package_affine_instruction(plan, used, PACKAGE_AFFINE_CALL_FIELD, carrier) }
+            if used == 0 { return 0 }
+            field = field + 1
+        }
+        used = package_affine_instruction(plan, used, 8, end)
+        if used == 0 { return 0 }
+        tag = tag + 1
+    }
+    used
+}
+
+function package_bounded_call_contract(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    plan: &mutable Slice<UnsignedWord>, row: UnsignedWord, first: UnsignedWord) -> UnsignedWord
+    effects { read(input), read(tokens), read(state), read(plan), write(plan) } {
+    let private = state[row + GENERIC_FUNCTION_PRIVATE] != 0
+    let declaration = if private { row } else { generic_function_row(state, state[row + GENERIC_FUNCTION_INTERFACE] - 1) }
+    let mutable views: [UnsignedWord; PACKAGE_BOUNDED_VIEW_TABLE] = [0; PACKAGE_BOUNDED_VIEW_TABLE]
+    let interface = package_bounded_signature(input, tokens, state, &state[declaration..declaration + GENERIC_FUNCTION_WORDS],
+        &mutable views, scope_interface(scope_binding(state[declaration + 1])))
+    let record_option = package_bounded_record_option(interface.result)
+    let writing = private and interface.result == 1
+    if (if private { interface.result != 64 and writing == false } else { interface.result != PACKAGE_BOUNDED_INDEX_OPTION and record_option == false })
+        or private == false and package_bounded_has_records(&interface) == false { return 0 }
+    let mutable scope: [UnsignedWord; PACKAGE_BOUNDED_LOCALS] = [0; PACKAGE_BOUNDED_LOCALS]
+    if package_bounded_has_records(&interface) {
+        package_bounded_install_views(&mutable scope, &views)
+    };
+    let slots = package_bounded_scope(&mutable scope, &interface)
+    let mutable slot: UnsignedWord = 0
+    let mutable used = first
+    let mutable written: UnsignedWord = 0
+    while slot < slots {
+        let ty = scope[2 * slot + 1]
+        if package_bounded_record_view(ty) {
+            let next = package_affine_instruction(plan, used, PACKAGE_AFFINE_CALL_VIEW, slot + 1)
+            if next == 0 { return 0 }
+            let writable = package_bounded_mutable_record_view(ty)
+            if writable {
+                if writing == false or written != 0 { return 0 }
+                written = slot + 1
+            };
+            plan[used + 2] = PACKAGE_AFFINE_RECORD_SEQUENCE + (if writable { PACKAGE_AFFINE_MUTABLE_SLICE } else { 0 })
+            plan[used + 3] = if writable { 3 } else { 1 }
+            used = next
+        };
+        slot = slot + 1
+    }
+    let context = PackageBoundedClauseContext { row: declaration, first: used, op: PACKAGE_AFFINE_CALL_PRE }
+    let clauses = package_bounded_clauses(input, tokens, state, &context, &interface, &mutable scope, plan)
+    if clauses.valid == false or clauses.total == false
+        or scope[PACKAGE_BOUNDED_WRITE_COUNT] != (if writing { 1 } else { 0 })
+        or writing and (written == 0 or scope[PACKAGE_BOUNDED_WRITES + written - 1] == 0 or clauses.guarantee.end == 0) { return 0 }
+    let prepared = package_affine_instruction(plan, clauses.used, PACKAGE_AFFINE_CALL_RESULT, written)
+    if prepared == 0 { return 0 }
+    if writing { plan[clauses.used + 3] = 1 };
+    used = if writing { prepared }
+    else if private { package_affine_instruction(plan, prepared, PACKAGE_AFFINE_CALL_FIELD, 64) }
+    else if record_option {
+        package_bounded_record_option_tags(plan, prepared, &state[declaration..declaration + GENERIC_FUNCTION_WORDS],
+            &views[PACKAGE_BOUNDED_RETURN_SHAPE..PACKAGE_BOUNDED_VIEW_TABLE])
+    } else { package_bounded_index_tags(plan, prepared) }
+    if used == 0 { return 0 }
+    if clauses.guarantee.end != 0 {
+        let guarantee = PackageBoundedPart { first: clauses.guarantee.first, end: clauses.guarantee.end, used: used,
+            slots: slots, depth: 0, mode: PACKAGE_BOUNDED_ENSURES, result: interface.result, template_row: declaration }
+        let checked = package_bounded_expression(input, tokens, state, &mutable scope, plan, &guarantee, 2)
+        if checked.ty != 2 { return 0 }
+        used = package_affine_instruction(plan, checked.used, PACKAGE_AFFINE_CALL_POST, 0)
+        if used == 0 { return 0 }
+    };
+    package_affine_instruction(plan, used, PACKAGE_AFFINE_CALL_DONE, 0)
+}
+
+function package_bounded_append_calls(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    plan: &mutable Slice<UnsignedWord>, root: UnsignedWord, extent: UnsignedWord) -> UnsignedWord
+    effects { read(input), read(tokens), read(state), read(plan), write(plan) } {
+    let mutable visited: [UnsignedWord; PACKAGE_BOUNDED_CALL_WORDS] = [0; PACKAGE_BOUNDED_CALL_WORDS]
+    let mutable used = extent
+    let mutable site: UnsignedWord = 0
+    while site < extent {
+        if plan[site] == PACKAGE_BOUNDED_PENDING_CALL {
+            if used == extent and package_bounded_visit_calls(input, tokens, state, &mutable visited, root, 0) == false { return 0 }
+            let target = plan[site + 1]
+            let owner_element = plan[site + 3]
+            let paired = plan[site + 3] == PACKAGE_AFFINE_PAIR_BEGIN_SUMMARY
+            let typed_routine = plan[site + 3] == PACKAGE_BOUNDED_READONLY_HEAP_CALL
+                or plan[site + 3] == PACKAGE_BOUNDED_OWNER_CONSTRUCTOR_CALL
+            let prefix = plan[site + 3] == PACKAGE_BOUNDED_WRITABLE_PREFIX_CALL
+            let record_pair = plan[site + 3] == PACKAGE_BOUNDED_OWNER_PAIR_CALL
+            plan[site] = PACKAGE_AFFINE_CALL
+            plan[site + 1] = used
+            plan[site + 3] = 0
+            used = if aggregate_type(owner_element) {
+                let second_element = plan[site + 2] / PACKAGE_AFFINE_LOCAL_LIMIT
+                plan[site + 2] = plan[site + 2] modulo PACKAGE_AFFINE_LOCAL_LIMIT
+                package_bounded_owner_call_contract(input, tokens, state, plan, target, owner_element, second_element, used)
+            } else if record_pair { package_bounded_owner_pair_contract(input, tokens, state, plan, target, used) }
+            else if typed_routine { package_affine_call_contract(state, plan, target - 1, used) }
+            else if prefix { package_bounded_writable_prefix_contract(state, plan, target - 1, used) }
+            else if paired {
+                package_bounded_pair_contract(input, tokens, state, plan, target, used)
+            } else if state[target + GENERIC_FUNCTION_PRIVATE] != 0 and state[target + GENERIC_FUNCTION_DOMAINS] == 0 {
+                package_bounded_plain_contract(input, tokens, state, plan, target, used)
+            } else { package_bounded_call_contract(input, tokens, state, plan, target, used) }
+            if used == 0 { return 0 }
+        };
+        site = site + 4
+    }
+    used
+}
+
+function package_bounded_match_index(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    scope: &mutable Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>, part: &PackageBoundedPart, expected: UnsignedWord)
+    -> PackageBoundedValue effects { read(input), read(tokens), read(state), read(scope), write(scope), read(plan), write(plan), read(part) } {
+    if part.slots + 2 > PACKAGE_AFFINE_LOCAL_LIMIT { return package_bounded_bad() }
+    let open = package_bounded_next(input, tokens, part.first + 1, part.end, '{')
+    if open >= part.end or package_storage_token(tokens, part.end - 1) != '}' { return package_bounded_bad() }
+    let arms = package_bounded_option_arms(input, tokens, &scope, part, open)
+    if arms.none.first == 0 { return package_bounded_bad() }
+    let operand = package_bounded_part(part, part.first + 1, open, part.used)
+    let value = package_bounded_expression(input, tokens, state, scope, plan, &operand, PACKAGE_BOUNDED_INDEX_OPTION)
+    if value.ty != PACKAGE_BOUNDED_INDEX_OPTION { return package_bounded_bad() }
+    let payload = package_affine_instruction(plan, value.used, 5, part.slots)
+    if payload == 0 { return package_bounded_bad() }
+    let saved = package_affine_instruction(plan, payload, 5, part.slots + 1)
+    if saved == 0 { return package_bounded_bad() }
+    let tag = package_affine_instruction(plan, saved, 4, part.slots + 1)
+    if tag == 0 { return package_bounded_bad() }
+    let zero = package_affine_instruction(plan, tag, 3, 0)
+    if zero == 0 { return package_bounded_bad() }
+    let comparison = package_affine_instruction(plan, zero, 30, 0)
+    if comparison == 0 { return package_bounded_bad() }
+    let branch = package_affine_instruction(plan, comparison, 9, 0)
+    if branch == 0 { return package_bounded_bad() }
+    let none = package_allocation_unwrap(input, tokens, PackageAllocationRange { first: arms.none.first, end: arms.none.end })
+    let absent = package_bounded_part(part, none.first, none.end, branch)
+    let no = package_bounded_block(input, tokens, state, scope, plan, &absent, expected)
+    if no.ty == 0 { return package_bounded_bad() }
+    let alternate = package_affine_instruction(plan, no.used, 8, 0)
+    if alternate == 0 { return package_bounded_bad() }
+    let some = package_allocation_unwrap(input, tokens, PackageAllocationRange { first: arms.some.first, end: arms.some.end })
+    let slots = part.slots + (if arms.some.binder != 0 { 1 } else { 0 })
+    if arms.some.binder != 0 {
+        scope[2 * part.slots] = arms.some.binder
+        scope[2 * part.slots + 1] = 64
+        scope[PACKAGE_BOUNDED_MUTABLE + part.slots] = 0
+    };
+    let present = PackageBoundedPart { first: some.first, end: some.end, used: alternate, slots: slots,
+        depth: part.depth + 1, mode: part.mode, result: part.result, template_row: part.template_row }
+    let hint = if expected != 0 or no.ty == PACKAGE_BOUNDED_RETURNED { expected } else { no.ty }
+    let yes = package_bounded_block(input, tokens, state, scope, plan, &present, hint)
+    if yes.ty == 0 { return package_bounded_bad() }
+    plan[comparison + 1] = alternate
+    plan[no.used + 1] = yes.used
+    PackageBoundedValue { used: yes.used, ty: if no.ty == PACKAGE_BOUNDED_RETURNED { yes.ty } else { no.ty } }
+}

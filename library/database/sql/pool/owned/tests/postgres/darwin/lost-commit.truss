@@ -1,0 +1,104 @@
+function checkout_slot(prior: &P.PoolSlot) -> P.PoolCheckout
+    imports P = SqlPool effects { read(prior) }
+    requires prior.phase <= 3
+{
+    let ready = P.offer(prior)
+    if ready.applied == false or ready.slot.phase > 3 { return PoolUnavailable(ready.slot) }
+    P.checkout(&ready.slot)
+}
+
+function open_direct(target: &Slice<UInt8>) -> Result<DB.Connection, UInt8>
+    imports DB = Sql effects { host_io, read(target) }
+{
+    match DB.open(target) {
+        Success(connection) => Success(connection),
+        Error(_) => Error(43),
+    }
+}
+
+function write_pending_row(connection: DB.Connection) -> Result<DB.Connection, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    let active = try run_begin(connection, Applied, 44)
+    let statement = try run_prepare(active, &"UPDATE counter SET value = $1::bigint WHERE id = 1", Applied, 45)
+    let bound = try run_bind_scalar(statement, 0, SqlInteger(903), Applied, 46)
+    let done = try run_step(bound, false, Done, 47)
+    run_finish(done, Applied, 48)
+}
+
+function observe_lost_commit(connection: DB.Connection) -> Result<UInt8, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    match DB.commit(connection) {
+        SqlOutcomeUnknown(retired) => {
+            proof { assert DB.retired(retired) and DB.transaction_unknown(retired) }
+            let rejected = try run_prepare(retired, &"SELECT 1::bigint", InvalidState, 49)
+            DB.close(rejected);
+            Success(0)
+        },
+        SqlApplied(owner) => { DB.close(owner); Error(50) },
+        SqlRejected(owner) => { DB.close(owner); Error(51) },
+        SqlInvalidState(owner) => { DB.close(owner); Error(52) },
+        SqlInvalidParameter(owner) => { DB.close(owner); Error(52) },
+        SqlLimit(owner) => { DB.close(owner); Error(52) },
+    }
+}
+
+function read_committed_row(connection: DB.Connection) -> Result<UInt8, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    let prepared = try run_prepare(connection, &"SELECT value FROM counter WHERE id = 1", Applied, 53)
+    let row = try fetch_row(prepared, 54)
+    let wanted = match DB.column(&row, 0) {
+        SqlColumnInteger(value) => value == 903,
+        SqlColumnMissing => false, SqlColumnNull => false, SqlColumnText(_) => false, SqlColumnBlob(_) => false,
+    }
+    let done = try run_finish(row, Applied, 55)
+    DB.close(done);
+    if wanted { Success(0) } else { Error(56) }
+}
+
+function exercise_lost_commit(target: &Slice<UInt8>) -> Result<UInt8, UInt8>
+    imports P = SqlPool effects { host_io, read(target) }
+{
+    let original = P.new_slot(74)
+    let connection = try open_direct(target)
+    match checkout_slot(&original) {
+        PoolAcquired(slot, ticket) => lose_commit_at_slot(connection, target, &slot, &ticket),
+        PoolUnavailable(_) => lost_checkout(connection, 57),
+    }
+}
+
+function lose_commit_at_slot(connection: DB.Connection, target: &Slice<UInt8>,
+    first: &P.PoolSlot, old_ticket: &P.PoolLease) -> Result<UInt8, UInt8>
+    imports P = SqlPool, DB = Sql effects { host_io, read(target), read(first), read(old_ticket) }
+{
+    if first.id != 74 or first.generation != 1 or first.phase != 2 {
+        return lost_checkout(connection, 58)
+    }
+    let ready = try write_pending_row(connection)
+    let observed = try observe_lost_commit(ready)
+    if observed != 0 { return Error(59) }
+    let vacant = match P.give_back(first, old_ticket, false) {
+        PoolReturnClose(slot) => slot,
+        PoolReturnKeep(_) => { return Error(60) },
+        PoolReturnRejected(_) => { return Error(60) },
+    }
+    if vacant.id != 74 or vacant.phase != 0 or vacant.generation != 1 { return Error(61) }
+
+    let fresh = try open_direct(target)
+    let next = match checkout_slot(&vacant) {
+        PoolAcquired(slot, _) => slot,
+        PoolUnavailable(_) => { return lost_checkout(fresh, 62) },
+    }
+    if next.id != 74 or next.generation != 2 or next.phase != 2 { return lost_checkout(fresh, 63) }
+    if rejects_return(&next, old_ticket) == false { return lost_checkout(fresh, 64) }
+    read_committed_row(fresh)
+}
+
+function lost_checkout(connection: DB.Connection, failure: UInt8) -> Result<UInt8, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    DB.close(connection);
+    Error(failure)
+}

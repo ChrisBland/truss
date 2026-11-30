@@ -1,0 +1,153 @@
+// Both runners carry the same transition over a common immutable transcript.
+const MATCHED: UInt64 = 0
+const EXAMINED: UInt64 = 1
+const FIRST_END: UInt64 = 2
+const STATE_WORDS: UInt64 = 3
+
+// This is the transition used by Http 1.2's head delimiter scanner.
+function delimiter_progress(matched: UInt8, byte: UInt8) -> UInt8
+    ensures result <= 4
+    terminates
+{
+    if byte == '\r' { return if matched == 2 { 3 } else { 1 } }
+    if byte == '\n' {
+        if matched == 1 { return 2 }
+        if matched == 3 { return 4 }
+    }
+    0
+}
+
+function head_byte(state: &mutable Slice<UInt64>, block: &Slice<UInt8>) -> ()
+    effects { read(state), write(state), read(block) }
+    requires state.len == STATE_WORDS and block.len == 1
+    requires state[MATCHED] <= 4 and state[EXAMINED] < 18446744073709551615 and state[FIRST_END] <= state[EXAMINED]
+    ensures state[MATCHED] <= 4 and state[EXAMINED] == to_natural(old(state[EXAMINED])) + 1 and state[FIRST_END] <= state[EXAMINED]
+        and (if old(state[MATCHED]) == 4 {
+            state[MATCHED] == 4 and state[FIRST_END] == old(state[FIRST_END])
+        } else {
+            if state[MATCHED] == 4 { state[FIRST_END] == state[EXAMINED] } else { state[FIRST_END] == old(state[FIRST_END]) }
+        })
+    terminates
+{
+    let matched = state[MATCHED]
+    state[EXAMINED] = state[EXAMINED] + 1
+    if matched != 4 {
+        let next = delimiter_progress(UInt8(matched), block[0])
+        state[MATCHED] = UInt64(next)
+        if next == 4 { state[FIRST_END] = state[EXAMINED] }
+    }
+}
+
+function offer(state: &mutable Slice<UInt64>, seed: &Slice<UInt64>, input: &Slice<UInt8>,
+    start: UInt64, end: UInt64) -> ()
+    effects { read(state), write(state), read(seed), read(input) }
+    requires state.len == STATE_WORDS and seed.len == STATE_WORDS and start <= end and end <= input.len
+    requires state[MATCHED] <= 4 and state[EXAMINED] == start and state[FIRST_END] <= start
+    requires block_history(head_byte, state, seed, input, start, 1, 0)
+    ensures state[MATCHED] <= 4 and state[EXAMINED] == end and state[FIRST_END] <= end
+        and block_history(head_byte, state, seed, input, end, 1, 0)
+    terminates
+{
+    let mutable at = start
+    while at < end
+        invariant start <= at and at <= end
+        invariant state[MATCHED] <= 4 and state[EXAMINED] == at and state[FIRST_END] <= at
+        invariant block_history(head_byte, state, seed, input, at, 1, 0)
+        decreases end - at
+    {
+        head_byte(state, &input[at..at + 1])
+        at = at + 1
+        proof { assert block_history(head_byte, state, seed, input, at, 1, 0) }
+    }
+}
+
+function feed_all(state: &mutable Slice<UInt64>, seed: &Slice<UInt64>, input: &Slice<UInt8>,
+    cuts: &Slice<UInt64>) -> Bool
+    effects { read(state), write(state), read(seed), read(input), read(cuts) }
+    requires state.len == STATE_WORDS and seed.len == STATE_WORDS
+    requires seed[MATCHED] == 0 and seed[EXAMINED] == 0 and seed[FIRST_END] == 0
+    ensures if result { state[MATCHED] <= 4 and state[EXAMINED] == input.len and state[FIRST_END] <= input.len
+            and block_history(head_byte, state, seed, input, input.len, 1, 0) } else { true }
+    terminates
+{
+    state[MATCHED] = seed[MATCHED]
+    state[EXAMINED] = seed[EXAMINED]
+    state[FIRST_END] = seed[FIRST_END]
+    proof { assert block_history(head_byte, state, seed, input, 0, 1, 0) }
+    let mutable i: UInt64 = 0
+    let mutable consumed: UInt64 = 0
+    while i < cuts.len
+        invariant i <= cuts.len and consumed <= input.len
+        invariant state[MATCHED] <= 4 and state[EXAMINED] == consumed and state[FIRST_END] <= consumed
+        invariant block_history(head_byte, state, seed, input, consumed, 1, 0)
+        decreases cuts.len - i
+    {
+        let end = cuts[i]
+        if end < consumed or end > input.len { return false }
+        offer(state, seed, input, consumed, end)
+        consumed = end
+        i = i + 1
+    }
+    consumed == input.len
+}
+
+function compare_schedules(left: &mutable Slice<UInt64>, right: &mutable Slice<UInt64>,
+    seed: &Slice<UInt64>, input: &Slice<UInt8>, left_cuts: &Slice<UInt64>, right_cuts: &Slice<UInt64>) -> Bool
+    effects { read(left), write(left), read(right), write(right), read(seed), read(input), read(left_cuts), read(right_cuts) }
+    requires left.len == STATE_WORDS and right.len == STATE_WORDS and seed.len == STATE_WORDS
+    requires seed[MATCHED] == 0 and seed[EXAMINED] == 0 and seed[FIRST_END] == 0
+    ensures if result { same_elements_range(left, right, 0, STATE_WORDS) } else { true }
+    terminates
+{
+    if feed_all(left, seed, input, left_cuts) == false { return false }
+    if feed_all(right, seed, input, right_cuts) == false { return false }
+    true
+}
+
+function published_end(input: &Slice<UInt8>, cuts: &Slice<UInt64>) -> UInt64
+    imports H = Http effects { read(input), read(cuts) }
+    terminates
+{
+    let mutable offered: UInt64 = 0
+    let mutable at: UInt64 = 0
+    let mutable matched: UInt8 = 0
+    while offered < cuts.len
+        invariant offered <= cuts.len and at <= input.len and matched < 4
+        decreases cuts.len - offered
+    {
+        let end = cuts[offered]
+        if end < at or end > input.len { return 0 }
+        let scan = H.scan_head_delimiter(&input[at..end], matched)
+        if scan.complete { return at + scan.consumed }
+        matched = scan.matched
+        at = end
+        offered = offered + 1
+    }
+    0
+}
+
+function check_schedules(input: &Slice<UInt8>, first: &Slice<UInt64>, second: &Slice<UInt64>, expected: UInt64, tail: UInt64)
+    -> Bool imports H = Http effects { read(input), read(first), read(second) }
+{
+    let seed: [UInt64; 3] = [0, 0, 0]
+    if seed[MATCHED] != 0 or seed[EXAMINED] != 0 or seed[FIRST_END] != 0 { return false }
+    let mutable left: [UInt64; 3] = [0; 3]
+    let mutable right: [UInt64; 3] = [0; 3]
+    if compare_schedules(&mutable left, &mutable right, &seed, input, first, second) == false { return false }
+    left[FIRST_END] == expected and right[FIRST_END] == expected and left[MATCHED] == tail and right[MATCHED] == tail
+        and published_end(input, first) == expected and published_end(input, second) == expected
+        and H.framing_head_end(input) == expected
+}
+
+function main() -> UInt8 {
+    let left_cuts: [UInt64; 6] = [0, 1, 3, 3, 8, 14]
+    let right_cuts: [UInt64; 3] = [5, 7, 14]
+    if check_schedules(&"a\r\n\r\nb\r\n\r\ntail", &left_cuts, &right_cuts, 5, 4) == false { return 1 }
+    let overlapped: [UInt64; 4] = [2, 3, 5, 7]
+    let one_offer: [UInt64; 1] = [7]
+    if check_schedules(&"\r\r\n\r\nxy", &overlapped, &one_offer, 5, 4) == false { return 2 }
+    let partial: [UInt64; 4] = [1, 2, 3, 4]
+    let all_partial: [UInt64; 1] = [4]
+    if check_schedules(&"x\r\n\r", &partial, &all_partial, 0, 3) == false { return 3 }
+    0
+}

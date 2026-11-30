@@ -1,0 +1,270 @@
+// Copyright Bret Taylor
+
+// Typed structural forwarding exposes no content or allocation facts.
+const PACKAGE_AFFINE_FORWARD_OWNER: UnsignedWord = 171
+const PACKAGE_AFFINE_OPAQUE_OWNER: UnsignedWord = 1099511627776
+
+function package_affine_forwarded_origin(pointer: UnsignedWord) -> UnsignedWord {
+    if pointer < PACKAGE_AFFINE_OPAQUE_OWNER { return FILE_FAILURE }
+    let slot = pointer - PACKAGE_AFFINE_OPAQUE_OWNER
+    if slot >= 3 * PACKAGE_AFFINE_LOCAL_LIMIT or slot modulo 3 != 0 { return FILE_FAILURE }
+    slot / 3
+}
+
+function package_affine_product_origin(world: &Slice<UnsignedWord>, pointer: UnsignedWord)
+    -> UnsignedWord effects { read(world) } {
+    let forwarded = package_affine_forwarded_origin(pointer)
+    if forwarded != FILE_FAILURE { return forwarded }
+    package_affine_moving_origin(world, pointer)
+}
+
+function package_affine_forward_input(state: &Slice<UnsignedWord>, signature: UnsignedWord, wanted: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    let mutable index: UnsignedWord = 0
+    let mutable slot: UnsignedWord = 1
+    while index < state[signature + 1] {
+        let ty = state[signature + 8 + index]
+        if ty == wanted { return slot }
+        slot = slot + value_words(ty)
+        index = index + 1
+    }
+    0
+}
+
+function package_affine_forward_candidate(state: &Slice<UnsignedWord>, id: UnsignedWord) -> Bool effects { read(state) } {
+    let signature = function_record(id)
+    let obligation = proof_function_row(state, id)
+    if package_affine_owner_product(state, signature) == false or state[obligation] != 0
+        or package_affine_writes(state, id) { return false }
+    let mutable count: UnsignedWord = 0
+    let mutable slot: UnsignedWord = 1
+    let mutable index: UnsignedWord = 0
+    while index < state[signature + 1] {
+        let ty = state[signature + 8 + index]
+        if package_affine_supported_storage(state, ty) {
+            if package_affine_forward_input(state, signature, ty) != slot { return false }
+            count = count + 1
+        } else if package_affine_cell_type(state, ty) == false
+            and (mutable_borrow(ty) or package_affine_slice_element(state, ty) == 0) { return false };
+        slot = slot + value_words(ty)
+        index = index + 1
+    }
+    count >= 2
+}
+
+function package_affine_forward_variant(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    signature: UnsignedWord, ty: UnsignedWord, tagged: Bool, tag: UnsignedWord, first: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(plan), write(plan) } {
+    let mutable lanes: [UnsignedWord; MAX_AGGREGATE_WORDS] = [0; MAX_AGGREGATE_WORDS]
+    if package_affine_owner_variant(state, &mutable lanes, ty, tag) == false { return 0 }
+    let mutable seen: [UnsignedWord; PACKAGE_AFFINE_LOCAL_LIMIT] = [0; PACKAGE_AFFINE_LOCAL_LIMIT]
+    let mutable offset: UnsignedWord = 0
+    let mutable used = first
+    let mutable owners: UnsignedWord = 0
+    let width = value_words(ty)
+    while offset < width {
+        let lane = lanes[offset]
+        if storage_type(lane) {
+            let slot = package_affine_forward_input(state, signature, lane)
+            if slot == 0 or slot >= seen.len or seen[slot] != 0 or width - offset < 3 { return 0 }
+            seen[slot] = 1
+            let next = package_affine_instruction(plan, used, PACKAGE_AFFINE_FORWARD_OWNER, slot)
+            if next == 0 { return 0 }
+            plan[used + 2] = lane
+            // Keep all variants on a uniform width, including unused lanes.
+            let padding = package_affine_instruction(plan, next, 7, 0)
+            if padding == 0 { return 0 }
+            used = package_affine_instruction(plan, padding, 7, 0)
+            if used == 0 { return 0 }
+            owners = owners + 1
+            offset = offset + 3
+        } else {
+            let fixed = lane == 0 or tagged and offset == 0
+            let next = package_affine_instruction(plan, used,
+                if fixed { PACKAGE_AFFINE_CALL_FIXED } else { PACKAGE_AFFINE_CALL_FIELD },
+                if tagged and offset == 0 { tag } else { lane })
+            if next == 0 { return 0 }
+            if fixed == false { plan[used + 2] = package_affine_enum_count(state, lane) };
+            used = next
+            offset = offset + 1
+        }
+    }
+    if owners != package_affine_storage_parameters(state, signature) { return 0 }
+    used
+}
+
+function package_affine_forward_contract(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    id: UnsignedWord, first: UnsignedWord) -> UnsignedWord effects { read(state), read(plan), write(plan) } {
+    let signature = function_record(id)
+    let ty = state[signature + 2]
+    let tags = package_affine_owner_tags(state, ty)
+    if tags == FILE_FAILURE or tags > 16 { return 0 }
+    let width = value_words(ty)
+    let ready = package_affine_instruction(plan, first, PACKAGE_AFFINE_CALL_RESULT, 0)
+    if ready == 0 or width == 0 or width > MAX_AGGREGATE_WORDS { return 0 }
+    let mutable used = ready
+    if tags == 0 {
+        used = package_affine_forward_variant(state, plan, signature, ty, false, 0, used)
+        if used == 0 { return 0 }
+    } else {
+        used = package_affine_instruction(plan, ready, PACKAGE_AFFINE_CALL_TAGGED, tags)
+        let stride = 4 * (width + 1)
+        if used == 0 or tags > (plan.len - used) / stride { return 0 }
+        let end = used + tags * stride
+        plan[ready + 2] = stride
+        let mutable tag: UnsignedWord = 0
+        while tag < tags {
+            let next = package_affine_forward_variant(state, plan, signature, ty, true, tag, used)
+            if next != used + 4 * width { return 0 }
+            used = package_affine_instruction(plan, next, 8, end)
+            if used == 0 { return 0 }
+            tag = tag + 1
+        }
+    };
+    package_affine_instruction(plan, used, PACKAGE_AFFINE_CALL_DONE, 0)
+}
+
+function package_affine_forward_owner(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord,
+    slot: UnsignedWord, ty: UnsignedWord) -> Bool effects { read(world), write(world) } {
+    let result = world[frame + PACKAGE_AFFINE_RESULT_WIDTH]
+    if result > MAX_AGGREGATE_WORDS - 3 or world[frame + PACKAGE_AFFINE_CALL_RETURN] == 0 { return false }
+    let input = package_affine_argument(&world, frame, slot)
+    let origin = package_affine_product_origin(&world, input)
+    if origin == FILE_FAILURE or package_affine_live_owner_type(&world, frame, PACKAGE_AFFINE_POINTER_BASE + origin) != ty { return false }
+    let pointer = PACKAGE_AFFINE_OPAQUE_OWNER + 3 * origin
+    let output = frame + PACKAGE_AFFINE_RESULT_CELLS + result
+    world[output] = pointer
+    world[output + 1] = pointer + 1
+    world[output + 2] = pointer + 2
+    world[frame + PACKAGE_AFFINE_RESULT_WIDTH] = result + 3
+    true
+}
+
+// Forward an exact typed packing of owned argument cells. The typed
+// ownership pass has checked consumptions; this suffix has no effects.
+const PACKAGE_AFFINE_PACKED_OWNER: UnsignedWord = 240
+const PACKAGE_AFFINE_PACK_LOCALS: UnsignedWord = 3 * PACKAGE_AFFINE_STANDARD_NATIVE_LOCALS
+const PACKAGE_AFFINE_PACK_RESULT: UnsignedWord = 3 * MAX_AGGREGATE_WORDS
+
+function package_affine_owner_pack_cells(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, id: UnsignedWord,
+    result: &mutable Slice<UnsignedWord>) -> UnsignedWord effects { read(state), read(words), read(result), write(result) } {
+    let signature = function_record(id)
+    let obligation = proof_function_row(state, id)
+    if state[signature + 5] != 0 or package_affine_writes(state, id)
+        or package_affine_owner_product(state, signature) == false { return 0 }
+    let mutable parameter: UnsignedWord = 0
+    let mutable product = false
+    while parameter < state[signature + 1] {
+        let ty = state[signature + 8 + parameter]
+        if aggregate_type(ty) and owned_type(state, ty)
+            and package_affine_owner_input_cells(state, ty, state[signature + 7]) != 0 { product = true };
+        parameter = parameter + 1
+    }
+    let header = state[obligation + 4]
+    let end = state[obligation + 7]
+    if product == false or end > words.len or header >= end or end - header < 8
+        or (end - header) modulo 4 != 0 or words[header] != 1 { return 0 }
+    let arity = package_affine_parameter_slots(state, id)
+    let width = package_affine_result_width(state, id)
+    let locals = words[header + 2]
+    if arity == FILE_FAILURE or width == 0 or width > result.len / 3 or arity > locals or locals > PACKAGE_AFFINE_STANDARD_NATIVE_LOCALS {
+        return 0
+    }
+    let mutable scratch: [UnsignedWord; PACKAGE_AFFINE_PACK_LOCALS] = [0; PACKAGE_AFFINE_PACK_LOCALS]
+    let mutable at = header + 4
+    let mutable cells: UnsignedWord = 0
+    while at < end {
+        let op = words[at]
+        let operand = words[at + 1]
+        let auxiliary = words[at + 2]
+        if op == 4 or op == 3 {
+            if cells >= result.len / 3 or words[at + 3] != 0 { return 0 }
+            let cell = 3 * cells
+            if op == 4 {
+                if operand >= locals or auxiliary != 0 { return 0 }
+                let source = 3 * operand
+                if operand < arity {
+                    result[cell] = PACKAGE_AFFINE_ARGUMENT
+                    result[cell + 1] = operand + 1
+                    result[cell + 2] = 0
+                } else {
+                    if scratch[source] == 0 { return 0 }
+                    result[cell] = scratch[source]
+                    result[cell + 1] = scratch[source + 1]
+                    result[cell + 2] = scratch[source + 2]
+                }
+            } else {
+                if auxiliary != 0 and signed_integer_type(auxiliary) == false { return 0 }
+                result[cell] = 3
+                result[cell + 1] = operand
+                result[cell + 2] = auxiliary
+            };
+            cells = cells + 1
+        } else if op == 5 {
+            if cells == 0 or operand < arity or operand >= locals or words[at + 3] != 0 { return 0 }
+            cells = cells - 1
+            let target = 3 * operand
+            let value = 3 * cells
+            scratch[target] = result[value]
+            scratch[target + 1] = result[value + 1]
+            scratch[target + 2] = result[value + 2]
+        } else if op == 2 {
+            return if at + 4 == end and operand == width and cells == width { width } else { 0 }
+        } else if owned_marker(op) == false and (op != PROOF_STORAGE_INSTRUCTION or words[at + 3] != 0) {
+            return 0
+        };
+        at = at + 4
+    }
+    0
+}
+
+function package_affine_owner_pack_shape(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>,
+    id: UnsignedWord) -> Bool effects { read(state), read(words) } {
+    let mutable cells: [UnsignedWord; PACKAGE_AFFINE_PACK_RESULT] = [0; PACKAGE_AFFINE_PACK_RESULT]
+    package_affine_owner_pack_cells(state, words, id, &mutable cells) != 0
+}
+
+function package_affine_owner_pack_contract(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>,
+    plan: &mutable Slice<UnsignedWord>, id: UnsignedWord, first: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(words), read(plan), write(plan) } {
+    let mutable cells: [UnsignedWord; PACKAGE_AFFINE_PACK_RESULT] = [0; PACKAGE_AFFINE_PACK_RESULT]
+    let width = package_affine_owner_pack_cells(state, words, id, &mutable cells)
+    if width == 0 { return 0 }
+    let mutable lane: UnsignedWord = 0
+    let obligation = proof_function_row(state, id)
+    let scope = PackageAffineGhost { id: id, slots: package_affine_parameter_slots(state, id), current: false,
+        snapshot: false, bound: false, projected: false }
+    let mutable used = if state[obligation] == 0 { first }
+        else { package_affine_model_requirements(state, plan, &scope, state[obligation], first, 0) }
+    if used == 0 { return 0 }
+    while lane < width {
+        let slot = 3 * lane
+        let next = package_affine_instruction(plan, used, cells[slot], cells[slot + 1])
+        if next == 0 { return 0 }
+        plan[used + 2] = cells[slot + 2]
+        used = next
+        lane = lane + 1
+    }
+    let packed = package_affine_instruction(plan, used, PACKAGE_AFFINE_PACKED_OWNER, width)
+    if packed == 0 { return 0 }
+    package_affine_instruction(plan, packed, PACKAGE_AFFINE_CALL_DONE, 0)
+}
+
+function package_affine_owner_pack_result(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord,
+    width: UnsignedWord) -> Bool effects { read(world), write(world) } {
+    let height = world[frame + 1]
+    if width == 0 or width > height or width > MAX_AGGREGATE_WORDS or world[frame + PACKAGE_AFFINE_CALL_RETURN] == 0 {
+        return false
+    }
+    let first = height - width
+    let mutable lane: UnsignedWord = 0
+    while lane < width {
+        let value = world[frame + PACKAGE_AFFINE_STACK + first + lane]
+        if value == 0 { return false }
+        world[frame + PACKAGE_AFFINE_RESULT_CELLS + lane] = value
+        lane = lane + 1
+    }
+    world[frame + 1] = first
+    world[frame + PACKAGE_AFFINE_RESULT_WIDTH] = width
+    true
+}

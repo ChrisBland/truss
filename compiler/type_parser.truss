@@ -1,0 +1,245 @@
+// Copyright Bret Taylor
+
+// Type syntax is evaluated bottom-up with an explicit continuation stack.
+// The eight type arguments in an application are the language's arity, not
+// a limit on nesting. Scratch exhaustion retries the enclosing parser attempt.
+const TYPE_FRAME_WORDS: UnsignedWord = 16
+const TYPE_ARRAY: UnsignedWord = 1
+const TYPE_REFERENCE: UnsignedWord = 2
+const TYPE_SLICE: UnsignedWord = 3
+const TYPE_STORAGE: UnsignedWord = 4
+const TYPE_MUTEX: UnsignedWord = 5
+const TYPE_CHANNEL: UnsignedWord = 6
+const TYPE_OPTION: UnsignedWord = 7
+const TYPE_RESULT: UnsignedWord = 8
+const TYPE_APPLICATION: UnsignedWord = 9
+
+record TypeHead { value: UnsignedWord, kind: UnsignedWord, argument: UnsignedWord, arity: UnsignedWord }
+
+function type_head_value(value: UnsignedWord) -> TypeHead {
+    TypeHead { value: value, kind: 0, argument: 0, arity: 0 }
+}
+
+function type_head_constructor(kind: UnsignedWord, argument: UnsignedWord, arity: UnsignedWord) -> TypeHead {
+    TypeHead { value: 0, kind: kind, argument: argument, arity: arity }
+}
+
+function type_named_head(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, id: UnsignedWord,
+) -> TypeHead effects { read(input), read(tokens), read(state), write(state) } {
+    let row = aggregate_layout(&state, id)
+    let arity = generic_record_arity(&state, row)
+    if accept(tokens, state, '<') {
+        if arity == 0 { return type_head_value(parse_error_at(state, 24, state[row])) }
+        return type_head_constructor(TYPE_APPLICATION, id, arity)
+    }
+    if arity != 0 { return type_head_value(parse_error_at(state, 24, state[row])) }
+    if state[PARSER_LOGICAL_DECLARATIONS] != 0 {
+        let empty: [UnsignedWord; 1] = [0]
+        return type_head_value(package_logical_named_type(state, id, &empty[0..0]))
+    }
+    type_head_value(resolve_type_layout(input, tokens, state, id))
+}
+
+function type_read_head(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> TypeHead effects { read(input), read(tokens), read(state), write(state) } {
+    if state[PARSER_LOGICAL_DECLARATIONS] != 0 { return package_logical_type_head(input, tokens, state) }
+    if accept(tokens, state, '(') { return type_head_value(if accept(tokens, state, ')') { 1 } else { 0 }) }
+    if accept(tokens, state, '[') { return type_head_constructor(TYPE_ARRAY, 0, 1) }
+    if accept(tokens, state, '&') {
+        let mutable changeable = false
+        if token_is(input, tokens, state[0], &"mutable") { state[0] = state[0] + 1; changeable = true }
+        if token_is(input, tokens, state[0], &"Cancellation") {
+            if changeable { return type_head_value(parse_error(state, 38)) }
+            state[0] = state[0] + 1
+            return type_head_value(CANCELLATION_TOKEN_TYPE)
+        }
+        let flags: UnsignedWord = if changeable { 1 } else { 0 }
+        if token_is(input, tokens, state[0], &"Slice") {
+            state[0] = state[0] + 1
+            if accept(tokens, state, '<') == false { return type_head_value(0) }
+            return type_head_constructor(TYPE_SLICE, flags, 1)
+        }
+        return type_head_constructor(TYPE_REFERENCE, flags, 1)
+    }
+    let at = state[0]
+    let parameter = active_generic_type(input, tokens, &state, at)
+    if parameter != 0 { state[0] = at + 1; return type_head_value(parameter) }
+    if token_is(input, tokens, at, &"ByteRegion") { state[0] = at + 1; return type_head_value(BYTE_REGION_TYPE) }
+    let storage = token_is(input, tokens, at, &"Storage") and token_kind(tokens, state[1], at + 1) == '<'
+    let mutex = token_is(input, tokens, at, &"Mutex") and token_kind(tokens, state[1], at + 1) == '<'
+    let channel = named_channel_type(input, tokens, at)
+    if storage or mutex or channel != 0 {
+        state[0] = at + 1
+        let error: UnsignedWord = if storage { 35 } else if mutex { 39 } else { 40 }
+        if accept(tokens, state, '<') == false { return type_head_value(parse_error(state, error)) }
+        let kind = if storage { TYPE_STORAGE } else if mutex { TYPE_MUTEX } else { TYPE_CHANNEL }
+        return type_head_constructor(kind, channel, 1)
+    }
+    let intrinsic = intrinsic_enum_kind(input, tokens, at)
+    if intrinsic != 0 {
+        state[0] = at + 1
+        return type_head_value(intrinsic_enum_layout(state, intrinsic, intrinsic_enum_count(intrinsic)))
+    }
+    if token_kind(tokens, state[1], at + 1) == '.' {
+        let associated = associated_layout(input, tokens, &state, at, at + 2)
+        if associated == 0 { return type_head_value(parse_error_at(state, 16, at)) }
+        state[0] = at + 3
+        return type_named_head(input, tokens, state, associated - 1)
+    }
+    let scalar = scalar_type(input, tokens, at)
+    if scalar != 0 { state[0] = at + 1; return type_head_value(scalar) }
+    let option = token_is(input, tokens, at, &"Option")
+    let result = token_is(input, tokens, at, &"Result")
+    if option or result {
+        state[0] = at + 1
+        if accept(tokens, state, '<') == false { return type_head_value(parse_error(state, 12)) }
+        return type_head_constructor(if option { TYPE_OPTION } else { TYPE_RESULT }, 0, if option { 1 } else { 2 })
+    }
+    let named = find_layout(input, tokens, &state, at)
+    if named == 0 { return type_head_value(0) }
+    state[0] = at + 1
+    type_named_head(input, tokens, state, named - 1)
+}
+
+function type_finish_unary(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    frame: UnsignedWord, element: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let kind = state[frame + 1]
+    let argument = state[frame + 2]
+    if state[PARSER_LOGICAL_DECLARATIONS] != 0 {
+        let first = state[frame + 3]
+        return package_logical_unary(tokens, state, kind, first, element)
+    }
+    if declaration_type_parameter(element) or kind != TYPE_REFERENCE and nominal_without_layout(element) {
+        return parse_error(state, 12)
+    }
+    if kind == TYPE_ARRAY {
+        if integer_type(element) == false and record_sequence_element(&state, element) == false { return 0 }
+        if accept(tokens, state, ';') == false { return 0 }
+        let length = parse_length(input, tokens, state)
+        if length.ty == 0 or length.value > WORKSPACE_MAX_WORDS or accept(tokens, state, ']') == false { return 0 }
+        return array_code(state, element, length.value)
+    }
+    if kind == TYPE_REFERENCE {
+        if owning_record(&state, element) and opaque_type(&state, element) == false { return parse_error(state, 29) }
+        if aggregate_type(element) == false or enum_type(&state, element) { return 0 }
+        return reference_code(element, argument != 0)
+    }
+    if kind == TYPE_SLICE {
+        if integer_type(element) == false and record_sequence_element(&state, element) == false { return 0 }
+        if accept(tokens, state, '>') == false { return 0 }
+        return slice_code(element, argument != 0)
+    }
+    if kind == TYPE_STORAGE {
+        if heap_element(&state, element) == false or accept(tokens, state, '>') == false { return parse_error(state, 35) }
+        return storage_code(element)
+    }
+    if kind == TYPE_MUTEX {
+        if mutex_state_type(&state, element) == false or accept(tokens, state, '>') == false { return parse_error(state, 39) }
+        return mutex_code(element)
+    }
+    if kind == TYPE_CHANNEL {
+        if channel_element_valid(&state, element) == false or accept(tokens, state, '>') == false { return parse_error(state, 40) }
+        return channel_layout(state, argument, element)
+    }
+    if kind == TYPE_OPTION {
+        if array_type(element) or borrowed_type(element) or accept(tokens, state, '>') == false { return parse_error(state, 12) }
+        return anonymous_layout(state, 1, element, 0)
+    }
+    if kind == TYPE_RESULT {
+        if array_type(element) or borrowed_type(element) or accept(tokens, state, '>') == false { return parse_error(state, 12) }
+        return anonymous_layout(state, 2, state[frame + 3], element)
+    }
+    0
+}
+
+function type_finish_application(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, frame: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let arity = state[frame + 4]
+    let mutable arguments: [UnsignedWord; GENERIC_TYPE_ARITY] = [0; GENERIC_TYPE_ARITY]
+    let mutable index: UnsignedWord = 0
+    while index < arity { arguments[index] = state[frame + 5 + index]; index = index + 1 }
+    if state[PARSER_LOGICAL_DECLARATIONS] != 0 {
+        let named = state[frame + 2]
+        return package_logical_named_type(state, named, &arguments[0..arity])
+    }
+    let instance = reserve_record_instance(state, state[frame + 2], &arguments[0..arity])
+    if instance == 0 { return 0 }
+    resolve_type_layout(input, tokens, state, instance - 1)
+}
+
+// On a requested layout dependency, the caller may retain the surrounding
+// type continuation and resume with the child's resolved type. The consumed
+// application frame is released before suspension, so each token is parsed
+// once even for deeply nested applications in a record body.
+record TypeWalkResult { value: UnsignedWord, frame: UnsignedWord }
+
+function type_parse_continue(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    initial_frame: UnsignedWord, initial_value: UnsignedWord,
+) -> TypeWalkResult effects { read(input), read(tokens), read(state), write(state) } {
+    let mutable frame = initial_frame
+    let mutable value = initial_value
+    while true {
+        if value == 0 {
+            let head = type_read_head(input, tokens, state)
+            if head.value != 0 { value = head.value }
+            else {
+                if head.kind == 0 { return TypeWalkResult { value: 0, frame: frame } }
+                let next = parser_allocate_scratch(state, TYPE_FRAME_WORDS)
+                if next == 0 { return TypeWalkResult { value: 0, frame: frame } }
+                state[next] = frame
+                state[next + 1] = head.kind
+                state[next + 2] = head.argument
+                state[next + 4] = head.arity
+                frame = next
+            };
+        } else {
+            if frame == 0 { return TypeWalkResult { value: value, frame: frame } }
+            let kind = state[frame + 1]
+            let previous = state[frame]
+            let logical = state[PARSER_LOGICAL_DECLARATIONS] != 0
+            if kind == TYPE_RESULT and state[frame + 3] == 0 {
+                if logical == false and (nominal_without_layout(value) or declaration_type_parameter(value)
+                        or array_type(value) or borrowed_type(value)) or accept(tokens, state, ',') == false {
+                    return TypeWalkResult { value: parse_error(state, 12), frame: frame }
+                }
+                state[frame + 3] = value
+                value = 0
+            } else if kind == TYPE_APPLICATION {
+                if logical == false and (value <= 1 or nominal_without_layout(value)
+                        or declaration_type_parameter(value) or borrowed_type(value)) {
+                    return TypeWalkResult { value: parse_error(state, 24), frame: frame }
+                }
+                let count = state[frame + 3]
+                let arity = state[frame + 4]
+                state[frame + 5 + count] = value
+                state[frame + 3] = count + 1
+                if count + 1 < arity {
+                    if accept(tokens, state, ',') == false { return TypeWalkResult { value: parse_error(state, 24), frame: frame } }
+                    value = 0
+                } else {
+                    accept(tokens, state, ',');
+                    if accept(tokens, state, '>') == false { return TypeWalkResult { value: parse_error(state, 24), frame: frame } }
+                    value = type_finish_application(input, tokens, state, frame)
+                    parser_release_scratch(state, frame)
+                    frame = previous
+                    if value == 0 { return TypeWalkResult { value: 0, frame: frame } }
+                };
+            } else {
+                value = type_finish_unary(input, tokens, state, frame, value)
+                if value == 0 { return TypeWalkResult { value: 0, frame: frame } }
+                parser_release_scratch(state, frame)
+                frame = previous
+            };
+        };
+    }
+    TypeWalkResult { value: 0, frame: frame }
+}
+
+function type_parse_walk(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let result = type_parse_continue(input, tokens, state, 0, 0)
+    result.value
+}

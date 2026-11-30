@@ -1,0 +1,169 @@
+record ParkedSlot { id: UInt64, generation: UInt64, owner: SqlOwnedPool.Parked }
+record BorrowedSlot { id: UInt64, generation: UInt64, owner: SqlOwnedPool.DirtyLease }
+
+function open_slot(id: UInt64) -> Result<ParkedSlot, UInt8>
+    imports P = SqlPool, O = SqlOwnedPool effects { host_io }
+{
+    let opened = match O.open(&":memory:\0") {
+        PoolOpened(available) => available,
+        PoolOpenInvalid => { return Error(1) },
+        PoolOpenFailed => { return Error(2) },
+    }
+    let vacant = P.new_slot(id)
+    let offered = P.offer(&vacant)
+    if offered.applied == false { O.close(opened); return Error(3) }
+    Success(ParkedSlot { id: offered.slot.id, generation: offered.slot.generation, owner: opened })
+}
+
+function borrow_slot(available: ParkedSlot) -> Result<BorrowedSlot, UInt8>
+    imports P = SqlPool, O = SqlOwnedPool effects { host_io }
+{
+    let prior = P.PoolSlot { id: available.id, generation: available.generation, phase: 1 }
+    match P.checkout(&prior) {
+        PoolAcquired(slot, _) => match O.begin(O.checkout(available.owner)) {
+            PoolStarted(dirty) => Success(BorrowedSlot { id: slot.id, generation: slot.generation, owner: dirty }),
+            PoolBeginFailed => Error(4),
+        },
+        PoolUnavailable(_) => { O.close(available.owner); Error(5) },
+    }
+}
+
+function marked(id: UInt64, sql: &Slice<UInt8>) -> Result<BorrowedSlot, UInt8>
+    imports O = SqlOwnedPool effects { host_io, read(sql) }
+{
+    let available = try open_slot(id)
+    let borrowed = try borrow_slot(available)
+    command(borrowed, sql, 6)
+}
+
+function command(borrowed: BorrowedSlot, sql: &Slice<UInt8>, failure: UInt8) -> Result<BorrowedSlot, UInt8>
+    imports O = SqlOwnedPool effects { host_io, read(sql) }
+{
+    match execute_query(borrowed.owner, sql) {
+        PoolCommand(changed) => Success(BorrowedSlot { id: borrowed.id, generation: borrowed.generation, owner: changed }),
+        PoolInteger(owner, _) => { O.retire_dirty(owner); Error(failure) },
+        PoolDispatchFailed => Error(failure),
+    }
+}
+
+function finish_clean(borrowed: BorrowedSlot) -> Result<ParkedSlot, UInt8>
+    imports P = SqlPool, O = SqlOwnedPool effects { host_io }
+{
+    let parked = match O.commit(borrowed.owner) {
+        PoolResetClean(owner) => owner,
+        PoolResetUnknown => { return Error(7) },
+        PoolResetFailed => { return Error(7) },
+    }
+    let slot = P.PoolSlot { id: borrowed.id, generation: borrowed.generation, phase: 2 }
+    let ticket = P.PoolLease { slot_id: borrowed.id, generation: borrowed.generation }
+    match P.give_back(&slot, &ticket, true) {
+        PoolReturnKeep(next) => Success(ParkedSlot { id: next.id, generation: next.generation, owner: parked }),
+        PoolReturnClose(_) => { O.close(parked); Error(8) },
+        PoolReturnRejected(_) => { O.close(parked); Error(9) },
+    }
+}
+
+function finish_dirty(borrowed: BorrowedSlot) -> Bool
+    imports P = SqlPool, O = SqlOwnedPool effects { host_io }
+{
+    O.retire_dirty(borrowed.owner)
+    let slot = P.PoolSlot { id: borrowed.id, generation: borrowed.generation, phase: 2 }
+    let ticket = P.PoolLease { slot_id: borrowed.id, generation: borrowed.generation }
+    match P.give_back(&slot, &ticket, false) {
+        PoolReturnClose(next) => next.phase == 0 and next.id == borrowed.id,
+        PoolReturnKeep(_) => false,
+        PoolReturnRejected(_) => false,
+    }
+}
+
+function rejects_return(slot: &P.PoolSlot, ticket: &P.PoolLease) -> Bool
+    imports P = SqlPool effects { read(slot), read(ticket) }
+    requires slot.phase <= 3
+{
+    match P.give_back(slot, ticket, true) {
+        PoolReturnRejected(prior) => prior.generation == slot.generation and prior.id == slot.id and prior.phase == 2,
+        PoolReturnKeep(_) => false,
+        PoolReturnClose(_) => false,
+    }
+}
+
+function main() -> UInt8 imports P = SqlPool, O = SqlOwnedPool effects { host_io } {
+    let left = match marked(71, &"CREATE TEMP TABLE marker AS SELECT 71 AS value") {
+        Success(lease) => lease,
+        Error(code) => { return code },
+    }
+    let right = match marked(72, &"CREATE TEMP TABLE marker AS SELECT -72 AS value") {
+        Success(lease) => lease,
+        Error(code) => { O.retire_dirty(left.owner); return code },
+    }
+    let right_slot = P.PoolSlot { id: right.id, generation: right.generation, phase: 2 }
+    let left_ticket = P.PoolLease { slot_id: left.id, generation: left.generation }
+    if rejects_return(&right_slot, &left_ticket) == false {
+        O.retire_dirty(left.owner)
+        O.retire_dirty(right.owner)
+        return 10
+    }
+    let parked = match finish_clean(left) {
+        Success(lease) => lease,
+        Error(code) => { O.retire_dirty(right.owner); return code },
+    }
+    let left_again = match borrow_slot(parked) {
+        Success(lease) => lease,
+        Error(code) => { O.retire_dirty(right.owner); return code },
+    }
+    if left_again.generation != 2 {
+        O.retire_dirty(left_again.owner)
+        O.retire_dirty(right.owner)
+        return 11
+    }
+    let left_checked = match check_marker(left_again, 71, 12) {
+        Success(lease) => lease,
+        Error(code) => { O.retire_dirty(right.owner); return code },
+    }
+    let right_checked = match check_marker(right, -72, 13) {
+        Success(lease) => lease,
+        Error(code) => { O.retire_dirty(left_checked.owner); return code },
+    }
+    let final_parked = match finish_clean(left_checked) {
+        Success(lease) => lease,
+        Error(code) => { O.retire_dirty(right_checked.owner); return code },
+    }
+    O.close(final_parked.owner)
+    if finish_dirty(right_checked) == false { return 14 }
+    if rejects_noninteger() { 0 } else { 15 }
+}
+
+function check_marker(loan: BorrowedSlot, expected: Int64, failure: UInt8) -> Result<BorrowedSlot, UInt8>
+    imports O = SqlOwnedPool effects { host_io }
+{
+    match execute_query(loan.owner, &"SELECT value FROM marker") {
+        PoolInteger(owner, value) => {
+            if value == expected {
+                return Success(BorrowedSlot { id: loan.id, generation: loan.generation, owner: owner })
+            }
+            O.retire_dirty(owner)
+            Error(failure)
+        },
+        PoolCommand(owner) => { O.retire_dirty(owner); Error(failure) },
+        PoolDispatchFailed => Error(failure),
+    }
+}
+
+function rejects_noninteger() -> Bool imports O = SqlOwnedPool effects { host_io } {
+    let parked = match open_slot(73) { Success(owner) => owner, Error(_) => { return false } }
+    let loan = match borrow_slot(parked) { Success(owner) => owner, Error(_) => { return false } }
+    match execute_query(loan.owner, &"SELECT NULL") {
+        PoolInteger(owner, _) => { O.retire_dirty(owner); false },
+        PoolCommand(owner) => { O.retire_dirty(owner); false },
+        PoolDispatchFailed => true,
+    }
+}
+
+function execute_query(lease: O.DirtyLease, query: &Slice<UInt8>) -> O.PoolDispatch
+    imports O = SqlOwnedPool effects { host_io, read(query) }
+{
+    match O.prepare(lease, query) {
+        PoolPrepared(statement) => O.execute(statement),
+        PoolPrepareFailed => PoolDispatchFailed,
+    }
+}

@@ -1,0 +1,207 @@
+record Trial<Key, Value> {
+    first: Key, second: Key, third: Key, missing: Key,
+    initial: Value, retained: Value, latest: Value, replacement: Value,
+    failure_base: UInt8,
+}
+
+function observed<Key, Value>(
+    rows: &Slice<M.ScalarEntry<Key, Value>>, buckets: &Slice<M.ScalarBucket>, key: Key, value: Value,
+) -> Bool imports M = ScalarMap effects { read(rows), read(buckets) }
+    terminates
+{
+    match M.probe<Key, Value>(rows, buckets, key) {
+        Some(found) => {
+            proof {
+                assert found.index < rows.len
+                assert rows[found.index].key == key
+                assert rows[found.index].value == found.value
+            }
+            found.value == value
+        },
+        None => false,
+    }
+}
+
+function missing_at<Key, Value>(
+    rows: &Slice<M.ScalarEntry<Key, Value>>, buckets: &Slice<M.ScalarBucket>, key: Key, witness: UInt64,
+) -> Bool imports M = ScalarMap effects { read(rows), read(buckets) }
+    requires witness < rows.len
+    terminates
+{
+    match M.lookup<Key, Value>(rows, buckets, key) {
+        Some(_) => false,
+        None => {
+            proof { assert instantiate(index, rows.len, rows[index].key != key, witness) }
+            true
+        },
+    }
+}
+
+function rollback<Key, Value>(
+    rows: &Slice<M.ScalarEntry<Key, Value>>, buckets: &Slice<M.ScalarBucket>, trial: Trial<Key, Value>, phase: UInt8,
+) -> Bool imports M = ScalarMap effects { read(rows), read(buckets) } terminates
+{
+    if phase == 0 { return rows.len == 0 }
+    if phase == 1 {
+        return rows.len == 1 and observed<Key, Value>(rows, buckets, trial.first, trial.initial)
+    }
+    rows.len == 2 and observed<Key, Value>(rows, buckets, trial.first, trial.replacement)
+        and observed<Key, Value>(rows, buckets, trial.second, trial.retained)
+}
+
+function grow<Key, Value>(
+    table: M.ScalarTable<Key, Value>, key: Key, value: Value, trial: Trial<Key, Value>, phase: UInt8,
+) -> Result<M.ScalarTable<Key, Value>, UInt8> imports M = ScalarMap effects { host_io }
+    requires trial.failure_base < 250 and phase <= 2
+{
+    match M.put<Key, Value>(table.rows, table.buckets, key, value, 4) {
+        Success(update) => {
+            let ready: M.ScalarTable<Key, Value> = M.ScalarTable { rows: update.rows, buckets: update.buckets }
+            if update.replaced { M.close<Key, Value>(ready); return Error(31) }
+            Success(ready)
+        },
+        Error(failure) => {
+            let original = failure.original
+            let buckets = failure.buckets
+            let valid = rollback<Key, Value>(&original, &buckets, trial, phase)
+            M.close<Key, Value>(M.ScalarTable { rows: original, buckets: buckets })
+            if valid == false or failure.reason != OutOfMemory { return Error(32) }
+            Error(trial.failure_base + phase)
+        },
+    }
+}
+
+function replace_full<Key, Value>(
+    table: M.ScalarTable<Key, Value>, trial: Trial<Key, Value>,
+) -> Result<M.ScalarTable<Key, Value>, UInt8> imports M = ScalarMap effects { host_io }
+{
+    match M.put<Key, Value>(table.rows, table.buckets, trial.first, trial.replacement, 0) {
+        Success(update) => {
+            let ready: M.ScalarTable<Key, Value> = M.ScalarTable { rows: update.rows, buckets: update.buckets }
+            if update.replaced and update.index == 0 { Success(ready) }
+            else { M.close<Key, Value>(ready); Error(33) }
+        },
+        Error(failure) => {
+            M.close<Key, Value>(M.ScalarTable { rows: failure.original, buckets: failure.buckets })
+            Error(34)
+        },
+    }
+}
+
+function reject_full<Key, Value>(
+    rows: Storage<M.ScalarEntry<Key, Value>>, buckets: Storage<M.ScalarBucket>, trial: Trial<Key, Value>,
+) -> Result<M.ScalarTable<Key, Value>, UInt8> imports M = ScalarMap effects { host_io }
+{
+    match M.put<Key, Value>(rows, buckets, trial.missing, trial.initial, 3) {
+        Success(update) => {
+            M.close<Key, Value>(M.ScalarTable { rows: update.rows, buckets: update.buckets })
+            Error(35)
+        },
+        Error(failure) => {
+            proof {
+                assert same_elements(failure.original, old(rows))
+                assert same_elements(failure.buckets, old(buckets))
+                assert same_allocation(failure.buckets, old(buckets))
+            }
+            let original: M.ScalarTable<Key, Value> = M.ScalarTable { rows: failure.original, buckets: failure.buckets }
+            if failure.reason == SizeOverflow { Success(original) }
+            else { M.close<Key, Value>(original); Error(36) }
+        },
+    }
+}
+
+function inspect_remove<Key, Value>(
+    table: M.ScalarTable<Key, Value>, trial: Trial<Key, Value>,
+) -> UInt8 imports M = ScalarMap effects { host_io }
+{
+    let rows = table.rows
+    let buckets = table.buckets
+    if rows.len != 3 {
+        M.close<Key, Value>(M.ScalarTable { rows: rows, buckets: buckets })
+        return 37
+    }
+    let found = observed<Key, Value>(&rows, &buckets, trial.first, trial.replacement)
+    let retained = observed<Key, Value>(&rows, &buckets, trial.second, trial.retained)
+    let latest = observed<Key, Value>(&rows, &buckets, trial.third, trial.latest)
+    let missing = missing_at<Key, Value>(&rows, &buckets, trial.missing, 1)
+    let taken = M.remove_at<Key, Value>(rows, buckets, 0)
+    let left = taken.rows
+    let index = taken.buckets
+    let moved = observed<Key, Value>(&left, &index, trial.third, trial.latest)
+    let other = observed<Key, Value>(&left, &index, trial.second, trial.retained)
+    let deleted = missing_at<Key, Value>(&left, &index, trial.first, 0)
+    M.close<Key, Value>(M.ScalarTable { rows: left, buckets: index })
+    if found == false or retained == false or latest == false or missing == false { return 38 }
+    if taken.key == trial.first and taken.value == trial.replacement and moved and other and deleted { 0 } else { 39 }
+}
+
+function exercise<Key, Value>(trial: Trial<Key, Value>)
+    -> Result<UInt8, UInt8> imports M = ScalarMap effects { host_io }
+    requires trial.failure_base < 250
+{
+    let empty = match M.empty<Key, Value>() { Success(owner) => owner, Error(_) => { return Error(1) } }
+    let first = try grow<Key, Value>(empty, trial.first, trial.initial, trial, 0)
+    let full = try grow<Key, Value>(first, trial.second, trial.retained, trial, 1)
+    let replaced = try replace_full<Key, Value>(full, trial)
+    let collisions = try grow<Key, Value>(replaced, trial.third, trial.latest, trial, 2)
+    let original = try reject_full<Key, Value>(collisions.rows, collisions.buckets, trial)
+    Success(inspect_remove<Key, Value>(original, trial))
+}
+
+function stale_compare(rows: &Slice<M.ScalarEntry<UInt16, UInt8>>, buckets: &Slice<M.ScalarBucket>)
+    -> Bool imports M = ScalarMap effects { read(rows), read(buckets) }
+{
+    let first = match M.lookup<UInt16, UInt8>(rows, buckets, 17) {
+        Some(hit) => hit.index == 0 and hit.value == 3,
+        None => false,
+    }
+    // The same stale chain hides a live colliding key.
+    let recovered = match M.lookup<UInt16, UInt8>(rows, buckets, 33) {
+        Some(hit) => hit.index == 2 and hit.value == 19,
+        None => false,
+    }
+    first and recovered
+}
+
+function stale_index() -> UInt8 imports M = ScalarMap effects { host_io } {
+    let mutable rows = match allocate<M.ScalarEntry<UInt16, UInt8>>(3) {
+        Success(owner) => owner,
+        Error(_) => { return 4 },
+    }
+    let mutable buckets = match allocate<M.ScalarBucket>(4) {
+        Success(owner) => owner,
+        Error(_) => { release_storage(rows); return 5 },
+    }
+    let first = initialize_next(rows, M.ScalarEntry { key: 17, value: 3 })
+    let duplicate = initialize_next(rows, M.ScalarEntry { key: 17, value: 254 })
+    let colliding = initialize_next(rows, M.ScalarEntry { key: 33, value: 19 })
+    proof { assert first and duplicate and colliding }
+    let empty = M.ScalarBucket { head: 0, next: 0 }
+    let before = initialize_next(buckets, empty)
+    // Bucket 1 skips the earliest duplicate and loops at the later one.
+    let stale = initialize_next(buckets, M.ScalarBucket { head: 2, next: 2 })
+    let other = initialize_next(buckets, empty)
+    let last = initialize_next(buckets, empty)
+    proof { assert before and stale and other and last }
+    let checked = stale_compare(&rows, &buckets)
+    M.close<UInt16, UInt8>(M.ScalarTable { rows: rows, buckets: buckets })
+    if checked { 0 } else { 2 }
+}
+
+function main() -> UInt8 effects { host_io } {
+    let stale = stale_index()
+    if stale != 0 { return stale }
+    let narrow: Trial<UInt16, UInt8> = Trial {
+        first: UInt16(17), second: UInt16(33), third: UInt16(49), missing: UInt16(65),
+        initial: UInt8(3), retained: UInt8(254), latest: UInt8(7), replacement: UInt8(99),
+        failure_base: UInt8(10),
+    }
+    let initial = match exercise<UInt16, UInt8>(narrow) { Success(code) => code, Error(code) => code }
+    if initial != 0 { return initial }
+    let wide: Trial<UInt64, UInt32> = Trial {
+        first: UInt64(4294967313), second: UInt64(4294967329), third: UInt64(17), missing: UInt64(49),
+        initial: UInt32(3), retained: UInt32(305419896), latest: UInt32(65537), replacement: UInt32(4000000001),
+        failure_base: UInt8(20),
+    }
+    match exercise<UInt64, UInt32>(wide) { Success(code) => code, Error(code) => code }
+}

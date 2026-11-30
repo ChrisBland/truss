@@ -1,0 +1,170 @@
+const READY: UInt8 = 0
+const EXPIRED: UInt8 = 4
+const TRANSPORT: UInt8 = 10
+const MALFORMED: UInt8 = 13
+const TCP_LIMIT: UnsignedWord = 4096
+
+function now() -> Option<UnsignedWord> imports C = Clock effects { host_io } {
+    match C.monotonic_nanoseconds() { Reading(value) => Some(value), ClockUnavailable => None }
+}
+
+function tcp_write(stream: &mutable T.Stream, bytes: &Slice<UInt8>, deadline: UnsignedWord)
+    -> UInt8 imports T = Tcp effects { host_io, read(stream), write(stream), read(bytes) }
+    ensures result == READY or result == EXPIRED or result == TRANSPORT
+{
+    let mutable at: UnsignedWord = 0
+    while at < bytes.len invariant at <= bytes.len {
+        match T.send_until(stream, &bytes[at..bytes.len], deadline) {
+            Transferred(count) => {
+                if count == 0 or count > bytes.len - at { return TRANSPORT }
+                at = at + count
+            },
+            TransferTimedOut => { return EXPIRED },
+            TransferFailed(_) => { return TRANSPORT }, PeerClosed => { return TRANSPORT },
+        };
+    }
+    READY
+}
+
+function tcp_read(stream: &mutable T.Stream, bytes: &mutable Slice<UInt8>, deadline: UnsignedWord)
+    -> UInt8 imports T = Tcp effects { host_io, read(stream), write(stream), write(bytes) }
+    ensures result == READY or result == EXPIRED or result == TRANSPORT or result == MALFORMED
+{
+    let mutable at: UnsignedWord = 0
+    while at < bytes.len invariant at <= bytes.len {
+        match T.receive_until(stream, &mutable bytes[at..bytes.len], deadline) {
+            Transferred(count) => {
+                if count == 0 or count > bytes.len - at { return TRANSPORT }
+                at = at + count
+            },
+            TransferTimedOut => { return EXPIRED },
+            TransferFailed(_) => { return TRANSPORT }, PeerClosed => { return MALFORMED },
+        };
+    }
+    READY
+}
+
+function deadline_after(delay: UnsignedWord) -> Option<UnsignedWord> effects { host_io } {
+    match now() {
+        Some(at) => { if delay <= 18446744073709551615 - at { Some(at + delay) } else { None } },
+        None => None,
+    }
+}
+
+function send_dns(socket: &U.Socket, peer: &U.UdpEndpoint, message: &Slice<UInt8>) -> Bool
+    imports U = Udp effects { host_io, read(socket), read(peer), read(message) } {
+    let address = U.UdpEndpoint {
+        family: peer.family, high: peer.high, low: peer.low, scope: peer.scope, port: peer.port,
+    }
+    match U.send(socket, address, message) { UdpSent => true, UdpSendFailed(_) => false }
+}
+
+function absent(err: U.UdpError) -> Bool imports U = Udp {
+    match err {
+        UdpWouldBlock => true, UdpInterrupted => true,
+        UdpClosed => false, UdpInvalidEndpoint => false, UdpTooLarge => false, UdpSystem(_) => false,
+    }
+}
+
+function close_dns_stream(stream: T.Stream) -> () imports T = Tcp effects { host_io } {
+    T.close_stream(stream);
+}
+
+function untouched(output: &Slice<UInt8>) -> Bool effects { read(output) } {
+    let mutable at: UnsignedWord = 0
+    while at < output.len invariant at <= output.len {
+        if output[at] != 165 { return false }
+        at = at + 1
+    }
+    true
+}
+
+function reap(pool: &mutable W.Pool) -> UInt8 imports W = ProcessWorkers
+    effects { host_io, read(pool), write(pool) } {
+    let deadline = match deadline_after(2000000000) { Some(value) => value, None => { return 18 } }
+    while true {
+        let at = match now() { Some(value) => value, None => { return 18 } }
+        if at >= deadline { return 18 }
+        match W.poll(pool) {
+            Running => { if W.pause(1) == false { return 18 } },
+            Exited(code) => { return code },
+            WaitFailed(_) => { return 18 },
+        };
+    }
+    18
+}
+
+function close_socket(socket: U.Socket) -> () imports U = Udp effects { host_io } {
+    U.close(socket);
+}
+
+function close_workers(pool: W.Pool) -> () imports W = ProcessWorkers effects { host_io } {
+    W.close(pool);
+}
+
+function close_listener(listener: T.Listener) -> () imports T = Tcp effects { host_io } {
+    T.close_listener(listener);
+}
+
+
+function wait_query(socket: &U.Socket, output: &mutable Slice<UInt8>, deadline: UnsignedWord) -> Option<U.UdpDatagram>
+    imports U = Udp, W = ProcessWorkers effects { host_io, read(socket), write(output) } {
+    while true {
+        let at = match now() { Some(value) => value, None => { return None } }
+        if at >= deadline { return None }
+        match U.receive(socket, output) {
+            UdpReceived(packet) => { if packet.truncated { return None }; return Some(packet) },
+            UdpReceiveFailed(err) => {
+                if absent(err) == false or W.pause(1) == false { return None }
+            },
+        };
+    }
+    None
+}
+
+function response_prefix(query: &Slice<UInt8>, flags: UInt16, answer_count: UInt16, output: &mutable Slice<UInt8>)
+    -> UnsignedWord imports B = Bytes, E = ByteOrder effects { read(query), write(output) } {
+    if query.len < 17 or query.len > output.len { return 0 }
+    let prefix = B.copy(output, 0, query, 0, query.len)
+    if prefix.ok == false { return 0 }
+    E.write_big_16(&mutable output[2..4], flags)
+    E.write_big_16(&mutable output[6..8], answer_count)
+    prefix.next
+}
+
+function send_response(socket: &U.Socket, remote: &U.UdpEndpoint, query: &Slice<UInt8>, records: &Slice<UInt8>,
+    flags: UInt16, count: UInt16) -> Bool
+    imports U = Udp, B = Bytes effects { host_io, read(socket), read(remote), read(query), read(records) } {
+    let mutable buffer: [UInt8; 512] = [0; 512]
+    let prefix = response_prefix(query, flags, count, &mutable buffer)
+    if prefix == 0 or prefix > buffer.len { return false }
+    let copied = B.copy(&mutable buffer, prefix, records, 0, records.len)
+    if copied.ok == false or copied.next > buffer.len { return false }
+    send_dns(socket, remote, &buffer[0..copied.next])
+}
+
+function unrelated_responses(server: &U.Socket, noise: &U.Socket, remote: &U.UdpEndpoint, query: &Slice<UInt8>) -> Bool
+    imports U = Udp, W = ProcessWorkers effects { host_io, read(server), read(noise), read(remote), read(query) } {
+    let mutable buffer: [UInt8; 272] = [0; 272]
+    let written = response_prefix(query, 33155, 0, &mutable buffer)
+    if written < 19 or written > buffer.len { return false }
+    if send_dns(noise, remote, &buffer[0..written]) == false or W.pause(5) == false { return false }
+    let id_low = buffer[1]
+    buffer[1] = if id_low == 255 { 0 } else { id_low + 1 }
+    if send_dns(server, remote, &buffer[0..written]) == false { return false }
+    buffer[1] = id_low
+    buffer[13] = 'z'
+    send_dns(server, remote, &buffer[0..written]) and W.pause(5)
+}
+
+function fixture_frame(stream: &mutable T.Stream, message: &Slice<UInt8>, deadline: UnsignedWord) -> Bool
+    imports T = Tcp, E = ByteOrder, W = ProcessWorkers
+    effects { host_io, read(stream), write(stream), read(message) } {
+    if message.len < 2 or message.len > TCP_LIMIT { return false }
+    let mutable prefix: [UInt8; 2] = [0; 2]
+    E.write_big_16(&mutable prefix, UInt16(message.len))
+    tcp_write(stream, &prefix[0..1], deadline) == READY and W.pause(5)
+        and tcp_write(stream, &prefix[1..2], deadline) == READY
+        and tcp_write(stream, &message[0..1], deadline) == READY and W.pause(5)
+        and tcp_write(stream, &message[1..message.len], deadline) == READY
+}

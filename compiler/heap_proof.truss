@@ -1,0 +1,319 @@
+// Copyright Bret Taylor
+
+// Sparse facts about exact values transferred into owning storage. A root
+// identifies an exclusive mapping and an index is measured in elements.
+// Facts belong to the current proof path and never expose an owned alias.
+const HEAP_PROOF_CONTENT: UnsignedWord = 11
+const HEAP_PROOF_GUARD: UnsignedWord = 12
+const HEAP_PROOF_ROW_WORDS: UnsignedWord = 13
+const HEAP_PROOF_CAPACITY: UnsignedWord = 32
+const HEAP_PROOF_VALUE: UnsignedWord = 1
+
+function proof_tracks_stored_elements(flow: &Slice<UnsignedWord>) -> Bool effects { read(flow) } {
+    bitwise_and(flow[PROOF_TRACK_ELEMENTS], PROOF_TRACK_STORED_ELEMENTS) != 0
+}
+
+function proof_heap_forget(flow: &mutable Slice<UnsignedWord>) -> ()
+    effects { read(flow), write(flow) }
+{
+    let mutable row = proof_heap_base(&flow)
+    while row < proof_heap_end(&flow) {
+        flow[row] = 0
+        row = row + HEAP_PROOF_ROW_WORDS
+    }
+}
+
+function proof_heap_exact(
+    left: UnsignedWord, right: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    proof_term_same(left, right, &engine)
+        or proof_establish(flow, proof_compare(30, left, right, engine), true, engine)
+}
+
+// Moving a slot forgets any possibly overlapping facts, even when the
+// verifier cannot identify the returned payload precisely on this path.
+function proof_heap_take(
+    pointer: UnsignedWord, index: UnsignedWord, width: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), write(flow), read(engine), write(engine) } {
+    if proof_bytes_root(pointer) == false { return 0 }
+    let mutable selected: UnsignedWord = 0
+    let mutable row = proof_heap_base(&flow)
+    while row < proof_heap_end(&flow) {
+        if flow[row] == pointer {
+            let previous = flow[row + 1]
+            if proof_heap_exact(previous, index, &flow, engine) {
+                let guard = flow[row + HEAP_PROOF_GUARD]
+                let current = flow[proof_bytes_current(&flow) + pointer - PROOF_BYTES_ROOT_BASE]
+                if flow[row + 2] == width and (guard == 0 or current == flow[row + HEAP_PROOF_CONTENT]
+                        and proof_frame_guard(guard, &flow, engine)) {
+                    selected = row
+                }
+                flow[row] = 0
+            } else if proof_establish(&flow, proof_compare(31, previous, index, engine), true, engine) == false {
+                flow[row] = 0
+            }
+        }
+        row = row + HEAP_PROOF_ROW_WORDS
+    }
+    selected
+}
+
+record ProofStoredElement {
+    root: UnsignedWord,
+    index: UnsignedWord,
+    width: UnsignedWord,
+    content: UnsignedWord,
+    guard: UnsignedWord,
+}
+
+function proof_heap_free_row(flow: &Slice<UnsignedWord>) -> UnsignedWord effects { read(flow) } {
+    let mutable row = proof_heap_base(flow)
+    while row < proof_heap_end(flow) and flow[row] != 0 { row = row + HEAP_PROOF_ROW_WORDS }
+    if row == proof_heap_end(flow) { 0 } else { row }
+}
+
+function proof_heap_record(
+    point: &ProofStoredElement, values: UnsignedWord, flow: &mutable Slice<UnsignedWord>,
+) -> () effects { read(point), read(flow), write(flow) } {
+    if proof_bytes_root(point.root) == false or point.width > 8 { return }
+    let row = proof_heap_free_row(&flow)
+    if row == 0 { return }
+    flow[row] = point.root
+    flow[row + 1] = point.index
+    flow[row + 2] = point.width
+    flow[row + HEAP_PROOF_CONTENT] = point.content
+    flow[row + HEAP_PROOF_GUARD] = point.guard
+    let mutable offset: UnsignedWord = 0
+    while offset < point.width {
+        flow[row + 3 + offset] = flow[values + offset]
+        offset = offset + 1
+    }
+}
+
+function proof_heap_put(
+    pointer: UnsignedWord, index: UnsignedWord, width: UnsignedWord, stack: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> () effects { read(flow), write(flow), read(engine), write(engine) } {
+    let address = proof_sequence_address(pointer, index, engine)
+    if proof_bytes_root(address.root) == false or address.index == 0 { return }
+    proof_heap_take(address.root, address.index, width, flow, engine);
+    let contents = proof_bytes_address(pointer, index, &flow, engine, false)
+    let point = ProofStoredElement {
+        root: address.root, index: address.index, width: width,
+        content: contents.root, guard: 0,
+    }
+    proof_heap_record(&point, stack, flow)
+}
+
+function proof_heap_import(output: &mutable Slice<UnsignedWord>, input: &Slice<UnsignedWord>)
+    -> () effects { read(output), write(output), read(input) } {
+    let start = proof_heap_base(input)
+    let target = proof_heap_base(&output)
+    let words = proof_heap_end(input) - start
+    let mutable offset: UnsignedWord = 0
+    while offset < words {
+        output[target + offset] = input[start + offset]
+        offset = offset + 1
+    }
+}
+
+function proof_element_value_slot(row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(parser), read(flow) } {
+    let mode = parser[row + 2]
+    let base = if mode == 2 { proof_result_base(flow) } else if mode == 1 { proof_entry_base(flow) }
+        else { PROOF_LOCAL_BASE }
+    base + parser[row + 1]
+}
+
+// A transport-only placeholder carries no identity. Inline owner origins
+// stand for mutable packed data and require a separate content judgment.
+function proof_element_word_known(word: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &Slice<UnsignedWord>)
+    -> Bool effects { read(flow), read(engine) } {
+    word != 0 and word != PROOF_UNKNOWN_SEQUENCE and word != PROOF_UNREADABLE_PACKED_LANE
+        and (flow[PROOF_TRACK_BYTES] != PROOF_TRACK_INLINE_BYTE_OWNER
+                or proof_find_storage_origin(word, engine) == 0)
+}
+
+function proof_element_word_equal(left: UnsignedWord, right: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>) -> Bool effects { read(flow), read(engine), write(engine) } {
+    proof_element_word_known(left, flow, &engine) and proof_element_word_known(right, flow, &engine)
+        and (left == right or left < PROOF_PLACE_BASE and right < PROOF_PLACE_BASE
+                and proof_heap_exact(left, right, flow, engine))
+}
+
+function proof_same_element_value(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let left_slot = proof_element_value_slot(proof_node_row(parser, parser[row + 1]), parser, &flow)
+    let right_slot = proof_element_value_slot(proof_node_row(parser, parser[row + 2]), parser, &flow)
+    let width = value_words(parser[row + 3])
+    let mutable offset: UnsignedWord = 0
+    while offset < width {
+        let left = flow[left_slot + offset]
+        let right = flow[right_slot + offset]
+        if proof_element_word_known(left, &flow, &engine) == false
+            or proof_element_word_known(right, &flow, &engine) == false {
+            if guard == 0 { return false }
+        } else if guard != 0 {
+            if left != right {
+                let fact = proof_heap_free_row(&flow)
+                if fact == 0 { return true }
+                flow[fact] = HEAP_PROOF_VALUE
+                flow[fact + 1] = left
+                flow[fact + 2] = right
+                flow[fact + HEAP_PROOF_GUARD] = guard
+            };
+        } else if proof_element_word_equal(left, right, &flow, engine) == false {
+            let mutable fact = proof_heap_base(&flow)
+            let mutable known = false
+            while fact < proof_heap_end(&flow) and known == false {
+                if flow[fact] == HEAP_PROOF_VALUE and
+                (flow[fact + 1] == left and flow[fact + 2] == right
+                        or flow[fact + 1] == right and flow[fact + 2] == left) {
+                    known = proof_frame_guard(flow[fact + HEAP_PROOF_GUARD], &flow, engine)
+                };
+                fact = fact + HEAP_PROOF_ROW_WORDS
+            }
+            if known == false { return false }
+        };
+        offset = offset + 1
+    }
+    true
+}
+
+function proof_stored_element(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let owner = proof_node_row(parser, parser[row + 1])
+    let saved = flow[3]
+    if guard != 0 and proof_fact(flow, guard, true) == false { return false }
+    let index = proof_expression(parser[row + 2], parser, &flow, engine, false)
+    flow[3] = saved
+    if index == 0 { return false }
+    let storage = proof_owner_window(parser[row + 1], index, parser, flow, engine)
+    let backing = proof_allocation_operand(parser[row + 1], parser, flow, engine)
+    let element = storage_element(parser[owner + 3])
+    let slot = proof_element_value_slot(proof_node_row(parser, parser[row + 3]), parser, &flow)
+    let width = value_words(element)
+    let one = proof_term_constant(1, engine)
+    if storage.content == 0 or storage.start == 0 or backing.root == 0 { return guard != 0 }
+    if guard != 0 {
+        let point = ProofStoredElement {
+            root: backing.root, index: storage.start, width: width, content: storage.content, guard: guard,
+        }
+        proof_heap_record(&point, slot, flow)
+        return true
+    }
+    if proof_bytes_bounds(index, one, storage.extent, &flow, engine) == false { return false }
+    let mutable fact = proof_heap_base(&flow)
+    while fact < proof_heap_end(&flow) {
+        if flow[fact] == backing.root and flow[fact + 2] == width
+            and flow[fact + HEAP_PROOF_CONTENT] == storage.content
+            and proof_heap_exact(flow[fact + 1], storage.start, &flow, engine)
+            and proof_frame_guard(flow[fact + HEAP_PROOF_GUARD], &flow, engine) {
+            let mutable same = true
+            let mutable offset: UnsignedWord = 0
+            while offset < width and same {
+                let left = flow[fact + 3 + offset]
+                let right = flow[slot + offset]
+                same = proof_element_word_equal(left, right, &flow, engine)
+                offset = offset + 1
+            }
+            if same { return true }
+        };
+        fact = fact + HEAP_PROOF_ROW_WORDS
+    }
+    false
+}
+
+function proof_heap_move_prefix(
+    source: UnsignedWord, dest: UnsignedWord, length: UnsignedWord, offset: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    if proof_bytes_root(source) == false { return true }
+    if source == dest { return false }
+    let mutable row = proof_heap_base(&flow)
+    while row < proof_heap_end(&flow) {
+        if flow[row] == source {
+            let index = flow[row + 1]
+            let known = proof_compare(32, index, length, engine)
+            let shifted = proof_term_arithmetic(20, offset, index, engine)
+            if proof_bytes_root(dest) and shifted != 0 and proof_establish(&flow, known, true, engine) {
+                flow[row] = dest
+                flow[row + 1] = shifted
+            } else { flow[row] = 0 };
+        }
+        row = row + HEAP_PROOF_ROW_WORDS
+    }
+    true
+}
+
+record ProofStorageTransfer {
+    source: UnsignedWord,
+    dest: UnsignedWord,
+    length: UnsignedWord,
+    offset: UnsignedWord,
+    bytes: Bool,
+}
+
+function proof_heap_append_range(
+    transfer: &ProofStorageTransfer,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(transfer), read(flow), write(flow), read(engine), write(engine) } {
+    if flow[PROOF_TRACK_BYTES] == 0 { return true }
+    let source = transfer.source
+    let dest = transfer.dest
+    let length = transfer.length
+    let offset = transfer.offset
+    if proof_bytes_root(dest) == false {
+        proof_bytes_havoc_all(flow, engine)
+        return true
+    }
+    let zero = proof_term_constant(0, engine)
+    let empty = proof_compare(30, length, zero, engine)
+    if proof_establish(&flow, empty, true, engine) { return true }
+    let place = SequenceAddress { root: dest, index: offset }
+    let previous = proof_bytes_address(dest, zero, &flow, engine, false)
+    let input = proof_bytes_address(source, zero, &flow, engine, false)
+    if proof_bytes_call_span(place, length, flow, engine) == false { return false }
+    let current = proof_bytes_address(dest, zero, &flow, engine, false)
+    let source_known = proof_bytes_root(source)
+    let mutable prefix = ProofByteRange {
+        destination: current.root, start: zero, source: previous.root, offset: zero, length: offset, kind: PROOF_RANGE_BYTES, guard: 0,
+    }
+    let mutable appended = ProofByteRange {
+        destination: current.root, start: offset, source: input.root, offset: zero, length: length, kind: PROOF_RANGE_BYTES, guard: 0,
+    }
+    if transfer.bytes and (proof_bytes_add(&prefix, flow, engine) == false
+            or source_known and proof_bytes_add(&appended, flow, engine) == false) { return false }
+    prefix.kind = PROOF_RANGE_ELEMENTS
+    appended.kind = PROOF_RANGE_ELEMENTS
+    flow[PROOF_TRACK_ELEMENTS] == 0 or (proof_bytes_add(&prefix, flow, engine)
+            and (source_known == false or proof_bytes_add(&appended, flow, engine)))
+}
+
+function proof_storage_copy(
+    instruction: &ProofInstruction, flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(instruction), read(flow), write(flow), read(engine), write(engine) } {
+    let source = PROOF_LOCAL_BASE + instruction.first
+    let dest = PROOF_LOCAL_BASE + instruction.second
+    if instruction.first >= proof_frame_words(&flow) - 2 or instruction.second >= proof_frame_words(&flow) - 2 { return false }
+    if flow[source] < PROOF_PLACE_BASE or flow[dest] < PROOF_PLACE_BASE { return false }
+    let length = flow[source + 1]
+    let offset = flow[dest + 1]
+    let cap = flow[dest + 2]
+    let remaining = proof_term_arithmetic(21, cap, offset, engine)
+    let fits = proof_compare(33, length, remaining, engine)
+    if proof_guard(flow, fits, engine) == false
+        or proof_heap_move_prefix(flow[source], flow[dest], length, offset, flow, engine) == false
+    { return false }
+    if instruction.third != 1 and flow[PROOF_TRACK_READS] == 0 { return true }
+    let transfer = ProofStorageTransfer {
+        source: flow[source], dest: flow[dest], length: length, offset: offset, bytes: instruction.third == 1,
+    }
+    proof_heap_append_range(&transfer, flow, engine)
+}

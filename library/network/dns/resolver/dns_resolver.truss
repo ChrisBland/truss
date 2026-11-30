@@ -1,0 +1,177 @@
+record DnsResolverConfig {
+    family: UInt8,
+    high: UInt64,
+    low: UInt64,
+    scope: UInt32,
+    port: UInt16,
+    deadline: UnsignedWord,
+    maximum_addresses: UnsignedWord,
+    fallback: Bool,
+}
+
+record DnsResolverOffer {
+    family: UInt8,
+    high: UInt64,
+    low: UInt64,
+    scope: UInt32,
+    port: UInt16,
+    at: UnsignedWord,
+    tcp: Bool,
+    truncated: Bool,
+}
+
+record ResolverWindow {
+    start: UnsignedWord,
+    end: UnsignedWord,
+    count: UnsignedWord,
+    kind: UInt16,
+    owner: UnsignedWord,
+    alias_hops: UInt8,
+    minimum_alias_ttl: UInt32,
+}
+
+record ResolverAliasWindow {
+    owner: UnsignedWord,
+    kind: UInt16,
+    hops: UInt8,
+    minimum_ttl: UInt32,
+    previous_id: UInt16,
+    recursive: Bool,
+}
+
+record ResolverChainBudget {
+    deadline: UnsignedWord,
+    maximum_hops: UInt8,
+    hops: UInt8,
+    minimum_alias_ttl: UInt32,
+}
+
+record ResolverPublishedChain { count: UnsignedWord, hops: UInt8, minimum_alias_ttl: UInt32 }
+
+enum ResolverFollowWrite {
+    ResolverFollowWritten(UnsignedWord), ResolverFollowNoSpace(UnsignedWord),
+    ResolverFollowTimedOut, ResolverFollowDepth, ResolverFollowInvalid,
+}
+
+enum ResolverChainWrite {
+    ResolverChainWritten(ResolverPublishedChain), ResolverChainTimedOut,
+    ResolverChainDepth, ResolverChainOutputLimit, ResolverChainInvalidWindow,
+}
+
+record ResolverAddress {
+    family: UInt8,
+    high: UInt64,
+    low: UInt64,
+    ttl: UInt32,
+}
+
+enum ResolverDecision {
+    ResolverWait, ResolverTcpRetry, ResolverTimedOut, ResolverInvalidConfig, ResolverInvalidQuery,
+    ResolverTruncated, ResolverMalformed, ResolverLimit, ResolverAliasCycle, ResolverAliasDepth,
+    ResolverNoAddress, ResolverNameError, ResolverServerError(UInt8),
+    ResolverFollow(ResolverAliasWindow), ResolverReady(ResolverWindow),
+}
+
+enum ResolverWrite { ResolverWritten(UnsignedWord), ResolverOutputLimit, ResolverInvalidWindow }
+
+contract DnsResolver {
+    // Evaluate one UDP datagram or one fully framed TCP response. Enter TCP
+    // only after ResolverTcpRetry and keep the same query, endpoint and deadline.
+    function observe(config: &DnsResolverConfig, offer: &DnsResolverOffer, query: &Slice<UInt8>, packet: &Slice<UInt8>)
+        -> ResolverDecision effects { read(config), read(offer), read(query), read(packet) }
+        ensures match result {
+            ResolverReady(window) => 12 <= window.start and window.start < window.end and window.end <= packet.len
+                and 0 < window.count and window.count <= config.maximum_addresses
+                and 12 <= window.owner and window.owner < packet.len
+                and (window.kind == 1 or window.kind == 28) and window.alias_hops <= 8
+                and offer.at < config.deadline and offer.truncated == false
+                and offer.family == config.family and offer.high == config.high and offer.low == config.low
+                and offer.scope == config.scope and offer.port == config.port,
+            ResolverFollow(alias) => 12 <= alias.owner and alias.owner < packet.len
+                and 0 < alias.hops and alias.hops <= 8 and (alias.kind == 1 or alias.kind == 28)
+                and offer.at < config.deadline and offer.truncated == false
+                and offer.family == config.family and offer.high == config.high and offer.low == config.low
+                and offer.scope == config.scope and offer.port == config.port,
+            ResolverTcpRetry => config.fallback and offer.tcp == false and offer.at < config.deadline
+                and offer.family == config.family and offer.high == config.high and offer.low == config.low
+                and offer.scope == config.scope and offer.port == config.port,
+            ResolverTimedOut => offer.at >= config.deadline,
+            ResolverServerError(code) => 0 < code and code <= 15 and code != 3,
+            ResolverWait => true, ResolverInvalidConfig => true, ResolverInvalidQuery => true,
+            ResolverTruncated => true, ResolverMalformed => true, ResolverLimit => true,
+            ResolverAliasCycle => true, ResolverAliasDepth => true, ResolverNoAddress => true, ResolverNameError => true,
+        }
+        terminates
+
+    // Choose the original absolute deadline and an aggregate CNAME limit.
+    function chain_budget(deadline: UnsignedWord, maximum_hops: UInt8) -> ResolverChainBudget
+        ensures result.deadline == deadline and result.hops == 0 and result.minimum_alias_ttl == 4294967295
+            and result.maximum_hops <= 8 and result.maximum_hops <= maximum_hops
+            and (if maximum_hops <= 8 { result.maximum_hops == maximum_hops } else { result.maximum_hops == 8 })
+        terminates
+
+    // Use a ResolverFollow window from the same packet, with a new transaction ID.
+    // Only a complete follow-up question consumes this reply's CNAME hops.
+    function follow_alias(budget: &mutable ResolverChainBudget, alias: &ResolverAliasWindow,
+        packet: &Slice<UInt8>, at: UnsignedWord, id: UInt16, output: &mutable Slice<UInt8>) -> ResolverFollowWrite
+        effects { read(budget), write(budget), read(alias), read(packet), write(output) }
+        ensures match result {
+            ResolverFollowWritten(count) => 17 <= count and count <= 271 and count <= output.len
+                and id != alias.previous_id and 0 < alias.hops and at < budget.deadline
+                and budget.deadline == old(budget.deadline) and budget.maximum_hops == old(budget.maximum_hops)
+                and budget.hops == old(budget.hops) + alias.hops and budget.hops <= budget.maximum_hops
+                and budget.maximum_hops <= 8
+                and (if alias.minimum_ttl < old(budget.minimum_alias_ttl) {
+                    budget.minimum_alias_ttl == alias.minimum_ttl
+                } else { budget.minimum_alias_ttl == old(budget.minimum_alias_ttl) })
+                and same_bytes(output, count, old(output), count, output.len - count),
+            ResolverFollowNoSpace(needed) => 17 <= needed and needed <= 271
+                and output.len < needed and unchanged(budget) and unchanged(output),
+            ResolverFollowTimedOut => at >= budget.deadline and unchanged(budget) and unchanged(output),
+            ResolverFollowDepth => unchanged(budget) and unchanged(output),
+            ResolverFollowInvalid => unchanged(budget) and unchanged(output),
+        }
+        terminates
+
+    // Account for CNAMEs in the final response before publishing typed addresses.
+    function publish_chain(budget: &ResolverChainBudget, packet: &Slice<UInt8>, window: &ResolverWindow,
+        at: UnsignedWord, output: &mutable Slice<UInt8>) -> ResolverChainWrite
+        effects { read(budget), read(packet), read(window), write(output) }
+        ensures match result {
+            ResolverChainWritten(value) => 0 < value.count and value.count == window.count and value.count <= 32
+                and 21 * to_natural(value.count) <= output.len and at < budget.deadline
+                and value.hops == budget.hops + window.alias_hops and value.hops <= budget.maximum_hops
+                and budget.maximum_hops <= 8
+                and (if window.minimum_alias_ttl < budget.minimum_alias_ttl {
+                    value.minimum_alias_ttl == window.minimum_alias_ttl
+                } else { value.minimum_alias_ttl == budget.minimum_alias_ttl }),
+            ResolverChainTimedOut => at >= budget.deadline and unchanged(output),
+            ResolverChainDepth => unchanged(output),
+            ResolverChainOutputLimit => unchanged(output),
+            ResolverChainInvalidWindow => unchanged(output),
+        }
+        terminates
+
+    // Use a ResolverReady window from this same immutable packet. After
+    // success, use address(output, index) for each index below the count.
+    function publish(packet: &Slice<UInt8>, window: &ResolverWindow, output: &mutable Slice<UInt8>)
+        -> ResolverWrite effects { read(packet), read(window), write(output) }
+        ensures match result {
+            ResolverWritten(count) => 0 < count and count == window.count and count <= 32
+                and 21 * to_natural(count) <= output.len,
+            ResolverOutputLimit => unchanged(output),
+            ResolverInvalidWindow => unchanged(output),
+        }
+        terminates
+
+    // The compact buffer uses 21 bytes per entry, with numeric fields in
+    // network order. Only the reported prefix has published addresses.
+    function address(output: &Slice<UInt8>, index: UnsignedWord) -> Option<ResolverAddress>
+        effects { read(output) }
+        ensures match result {
+            Some(value) => (value.family == 4 or value.family == 6)
+                and index < 32 and 21 * (to_natural(index) + 1) <= output.len,
+            None => true,
+        }
+        terminates
+}

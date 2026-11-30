@@ -1,0 +1,191 @@
+record Utf8Cursor { remaining: UInt8, lower: UInt8, upper: UInt8 }
+enum Utf8ByteKind { Utf8WordByte, Utf8Separator, Utf8Malformed }
+record Utf8ByteStep { kind: Utf8ByteKind, cursor: Utf8Cursor }
+record Utf8ChunkStep { examined: UnsignedWord, malformed: Bool, cursor: Utf8Cursor }
+enum Utf8Transition { WordTransition(Utf8Cursor), SeparatorTransition, MalformedTransition }
+
+contract StreamingUtf8 {
+    function begin() -> Utf8Cursor
+        ensures result.remaining == 0 and result.lower == 128 and result.upper == 191
+        terminates
+
+    model predicate ascii_separator(byte: UInt8) {
+        byte == 32 or byte >= 9 and byte <= 13
+    }
+
+    // Classify the byte and carry the exact continuation state to the next offer.
+    function accept(cursor: Utf8Cursor, byte: UInt8) -> Utf8ByteStep
+        ensures result.cursor.remaining <= 3
+            and (match result.kind {
+                Utf8Malformed => (cursor.remaining > 3 or (if cursor.remaining == 0 {
+                    byte >= 128 and (byte < 194 or byte > 244)
+                } else { byte < cursor.lower or byte > cursor.upper }))
+                    and result.cursor.remaining == 0 and result.cursor.lower == 128 and result.cursor.upper == 191,
+                Utf8Separator => cursor.remaining == 0 and ascii_separator(byte)
+                    and result.cursor.remaining == 0 and result.cursor.lower == 128 and result.cursor.upper == 191,
+                Utf8WordByte => (if cursor.remaining == 0 {
+                    if byte < 128 {
+                        ascii_separator(byte) == false and result.cursor.remaining == 0
+                            and result.cursor.lower == 128 and result.cursor.upper == 191
+                    } else {
+                        byte >= 194 and byte <= 244
+                            and (if byte <= 223 { result.cursor.remaining == 1 }
+                                else { if byte <= 239 { result.cursor.remaining == 2 } else { result.cursor.remaining == 3 } })
+                            and (if byte == 224 { result.cursor.lower == 160 }
+                                else { if byte == 240 { result.cursor.lower == 144 } else { result.cursor.lower == 128 } })
+                            and (if byte == 237 { result.cursor.upper == 159 }
+                                else { if byte == 244 { result.cursor.upper == 143 } else { result.cursor.upper == 191 } })
+                    }
+                } else {
+                    cursor.remaining <= 3 and byte >= cursor.lower and byte <= cursor.upper
+                        and to_natural(result.cursor.remaining) + 1 == to_natural(cursor.remaining)
+                        and result.cursor.lower == 128 and result.cursor.upper == 191
+                }),
+            })
+        terminates
+
+    // One unit per offer and one per executed byte transition.
+    model function work_bound(delivered: UnsignedWord, offers: UnsignedWord) -> Integer {
+        to_natural(delivered) + to_natural(offers)
+    }
+
+    model lemma append_offer(visited: UnsignedWord, delivered: UnsignedWord, offers: UnsignedWord,
+        examined: UnsignedWord, offered: UnsignedWord) {
+        requires visited <= delivered and examined <= offered
+        ensures work_bound(visited, offers) + to_natural(examined) + 1
+            <= work_bound(delivered, offers) + to_natural(offered) + 1
+        proof {
+            assert work_bound(visited, offers) + to_natural(examined) + 1
+                <= work_bound(delivered, offers) + to_natural(offered) + 1
+        }
+    }
+
+    // Examined includes the rejected byte when the first malformed byte stops a chunk.
+    function accept_chunk(cursor: Utf8Cursor, input: &Slice<UInt8>) -> Utf8ChunkStep
+        effects { read(input) }
+        requires cursor.remaining <= 3
+        ensures result.cursor.remaining <= 3 and result.examined <= input.len
+            and (if result.malformed {
+                result.examined > 0 and result.cursor.remaining == 0 and result.cursor.lower == 128 and result.cursor.upper == 191
+            } else { result.examined == input.len })
+            and calls(accept) == to_natural(result.examined)
+            and calls(accept) + 1 <= to_natural(input.len) + 1
+            and (if input.len == 0 { result.cursor.remaining == cursor.remaining
+                and result.cursor.lower == cursor.lower and result.cursor.upper == cursor.upper } else { true })
+        terminates
+
+    // At a scalar boundary, accept an ASCII byte or a strict UTF-8 lead.
+    // A separator can occur only in this phase.
+    function start_scalar(byte: UInt8) -> Utf8Transition
+        ensures match result {
+            MalformedTransition => byte >= 128 and (byte < 194 or byte > 244),
+            SeparatorTransition => ascii_separator(byte),
+            WordTransition(next) => next.remaining <= 3 and (if byte < 128 {
+                ascii_separator(byte) == false and next.remaining == 0 and next.lower == 128 and next.upper == 191
+            } else {
+                byte >= 194 and byte <= 244
+                    and (if byte <= 223 { next.remaining == 1 }
+                        else { if byte <= 239 { next.remaining == 2 } else { next.remaining == 3 } })
+                    and (if byte == 224 { next.lower == 160 }
+                        else { if byte == 240 { next.lower == 144 } else { next.lower == 128 } })
+                    and (if byte == 237 { next.upper == 159 }
+                        else { if byte == 244 { next.upper == 143 } else { next.upper == 191 } })
+            }),
+        }
+        terminates
+
+    // An admitted continuation consumes one pending byte and resets the
+    // bounds for any remaining bytes of this scalar.
+    function continue_scalar(cursor: Utf8Cursor, byte: UInt8) -> Option<Utf8Cursor>
+        requires cursor.remaining > 0 and cursor.remaining <= 3
+        ensures match result {
+            None => byte < cursor.lower or byte > cursor.upper,
+            Some(next) => byte >= cursor.lower and byte <= cursor.upper and next.remaining <= 2
+                and to_natural(next.remaining) + 1 == to_natural(cursor.remaining)
+                and next.lower == 128 and next.upper == 191,
+        }
+        terminates
+
+
+    // The lead lies outside the continuation byte range. Every byte of
+    // the delivered fragment after the lead lies in that range.
+    model predicate scalar_lead(input: &Slice<UInt8>, start: UInt64, end: UInt64) {
+        if start < end and end <= input.len {
+            (input[start] < 128 or (194 <= input[start] and input[start] <= 244))
+                and forall(i, to_natural(end) - start - 1, input[start + 1 + i] >= 128)
+                and forall(i, to_natural(end) - start - 1, input[start + 1 + i] <= 191)
+        } else { false }
+    }
+
+    model lemma same_scalar_lead(input: &Slice<UInt8>, end: UInt64, left: UInt64, right: UInt64) {
+        requires scalar_lead(input, left, end)
+        requires scalar_lead(input, right, end)
+        ensures left == right
+        decreases end
+        proof {
+            if left < right {
+                proof {
+                    assert instantiate(i, to_natural(end) - left - 1, input[left + 1 + i] >= 128, to_natural(right) - left - 1)
+                    assert instantiate(i, to_natural(end) - left - 1, input[left + 1 + i] <= 191, to_natural(right) - left - 1)
+                    assert left + 1 + (to_natural(right) - left - 1) == right
+                    assert same_bytes(input, left + 1 + (to_natural(right) - left - 1), input, right, 1)
+                    assert input[right] >= 128 and input[right] <= 191
+                    assert false
+                }
+            }
+            if right < left {
+                proof {
+                    assert instantiate(i, to_natural(end) - right - 1, input[right + 1 + i] >= 128, to_natural(left) - right - 1)
+                    assert instantiate(i, to_natural(end) - right - 1, input[right + 1 + i] <= 191, to_natural(left) - right - 1)
+                    assert right + 1 + (to_natural(left) - right - 1) == left
+                    assert same_bytes(input, right + 1 + (to_natural(left) - right - 1), input, left, 1)
+                    assert input[left] >= 128 and input[left] <= 191
+                    assert false
+                }
+            }
+        }
+    }
+
+    // The accepted length and lead fix the remaining byte count. Only
+    // the first continuation can require narrower bounds.
+    model predicate scalar_width(lead: UInt8, consumed: UInt64, remaining: UInt8) {
+        if lead < 128 { consumed == 1 and remaining == 0 }
+        else {
+            194 <= lead and lead <= 244 and 1 <= consumed
+                and (if lead <= 223 { to_natural(consumed) + remaining == 2 }
+                    else { if lead <= 239 { to_natural(consumed) + remaining == 3 }
+                        else { to_natural(consumed) + remaining == 4 } })
+        }
+    }
+
+    model predicate scalar_lower(lead: UInt8, consumed: UInt64, lower: UInt8) {
+        if consumed == 1 and lead == 224 { lower == 160 }
+        else { if consumed == 1 and lead == 240 { lower == 144 } else { lower == 128 } }
+    }
+
+    model predicate scalar_upper(lead: UInt8, consumed: UInt64, upper: UInt8) {
+        if consumed == 1 and lead == 237 { upper == 159 }
+        else { if consumed == 1 and lead == 244 { upper == 143 } else { upper == 191 } }
+    }
+
+    model lemma same_scalar_remaining(lead: UInt8, consumed: UInt64, left: UInt8, right: UInt8) {
+        requires scalar_width(lead, consumed, left)
+        requires scalar_width(lead, consumed, right)
+        ensures left == right
+        proof { assert left == right }
+    }
+
+    model lemma same_scalar_lower(lead: UInt8, consumed: UInt64, left: UInt8, right: UInt8) {
+        requires scalar_lower(lead, consumed, left)
+        requires scalar_lower(lead, consumed, right)
+        ensures left == right
+        proof { assert left == right }
+    }
+
+    model lemma same_scalar_upper(lead: UInt8, consumed: UInt64, left: UInt8, right: UInt8) {
+        requires scalar_upper(lead, consumed, left)
+        requires scalar_upper(lead, consumed, right)
+        ensures left == right
+        proof { assert left == right }
+    }
+}

@@ -1,0 +1,156 @@
+const ChunkOfferExhausted: UInt8 = 0
+const ChunkComplete: UInt8 = 1
+const ChunkMalformed: UInt8 = 2
+const ChunkTruncated: UInt8 = 3
+const ChunkLimit: UInt8 = 4
+const ChunkUnexpectedPause: UInt8 = 5
+
+record ChunkDelivery { committed: UnsignedWord, payload: UnsignedWord, status: UInt8 }
+
+function observed_chunk_status(status: C.ClientBodyStatus) -> UInt8 imports C = HttpClient
+    ensures result <= ChunkUnexpectedPause
+    terminates
+{
+    match status {
+        ClientBodyFinished => ChunkComplete,
+        ClientBodyMalformed => ChunkMalformed,
+        ClientBodyTruncated => ChunkTruncated,
+        ClientBodyLimit => ChunkLimit,
+        ClientBodyWaiting => ChunkUnexpectedPause,
+        ClientBodyProgress => ChunkOfferExhausted,
+        ClientBodyData => ChunkOfferExhausted,
+    }
+}
+
+function drain_chunk_offer(output: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+    cursor: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>) -> ChunkDelivery
+    imports C = HttpClient, X = Bytes
+    effects { read(output), write(output), read(input), read(cursor), write(cursor), read(line), write(line) }
+    requires input.len <= output.len and cursor.line_used <= line.len
+    requires byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+    ensures result.payload <= result.committed and result.committed <= input.len
+        and (if result.status == ChunkOfferExhausted { result.committed == input.len } else { true })
+        and to_natural(result.payload) + to_natural(cursor.body_left) == to_natural(old(cursor.body_left))
+        and to_natural(result.committed) + to_natural(cursor.framing_left)
+        == to_natural(old(cursor.framing_left)) + to_natural(result.payload)
+        and same_bytes(output, result.payload, old(output), result.payload, output.len - result.payload)
+        and cursor.line_used <= line.len
+        and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+    terminates
+{
+    if input.len == 0 {
+        let paused = C.step_chunk_body(cursor, line, input, false)
+        let status = if paused.status == ClientBodyWaiting { ChunkOfferExhausted } else { observed_chunk_status(paused.status) }
+        return ChunkDelivery { committed: 0, payload: 0, status: status }
+    }
+    let mutable used: UnsignedWord = 0
+    let mutable delivered: UnsignedWord = 0
+    while used < input.len
+        invariant delivered <= used and used <= input.len
+        invariant to_natural(delivered) + to_natural(cursor.body_left) == to_natural(old(cursor.body_left))
+        invariant to_natural(used) + to_natural(cursor.framing_left)
+            == to_natural(old(cursor.framing_left)) + to_natural(delivered)
+        invariant same_bytes(output, delivered, old(output), delivered, output.len - delivered)
+        invariant cursor.line_used <= line.len
+        invariant byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+        decreases input.len - used
+    {
+        let step = C.step_chunk_body(cursor, line, &input[used..input.len], false)
+        let end = delivered + step.payload
+        proof { assert same_bytes(output, end, old(output), end, output.len - end) }
+        X.copy(&mutable output[delivered..end], 0, input, used, step.payload);
+        used = used + step.consumed
+        delivered = end
+        let status = observed_chunk_status(step.status)
+        if status != ChunkOfferExhausted { return ChunkDelivery { committed: used, payload: delivered, status: status } }
+        if step.consumed == 0 { return ChunkDelivery { committed: used, payload: delivered, status: ChunkUnexpectedPause } }
+    }
+    ChunkDelivery { committed: used, payload: delivered, status: ChunkOfferExhausted }
+}
+
+function drain_chunk_transcript(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    cursor: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>) -> ChunkDelivery imports C = HttpClient
+    effects { read(output), write(output), read(wire), read(widths), read(cursor), write(cursor), read(line), write(line) }
+    requires wire.len <= output.len and cursor.line_used <= line.len
+    requires byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+    ensures result.payload <= result.committed and result.committed <= wire.len
+        and to_natural(result.payload) + to_natural(cursor.body_left) == to_natural(old(cursor.body_left))
+        and to_natural(result.committed) + to_natural(cursor.framing_left)
+        == to_natural(old(cursor.framing_left)) + to_natural(result.payload)
+        and result.status != ChunkOfferExhausted
+        and same_bytes(wire, result.committed, old(wire), result.committed, wire.len - result.committed)
+        and same_bytes(output, result.payload, old(output), result.payload, output.len - result.payload)
+        and cursor.line_used <= line.len
+        and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+    terminates
+{
+    let mutable used: UnsignedWord = 0
+    let mutable delivered: UnsignedWord = 0
+    let mutable next: UnsignedWord = 0
+    while next < widths.len
+        invariant next <= widths.len and delivered <= used and used <= wire.len
+        invariant to_natural(delivered) + to_natural(cursor.body_left) == to_natural(old(cursor.body_left))
+        invariant to_natural(used) + to_natural(cursor.framing_left)
+            == to_natural(old(cursor.framing_left)) + to_natural(delivered)
+        invariant same_bytes(output, delivered, old(output), delivered, output.len - delivered)
+        invariant cursor.line_used <= line.len
+        invariant byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+        decreases widths.len - next
+    {
+        let count = fixed_offer(wire.len - used, widths[next])
+        let step = drain_chunk_offer(&mutable output[delivered..output.len], &wire[used..used + count], cursor, line)
+        used = used + step.committed
+        delivered = delivered + step.payload
+        if step.status != ChunkOfferExhausted { return ChunkDelivery { committed: used, payload: delivered, status: step.status } }
+        next = next + 1
+    }
+    let step = drain_chunk_offer(&mutable output[delivered..output.len], &wire[used..wire.len], cursor, line)
+    used = used + step.committed
+    delivered = delivered + step.payload
+    if step.status != ChunkOfferExhausted { return ChunkDelivery { committed: used, payload: delivered, status: step.status } }
+    let last = C.step_chunk_body(cursor, line, &wire[used..used], true)
+    let status = observed_chunk_status(last.status)
+    ChunkDelivery { committed: used, payload: delivered,
+        status: if status == ChunkOfferExhausted { ChunkUnexpectedPause } else { status } }
+}
+
+record ChunkCase { committed: UnsignedWord, status: UInt8, body_limit: UnsignedWord, framing_limit: UnsignedWord }
+
+function check_chunk_terminal(wire: &Slice<UInt8>, payload: &Slice<UInt8>, expected: ChunkCase) -> Bool
+    imports C = HttpClient, X = Bytes effects { read(wire), read(payload) }
+{
+    if wire.len > 64 or payload.len > 64 { return false }
+    let response = C.parse_response(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", ClientGet)
+    let mutable a = C.begin_body(response, expected.body_limit, expected.framing_limit)
+    let mutable b = C.begin_body(response, expected.body_limit, expected.framing_limit)
+    let mutable line_a: [UInt8; 16] = [180; 16]
+    let mutable line_b: [UInt8; 16] = [181; 16]
+    let mutable output_a: [UInt8; 64] = [33; 64]
+    let mutable output_b: [UInt8; 64] = [33; 64]
+    let widths: [UnsignedWord; 12] = [0, 1, 0, 1, 1, 0, 2, 0, 1, 1, 0, 20]
+    let x = drain_chunk_transcript(&mutable output_a, wire, &widths, &mutable a, &mutable line_a)
+    let y = drain_chunk_transcript(&mutable output_b, wire, &widths[0..0], &mutable b, &mutable line_b)
+    x.committed == expected.committed and x.status == expected.status and x.payload == payload.len
+        and y.committed == x.committed and y.status == x.status and y.payload == x.payload
+        and X.matching_prefix(&output_a, 0, payload) == payload.len
+        and X.matching_prefix(&output_a, 0, &output_b) == output_a.len
+}
+
+function every_chunk_terminal() -> Bool {
+    check_chunk_terminal(&"2\r\nab!remaining", &"ab",
+        ChunkCase { committed: 5, status: ChunkMalformed, body_limit: 4, framing_limit: 24 })
+        and check_chunk_terminal(&"2\r\nab\r!remaining", &"ab",
+            ChunkCase { committed: 6, status: ChunkMalformed, body_limit: 4, framing_limit: 24 })
+        and check_chunk_terminal(&"n\r\nremaining", &"",
+            ChunkCase { committed: 3, status: ChunkMalformed, body_limit: 4, framing_limit: 24 })
+        and check_chunk_terminal(&"0\r\nwrong\r\nremaining", &"",
+            ChunkCase { committed: 10, status: ChunkMalformed, body_limit: 4, framing_limit: 24 })
+        and check_chunk_terminal(&"2\r\nab\r", &"ab",
+            ChunkCase { committed: 6, status: ChunkTruncated, body_limit: 4, framing_limit: 24 })
+        and check_chunk_terminal(&"2\r\nab\r\n0\r\n\r\nremaining", &"",
+            ChunkCase { committed: 2, status: ChunkLimit, body_limit: 4, framing_limit: 2 })
+        and check_chunk_terminal(&"3\r\nabc\r\n0\r\n\r\nremaining", &"",
+            ChunkCase { committed: 3, status: ChunkLimit, body_limit: 2, framing_limit: 24 })
+        and check_chunk_terminal(&"2\r\nab\r\n0\r\n\r\nremaining", &"ab",
+            ChunkCase { committed: 12, status: ChunkComplete, body_limit: 4, framing_limit: 24 })
+}

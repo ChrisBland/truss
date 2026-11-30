@@ -1,0 +1,358 @@
+// Copyright Bret Taylor
+
+// Validate frame layouts and control flow before proof checking or lowering.
+// The operand stack contains value words. The parser records each function's
+// source types, and calls must agree with their resolved signatures.
+const CORE_INVALID: UnsignedWord = 18446744073709551615
+
+// Scratch begins with label and instruction-record counts, followed by
+// label destinations, reached stack heights, and the pending worklist.
+function core_height_base(work: &Slice<UnsignedWord>) -> UnsignedWord effects { read(work) } {
+    2 + work[0]
+}
+
+function core_pending_base(work: &Slice<UnsignedWord>) -> UnsignedWord effects { read(work) } {
+    core_height_base(work) + work[1]
+}
+
+record CoreFunction {
+    first: UnsignedWord,
+    end: UnsignedWord,
+    locals: UnsignedWord,
+    result: UnsignedWord,
+    host: Bool,
+}
+
+record CoreStackEffect {
+    input: UnsignedWord,
+    output: UnsignedWord,
+}
+
+function core_parameter_words(state: &Slice<UnsignedWord>, row: UnsignedWord)
+    -> UnsignedWord effects { read(state) }
+{
+    let mutable width: UnsignedWord = 0
+    let mutable parameter: UnsignedWord = 0
+    while parameter < state[row + 1] {
+        width = width + value_words(state[row + 8 + parameter])
+        parameter = parameter + 1
+    }
+    width
+}
+
+function core_stack_effect(
+    operation: UnsignedWord, first: UnsignedWord, second: UnsignedWord, third: UnsignedWord,
+    state: &Slice<UnsignedWord>,
+) -> CoreStackEffect effects { read(state) } {
+    if operation == 10 {
+        if first > 0 and first <= state[3] and first != state[11] {
+            let target = function_record(first - 1)
+            if state[target + 6] == 0 and state[target + 7] modulo 2 == 0
+                and valid_view_signature(state, target)
+                and second == core_parameter_words(state, target)
+                and third == value_words(state[target + 2])
+            { return CoreStackEffect { input: second, output: third } }
+        }
+        return CoreStackEffect { input: CORE_INVALID, output: 0 }
+    }
+    if operation == NATIVE_PARALLEL_EACH {
+        let view = parallel_worker_type(state, first)
+        if view != 0 and view == second and third == parallel_shared_type(state, first) {
+            return CoreStackEffect { input: if third == 0 { 4 } else { 6 }, output: 1 }
+        }
+        return CoreStackEffect { input: CORE_INVALID, output: 0 }
+    }
+    if operation == NATIVE_SPAWN_TASK {
+        let input = scoped_worker_input(state, first)
+        if input != 0 and second == value_words(input) and third == scoped_worker_shape(state, first) {
+            return CoreStackEffect { input: second, output: 1 }
+        }
+        return CoreStackEffect { input: CORE_INVALID, output: 0 }
+    }
+    if operation == NATIVE_JOIN_TASK {
+        if task_type(second) and first == value_words(task_output(second)) and third == 0 {
+            return CoreStackEffect { input: 1, output: first }
+        }
+        return CoreStackEffect { input: CORE_INVALID, output: 0 }
+    }
+    if native_mutex_operation(operation) {
+        let input = if operation == NATIVE_MUTEX_CREATE { value_words(second) } else { 1 }
+        let callback_ok = if operation == NATIVE_MUTEX_CREATE or operation == NATIVE_MUTEX_UPDATE {
+            mutex_callback_type(state, first, operation == NATIVE_MUTEX_UPDATE) == second
+        } else { first == 0 }
+        if mutex_state_type(state, second) and callback_ok and mutex_core_output(state, operation, second, third) {
+            return CoreStackEffect { input: input, output: value_words(third) }
+        }
+        return CoreStackEffect { input: CORE_INVALID, output: 0 }
+    }
+    if operation == NATIVE_CANCELLATION_REQUESTED { return CoreStackEffect { input: 1, output: 1 } }
+    if operation == NATIVE_REQUEST_CANCELLATION { return CoreStackEffect { input: 1, output: 0 } }
+    if native_channel_operation(operation) {
+        if channel_element_valid(state, first) == false or value_words(first) != second or third != 0 {
+            return CoreStackEffect { input: CORE_INVALID, output: 0 }
+        }
+        if operation == NATIVE_CHANNEL_CREATE { return CoreStackEffect { input: 1, output: 5 } }
+        if operation == NATIVE_CHANNEL_SEND { return CoreStackEffect { input: 2 + second, output: 1 + second } }
+        if operation == NATIVE_CHANNEL_RECEIVE { return CoreStackEffect { input: 2, output: 1 + second } }
+        if operation == NATIVE_CHANNEL_CLOSE_RECEIVER { return CoreStackEffect { input: 2, output: 3 } }
+        return CoreStackEffect { input: 2, output: 0 }
+    }
+    if operation == 37 { return CoreStackEffect { input: second, output: third } }
+    if operation == 3 or operation == 4 or operation == 11 or operation == 27 {
+        return CoreStackEffect { input: 0, output: 1 }
+    }
+    if operation == 5 or operation == 6 or operation == 9 or operation == 12
+        or operation == 14 or operation == 26
+    { return CoreStackEffect { input: 1, output: 0 } }
+    if operation == 15 or operation == 16 { return CoreStackEffect { input: 1, output: 2 } }
+    if operation == 17 { return CoreStackEffect { input: 3, output: 1 } }
+    if operation == 18 or operation == INLINE_ARRAY_REPLACE {
+        return CoreStackEffect { input: 4, output: 0 }
+    }
+    if operation == INDEXED_STORE_GUARD { return CoreStackEffect { input: 3, output: 3 } }
+    if operation == RECORD_INDEX_LOAD { return CoreStackEffect { input: 3, output: value_words(first) } }
+    if operation == RECORD_INDEX_STORE { return CoreStackEffect { input: 3 + value_words(first), output: 0 } }
+    if operation == HEAP_OWNER_INDEX_LOAD { return CoreStackEffect { input: 3, output: second } }
+    if operation == HEAP_OWNER_INDEX_STORE { return CoreStackEffect { input: 3 + second, output: 0 } }
+    if operation == RECORD_ARRAY_REPEAT { return CoreStackEffect { input: value_words(third), output: 2 } }
+    if operation == RECORD_ARRAY_LITERAL { return CoreStackEffect { input: second * value_words(third), output: 2 } }
+    if operation == NATIVE_WRAPPING_INTEGER { return CoreStackEffect { input: integer_operation_arity(first), output: 1 } }
+    if operation == NATIVE_CHECKED_INTEGER { return CoreStackEffect { input: integer_operation_arity(first), output: 2 } }
+    if operation == 38 or operation == RECORD_SLICE_VIEW { return CoreStackEffect { input: 4, output: 2 } }
+    if operation == INLINE_ARRAY_COPY or operation == 29 { return CoreStackEffect { input: 2, output: 0 } }
+    if operation == 19 or operation >= 20 and operation <= 24 or operation >= 30 and operation <= 35
+        or operation == NATIVE_MASKED_MODULO or native_bit_operation(operation)
+    { return CoreStackEffect { input: 2, output: 1 } }
+    if operation == 25 { return CoreStackEffect { input: second, output: 2 } }
+    if operation == 28 or operation == 36 or operation == NATIVE_NEGATE or operation == NATIVE_REINTERPRET {
+        return CoreStackEffect { input: 1, output: 1 }
+    }
+    CoreStackEffect { input: 0, output: 0 }
+}
+
+function core_enqueue(
+    function_info: &CoreFunction, target: UnsignedWord, depth: UnsignedWord,
+    work: &mutable Slice<UnsignedWord>, size: UnsignedWord,
+) -> UnsignedWord effects { read(function_info), read(work), write(work) } {
+    if target < function_info.first or target >= function_info.end or target modulo 4 != 0
+        or depth == CORE_INVALID
+    { return CORE_INVALID }
+    let record_index = core_height_base(&work) + target / 4
+    let previous = work[record_index]
+    if previous != 0 {
+        if previous != depth + 1 { return CORE_INVALID }
+        return size
+    }
+    if size >= work[1] { return CORE_INVALID }
+    work[record_index] = depth + 1
+    work[core_pending_base(&work) + size] = target
+    size + 1
+}
+
+function core_frame_borrow(
+    words: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>, at: UnsignedWord, function_info: &CoreFunction,
+) -> Bool effects { read(words), read(state), read(function_info) } {
+    if words[at + 2] > 1 or at + 4 >= function_info.end or words[at + 4] != 27 {
+        return false
+    }
+    let ty = words[at + 1]
+    let inline = array_type(ty)
+    let width = record_field_words(state, ty)
+    if inline {
+        if native_width(integer_bits(sequence_element(state, ty))) == false or width > MAX_AGGREGATE_WORDS { return false }
+    } else {
+        if aggregate_type(ty) == false { return false }
+        let id = aggregate_id(ty)
+        if id >= state[21] or width == 0 or width > MAX_AGGREGATE_WORDS { return false }
+        let row = aggregate_layout(state, id)
+        if state[row + 3] != width or state[row + 4] != 2 or state[row + 6] != 0 { return false }
+    };
+    let slot = words[at + 5]
+    let reference = words[at + 6]
+    let offset = words[at + 7]
+    let owner = words[at + 3]
+    if owner != 0 and (proof_inline_owner_array(state, owner) != ty or width != offset + 1) { return false }
+    if valid_native_operand(27, slot, reference, offset, function_info.locals) == false { return false }
+    if owner != 0 and reference == 0 and width > function_info.locals - slot { return false }
+    if inline { return width <= offset + 1 }
+    if width > MAX_AGGREGATE_WORDS - offset { return false }
+    reference != 0 or width <= function_info.locals - slot - offset
+}
+
+// A provenance-marked literal is the error payload of checked storage
+// allocation lowering. Validate both failure labels and the host size test
+// before the source verifier can record the rejected request.
+function core_allocation_rejection_literal(
+    words: &Slice<UnsignedWord>, at: UnsignedWord, first: UnsignedWord,
+) -> Bool effects { read(words) } {
+    let exhausted = words[at + 1] == ALLOCATION_OUT_OF_MEMORY
+    let offset: UnsignedWord = if exhausted { 24 * 4 } else { 30 * 4 }
+    if at < first or at - first < offset { return false }
+    let start = at - offset
+    let overflow = start + 28 * 4
+    let unavailable = start + 22 * 4
+    if overflow + 4 >= words.len { return false }
+    let request = words[at + 3]
+    let slot = request / PROOF_ALLOCATION_REQUEST_SLOT_SCALE
+    let stride = request modulo PROOF_ALLOCATION_REQUEST_SLOT_SCALE
+    if stride == 0 { return false }
+    let bytes = slot + 1
+    let returned_bytes = slot + 3
+    words[start] == 5 and words[start + 1] == slot
+        and words[start + 4] == 4 and words[start + 5] == slot
+        and words[start + 8] == 3 and words[start + 9] == STORAGE_MAP_LIMIT / stride
+        and words[start + 12] == 33
+        and words[start + 16] == 9 and words[overflow] == 7
+        and words[start + 17] == words[overflow + 1]
+        and words[start + 20] == 4 and words[start + 21] == slot
+        and words[start + 24] == 3 and words[start + 25] == stride
+        and words[start + 28] == 22
+        and words[start + 32] == 5 and words[start + 33] == bytes
+        and words[start + 36] == 4 and words[start + 37] == bytes
+        and words[start + 40] == 37 and words[start + 41] == HOST_MEMORY_MAP
+        and words[start + 42] == 1 and words[start + 43] == 2
+        and words[start + 44] == 5 and words[start + 45] == returned_bytes
+        and words[start + 52] == 4 and words[start + 53] == bytes
+        and words[start + 56] == 4 and words[start + 57] == returned_bytes
+        and words[start + 60] == 30 and words[start + 64] == 9
+        and words[unavailable] == 7 and words[start + 65] == words[unavailable + 1]
+        and words[at - 4] == 3 and words[at - 3] == 1
+}
+
+function check_core_function(
+    words: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>, function_info: &CoreFunction,
+    work: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(words), read(state), read(function_info), read(work), write(work) }
+{
+    let mutable size = core_enqueue(function_info, function_info.first, 0, work, 0)
+    while size != 0 {
+        if size == CORE_INVALID { return false }
+        size = size - 1
+        let at = work[core_pending_base(&work) + size]
+        let depth = work[core_height_base(&work) + at / 4] - 1
+        let operation = words[at]
+        let first = words[at + 1]
+        let second = words[at + 2]
+        let third = words[at + 3]
+        if operation == 2 {
+            // An early return can leave operands from an enclosing expression.
+            if first > MAX_AGGREGATE_WORDS or first != function_info.result or depth < first { return false }
+        } else if operation != 13 {
+            let marker = owned_marker(operation) or operation == PROOF_ASSERT_INSTRUCTION
+                or operation == PROOF_LOOP_INSTRUCTION or operation == PROOF_BORROW_INSTRUCTION
+                or operation == PROOF_STORAGE_INSTRUCTION or operation == PROOF_CALL_SITE_INSTRUCTION
+            if operation == PROOF_BORROW_INSTRUCTION and core_frame_borrow(words, state, at, function_info) == false {
+                return false
+            }
+            if operation == 27 and (at < function_info.first + 4 or words[at - 4] != PROOF_BORROW_INSTRUCTION) {
+                return false
+            }
+            if operation == PROOF_STORAGE_INSTRUCTION {
+                let width: UnsignedWord = if second == BYTE_REGION_TYPE { 2 } else { 3 }
+                if first > function_info.locals or function_info.locals - first < width
+                    or second != BYTE_REGION_TYPE and valid_storage_type(state, second) == false { return false }
+                if third == 0 {
+                    if at < function_info.first + 4 or words[at - 4] != OWNED_INIT_INSTRUCTION
+                        or words[at - 3] != first or words[at - 1] != OWNED_RELEASE_REQUIRED + width { return false }
+                } else {
+                    let kind = third modulo 4
+                    let body = third - kind
+                    if storage_type(second) == false or body == 0 or body > function_info.end - at - 4
+                        or kind != PROOF_STORAGE_ALLOCATE and kind != PROOF_STORAGE_RELEASE { return false }
+                    if kind == PROOF_STORAGE_ALLOCATE and function_info.locals - first < 4 { return false }
+                }
+            }
+            if marker == false and valid_native_operand(operation, first, second, third, function_info.locals) == false {
+                return false
+            }
+            if operation == 3 and third != 0
+                and core_allocation_rejection_literal(words, at, function_info.first) == false { return false }
+            if (operation == RECORD_INDEX_LOAD or operation == RECORD_INDEX_STORE or operation == RECORD_SLICE_VIEW)
+                and record_sequence_element(state, first) == false { return false }
+            if (operation == HEAP_OWNER_INDEX_LOAD or operation == HEAP_OWNER_INDEX_STORE)
+                and (heap_owned_element(state, first) == false or second != value_words(first)) { return false }
+            if (operation == RECORD_ARRAY_REPEAT or operation == RECORD_ARRAY_LITERAL)
+                and record_sequence_element(state, third) == false { return false }
+            if operation == 18 and (second != 0 or third != 0 and (first != 8 or third != TRACK_STORED_BYTE)) {
+                return false
+            }
+            if (operation == NATIVE_PARALLEL_EACH or operation == NATIVE_SPAWN_TASK or operation == NATIVE_JOIN_TASK
+                    or operation == NATIVE_REQUEST_CANCELLATION or operation == NATIVE_MUTEX_CREATE
+                    or operation == NATIVE_MUTEX_RELEASE or channel_host_operation(operation))
+                and function_info.host == false { return false }
+            let stack = core_stack_effect(operation, first, second, third, state)
+            if stack.input > depth { return false }
+            if stack.output > CORE_INVALID - (depth - stack.input) { return false }
+            let next = depth - stack.input + stack.output
+            if operation == 8 or operation == 9 or operation == 14 {
+                if first >= work[0] or work[2 + first] == 0 { return false }
+                size = core_enqueue(function_info, work[2 + first] - 1, next, work, size)
+                if size == CORE_INVALID { return false }
+            }
+            if operation != 8 {
+                size = core_enqueue(function_info, at + 4, next, work, size)
+            }
+        };
+    }
+    true
+}
+
+function check_typed_core(words: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> Bool effects { host_io, read(words), read(state), write(state) }
+{
+    let length = state[2]
+    if length > words.len or length modulo 4 != 0 { return false }
+    let records = length / 4
+    let labels = native_label_slots(words, length)
+    if labels == CORE_INVALID or labels > CORE_INVALID - 2
+        or records > (CORE_INVALID - 2 - labels) / 2 { return false }
+    let mutable work = match workspace_words(2 + labels + 2 * records) {
+        Success(storage) => storage,
+        Error(_) => { parse_error(state, 41); return false },
+    }
+    defer release_storage(work)
+    work[0] = labels
+    work[1] = records
+    let mutable at: UnsignedWord = 0
+    while at < length {
+        if words[at] == 7 {
+            let label = words[at + 1]
+            if label >= labels or work[2 + label] != 0 { return false }
+            work[2 + label] = at + 1
+        }
+        at = at + 4
+    }
+    let mutable id: UnsignedWord = 0
+    while id < state[3] {
+        let proof_row = proof_function_row(&state, id)
+        let end = state[proof_row + 7]
+        if end != 0 {
+            let row = function_record(id)
+            let begin = state[proof_row + 4]
+            if begin >= end or end > length or begin modulo 4 != 0 or end modulo 4 != 0 {
+                return false
+            }
+            let locals = words[begin + 2]
+            let abi = words[begin + 3]
+            let parameters = abi modulo NATIVE_INDIRECT_RESULT
+            let indirect = abi >= NATIVE_INDIRECT_RESULT
+            let info = CoreFunction {
+                first: begin + 4, end: end, locals: locals,
+                result: value_words(state[row + 2]), host: state[row + 5] / 8 modulo 2 != 0,
+            }
+            if words[begin] != 1 or words[begin + 1] != wire_function(id, state[11])
+                or locals > NATIVE_FRAME_WORD_CAPACITY or parameters > locals
+                or abi >= 2 * NATIVE_INDIRECT_RESULT or parameters > MAX_CALL_ARGUMENT_WORDS
+                or info.result > MAX_AGGREGATE_WORDS or indirect != (info.result > REGISTER_ABI_WORDS)
+                or parameters != core_parameter_words(&state, row)
+                or valid_view_signature(&state, row) == false
+                or check_core_function(words, &state, &info, &mutable work) == false
+            {
+                parse_error_at(state, 23, state[proof_row + 6]);
+                return false
+            }
+        }
+        id = id + 1
+    }
+    true
+}

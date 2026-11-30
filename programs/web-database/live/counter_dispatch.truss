@@ -1,0 +1,244 @@
+function counter_needs_drain(job: &CounterJob) -> Bool effects { read(job) } {
+    match job.phase {
+        CounterVacant => false,
+        CounterSubmitting => false,
+        CounterUnavailable => false,
+        CounterAwaitingKey => true,
+        CounterAwaitingReply => true,
+        CounterCancellable => true,
+        CounterKeeping => true,
+        CounterDiscarding => true,
+    }
+}
+
+function accept_web_peer(reactor: &mutable T.Reactor, peer: &mutable WebPeer, deadline: UInt64)
+    -> () imports T = TlsReactor effects { host_io, read(reactor), write(reactor), read(peer), write(peer) }
+{
+    let generation = T.accept(reactor, peer.slot, deadline)
+    if generation != 0 {
+        peer.generation = generation
+        peer.deadline = deadline
+        peer.authenticated = false
+        peer.used = 0
+        peer.sent = 0
+        peer.pending = 0
+        peer.write_blocked = false
+        peer.status = 0
+        peer.requested = false
+        peer.ticket = 0
+        peer.replacement = None
+    }
+}
+
+function release_job_reply(reactor: &mutable T.Reactor, peer: &mutable WebPeer,
+    input: &Slice<UInt8>, output: &mutable Slice<UInt8>, reply: CounterReply) -> ()
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor), read(peer), write(peer),
+        read(input), write(output) }
+{
+    if peer.generation == 0 { return () }
+    let count = peer.used
+    if count > input.len { retire_web_peer(reactor, peer); return () }
+    let outcome = render_live_result(&input[0..count], output, reply)
+    peer.status = outcome.status
+    peer.pending = outcome.end
+    if outcome.end == 0 { retire_web_peer(reactor, peer); }
+}
+
+function deliver_counter_worker(reactor: &mutable T.Reactor, job: &CounterJob,
+    peer: &mutable WebPeer, input: &Slice<UInt8>, output: &mutable Slice<UInt8>, outcome: Option<CounterReply>)
+    -> () imports T = TlsReactor effects { host_io, read(reactor), write(reactor), read(job), read(peer), write(peer),
+        read(input), write(output) }
+{
+    if current_counter_peer(job, peer.slot, peer.generation) == false { return () }
+    match outcome {
+        Some(reply) => release_job_reply(reactor, peer, input, output, reply),
+        None => {},
+    };
+}
+
+// A detached worker can still drain paired frames. The reactor gives it its
+// own byte window, so no partial frame can corrupt a new TLS peer's response.
+function attached_counter_generation(job: &CounterJob, first: &WebPeer, second: &WebPeer) -> UInt64
+    effects { read(job), read(first), read(second) }
+{
+    if current_counter_peer(job, first.slot, first.generation) { return first.generation }
+    if current_counter_peer(job, second.slot, second.generation) { return second.generation }
+    0
+}
+
+function submit_counter_job(job: &mutable CounterJob, pipe: &P.Endpoints) -> Bool
+    imports P = Pipe effects { host_io, read(job), write(job), read(pipe) }
+{
+    let mutable wire: [UInt8; COUNTER_WIRE_BYTES] = [0; COUNTER_WIRE_BYTES]
+    let sent = job.offset
+    if sent >= COUNTER_WIRE_BYTES or write_counter_job(job.replacement, &mutable wire) == false { return false }
+    match write_counter_frame(pipe, &wire, sent) {
+        CounterMoved(next) => {
+            job.offset = next
+            if next == COUNTER_WIRE_BYTES { job.phase = CounterAwaitingKey; job.offset = 0 }
+            true
+        },
+        CounterWait => true,
+        CounterPipeClosed => false,
+        CounterPipeFailed => false,
+    }
+}
+
+function return_counter_job(job: &mutable CounterJob, pipe: &P.Endpoints) -> ()
+    imports P = Pipe effects { host_io, read(job), write(job), read(pipe) }
+{
+    let mutable wire: [UInt8; COUNTER_WIRE_BYTES] = [0; COUNTER_WIRE_BYTES]
+    let sent = job.offset
+    if sent >= COUNTER_WIRE_BYTES or write_counter_return(job.phase == CounterKeeping, &mutable wire) == false {
+        job.phase = CounterUnavailable
+        return ()
+    }
+    match write_counter_frame(pipe, &wire, sent) {
+        CounterMoved(next) => {
+            job.offset = next
+            if next == COUNTER_WIRE_BYTES { job.phase = CounterVacant }
+        },
+        CounterWait => {},
+        CounterPipeClosed => { job.phase = CounterUnavailable },
+        CounterPipeFailed => { job.phase = CounterUnavailable },
+    };
+}
+
+// Complete a started frame before reusing the slot. The independent cancel
+// worker can finish dispatch after the old database session is retired.
+function dispatch_counter_cancel(job: &mutable CounterJob, cancel_pipe: &P.Endpoints) -> Bool
+    imports P = Pipe effects { host_io, read(job), write(job), read(cancel_pipe) }
+{
+    let sent = job.cancel_sent
+    if sent >= COUNTER_WIRE_BYTES { return true }
+    let mutable frame: [UInt8; COUNTER_WIRE_BYTES] = [0; COUNTER_WIRE_BYTES]
+    if write_counter_key(Some(job.key), &mutable frame) == false { return false }
+    match write_counter_frame(cancel_pipe, &frame, sent) {
+        CounterMoved(next) => {
+            job.cancel_sent = next
+            next == COUNTER_WIRE_BYTES
+        },
+        CounterWait => false,
+        CounterPipeClosed => {
+            job.cancel_sent = COUNTER_WIRE_BYTES
+            true
+        },
+        CounterPipeFailed => {
+            job.cancel_sent = COUNTER_WIRE_BYTES
+            true
+        },
+    }
+}
+
+function accept_counter_key(job: &mutable CounterJob, frame: &Slice<UInt8>) -> Bool
+    effects { read(frame), write(job) }
+{
+    job.offset = 0
+    match read_counter_key(frame) {
+        CounterKey(key) => {
+            job.key = key
+            job.cancel_sent = 0
+            job.phase = CounterCancellable
+            true
+        },
+        CounterNoKey => {
+            job.phase = CounterAwaitingReply
+            true
+        },
+        CounterInvalidKey => false,
+    }
+}
+
+function may_keep_counter_session(peer_generation: UInt64, cancel_sent: UnsignedWord, status: UInt16) -> Bool
+    ensures if result { peer_generation != 0 and cancel_sent == 0 and status == 200 } else { true }
+    terminates
+{
+    peer_generation != 0 and cancel_sent == 0 and status == 200
+}
+
+function counter_worker_failure(job: &mutable CounterJob, status: UInt16) -> Option<CounterReply>
+    effects { write(job) }
+{
+    job.phase = CounterUnavailable
+    job.key = 0
+    Some(CounterReply { status: status, value: 0 })
+}
+
+function advance_counter_job(job: &mutable CounterJob, attached_generation: UInt64, wire: &mutable Slice<UInt8>,
+    requests: &P.Endpoints, replies: &P.Endpoints, cancel_pipe: &P.Endpoints) -> Option<CounterReply>
+    imports P = Pipe effects { host_io, read(job), write(job), read(wire), write(wire),
+        read(requests), read(replies), read(cancel_pipe) }
+{
+    if job.phase == CounterVacant or job.phase == CounterUnavailable { return None }
+    if job.phase == CounterKeeping or job.phase == CounterDiscarding {
+        return_counter_job(job, requests)
+        return None
+    }
+    if job.phase == CounterSubmitting {
+        if attached_generation == 0 and job.offset == 0 { job.phase = CounterVacant; return None }
+        if submit_counter_job(job, requests) { return None }
+        return counter_worker_failure(job, if job.offset == 0 { 500 } else { 503 })
+    }
+    if job.phase == CounterCancellable and attached_generation == 0 {
+        let complete = dispatch_counter_cancel(job, cancel_pipe)
+        if complete == false and job.cancel_sent != 0 { return None }
+    }
+    receive_counter_worker(job, attached_generation, wire, replies)
+}
+
+function receive_counter_worker(job: &mutable CounterJob, attached_generation: UInt64, wire: &mutable Slice<UInt8>,
+    replies: &P.Endpoints) -> Option<CounterReply> imports P = Pipe
+    effects { host_io, read(job), write(job), read(wire), write(wire), read(replies) }
+{
+    let used = job.offset
+    if wire.len < COUNTER_WIRE_BYTES or used >= COUNTER_WIRE_BYTES {
+        return counter_worker_failure(job, 503)
+    }
+    match read_counter_frame(replies, wire, used) {
+        CounterMoved(next) => {
+            job.offset = next
+            if next != COUNTER_WIRE_BYTES { return None }
+            return consume_counter_frame(job, attached_generation, &wire[0..COUNTER_WIRE_BYTES])
+        },
+        CounterWait => None,
+        CounterPipeClosed => counter_worker_failure(job, 503),
+        CounterPipeFailed => counter_worker_failure(job, 503),
+    }
+}
+
+function consume_counter_frame(job: &mutable CounterJob, attached_generation: UInt64,
+    wire: &Slice<UInt8>) -> Option<CounterReply> effects { read(job), write(job), read(wire) }
+{
+    if job.phase == CounterAwaitingKey {
+        if accept_counter_key(job, wire) { return None }
+        return counter_worker_failure(job, 503)
+    }
+    match read_counter_result(wire) {
+        Some(reply) => {
+            // Keep is safe only if the original peer is still attached and
+            // no cancellation was submitted for this database session.
+            job.phase = if may_keep_counter_session(attached_generation, job.cancel_sent, reply.status) {
+                CounterKeeping
+            } else { CounterDiscarding }
+            job.offset = 0
+            job.key = 0
+            Some(reply)
+        },
+        None => counter_worker_failure(job, 503),
+    }
+}
+
+function discard_after_request(reactor: &mutable T.Reactor, peer: &mutable WebPeer) -> ()
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor), read(peer), write(peer) }
+{
+    let mutable ignored: [UInt8; 512] = [0; 512]
+    match T.receive(reactor, peer.slot, peer.generation, &mutable ignored, service_now()) {
+        TlsProgress(_) => {},
+        TlsWouldBlock(_) => {},
+        TlsIdle => { retire_web_peer(reactor, peer) },
+        TlsTransferTimedOut => { retire_web_peer(reactor, peer) },
+        TlsClosed => { retire_web_peer(reactor, peer) },
+        TlsTruncated => { retire_web_peer(reactor, peer) },
+        TlsTransferIo => { retire_web_peer(reactor, peer) },
+    };
+}

@@ -1,0 +1,430 @@
+// Copyright Bret Taylor
+
+const NATIVE_MUTEX_CREATE: UnsignedWord = 80
+const NATIVE_MUTEX_SHARE: UnsignedWord = 81
+const NATIVE_MUTEX_UPDATE: UnsignedWord = 82
+const NATIVE_MUTEX_SNAPSHOT: UnsignedWord = 83
+const NATIVE_MUTEX_RELEASE: UnsignedWord = 84
+
+const MUTEX_INVARIANT_REJECTED: UnsignedWord = 0
+const MUTEX_ALLOCATION_FAILED: UnsignedWord = 1
+const MUTEX_UPDATED: UnsignedWord = 0
+const MUTEX_BUSY: UnsignedWord = 1
+const MUTEX_REJECTED: UnsignedWord = 2
+
+const HOST_MUTEX_LOCK: UnsignedWord = 51
+const HOST_MUTEX_UNLOCK: UnsignedWord = 52
+const HOST_MUTEX_TRY_LOCK: UnsignedWord = 53
+
+// The zeroed lock lives at byte zero and remains at a stable address.
+const MUTEX_REFS_WORD: UnsignedWord = 1
+const MUTEX_INVARIANT_WORD: UnsignedWord = 2
+const MUTEX_STATE_WORD: UnsignedWord = 3
+const MUTEX_CANDIDATE_WORDS: UnsignedWord = 8
+const MUTEX_CANDIDATE_BYTES: UnsignedWord = 8 * MUTEX_CANDIDATE_WORDS
+const MUTEX_CONTEXT_BYTES: UnsignedWord = MUTEX_STATE_WORD * 8 + MUTEX_CANDIDATE_BYTES
+const A64_BLR: UnsignedWord = 3594452992 // D63F0000 BLR Xn
+
+function native_mutex_operation(operation: UnsignedWord) -> Bool {
+    operation >= NATIVE_MUTEX_CREATE and operation <= NATIVE_MUTEX_RELEASE
+}
+
+function a64_mutex_forward(
+    code: &mutable Slice<UnsignedWord>, state: &A64Encoder, origin: UnsignedWord, base: UnsignedWord,
+) -> () effects { write(code), read(state) } {
+    if state.exhausted == false and state.counting == false { code[origin] = base + 32 * (state.position - origin) }
+}
+
+// Record references address field zero at the highest staging address,
+// unlike the ascending words in the shared host record.
+function mutex_candidate_word(word: UnsignedWord) -> UnsignedWord {
+    MUTEX_CANDIDATE_WORDS - 1 - word
+}
+
+function a64_mutex_copy(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, count: UnsignedWord,
+    context: UnsignedWord, to_context: Bool,
+) -> () effects { write(code), read(state), write(state) } {
+    let mutable word: UnsignedWord = 0
+    let shared = if to_context { A64_STORE } else { A64_LOAD }
+    let staging = if to_context { A64_LOAD } else { A64_STORE }
+    while word < count {
+        let local_access = a64_immediate(staging, 9, 31, mutex_candidate_word(word))
+        let shared_access = a64_immediate(shared, 9, context, MUTEX_STATE_WORD + word)
+        if to_context {
+            a64_write(code, state, local_access)
+            a64_write(code, state, shared_access)
+        } else {
+            a64_write(code, state, shared_access)
+            a64_write(code, state, local_access)
+        };
+        word = word + 1
+    }
+}
+
+function a64_mutex_candidate(code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder)
+    -> () effects { write(code), read(state), write(state) }
+{
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 0, 31, MUTEX_CANDIDATE_BYTES - 8))
+}
+
+function a64_mutex_construct(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, relocations: &mutable Slice<UnsignedWord>,
+    predicate: UnsignedWord, width: UnsignedWord,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    a64_write(code, state, a64_immediate(A64_SUB_IMMEDIATE, 31, 31, MUTEX_CANDIDATE_BYTES))
+    let mutable word: UnsignedWord = 0
+    while word < width {
+        let operand = MUTEX_CANDIDATE_BYTES / 8 + 2 * (width - 1 - word)
+        a64_write(code, state, a64_immediate(A64_LOAD, 9, 31, operand))
+        a64_write(code, state, a64_immediate(A64_STORE, 9, 31, mutex_candidate_word(word)))
+        word = word + 1
+    }
+    a64_mutex_candidate(code, state)
+    a64_write(code, state, A64_CALL + predicate + 1)
+    let invalid = state.position
+    a64_write(code, state, 0)
+    a64_move_immediate(code, state, 0, MUTEX_CONTEXT_BYTES)
+    a64_memory_call(code, state, relocations, HOST_MEMORY_MAP)
+    let unavailable = state.position
+    a64_write(code, state, 0)
+    a64_move_immediate(code, state, 9, 1)
+    a64_write(code, state, a64_immediate(A64_STORE, 9, 0, MUTEX_REFS_WORD))
+    let invariant_address = state.position
+    a64_write(code, state, 0)
+    a64_write(code, state, a64_immediate(A64_STORE, 9, 0, MUTEX_INVARIANT_WORD))
+    a64_mutex_copy(code, state, width, 0, true)
+    a64_move_immediate(code, state, 9, 0)
+    let return_success = state.position
+    a64_write(code, state, 0)
+    a64_mutex_forward(code, &state, invalid, A64_CBZ)
+    a64_move_immediate(code, state, 0, MUTEX_INVARIANT_REJECTED)
+    let return_rejected = state.position
+    a64_write(code, state, 0)
+    a64_mutex_forward(code, &state, unavailable, A64_CBZ)
+    a64_move_immediate(code, state, 0, MUTEX_ALLOCATION_FAILED)
+    a64_mutex_forward(code, &state, return_rejected, A64_CBZ + 31)
+    a64_move_immediate(code, state, 9, 1)
+    a64_mutex_forward(code, &state, return_success, A64_CBZ + 31)
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 31, 31, MUTEX_CANDIDATE_BYTES + 16 * width))
+    a64_push(code, state, 9)
+    a64_push(code, state, 0)
+    let skip_thunk = state.position
+    a64_write(code, state, 0)
+
+    // ADR addresses the local thunk. The thunk uses the compiler's ordinary
+    // resolved call encoding to reach the checked invariant callback.
+    if state.exhausted == false and state.counting == false {
+        code[invariant_address] = 268435456 + 32 * (state.position - invariant_address) + 9
+    }
+    a64_write(code, state, A64_SAVE_FRAME)
+    a64_write(code, state, A64_SET_FRAME)
+    a64_write(code, state, A64_CALL + predicate + 1)
+    a64_write(code, state, A64_RESTORE_FRAME)
+    a64_write(code, state, A64_RETURN)
+    a64_mutex_forward(code, &state, skip_thunk, A64_CBZ + 31)
+}
+
+function a64_mutex_open(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, relocations: &mutable Slice<UnsignedWord>,
+    binding: UnsignedWord,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    a64_pop(code, state, 0)
+    a64_write(code, state, A64_SAVE_TASK_CONTEXT)
+    a64_write(code, state, A64_MOV_REGISTER + 19)
+    a64_external_call(code, state, relocations, binding)
+    if binding == HOST_MUTEX_TRY_LOCK {
+        a64_write(code, state, A64_AND_LOW)
+    }
+}
+
+function a64_mutex_unlock(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, relocations: &mutable Slice<UnsignedWord>,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    a64_write(code, state, A64_MOV_REGISTER + 65536 * 19)
+    a64_external_call(code, state, relocations, HOST_MUTEX_UNLOCK)
+}
+
+function a64_mutex_share(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, relocations: &mutable Slice<UnsignedWord>,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    a64_mutex_open(code, state, relocations, HOST_MUTEX_TRY_LOCK)
+    let busy = state.position
+    a64_write(code, state, 0)
+    a64_write(code, state, a64_immediate(A64_LOAD, 9, 19, MUTEX_REFS_WORD))
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 9, 9, 1))
+    a64_move_immediate(code, state, 20, 0)
+    let full = state.position
+    a64_write(code, state, 0)
+    a64_write(code, state, a64_immediate(A64_STORE, 9, 19, MUTEX_REFS_WORD))
+    a64_write(code, state, A64_MOV_REGISTER + 65536 * 19 + 20)
+    a64_mutex_forward(code, &state, full, A64_CBZ + 9)
+    a64_mutex_unlock(code, state, relocations)
+    let done = state.position
+    a64_write(code, state, 0)
+    a64_mutex_forward(code, &state, busy, A64_CBZ - 2147483648)
+    a64_move_immediate(code, state, 20, 0)
+    a64_mutex_forward(code, &state, done, A64_CBZ + 31)
+    a64_write(code, state, A64_MOV_REGISTER + 65536 * 20)
+    a64_write(code, state, A64_RESTORE_TASK_CONTEXT)
+    a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE, 31, 0, 0))
+    a64_write(code, state, A64_CSET + 1)
+    a64_push(code, state, 1)
+    a64_push(code, state, 0)
+}
+
+function a64_mutex_update(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, relocations: &mutable Slice<UnsignedWord>,
+    target: UnsignedWord, width: UnsignedWord,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    a64_mutex_open(code, state, relocations, HOST_MUTEX_TRY_LOCK)
+    let busy = state.position
+    a64_write(code, state, 0)
+    a64_write(code, state, a64_immediate(A64_SUB_IMMEDIATE, 31, 31, MUTEX_CANDIDATE_BYTES))
+    a64_mutex_copy(code, state, width, 19, false)
+    a64_mutex_candidate(code, state)
+    a64_write(code, state, A64_CALL + target + 1)
+    a64_mutex_candidate(code, state)
+    a64_write(code, state, a64_immediate(A64_LOAD, 9, 19, MUTEX_INVARIANT_WORD))
+    a64_write(code, state, A64_BLR + 32 * 9)
+    a64_move_immediate(code, state, 20, MUTEX_REJECTED)
+    let rejected = state.position
+    a64_write(code, state, 0)
+    a64_mutex_copy(code, state, width, 19, true)
+    a64_move_immediate(code, state, 20, MUTEX_UPDATED)
+    a64_mutex_forward(code, &state, rejected, A64_CBZ)
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 31, 31, MUTEX_CANDIDATE_BYTES))
+    a64_mutex_unlock(code, state, relocations)
+    let done = state.position
+    a64_write(code, state, 0)
+    a64_mutex_forward(code, &state, busy, A64_CBZ - 2147483648)
+    a64_move_immediate(code, state, 20, MUTEX_BUSY)
+    a64_mutex_forward(code, &state, done, A64_CBZ + 31)
+    a64_write(code, state, A64_MOV_REGISTER + 65536 * 20)
+    a64_write(code, state, A64_RESTORE_TASK_CONTEXT)
+    a64_push(code, state, 0)
+}
+
+function a64_mutex_snapshot(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, relocations: &mutable Slice<UnsignedWord>,
+    width: UnsignedWord,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    a64_mutex_open(code, state, relocations, HOST_MUTEX_TRY_LOCK)
+    let busy = state.position
+    a64_write(code, state, 0)
+    a64_write(code, state, a64_immediate(A64_SUB_IMMEDIATE, 31, 31, MUTEX_CANDIDATE_BYTES))
+    a64_mutex_copy(code, state, width, 19, false)
+    a64_mutex_unlock(code, state, relocations)
+    let mutable word: UnsignedWord = 0
+    while word < width {
+        a64_write(code, state, a64_immediate(A64_LOAD, word, 31, mutex_candidate_word(word)))
+        word = word + 1
+    }
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 31, 31, MUTEX_CANDIDATE_BYTES))
+    a64_move_immediate(code, state, 8, 1)
+    let done = state.position
+    a64_write(code, state, 0)
+    a64_mutex_forward(code, &state, busy, A64_CBZ - 2147483648)
+    word = 0
+    while word < width {
+        a64_move_immediate(code, state, word, 0)
+        word = word + 1
+    }
+    a64_move_immediate(code, state, 8, 0)
+    a64_mutex_forward(code, &state, done, A64_CBZ + 31)
+    a64_write(code, state, A64_RESTORE_TASK_CONTEXT)
+    a64_push(code, state, 8)
+    a64_push_results(code, state, width)
+}
+
+function a64_mutex_release(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, relocations: &mutable Slice<UnsignedWord>,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    a64_mutex_open(code, state, relocations, HOST_MUTEX_LOCK)
+    a64_write(code, state, a64_immediate(A64_LOAD, 20, 19, MUTEX_REFS_WORD))
+    a64_write(code, state, a64_immediate(A64_SUB_IMMEDIATE, 20, 20, 1))
+    a64_write(code, state, a64_immediate(A64_STORE, 20, 19, MUTEX_REFS_WORD))
+    a64_mutex_unlock(code, state, relocations)
+    let live = state.position
+    a64_write(code, state, 0)
+    a64_write(code, state, A64_MOV_REGISTER + 65536 * 19)
+    a64_move_immediate(code, state, 1, MUTEX_CONTEXT_BYTES)
+    a64_memory_call(code, state, relocations, HOST_MEMORY_UNMAP)
+    a64_mutex_forward(code, &state, live, A64_CBNZ + 20)
+    a64_write(code, state, A64_RESTORE_TASK_CONTEXT)
+}
+
+function emit_mutex_word(
+    operation: &Slice<UInt8>, register: UnsignedWord, base: UnsignedWord, word: UnsignedWord,
+) -> () effects { read(operation), write_stdout } {
+    emit_assembly_text(operation)
+    emit_native_register(register)
+    emit_assembly_text(&", ")
+    emit_record_memory(&"", base, 8 * word)
+}
+
+function emit_mutex_copy(count: UnsignedWord, context: UnsignedWord, to_context: Bool)
+    -> () effects { write_stdout }
+{
+    let mutable word: UnsignedWord = 0
+    while word < count {
+        if to_context {
+            emit_mutex_word(&"    ldr ", 9, 31, mutex_candidate_word(word))
+            emit_mutex_word(&"    str ", 9, context, MUTEX_STATE_WORD + word)
+        } else {
+            emit_mutex_word(&"    ldr ", 9, context, MUTEX_STATE_WORD + word)
+            emit_mutex_word(&"    str ", 9, 31, mutex_candidate_word(word))
+        };
+        word = word + 1
+    }
+}
+
+function emit_mutex_candidate() -> () effects { write_stdout } {
+    emit_assembly_text(&"    add x0, sp, #")
+    emit_assembly_number(MUTEX_CANDIDATE_BYTES - 8)
+    write_byte(10)
+}
+
+function emit_mutex_callback(target: UnsignedWord, entry: UnsignedWord) -> () effects { write_stdout } {
+    emit_assembly_text(&"    bl ")
+    emit_native_function_name(target, entry)
+    write_byte(10)
+}
+
+function emit_mutex_construct(predicate: UnsignedWord, width: UnsignedWord, entry: UnsignedWord)
+    -> () effects { write_stdout }
+{
+    emit_assembly_text(&"    sub sp, sp, #")
+    emit_assembly_number(MUTEX_CANDIDATE_BYTES)
+    write_byte(10)
+    let mutable word: UnsignedWord = 0
+    while word < width {
+        let operand = MUTEX_CANDIDATE_BYTES / 8 + 2 * (width - 1 - word)
+        emit_mutex_word(&"    ldr ", 9, 31, operand)
+        emit_mutex_word(&"    str ", 9, 31, mutex_candidate_word(word))
+        word = word + 1
+    }
+    emit_mutex_candidate()
+    emit_mutex_callback(predicate, entry)
+    emit_assembly_text(&"    cbz x0, 3f\n")
+    emit_native_immediate(0, MUTEX_CONTEXT_BYTES)
+    emit_native_external_import(HOST_MEMORY_MAP, false)
+    emit_assembly_text(&"    cbz x0, 4f\n")
+    emit_native_immediate(9, 1)
+    emit_mutex_word(&"    str ", 9, 0, MUTEX_REFS_WORD)
+    emit_assembly_text(&"    adr x9, 7f\n")
+    emit_mutex_word(&"    str ", 9, 0, MUTEX_INVARIANT_WORD)
+    emit_mutex_copy(width, 0, true)
+    emit_native_immediate(9, 0)
+    emit_assembly_text(&"    b 6f\n3:\n")
+    emit_native_immediate(0, MUTEX_INVARIANT_REJECTED)
+    emit_assembly_text(&"    b 5f\n4:\n")
+    emit_native_immediate(0, MUTEX_ALLOCATION_FAILED)
+    emit_assembly_text(&"5:\n")
+    emit_native_immediate(9, 1)
+    emit_assembly_text(&"6:\n    add sp, sp, #")
+    emit_assembly_number(MUTEX_CANDIDATE_BYTES + 16 * width)
+    write_byte(10)
+    emit_native_push(9)
+    emit_native_push(0)
+    emit_assembly_text(&"    b 8f\n7:\n    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n")
+    emit_mutex_callback(predicate, entry)
+    emit_assembly_text(&"    ldp x29, x30, [sp], #16\n    ret\n8:\n")
+}
+
+function emit_mutex_open(trying: Bool) -> () effects { write_stdout } {
+    emit_native_pop(0)
+    emit_assembly_text(&"    stp x19, x20, [sp, #-16]!\n    mov x19, x0\n")
+    if trying {
+        emit_assembly_text(&"    bl _os_unfair_lock_trylock\n    and w0, w0, #1\n")
+    } else { emit_assembly_text(&"    bl _os_unfair_lock_lock\n") };
+}
+
+function emit_mutex_unlock() -> () effects { write_stdout } {
+    emit_assembly_text(&"    mov x0, x19\n    bl _os_unfair_lock_unlock\n")
+}
+
+function emit_mutex_share() -> () effects { write_stdout } {
+    emit_mutex_open(true)
+    emit_assembly_text(&"    cbz w0, 4f\n")
+    emit_mutex_word(&"    ldr ", 9, 19, MUTEX_REFS_WORD)
+    emit_assembly_text(&"    add x9, x9, #1\n    movz x20, #0\n    cbz x9, 3f\n")
+    emit_mutex_word(&"    str ", 9, 19, MUTEX_REFS_WORD)
+    emit_assembly_text(&"    mov x20, x19\n3:\n")
+    emit_mutex_unlock()
+    emit_assembly_text(&"    b 5f\n4:\n    movz x20, #0\n5:\n    mov x0, x20\n    ldp x19, x20, [sp], #16\n    cmp x0, #0\n    cset x1, ne\n")
+    emit_native_push(1)
+    emit_native_push(0)
+}
+
+function emit_mutex_workspace(operation: &Slice<UInt8>) -> () effects { read(operation), write_stdout } {
+    emit_assembly_text(operation)
+    emit_assembly_number(MUTEX_CANDIDATE_BYTES)
+    write_byte(10)
+}
+
+function emit_mutex_update(target: UnsignedWord, width: UnsignedWord, entry: UnsignedWord)
+    -> () effects { write_stdout }
+{
+    emit_mutex_open(true)
+    emit_assembly_text(&"    cbz w0, 4f\n")
+    emit_mutex_workspace(&"    sub sp, sp, #")
+    emit_mutex_copy(width, 19, false)
+    emit_mutex_candidate()
+    emit_mutex_callback(target, entry)
+    emit_mutex_candidate()
+    emit_mutex_word(&"    ldr ", 9, 19, MUTEX_INVARIANT_WORD)
+    emit_assembly_text(&"    blr x9\n")
+    emit_native_immediate(20, MUTEX_REJECTED)
+    emit_assembly_text(&"    cbz x0, 3f\n")
+    emit_mutex_copy(width, 19, true)
+    emit_native_immediate(20, MUTEX_UPDATED)
+    emit_assembly_text(&"3:\n")
+    emit_mutex_workspace(&"    add sp, sp, #")
+    emit_mutex_unlock()
+    emit_assembly_text(&"    b 5f\n4:\n")
+    emit_native_immediate(20, MUTEX_BUSY)
+    emit_assembly_text(&"5:\n    mov x0, x20\n    ldp x19, x20, [sp], #16\n")
+    emit_native_push(0)
+}
+
+function emit_mutex_snapshot(width: UnsignedWord) -> () effects { write_stdout } {
+    emit_mutex_open(true)
+    emit_assembly_text(&"    cbz w0, 3f\n")
+    emit_mutex_workspace(&"    sub sp, sp, #")
+    emit_mutex_copy(width, 19, false)
+    emit_mutex_unlock()
+    let mutable word: UnsignedWord = 0
+    while word < width {
+        emit_mutex_word(&"    ldr ", word, 31, mutex_candidate_word(word))
+        word = word + 1
+    }
+    emit_mutex_workspace(&"    add sp, sp, #")
+    emit_native_immediate(8, 1)
+    emit_assembly_text(&"    b 4f\n3:\n")
+    word = 0
+    while word < width {
+        emit_native_immediate(word, 0)
+        word = word + 1
+    }
+    emit_native_immediate(8, 0)
+    emit_assembly_text(&"4:\n    ldp x19, x20, [sp], #16\n")
+    emit_native_push(8)
+    word = 0
+    while word < width {
+        emit_native_push(word)
+        word = word + 1
+    }
+}
+
+function emit_mutex_release() -> () effects { write_stdout } {
+    emit_mutex_open(false)
+    emit_mutex_word(&"    ldr ", 20, 19, MUTEX_REFS_WORD)
+    emit_assembly_text(&"    sub x20, x20, #1\n")
+    emit_mutex_word(&"    str ", 20, 19, MUTEX_REFS_WORD)
+    emit_mutex_unlock()
+    emit_assembly_text(&"    cbnz x20, 3f\n    mov x0, x19\n")
+    emit_native_immediate(1, MUTEX_CONTEXT_BYTES)
+    emit_native_external_import(HOST_MEMORY_UNMAP, false)
+    emit_assembly_text(&"3:\n    ldp x19, x20, [sp], #16\n")
+}

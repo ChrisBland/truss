@@ -1,0 +1,151 @@
+function step_code(state: T.TlsHandshakeState) -> UInt8 imports T = TlsStream {
+    match state {
+        TlsPending(_) => { return 1 },
+        TlsAuthenticated => { return 2 },
+        TlsVersionRejected => { return 0 },
+        TlsIdentityRejected => { return 0 },
+        TlsTrustRejected => { return 0 },
+        TlsAlpnRejected => { return 0 },
+        TlsInvalidConfiguration => { return 0 },
+        TlsHandshakeFailed => { return 0 },
+        TlsHandshakeTimedOut => { return 0 },
+        TlsHandshakeClosed => { return 0 },
+    }
+}
+
+function advance_code(handshake: &mutable T.Handshake, now: UInt64, deadline: UInt64) -> UInt8
+    imports T = TlsStream effects { host_io, read(handshake), write(handshake) }
+{
+    step_code(T.advance(handshake, now, deadline))
+}
+
+function rejected_interest(channel: &T.ChannelSession, interest: T.TlsInterest, milliseconds: UInt32) -> Bool
+    imports T = TlsStream effects { host_io, read(channel) }
+{
+    wait_failed(T.wait(channel, interest, milliseconds))
+}
+
+function wait_failed(state: T.TlsReadiness) -> Bool imports T = TlsStream terminates {
+    match state {
+        TlsReady(_) => false,
+        TlsWaitTimeout => false,
+        TlsWaitInterrupted => false,
+        TlsWaitFailed => true,
+    }
+}
+
+function sent_prefix(channel: &mutable T.ChannelSession) -> Bool imports T = TlsStream
+    effects { host_io, read(channel), write(channel) }
+{
+    match T.send(channel, &"abcd", 4, 5) {
+        TlsProgress(count) => count == 3,
+        TlsIdle => false,
+        TlsWouldBlock(_) => false,
+        TlsTransferTimedOut => false,
+        TlsClosed => false,
+        TlsTruncated => false,
+        TlsTransferIo => false,
+    }
+}
+
+function received_prefix(channel: &mutable T.ChannelSession) -> Bool imports T = TlsStream
+    effects { host_io, read(channel), write(channel) }
+{
+    let mutable output: [UInt8; 6] = [42; 6]
+    match T.receive(channel, &mutable output, 4, 5) {
+        TlsProgress(count) => count == 4 and output[0] == 'p' and output[1] == 'o'
+            and output[2] == 'n' and output[3] == 'g' and output[4] == 42 and output[5] == 42,
+        TlsIdle => false,
+        TlsWouldBlock(_) => false,
+        TlsTransferTimedOut => false,
+        TlsClosed => false,
+        TlsTruncated => false,
+        TlsTransferIo => false,
+    }
+}
+
+function retired(channel: &mutable T.ChannelSession, truncated: Bool) -> Bool imports T = TlsStream
+    effects { host_io, read(channel), write(channel) }
+{
+    let mutable output: [UInt8; 1] = [42]
+    match T.receive(channel, &mutable output, 5, 5) {
+        TlsTransferTimedOut => {},
+        TlsProgress(_) => { return false },
+        TlsIdle => { return false },
+        TlsWouldBlock(_) => { return false },
+        TlsClosed => { return false },
+        TlsTruncated => { return false },
+        TlsTransferIo => { return false },
+    }
+    if output[0] != 42 { return false }
+    let closed_cleanly = match T.receive(channel, &mutable output, 5, 6) {
+        TlsClosed => truncated == false,
+        TlsTruncated => truncated,
+        TlsProgress(_) => false,
+        TlsIdle => false,
+        TlsWouldBlock(_) => false,
+        TlsTransferTimedOut => false,
+        TlsTransferIo => false,
+    }
+    closed_cleanly and output[0] == 42
+}
+
+function check_readiness(channel: &mutable T.ChannelSession) -> Bool imports T = TlsStream effects { host_io, read(channel) } {
+    let none = T.TlsInterest { socket_read: false, socket_write: false, plaintext: false }
+    let both = T.TlsInterest { socket_read: true, socket_write: true, plaintext: false }
+    if rejected_interest(&channel, none, 0) == false or rejected_interest(&channel, both, 51) == false { return false }
+    match T.wait(&channel, both, 50) {
+        TlsReady(events) => events.socket_read and events.socket_write and events.plaintext == false and events.terminal == false,
+        TlsWaitTimeout => false,
+        TlsWaitInterrupted => false,
+        TlsWaitFailed => false,
+    }
+}
+
+function check_plaintext(channel: &mutable T.ChannelSession) -> Bool imports T = TlsStream effects { host_io, read(channel) } {
+    let interest = T.TlsInterest { socket_read: false, socket_write: false, plaintext: true }
+    match T.wait(&channel, interest, 0) {
+        TlsReady(events) => events.plaintext and events.socket_read == false and events.socket_write == false and events.terminal == false,
+        TlsWaitTimeout => false,
+        TlsWaitInterrupted => false,
+        TlsWaitFailed => false,
+    }
+}
+
+function session(endpoint: &Slice<UInt8>, truncated: Bool) -> Bool
+    imports T = TlsStream effects { host_io, read(endpoint) }
+{
+    let mutable handshake = T.start_client(endpoint, 443, &"fixture.local", &"fixture-root", Tls13Only, TlsHttpTwo, 5)
+    if advance_code(&mutable handshake, 2, 5) != 1 or advance_code(&mutable handshake, 3, 5) != 2 {
+        T.close_handshake(handshake)
+        return false
+    }
+    let mutable channel = T.finish(handshake)
+    let passed = check_readiness(&mutable channel) and check_plaintext(&mutable channel)
+        and sent_prefix(&mutable channel) and received_prefix(&mutable channel) and retired(&mutable channel, truncated)
+    let closed = T.channel_state(&channel) == TlsChannelClosed
+    T.close(channel)
+    passed and closed
+}
+
+function cannot_send_early() -> Bool imports T = TlsStream effects { host_io } {
+    let handshake = T.start_client(&"fixture-v13", 443, &"fixture.local", &"fixture-root", Tls13Only, TlsHttpTwo, 10)
+    let mutable channel = T.finish(handshake)
+    let closed = T.channel_state(&channel) == TlsChannelClosed
+    match T.send(&mutable channel, &"payload", 5, 6) {
+        TlsClosed => { T.close(channel); closed },
+        TlsProgress(_) => { T.close(channel); false },
+        TlsIdle => { T.close(channel); false },
+        TlsWouldBlock(_) => { T.close(channel); false },
+        TlsTransferTimedOut => { T.close(channel); false },
+        TlsTruncated => { T.close(channel); false },
+        TlsTransferIo => { T.close(channel); false },
+    }
+}
+
+function main() -> UInt8 effects { host_io } {
+    if session(&"fixture-v13", false) == false { return 1 }
+    if session(&"fixture-truncated", true) == false { return 2 }
+    if cannot_send_early() == false { return 3 }
+    0
+}

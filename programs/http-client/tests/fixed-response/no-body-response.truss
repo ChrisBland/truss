@@ -1,0 +1,96 @@
+record NoBodyHandoff { next_start: UnsignedWord, consumed: UnsignedWord, complete: Bool }
+
+function start_next_after_no_body(next: &mutable Slice<UInt8>, input: &Slice<UInt8>, window: &mutable B.BufferWindow,
+    delimiter: &Slice<UInt8>, status: UInt16) -> NoBodyHandoff imports B = BufferedBytes, H = HttpClient
+    effects { host_io, read(next), write(next), read(input), read(window), write(window), read(delimiter) }
+    requires window.first <= window.last and window.last <= input.len
+    requires delimiter.len == 4
+        and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+    ensures result.next_start == old(window.first)
+        and to_natural(window.first) == to_natural(result.next_start) + to_natural(result.consumed)
+        and window.first <= window.last and window.last == old(window.last)
+        and same_bytes(next, 0, input, result.next_start, result.consumed)
+        and same_bytes(input, window.first, old(input), window.first, input.len - window.first)
+        and (if result.complete {
+            result.consumed >= 4 and result.consumed <= next.len
+                and same_bytes(next, result.consumed - 4, delimiter, 0, 4)
+                and byte_pattern_absent(byte_window(next, 0, result.consumed - 1), 13, 10, 13, 10)
+        } else { true })
+{
+    let start = window.first
+    finish_no_body(input, &window, &input[start..start], status, false);
+    let step = H.append_first_head(next, &input[window.first..window.last], delimiter, 0)
+    B.discard(window, step.consumed)
+    NoBodyHandoff { next_start: start, consumed: step.consumed, complete: step.complete }
+}
+
+function check_no_body_window() -> Bool imports B = BufferedBytes, X = Bytes effects { host_io } {
+    let wire = "skipHTTP/1.1 204 No Content\r\n\r\nnext"
+    let delimiter = "\r\n\r\n"
+    let mutable window = B.BufferWindow { first: 4, last: wire.len }
+    let mutable head: [UInt8; 64] = [117; 64]
+    let next = start_next_after_no_body(&mutable head, &wire, &mutable window, &delimiter, 304)
+    next.complete and next.next_start == 4 and window.first == wire.len - 4 and window.last == wire.len
+        and X.matching_prefix(&head[0..next.consumed], 0, &"HTTP/1.1 204 No Content\r\n\r\n") == next.consumed
+        and wire[window.first] == 'n'
+}
+
+function observe_no_body_pair(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, method: H.ClientMethod,
+    status: UInt16, first_length: UnsignedWord, second_length: UnsignedWord) -> Bool
+    imports B = BufferedBytes, H = HttpClient, X = Bytes effects { host_io, read(wire), read(widths) }
+{
+    let mutable buffer: [UInt8; 128] = [19; 128]
+    let mutable head: [UInt8; 128] = [39; 128]
+    let mutable window = B.filled(0)
+    let mutable script = ReceiveScript { next: 0, part: 0 }
+    let delimiter = "\r\n\r\n"
+
+    let first = collect_scripted_head(wire, widths, &mutable buffer, &mutable window, &mutable script, &mutable head, &delimiter)
+    if first.status != FixedComplete or first.length != first_length or first.length > head.len { return false }
+    let response = H.parse_response(&head[0..first.length], method)
+    if response.kind != ClientNoBody or response.status != status or response.length != 0 { return false }
+    if checked_wire_offset(wire, &buffer, &script, &window) != first.length { return false }
+    let before_first = window.first
+    let before_last = window.last
+    if before_first > before_last or before_last > buffer.len { return false }
+    let no_body = finish_no_body(&buffer, &window, &head[0..first.length], response.status, false)
+    let expected = if status < 400 { FetchComplete } else { HttpFailure }
+    if no_body != expected or window.first != before_first or window.last != before_last
+        or checked_wire_offset(wire, &buffer, &script, &window) != first.length { return false }
+
+    let second = collect_scripted_head(wire, widths, &mutable buffer, &mutable window, &mutable script, &mutable head, &delimiter)
+    if second.status != FixedComplete or second.length != second_length or second.length > head.len { return false }
+    let after = checked_wire_offset(wire, &buffer, &script, &window)
+    if after != first.length + second.length or after > wire.len or wire.len - after < 4 { return false }
+    let following = H.parse_response(&head[0..second.length], ClientGet)
+    following.kind == ClientFixedBody and following.status == 200 and following.length == 4
+        and X.matching_prefix(wire, after, &"NEXT") == 4
+}
+
+function check_every_no_body_cut(wire: &Slice<UInt8>, method: H.ClientMethod,
+    status: UInt16, first_length: UnsignedWord, second_length: UnsignedWord)
+    -> Bool imports H = HttpClient effects { host_io, read(wire) }
+{
+    let mutable cut: UnsignedWord = 1
+    while cut < wire.len {
+        let widths: [UnsignedWord; 3] = [cut, 1, 128]
+        if observe_no_body_pair(wire, &widths, method, status, first_length, second_length) == false { return false }
+        cut = cut + 1
+    }
+    let whole: [UnsignedWord; 1] = [128]
+    observe_no_body_pair(wire, &whole, method, status, first_length, second_length)
+}
+
+function check_no_body_pairs() -> Bool effects { host_io } {
+    let following = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"
+    let first_204 = "HTTP/1.1 204 No Content\r\n\r\n"
+    let first_304 = "HTTP/1.1 304 Not Modified\r\nContent-Length: 7\r\n\r\n"
+    let first_head = "HTTP/1.1 404 Not Found\r\nContent-Length: 8\r\n\r\n"
+    check_no_body_window()
+        and check_every_no_body_cut(&"HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nNEXT",
+            ClientGet, 204, first_204.len, following.len)
+        and check_every_no_body_cut(&"HTTP/1.1 304 Not Modified\r\nContent-Length: 7\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nNEXT",
+            ClientGet, 304, first_304.len, following.len)
+        and check_every_no_body_cut(&"HTTP/1.1 404 Not Found\r\nContent-Length: 8\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nNEXT",
+            ClientHead, 404, first_head.len, following.len)
+}

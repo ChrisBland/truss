@@ -1,0 +1,203 @@
+// Copyright Bret Taylor
+
+record A64FrameLoop {
+    latch: UnsignedWord,
+    body: UnsignedWord,
+    counter_slot: UnsignedWord,
+    limit: UnsignedWord,
+    minimum: UnsignedWord,
+}
+
+function a64_empty_frame_loop() -> A64FrameLoop {
+    A64FrameLoop { latch: 0, body: 0, counter_slot: 0, limit: 0, minimum: 0 }
+}
+
+// Every entry to the active body compared the counter with its limit. The
+// only write to its slot is at the latch, outside the emitted body.
+function a64_frame_operand_maximum(
+    loop: &A64FrameLoop, operation: UnsignedWord, value: UnsignedWord,
+) -> UnsignedWord effects { read(loop) } {
+    if operation == 3 { return value }
+    if operation == 4 and loop.latch != 0 and value == loop.counter_slot { return loop.limit - 1 }
+    NATIVE_WORD_MAX
+}
+
+// The guard must dominate every path to the sole counter update. A label
+// in the body may only receive forward edges from within that guarded body.
+// Interior cycles remain available for separate lowering. Branch use extents
+// store source word positions biased by one.
+function a64_frame_loop_entries(
+    words: &Slice<UnsignedWord>, uses: &Slice<UnsignedWord>, body: UnsignedWord, latch: UnsignedWord,
+) -> Bool effects { read(words), read(uses) } {
+    let mutable at = body
+    while at < latch {
+        if words[at] == 7 {
+            let label = words[at + 1]
+            if label >= uses.len / 2 { return false }
+            let first = uses[2 * label]
+            let last = uses[2 * label + 1]
+            if first != 0 and (first <= body or last > at) { return false }
+        }
+        at = at + 4
+    }
+    true
+}
+
+// Find the only write to the UInt64 counter before the loop back edge.
+function a64_frame_loop_latch(
+    words: &Slice<UnsignedWord>, head: UnsignedWord, slot: UnsignedWord, limit: UnsignedWord,
+) -> UnsignedWord effects { read(words) } {
+    let body = head + 20
+    let mutable at = body
+    while at < words.len and (at - body) / 4 < A64_FRAME_REGISTER_RECORD_LIMIT {
+        let operation = words[at]
+        let first = words[at + 1]
+        if operation == 5 and first == slot {
+            if at - body < 12 or words.len - at < 12 or words[at + 2] != 64
+                or words[at - 12] != 4 or words[at - 11] != slot
+                or words[at - 8] != 3 or words[at - 6] != 0
+                or words[at - 4] != 20 or words[at - 3] != 64
+                or words[at + 4] != 8 or words[at + 5] != words[head + 1]
+                or words[at + 8] != 7 or words[at + 9] != words[head + 17] {
+                return head
+            }
+            let step = words[at - 7]
+            if step == 0 or step >= 4096 or limit - 1 > NATIVE_WORD_MAX - step { return head }
+            return at - 12
+        }
+        if a64_frame_register_operand(operation, first, words[at + 2], words[at + 3]) == false {
+            return head
+        }
+        at = at + 4
+    }
+    head
+}
+
+function a64_frame_loop_literal(words: &Slice<UnsignedWord>, head: UnsignedWord) -> UnsignedWord
+    effects { read(words) } {
+    if words.len - head < 44 or words[head + 4] != 4 or words[head + 8] != 3
+        or words[head + 10] != 0 or words[head + 12] != 32 or words[head + 13] != 64
+        or words[head + 16] != 9 { return 0 }
+    words[head + 9]
+}
+
+function a64_frame_loop_needs_register(limit: UnsignedWord) -> Bool {
+    limit >= 4096 and (limit modulo 4096 != 0 or limit / 4096 >= 4096)
+}
+
+function a64_frame_loop_compare(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    counter: UnsignedWord, limit: UnsignedWord, entry: Bool,
+) -> () effects { write(code), read(state), write(state) } {
+    if limit < 4096 {
+        a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE, 31, counter, limit))
+    } else if limit modulo 4096 == 0 and limit / 4096 < 4096 {
+        a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE + 4194304, 31, counter, limit / 4096))
+    } else {
+        let bound = state.frame_registers.loop_bound
+        // A latched loop reaches its compare only after the same entry
+        // initialized this reserved callee-saved register.
+        if bound == 0 or entry { a64_move_immediate(code, state, bound, limit) }
+        a64_write(code, state, a64_three_registers(A64_SUBS, 31, counter, bound))
+    };
+}
+
+// An immediately preceding loop can establish a lower bound for this
+// counter. It has no fallthrough after the original unconditional back
+// edge, and its exit is reached only when its unsigned guard is false.
+function a64_frame_previous_minimum(
+    words: &Slice<UnsignedWord>, uses: &Slice<UnsignedWord>, cursor: UnsignedWord,
+    latch: UnsignedWord, slot: UnsignedWord, limit: UnsignedWord,
+) -> UnsignedWord effects { read(words), read(uses) } {
+    if cursor < 8 or words[cursor - 4] != 7 or words[cursor - 8] != 8 { return 0 }
+    let head = words[cursor + 1]
+    let exit = words[cursor - 3]
+    if head >= uses.len / 2 or exit >= uses.len / 2 { return 0 }
+    let backedge = latch + 17
+    if uses[2 * head] != backedge or uses[2 * head + 1] != backedge { return 0 }
+    let used = uses[2 * exit]
+    if used < 17 or used != uses[2 * exit + 1] or used >= cursor - 8 { return 0 }
+    let guard = used - 1
+    if words[guard] != 9 or words[guard - 4] != 32 or words[guard - 3] != 64
+        or words[guard - 8] != 3 or words[guard - 6] != 0 or words[guard - 12] != 4
+        or words[guard - 11] != slot or words[guard - 16] != 7
+        or words[guard - 15] != words[cursor - 7] { return 0 }
+    let previous = words[guard - 7]
+    if previous < limit { previous } else { 0 }
+}
+
+function a64_frame_register_minimum(state: &A64Encoder, register: UnsignedWord) -> UnsignedWord
+    effects { read(state) } {
+    let loop = state.frame_loop
+    if loop.latch != 0 and register == a64_frame_register(&state.frame_registers, loop.counter_slot) {
+        loop.minimum
+    } else { 0 }
+}
+
+function a64_frame_loop_begin(
+    words: &Slice<UnsignedWord>, uses: &Slice<UnsignedWord>, cursor: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), read(uses), write(code), read(state), write(state) } {
+    let limit = a64_frame_loop_literal(words, cursor)
+    if limit == 0 { return cursor }
+    let slot = words[cursor + 5]
+    let counter = a64_frame_register(&state.frame_registers, slot)
+    if counter == 0 { return cursor }
+    let latch = a64_frame_loop_latch(words, cursor, slot, limit)
+    let body = cursor + 20
+    if latch == cursor or a64_frame_loop_entries(words, uses, body, latch) == false { return cursor }
+
+    let minimum = a64_frame_previous_minimum(words, uses, cursor, latch, slot, limit)
+    a64_frame_loop_compare(code, state, counter, limit, true)
+    a64_write(code, state, A64_PENDING_CONDITIONAL + 16 * words[cursor + 17] + 2)
+    state.frame_loop = A64FrameLoop { latch: latch, body: state.position, counter_slot: slot, limit: limit, minimum: minimum }
+    body
+}
+
+function a64_frame_loop_finish(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), write(code), read(state), write(state) } {
+    let loop = state.frame_loop
+    let counter = a64_frame_register(&state.frame_registers, loop.counter_slot)
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, counter, counter, words[cursor + 5]))
+    a64_frame_loop_compare(code, state, counter, loop.limit, false)
+    let delta = a64_conditional_delta(state.position, loop.body)
+    if delta >= A64_IMM19_RANGE { state.exhausted = true; return words.len }
+    a64_write(code, state, A64_CONDITIONAL + 32 * delta + 3)
+    state.frame_loop.latch = 0
+    cursor + 20
+}
+
+// Sizing and emission keep visiting every body label. They cap lookahead at
+// the active latch so scalar fusions cannot consume its counter update.
+function a64_frame_loop_boundary(
+    words: &Slice<UnsignedWord>, uses: &Slice<UnsignedWord>, cursor: UnsignedWord, leaf_end: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+) -> UnsignedWord effects { read(words), read(uses), write(code), read(state), write(state) } {
+    let latch = state.frame_loop.latch
+    if latch != 0 {
+        if cursor == latch { return a64_frame_loop_finish(words, cursor, code, state) }
+    } else if words[cursor] == 7 and cursor >= leaf_end {
+        return a64_frame_loop_begin(words, uses, cursor, code, state)
+    };
+    cursor
+}
+
+function native_branch_uses(words: &Slice<UnsignedWord>, length: UnsignedWord)
+    -> Result<Storage<UnsignedWord>, AllocationError> effects { read(words), host_io } {
+    let labels = native_label_slots(words, length)
+    if labels == NATIVE_WORD_MAX { return Error(AllocationError.SizeOverflow) }
+    let mutable uses = try workspace_words(2 * labels)
+    let mutable at: UnsignedWord = 0
+    while at < length {
+        let operation = words[at]
+        if operation == 8 or operation == 9 or operation == 14 {
+            let label = words[at + 1]
+            if uses[2 * label] == 0 { uses[2 * label] = at + 1 }
+            uses[2 * label + 1] = at + 1
+        }
+        at = at + 4
+    }
+    Success(uses)
+}

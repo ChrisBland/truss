@@ -1,0 +1,949 @@
+// Copyright Bret Taylor
+
+const RESOLUTION_PACKAGE_WORDS: UnsignedWord = 13
+const RESOLUTION_PACKAGE_PATH: UnsignedWord = 9
+const RESOLUTION_VARIANT_PATH: UnsignedWord = 11
+const RESOLUTION_PACKAGE_DIGEST_BYTES: UnsignedWord = 128
+const RESOLUTION_PACKAGE_PROOF_PRESENT: UnsignedWord = 8
+const RESOLUTION_PACKAGE_PROOF_DIGEST: UnsignedWord = 96
+const RESOLUTION_BINDING_WORDS: UnsignedWord = 5
+const RESOLUTION_FAILED: UnsignedWord = 11
+const RESOLUTION_PACKAGES: UnsignedWord = 12
+const RESOLUTION_BINDINGS: UnsignedWord = 13
+const RESOLUTION_FILES: UnsignedWord = 14
+const RESOLUTION_BINDING_START: UnsignedWord = 15
+const RESOLUTION_FILE_START: UnsignedWord = 16
+const RESOLUTION_NAMES_START: UnsignedWord = 17
+const RESOLUTION_COORDINATES_START: UnsignedWord = 18
+const RESOLUTION_LOCK_START: UnsignedWord = 19
+const RESOLUTION_STATE_WORDS: UnsignedWord = 20
+const RESOLUTION_DATA_BYTES: UnsignedWord = 21
+const RESOLUTION_RETRY: UnsignedWord = 22
+const RESOLUTION_INDEX_START: UnsignedWord = 23
+const RESOLUTION_DIAGNOSTIC_JSON: UnsignedWord = 24
+const RESOLUTION_NATIVE_OPTIONS: UnsignedWord = 25
+const RESOLUTION_DARWIN_DEBUG: UnsignedWord = 1
+const RESOLUTION_LINUX_ELF: UnsignedWord = 2
+const RESOLUTION_DARWIN_CANDIDATE: UnsignedWord = 3
+const RESOLUTION_LINUX_SQLITE_CANDIDATE: UnsignedWord = 4
+const RESOLUTION_LINUX_SQLITE_LIFECYCLE: UnsignedWord = 5
+const RESOLUTION_LINUX_SQLITE_QUERY: UnsignedWord = 6
+const RESOLUTION_LINUX_SQLITE_SHARED: UnsignedWord = 7
+const RESOLUTION_LINUX_SQLITE_TOOL: UnsignedWord = 8
+// Native option 9 is reserved.
+const RESOLUTION_AMD64_TARGET: UnsignedWord = 10
+const RESOLUTION_LINUX_TLS_ENGINE: UnsignedWord = 11
+// Scoped profiles share their low option across Linux architectures.
+const RESOLUTION_AMD64_PROFILE_BASE: UnsignedWord = 16
+const RESOLUTION_ROOT_PROOF_LENGTH: UnsignedWord = 26
+const RESOLUTION_PACKAGE_FRAME_LENGTH: UnsignedWord = 27
+const RESOLUTION_DEVELOPMENT: UnsignedWord = 28
+const RESOLUTION_HEADER_WORDS: UnsignedWord = 29
+
+function package_resolution_option(mode: PackageTargetMode, target: PackageTargetTriple, debug: Bool) -> UnsignedWord {
+    if target == Arm64DarwinTarget {
+        if mode == DarwinNativeCandidate { return RESOLUTION_DARWIN_CANDIDATE }
+        return if debug { RESOLUTION_DARWIN_DEBUG } else { 0 }
+    }
+    let sqlite = elf_sqlite_profile(mode)
+    let scope = if mode == LinuxAmd64TlsEngineCandidate or mode == LinuxTlsEngineCandidate { RESOLUTION_LINUX_TLS_ENGINE }
+        else if sqlite == NATIVE_ELF_SQLITE_TOOL { RESOLUTION_LINUX_SQLITE_TOOL }
+        else if sqlite == NATIVE_ELF_SQLITE_SHARED { RESOLUTION_LINUX_SQLITE_SHARED }
+        else if sqlite == NATIVE_ELF_SQLITE_QUERY { RESOLUTION_LINUX_SQLITE_QUERY }
+        else if sqlite == NATIVE_ELF_SQLITE_LIFECYCLE { RESOLUTION_LINUX_SQLITE_LIFECYCLE }
+        else if sqlite == NATIVE_ELF_SQLITE_CANDIDATE { RESOLUTION_LINUX_SQLITE_CANDIDATE }
+        else { RESOLUTION_LINUX_ELF }
+    if target == Arm64LinuxTarget { return scope }
+    if scope == RESOLUTION_LINUX_ELF { return RESOLUTION_AMD64_TARGET }
+    RESOLUTION_AMD64_PROFILE_BASE + scope
+}
+
+function resolution_native_profile(native: UnsignedWord) -> UnsignedWord {
+    if native >= RESOLUTION_AMD64_PROFILE_BASE { return native - RESOLUTION_AMD64_PROFILE_BASE }
+    native
+}
+
+function resolution_target_triple(native: UnsignedWord) -> PackageTargetTriple {
+    if native == RESOLUTION_AMD64_TARGET or native >= RESOLUTION_AMD64_PROFILE_BASE { return Amd64LinuxTarget }
+    if native == RESOLUTION_LINUX_TLS_ENGINE
+        or (native >= RESOLUTION_LINUX_ELF and native <= RESOLUTION_LINUX_SQLITE_TOOL
+                and native != RESOLUTION_DARWIN_CANDIDATE) {
+        return Arm64LinuxTarget
+    }
+    Arm64DarwinTarget
+}
+
+// The ordinary graph header is followed by runtime-sized package, binding,
+// and source tables. A descriptor fixes offsets for one discovery attempt.
+// Only an explicit exhausted slab requests another geometrically grown
+// attempt; malformed manifests and I/O failures are never retried.
+function resolution_package_row(scope: UnsignedWord) -> UnsignedWord {
+    RESOLUTION_HEADER_WORDS + scope * RESOLUTION_PACKAGE_WORDS
+}
+
+function resolution_binding_row(index: UnsignedWord, state: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(state) }
+{
+    state[RESOLUTION_BINDING_START] + index * RESOLUTION_BINDING_WORDS
+}
+
+function resolution_file_row(index: UnsignedWord, state: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(state) }
+{
+    state[RESOLUTION_FILE_START] + index * 2
+}
+
+function resolution_file_name(index: UnsignedWord, state: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(state) }
+{
+    state[RESOLUTION_NAMES_START] + PATH_CAPACITY * index
+}
+
+function resolution_span_equal(
+    left: &Slice<UInt8>, left_start: UnsignedWord, right: &Slice<UInt8>, right_start: UnsignedWord,
+    length: UnsignedWord,
+) -> Bool effects { read(left), read(right) } {
+    let mutable i: UnsignedWord = 0
+    while i < length {
+        if left[left_start + i] != right[right_start + i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+function resolution_coordinate_hash(input: &Slice<UInt8>, coordinate: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(input), read(coordinate) }
+{
+    let mutable hash: UnsignedWord = 0
+    let mutable part: UnsignedWord = 0
+    while part < 2 {
+        let start = coordinate[part * 2]
+        let length = coordinate[part * 2 + 1]
+        let mutable index: UnsignedWord = 0
+        while index < length {
+            hash = wrapping_add(wrapping_multiply(hash, UnsignedWord(31)), UnsignedWord(input[start + index]))
+            index = index + 1
+        }
+        hash = wrapping_multiply(hash, UnsignedWord(31))
+        part = part + 1
+    }
+    hash
+}
+
+// The slot either names the exact coordinate or is the insertion point.
+function resolution_coordinate_slot(
+    input: &Slice<UInt8>, coordinate: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+) -> UnsignedWord effects { read(input), read(coordinate), read(state), read(data) } {
+    let capacity = 2 * state[RESOLUTION_PACKAGES]
+    let hash = resolution_coordinate_hash(input, coordinate)
+    let start = state[RESOLUTION_INDEX_START]
+    let mutable bucket = hash modulo capacity
+    let mutable scope = state[start + bucket]
+    while scope != 0 {
+        let row = resolution_package_row(scope)
+        if state[row + 1] == coordinate[1] and state[row + 3] == coordinate[3]
+            and resolution_span_equal(input, coordinate[0], data, state[row], coordinate[1])
+            and resolution_span_equal(input, coordinate[2], data, state[row + 2], coordinate[3])
+        { return start + bucket }
+        bucket = if bucket + 1 == capacity { 0 } else { bucket + 1 }
+        scope = state[start + bucket]
+    }
+    start + bucket
+}
+
+function resolution_coordinate(
+    manifest: &Slice<UInt8>, coordinate: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    data: &mutable Slice<UInt8>,
+) -> UnsignedWord effects { read(manifest), read(coordinate), read(state), write(state), read(data), write(data) } {
+    let slot = resolution_coordinate_slot(manifest, coordinate, &state, &data)
+    if state[slot] != 0 { return state[slot] }
+    let scope = state[0]
+    if scope >= state[RESOLUTION_PACKAGES] { state[RESOLUTION_RETRY] = 1; return 0 }
+    let start = state[5]
+    if coordinate[1] > data.len - start or coordinate[3] > data.len - start - coordinate[1] {
+        state[RESOLUTION_RETRY] = 4
+        return 0
+    }
+    let middle = filesystem_append(data, start, manifest, coordinate[0], coordinate[1])
+    let end = filesystem_append(data, middle, manifest, coordinate[2], coordinate[3])
+    if end == FILE_FAILURE { return 0 }
+    let row = resolution_package_row(scope)
+    state[row] = start
+    state[row + 1] = coordinate[1]
+    state[row + 2] = middle
+    state[row + 3] = coordinate[3]
+    state[5] = end
+    state[0] = scope + 1
+    state[slot] = scope
+    scope
+}
+
+function resolution_stub_bindings(
+    input: &Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>, stubs: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(input), read(state), read(data), write(stubs) } {
+    if input.len == 0 or stubs.len != state[1] { return false }
+    let mutable providers = match workspace_words(state[0]) {
+        Success(values) => values,
+        Error(_) => { return false },
+    }
+    defer release_storage(providers)
+    let mutable binding: UnsignedWord = 0
+    while binding < stubs.len {
+        providers[state[resolution_binding_row(binding, state) + 4]] = 1
+        binding = binding + 1
+    }
+    let mutable start: UnsignedWord = 0
+    while start < input.len {
+        let mutable tab = start
+        while tab < input.len and input[tab] != 9 and input[tab] != 10 { tab = tab + 1 }
+        if tab == start or tab == input.len or input[tab] != 9 { return false }
+        let mutable end = tab + 1
+        while end < input.len and input[end] != 9 and input[end] != 10 { end = end + 1 }
+        if end == tab + 1 or end == input.len or input[end] != 10 { return false }
+        let coordinate: [UnsignedWord; 4] = [start, tab - start, tab + 1, end - tab - 1]
+        let scope = state[resolution_coordinate_slot(input, &coordinate, state, data)]
+        // The resolver only indexes ASCII manifest coordinates. An exact match
+        // also excludes invalid UTF-8 and all non-coordinate bytes.
+        if scope == 0 or providers[scope] != 1 { return false }
+        providers[scope] = 2
+        start = end + 1
+    }
+    binding = 0
+    while binding < stubs.len {
+        stubs[binding] = if providers[state[resolution_binding_row(binding, state) + 4]] == 2 { 1 } else { 0 }
+        binding = binding + 1
+    }
+    true
+}
+
+function resolution_private_variant(path: &Slice<UInt8>) -> Bool imports Storage = Memory
+    effects { host_io, read(path) } {
+    let length = filesystem_string_length(path)
+    if length == FILE_FAILURE or length == 0 { return false }
+    let last = filesystem_last_separator(path, length)
+    if last == 0 or last == length { return false }
+    let mutable parent_manifest: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let name = "package.truss\0"
+    if filesystem_append(&mutable parent_manifest, 0, path, 0, last) == FILE_FAILURE
+        or filesystem_append(&mutable parent_manifest, last, &name, 0, name.len) == FILE_FAILURE { return false }
+    let bytes = match package_read_bytes(&parent_manifest) {
+        Success(value) => value,
+        Error(_) => { return false },
+    }
+    defer Storage.release(bytes)
+    let words = manifest_metadata_words(&bytes, bytes.len)
+    if words == 0 { return false }
+    let mutable metadata = match workspace_words(words) {
+        Success(value) => value,
+        Error(_) => { return false },
+    }
+    defer release_storage(metadata)
+    parse_package_manifest(&bytes, bytes.len, &mutable metadata)
+        and manifest_lists_variant(&bytes, &metadata, &path[last..length])
+}
+
+function resolution_set_directory(
+    state: &mutable Slice<UnsignedWord>, data: &mutable Slice<UInt8>, scope: UnsignedWord, path: &Slice<UInt8>,
+) -> Bool effects { host_io, read(state), write(state), read(data), write(data), read(path), write_stderr } {
+    let row = resolution_package_row(scope) + RESOLUTION_PACKAGE_PATH
+    let length = filesystem_string_length(path)
+    if length == FILE_FAILURE or length == 0 { return false }
+    if resolution_private_variant(path) {
+        compiler_error_text(&"truss: a dependency cannot select a private package variant\n")
+        return false
+    }
+    if state[row + 1] != 0 {
+        return state[row + 1] == length and resolution_span_equal(path, 0, &data, state[row], length)
+    }
+    let start = state[5]
+    if length > data.len - start { state[RESOLUTION_RETRY] = 4; return false }
+    let end = filesystem_append(data, start, path, 0, length)
+    if end == FILE_FAILURE { return false }
+    state[row] = start
+    state[row + 1] = length
+    state[5] = end
+    state[RESOLUTION_DEVELOPMENT] = 1
+    true
+}
+
+function resolution_dependency(
+    manifest: &Slice<UInt8>, coordinate: &Slice<UnsignedWord>, local: Bool,
+    directory: &Slice<UInt8>, workspace: &Slice<UInt8>, state: &mutable Slice<UnsignedWord>,
+    data: &mutable Slice<UInt8>,
+) -> UnsignedWord imports Storage = Memory effects { host_io, read(manifest), read(coordinate), read(directory),
+    read(workspace), read(state), write(state), read(data), write(data), write_stderr } {
+    if local == false { return resolution_coordinate(manifest, coordinate, state, data) }
+    let mutable resolved: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let end = coordinate[0] + coordinate[1]
+    if workspace_direct_path(directory, &manifest[coordinate[0]..end], workspace, &mutable resolved) == false { return 0 }
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if filesystem_join(&mutable path, &resolved, &"package.truss", 0, 13) == false { return 0 }
+    let dependency = match package_read_bytes(&path) {
+        Success(bytes) => bytes, Error(_) => { return 0 },
+    }
+    defer Storage.release(dependency)
+    let words = manifest_metadata_words(&dependency, dependency.len)
+    if words == 0 { return 0 }
+    let mutable metadata = match workspace_words(words) {
+        Success(values) => values, Error(_) => { return 0 },
+    }
+    defer release_storage(metadata)
+    if parse_package_manifest(&dependency, dependency.len, &mutable metadata) == false { return 0 }
+    let mutable identity: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let release_id = "~workspace"
+    let name = filesystem_append(&mutable identity, 0, &dependency, metadata[1], metadata[2])
+    if name == FILE_FAILURE or filesystem_append(&mutable identity, name, &release_id, 0, release_id.len) == FILE_FAILURE { return 0 }
+    let key: [UnsignedWord; 4] = [0, name, name, release_id.len]
+    let scope = resolution_coordinate(&identity, &key, state, data)
+    if scope == 0 or resolution_set_directory(state, data, scope, &resolved) == false { return 0 }
+    scope
+}
+
+function resolution_add_bindings(
+    manifest: &Slice<UInt8>, metadata: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    data: &mutable Slice<UInt8>, directory: &Slice<UInt8>, workspace: &Slice<UInt8>,
+) -> Bool effects { host_io, read(manifest), read(metadata), read(state), write(state), read(data), write(data),
+    read(directory), read(workspace), write_stderr } {
+    if metadata[0] > state[RESOLUTION_BINDINGS] - state[1] { state[RESOLUTION_RETRY] = 2; return false }
+    let owner = state[3]
+    state[resolution_package_row(owner) + 6] = metadata[0]
+    state[resolution_package_row(owner) + 7] = state[1]
+    let mutable i: UnsignedWord = 0
+    while i < metadata[0] {
+        let binding = manifest_binding_row(i)
+        let interface = resolution_dependency(manifest, &metadata[binding + 2..binding + 6],
+            metadata[binding + 10] != 0, directory, workspace, state, data)
+        let implemented = metadata[binding + 7] == 0
+        let realization = if implemented { owner }
+            else { resolution_dependency(manifest, &metadata[binding + 6..binding + 10],
+                metadata[binding + 11] != 0, directory, workspace, state, data) }
+        if interface == 0 or (implemented == false and realization == 0) { return false }
+        let start = state[5]
+        let length = metadata[binding + 1]
+        if length > data.len - start { state[RESOLUTION_RETRY] = 4; return false }
+        let end = filesystem_append(data, start, manifest, metadata[binding], length)
+        if end == FILE_FAILURE { return false }
+        let row = resolution_binding_row(state[1], &state)
+        state[row] = owner
+        state[row + 1] = start
+        state[row + 2] = length
+        state[row + 3] = interface
+        state[row + 4] = realization
+        state[5] = end
+        state[1] = state[1] + 1
+        i = i + 1
+    }
+    true
+}
+
+function resolution_base_path(
+    root: &Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+    scope: UnsignedWord, output: &mutable Slice<UInt8>,
+) -> Bool effects { read(root), read(state), read(data), read(output), write(output) } {
+    if scope == 0 {
+        let length = filesystem_string_length(root)
+        if length == FILE_FAILURE { return false }
+        return filesystem_append(output, 0, root, 0, length + 1) != FILE_FAILURE
+    }
+    let row = resolution_package_row(scope)
+    let local = row + RESOLUTION_PACKAGE_PATH
+    if state[local + 1] != 0 {
+        let end = filesystem_append(output, 0, data, state[local], state[local + 1])
+        if end >= output.len { return false }
+        output[end] = 0
+        return true
+    }
+    if filesystem_join(output, root, &"packages", 0, 8) == false { return false }
+    let start = filesystem_string_length(&output)
+    if start >= output.len { return false }
+    output[start] = '/'
+    let middle = filesystem_append(output, start + 1, data, state[row], state[row + 1])
+    if middle >= output.len { return false }
+    output[middle] = '/'
+    let end = filesystem_append(output, middle + 1, data, state[row + 2], state[row + 3])
+    if end >= output.len { return false }
+    output[end] = 0
+    true
+}
+
+function resolution_append_variant(
+    output: &mutable Slice<UInt8>, data: &Slice<UInt8>, start: UnsignedWord, length: UnsignedWord,
+) -> Bool effects { read(output), write(output), read(data) } {
+    let prefix = filesystem_string_length(&output)
+    if prefix == 0 or prefix >= output.len { return false }
+    let at = if output[prefix - 1] == '/' { prefix } else { output[prefix] = '/'; prefix + 1 }
+    let end = filesystem_append(output, at, data, start, length)
+    if end >= output.len { return false }
+    output[end] = 0
+    true
+}
+
+function resolution_release_path(
+    root: &Slice<UInt8>, state: &Slice<UnsignedWord>, data: &Slice<UInt8>,
+    scope: UnsignedWord, output: &mutable Slice<UInt8>,
+) -> Bool effects { read(root), read(state), read(data), read(output), write(output) } {
+    if resolution_base_path(root, state, data, scope, output) == false { return false }
+    let variant = resolution_package_row(scope) + RESOLUTION_VARIANT_PATH
+    state[variant + 1] == 0 or resolution_append_variant(output, data, state[variant], state[variant + 1])
+}
+
+function resolution_variant_digest(
+    selector: &Slice<UInt8>, manifest: &Slice<UInt8>, output: &mutable Slice<UInt8>, start: UnsignedWord,
+) -> Bool effects { read(selector), read(manifest), write(output) } {
+    let mutable digests: [UInt8; 64] = [0; 64]
+    sha256(selector, 0, selector.len, &mutable digests, 0)
+        and sha256(manifest, 0, manifest.len, &mutable digests, 32)
+        and sha256(&digests, 0, digests.len, output, start)
+}
+
+function resolution_read_manifest(directory: &Slice<UInt8>) -> Result<ByteRegion, UInt8>
+    effects { host_io, read(directory), write_stderr } {
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if filesystem_join(&mutable path, directory, &"package.truss", 0, 13) == false { return Error(package_path_error()) }
+    match package_read_bytes(&path) {
+        Success(bytes) => Success(bytes),
+        Error(_) => { compiler_error_text(&"truss: could not read package.truss\n"); Error(UInt8(1)) },
+    }
+}
+
+function resolution_parse_manifest(manifest: &Slice<UInt8>) -> Result<Storage<UnsignedWord>, UInt8>
+    effects { host_io, read(manifest), write_stderr } {
+    let words = manifest_metadata_words(manifest, manifest.len)
+    if words == 0 {
+        compiler_error_text(&"truss: malformed package.truss or could not allocate manifest tokens\n")
+        return Error(UInt8(1))
+    }
+    let mutable metadata = match workspace_words(words) {
+        Success(values) => values,
+        Error(_) => { compiler_error_text(&"truss: could not allocate manifest workspace\n"); return Error(UInt8(1)) },
+    }
+    if parse_package_manifest(manifest, manifest.len, &mutable metadata) == false {
+        release_storage(metadata)
+        compiler_error_text(&"truss: malformed package.truss or manifest storage exhausted\n")
+        return Error(UInt8(1))
+    }
+    Success(metadata)
+}
+
+function resolution_manifest_bindings(
+    manifest: &Slice<UInt8>, metadata: &Slice<UnsignedWord>, directory: &Slice<UInt8>, workspace: &Slice<UInt8>,
+    state: &mutable Slice<UnsignedWord>, data: &mutable Slice<UInt8>,
+) -> Bool effects { host_io, read(manifest), read(metadata), read(directory), read(workspace),
+    read(state), write(state), read(data), write(data), write_stderr } {
+    let scope = state[3]
+    let row = resolution_package_row(scope)
+    let may_use_paths = scope == 0 or state[row + RESOLUTION_PACKAGE_PATH + 1] != 0
+    let added = if may_use_paths { resolution_add_bindings(manifest, metadata, state, data, directory, workspace) }
+        else { resolution_add_bindings(manifest, metadata, state, data, directory, &"") }
+    if added { return true }
+    if state[RESOLUTION_RETRY] == 0 { compiler_error_text(&"truss: malformed package graph\n") }
+    false
+}
+
+function resolution_manifest_variant(
+    directory: &mutable Slice<UInt8>, workspace: &Slice<UInt8>, state: &mutable Slice<UnsignedWord>,
+    data: &mutable Slice<UInt8>, selector: &Slice<UInt8>, metadata: &Slice<UnsignedWord>,
+) -> Bool imports Storage = Memory effects { host_io, read(directory), write(directory), read(workspace),
+    read(state), write(state), read(data), write(data), read(selector), read(metadata), write_stderr } {
+    let target = resolution_target_triple(state[RESOLUTION_NATIVE_OPTIONS])
+    let entry = manifest_variant_row(target)
+    let length = metadata[entry + 1]
+    let scope = state[3]
+    let row = resolution_package_row(scope)
+    if length == 0 {
+        let mutable name: [UInt8; 32] = [0; 32]
+        let end = package_target_name(&mutable name, 0, target)
+        let id = state[row]
+        compiler_error_text(&"truss: package ")
+        compiler_error_text(&data[id..id + state[row + 1]])
+        compiler_error_text(&" has no variant for target ")
+        compiler_error_text(&name[0..end])
+        compiler_error_text(&"\n")
+        return false
+    }
+    let start = state[5]
+    if length > data.len - start { state[RESOLUTION_RETRY] = 4; return false }
+    let end = filesystem_append(data, start, selector, metadata[entry], length)
+    if end == FILE_FAILURE { return false }
+    state[5] = end
+    state[row + RESOLUTION_VARIANT_PATH] = start
+    state[row + RESOLUTION_VARIANT_PATH + 1] = length
+    let prefix = filesystem_string_length(&directory)
+    if prefix == 0 or prefix >= directory.len
+        or resolution_append_variant(directory, &data, start, length) == false
+    { return false }
+    let first = if directory[prefix - 1] == '/' { prefix } else { prefix + 1 }
+    if resolution_store_directories(directory, first) == false {
+        compiler_error_text(&"truss: private variant directory is missing or contains a symbolic link\n")
+        return false
+    }
+    let manifest = match resolution_read_manifest(&directory) {
+        Success(bytes) => bytes,
+        Error(_) => { return false },
+    }
+    defer Storage.release(manifest)
+    let leaf = match resolution_parse_manifest(&manifest) {
+        Success(words) => words,
+        Error(_) => { return false },
+    }
+    defer release_storage(leaf)
+    if leaf[MANIFEST_VARIANT_COUNT] != 0 or leaf[2] != state[row + 1]
+        or resolution_span_equal(&manifest, leaf[1], &data, state[row], leaf[2]) == false {
+        compiler_error_text(&"truss: private variant must declare its owning package and contain no variants\n")
+        return false
+    }
+    if resolution_variant_digest(selector, &manifest, data, scope * RESOLUTION_PACKAGE_DIGEST_BYTES) == false
+    { return false }
+    resolution_manifest_bindings(&manifest, &leaf, &directory, workspace, state, data)
+}
+
+function resolution_manifest(
+    directory: &mutable Slice<UInt8>, workspace: &Slice<UInt8>, state: &mutable Slice<UnsignedWord>, data: &mutable Slice<UInt8>,
+) -> Bool imports Storage = Memory effects { host_io, read(directory), write(directory), read(workspace), read(state),
+    write(state), read(data), write(data), write_stderr } {
+    let scope = state[3]
+    let manifest = match resolution_read_manifest(&directory) {
+        Success(bytes) => bytes,
+        Error(_) => { return false },
+    }
+    defer Storage.release(manifest)
+    let metadata = match resolution_parse_manifest(&manifest) {
+        Success(words) => words, Error(_) => { return false },
+    }
+    defer release_storage(metadata)
+    let row = resolution_package_row(scope)
+    let name_start = metadata[1]
+    let name_length = metadata[2]
+    if scope == 0 {
+        let start = state[5]
+        if name_length > data.len - start { state[RESOLUTION_RETRY] = 4; return false }
+        let end = filesystem_append(data, start, &manifest, name_start, name_length)
+        if end == FILE_FAILURE { return false }
+        state[row] = start
+        state[row + 1] = name_length
+        state[5] = end
+    } else if state[row + 1] != name_length
+        or resolution_span_equal(&manifest, name_start, &data, state[row], name_length) == false
+    {
+        compiler_error_text(&"truss: dependency name does not match its release coordinate\n")
+        return false
+    };
+    if metadata[MANIFEST_VARIANT_COUNT] != 0 {
+        return resolution_manifest_variant(directory, workspace, state, data, &manifest, &metadata)
+    }
+    if sha256(&manifest, 0, manifest.len, data, scope * RESOLUTION_PACKAGE_DIGEST_BYTES) == false { return false }
+    resolution_manifest_bindings(&manifest, &metadata, &directory, workspace, state, data)
+}
+
+function resolution_sources(
+    directory: &Slice<UInt8>, state: &mutable Slice<UnsignedWord>, data: &mutable Slice<UInt8>,
+    backing: ByteRegion,
+) -> ByteRegion imports Storage = Memory effects { host_io, read(directory), read(state), write(state), read(data), write(data) } {
+    let mutable source = backing
+    let path_bytes = state[RESOLUTION_FILES] * PATH_CAPACITY
+    let mutable paths = Storage.reserve(path_bytes)
+    defer Storage.release(paths)
+    if paths.len != path_bytes { return resolution_fail(state, source) }
+    let count = source_collect_paths(directory, &mutable paths)
+    if count == SOURCE_PATHS_FULL or (count != FILE_FAILURE and count > state[RESOLUTION_FILES] - state[2]) {
+        state[RESOLUTION_RETRY] = 3
+        return resolution_fail(state, source)
+    }
+    if count == FILE_FAILURE { return resolution_fail(state, source) }
+    let first_file = state[2]
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let start = i * PATH_CAPACITY
+        let name = filesystem_string_length(&paths[start..start + PATH_CAPACITY])
+        source = resolution_source_file(directory, &paths[start..start + name], state, data, source)
+        if state[RESOLUTION_FAILED] != 0 { return source }
+        i = i + 1
+    }
+    if resolution_snapshot(&state, data, &source, first_file) == false {
+        return resolution_fail(state, source)
+    }
+    source
+}
+
+function resolution_source_file(
+    directory: &Slice<UInt8>, name: &Slice<UInt8>, state: &mutable Slice<UnsignedWord>,
+    data: &mutable Slice<UInt8>, backing: ByteRegion,
+) -> ByteRegion effects { host_io, read(directory), read(name), read(state), write(state), read(data), write(data) } {
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if filesystem_join(&mutable path, directory, name, 0, name.len) == false { return resolution_fail(state, backing) }
+    let used = state[4]
+    let source = resolution_read_source(&path, state, backing)
+    if state[RESOLUTION_FAILED] != 0 { return source }
+    let length = state[4] - used
+    if valid_utf8(&source[used..used + length], length) == false { return resolution_fail(state, source) }
+    let scope = state[3]
+    let file = resolution_file_row(state[2], &state)
+    let file_name = resolution_file_name(state[2], &state)
+    if filesystem_append(data, file_name, name, 0, name.len) == FILE_FAILURE { return resolution_fail(state, source) }
+    data[file_name + name.len] = 0
+    state[file] = state[4]
+    state[file + 1] = scope
+    state[2] = state[2] + 1
+    source
+}
+
+function resolution_test_sources(
+    directory: &Slice<UInt8>, overlay: &Slice<UInt8>, state: &mutable Slice<UnsignedWord>,
+    data: &mutable Slice<UInt8>, backing: ByteRegion,
+) -> ByteRegion imports Storage = Memory
+    effects { host_io, read(directory), read(overlay), read(state), write(state), read(data), write(data) } {
+    let path_bytes = state[RESOLUTION_FILES] * PATH_CAPACITY
+    let mutable local = Storage.reserve(path_bytes)
+    defer Storage.release(local)
+    let mutable shared = Storage.reserve(path_bytes)
+    defer Storage.release(shared)
+    if local.len != path_bytes or shared.len != path_bytes { return resolution_fail(state, backing) }
+    let locals = source_collect_paths_mode(directory, &mutable local, false, true)
+    let shared_count = source_collect_paths_mode(overlay, &mutable shared, true, true)
+    if locals == FILE_FAILURE or shared_count == FILE_FAILURE or (locals == 0 and shared_count == 0) {
+        return resolution_fail(state, backing)
+    }
+    if locals == SOURCE_PATHS_FULL or shared_count == SOURCE_PATHS_FULL {
+        state[RESOLUTION_RETRY] = 3
+        return resolution_fail(state, backing)
+    }
+    let first_file = state[2]
+    let mutable source = backing
+    let mutable left: UnsignedWord = 0
+    let mutable right: UnsignedWord = 0
+    while left < locals or right < shared_count {
+        if state[2] >= state[RESOLUTION_FILES] {
+            state[RESOLUTION_RETRY] = 3
+            return resolution_fail(state, source)
+        }
+        let order = if left == locals { 2 } else if right == shared_count { 1 }
+            else { source_path_order(&local, left * PATH_CAPACITY, &shared, right * PATH_CAPACITY) }
+        if order == 2 {
+            let start = right * PATH_CAPACITY
+            let name = filesystem_string_length(&shared[start..start + PATH_CAPACITY])
+            source = resolution_source_file(overlay, &shared[start..start + name], state, data, source)
+            right = right + 1
+        } else {
+            let start = left * PATH_CAPACITY
+            let name = filesystem_string_length(&local[start..start + PATH_CAPACITY])
+            source = resolution_source_file(directory, &local[start..start + name], state, data, source)
+            left = left + 1
+            if order == 0 { right = right + 1 };
+        };
+        if state[RESOLUTION_FAILED] != 0 { return source }
+    }
+    if resolution_snapshot(&state, data, &source, first_file) == false { return resolution_fail(state, source) }
+    source
+}
+
+function resolution_fail(state: &mutable Slice<UnsignedWord>, source: ByteRegion) -> ByteRegion
+    effects { write(state) }
+{
+    state[RESOLUTION_FAILED] = 1
+    source
+}
+
+function resolution_read_source(path: &Slice<UInt8>, state: &mutable Slice<UnsignedWord>, source: ByteRegion)
+    -> ByteRegion imports FileIo = Files effects { host_io, read(path), read(state), write(state) }
+{
+    let file = FileIo.open_read(path)
+    let loaded = resolution_read_open(&file, state, source)
+    if FileIo.close(file) == false { return resolution_fail(state, loaded) }
+    loaded
+}
+
+function resolution_read_open(file: &FileIo.File, state: &mutable Slice<UnsignedWord>, backing: ByteRegion)
+    -> ByteRegion imports FileIo = Files, Storage = Memory
+    effects { host_io, read(file), read(state), write(state) }
+{
+    let mutable source = backing
+    let mutable used = state[4]
+    let mutable complete = false
+    let mutable probe: [UInt8; 1] = [0]
+    while complete == false {
+        let capacity = source.len
+        if used == capacity {
+            // Distinguish an exact fit from overflow without reopening the file.
+            match FileIo.read(file, &mutable probe) {
+                EndOfInput => { complete = true },
+                Interrupted => {},
+                Failed(_) => { return resolution_fail(state, source) },
+                Progress(count) => {
+                    if count != 1 { return resolution_fail(state, source) }
+                    let requested = package_grow_size(capacity)
+                    if requested == 0 { return resolution_fail(state, source) }
+                    source = Storage.grow(source, used, requested)
+                    if source.len != requested or filesystem_append(&mutable source, used, &probe, 0, 1) == FILE_FAILURE {
+                        return resolution_fail(state, source)
+                    }
+                    used = used + 1
+                },
+            };
+        } else {
+            match FileIo.read(file, &mutable source[used..capacity]) {
+                EndOfInput => { complete = true },
+                Interrupted => {},
+                Failed(_) => { return resolution_fail(state, source) },
+                Progress(count) => {
+                    if count == 0 or count > capacity - used { return resolution_fail(state, source) }
+                    used = used + count
+                },
+            };
+        };
+    }
+    state[4] = used
+    source
+}
+
+function resolution_snapshot(
+    state: &Slice<UnsignedWord>, data: &mutable Slice<UInt8>, source: &Slice<UInt8>,
+    first_file: UnsignedWord,
+) -> Bool imports Hash = Sha256 effects { read(state), read(data), write(data), read(source) } {
+    let domain = "truss-source-snapshot-v1\0"
+    let mutable workspace: [UInt8; 104] = [0; 104]
+    let mutable length_bytes: [UInt8; 8] = [0; 8]
+    if Hash.begin(&mutable workspace) == false or Hash.update(&mutable workspace, &domain) == false { return false }
+    let mutable offset = if first_file == 0 { 0 } else { state[resolution_file_row(first_file - 1, state)] }
+    let mutable file = first_file
+    while file < state[2] {
+        let end = state[resolution_file_row(file, state)]
+        let start = resolution_file_name(file, state)
+        let name = filesystem_string_length(&data[start..start + PATH_CAPACITY])
+        if name == FILE_FAILURE { return false }
+        macho_le64(&mutable length_bytes, 0, name)
+        if Hash.update(&mutable workspace, &length_bytes) == false
+            or Hash.update(&mutable workspace, &data[start..start + name]) == false { return false }
+        macho_le64(&mutable length_bytes, 0, end - offset)
+        if Hash.update(&mutable workspace, &length_bytes) == false
+            or Hash.update(&mutable workspace, &source[offset..end]) == false { return false }
+        offset = end
+        file = file + 1
+    }
+    let digest = state[3] * RESOLUTION_PACKAGE_DIGEST_BYTES + 32
+    Hash.finish(&workspace, &mutable data[digest..digest + 32])
+}
+
+function resolution_expand(
+    root: &Slice<UInt8>, workspace: &Slice<UInt8>, map: &Slice<UInt8>, overrides: &Slice<UInt8>,
+    state: &mutable Slice<UnsignedWord>, data: &mutable Slice<UInt8>, source: ByteRegion,
+) -> ByteRegion effects { host_io, read(root), read(workspace), read(map), read(overrides),
+    read(state), write(state), read(data), write(data), write_stderr } {
+    let scope = state[3]
+    let row = resolution_package_row(scope)
+    if scope != 0 and state[row + RESOLUTION_PACKAGE_PATH + 1] == 0 and (map.len != 0 or overrides.len != 0) {
+        let mutable selected: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+        let name = state[row]
+        let release_id = state[row + 2]
+        let found = workspace_select(root, workspace, map, overrides,
+            &data[name..name + state[row + 1]], &data[release_id..release_id + state[row + 3]], &mutable selected)
+        if found == 2 {
+            compiler_error_text(&"truss: malformed workspace source map or override package directory\n")
+            return resolution_fail(state, source)
+        }
+        if found == 1 and resolution_set_directory(state, data, scope, &selected) == false {
+            return resolution_fail(state, source)
+        }
+    }
+    let mutable directory: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if resolution_base_path(root, &state, &data, scope, &mutable directory) == false { return resolution_fail(state, source) }
+    if scope != 0 and state[row + RESOLUTION_PACKAGE_PATH + 1] == 0 {
+        let root_length = filesystem_string_length(root)
+        let first = if root[root_length - 1] == '/' { root_length } else { root_length + 1 }
+        if resolution_store_directories(&mutable directory, first) == false {
+            compiler_error_text(&"truss: dependency directory is missing or contains a symbolic link\n")
+            return resolution_fail(state, source)
+        }
+    }
+    if resolution_manifest(&mutable directory, workspace, state, data) == false { return resolution_fail(state, source) }
+    if scope == 0 { return source }
+    if resolution_package_proof_pin(&directory, state, data) == false {
+        compiler_error_text(&"truss: could not pin dependency package.proof\n")
+        return resolution_fail(state, source)
+    }
+    let loaded = resolution_sources(&directory, state, data, source)
+    if state[RESOLUTION_FAILED] != 0 and state[RESOLUTION_RETRY] == 0 {
+        compiler_error_text(&"truss: could not read dependency sources or allocate source storage\n")
+    }
+    loaded
+}
+
+function resolution_package_proof_pin(directory: &Slice<UInt8>, state: &mutable Slice<UnsignedWord>,
+    data: &mutable Slice<UInt8>) -> Bool imports Storage = Memory
+    effects { host_io, read(directory), read(state), write(state), write(data) } {
+    let name = "package.proof"
+    let found = filesystem_find_entry(directory, &name, true)
+    if found.ok == false { return false }
+    if found.present == false { return true }
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if found.regular_file == false or filesystem_join(&mutable path, directory, &name, 0, name.len) == false { return false }
+    let evidence = match package_read_bytes(&path) {
+        Success(bytes) => bytes,
+        Error(_) => { return false },
+    }
+    defer Storage.release(evidence)
+    let scope = state[3]
+    let digest = scope * RESOLUTION_PACKAGE_DIGEST_BYTES + RESOLUTION_PACKAGE_PROOF_DIGEST
+    if sha256(&evidence, 0, evidence.len, data, digest) == false { return false }
+    state[resolution_package_row(scope) + RESOLUTION_PACKAGE_PROOF_PRESENT] = 1
+    true
+}
+
+function resolution_store_directories(path: &mutable Slice<UInt8>, first: UnsignedWord) -> Bool
+    imports FileIo = Files effects { host_io, read(path), write(path) }
+{
+    let length = filesystem_string_length(&path)
+    let mutable at = first
+    while at <= length {
+        let next = path[at]
+        if next == '/' or at == length {
+            path[at] = 0
+            let directory = FileIo.open_directory(&path, false)
+            path[at] = next
+            let opened = FileIo.directory_open(&directory)
+            let closed = FileIo.close_directory(directory)
+            if opened == false or closed == false { return false }
+        }
+        at = at + 1
+    }
+    true
+}
+
+// Kahn's algorithm follows reverse dependency edges. Each package and
+// binding is visited a constant number of times, including cycle rejection.
+function resolution_acyclic(state: &mutable Slice<UnsignedWord>) -> Bool
+    effects { host_io, read(state), write(state) }
+{
+    let packages = state[0]
+    let bindings = state[1]
+    if packages > WORKSPACE_MAX_WORDS / 3 or bindings > (WORKSPACE_MAX_WORDS - packages * 3) / 4 { return false }
+    let count = packages * 3 + bindings * 4
+    let mutable work = match workspace_words(count) {
+        Success(words) => words,
+        Error(_) => { state[RESOLUTION_FAILED] = 1; return false },
+    }
+    defer release_storage(work)
+    let heads = packages
+    let queue = packages * 2
+    let edges = packages * 3
+    let mutable binding: UnsignedWord = 0
+    while binding < bindings {
+        let row = resolution_binding_row(binding, &state)
+        let owner = state[row]
+        let implemented = state[row + 4] == owner
+        let roles = if implemented { 1 } else { 2 }
+        let mutable role: UnsignedWord = 0
+        while role < roles {
+            let dependency = state[row + 3 + role]
+            let edge = binding * 2 + role
+            let at = edges + edge * 2
+            work[at] = owner
+            work[at + 1] = work[heads + dependency]
+            work[heads + dependency] = edge + 1
+            work[owner] = work[owner] + 1
+            role = role + 1
+        }
+        binding = binding + 1
+    }
+    let mutable ready: UnsignedWord = 0
+    let mutable scope: UnsignedWord = 0
+    while scope < packages {
+        if work[scope] == 0 { work[queue + ready] = scope; ready = ready + 1 }
+        scope = scope + 1
+    }
+    let mutable visited: UnsignedWord = 0
+    while visited < ready {
+        scope = work[queue + visited]
+        state[resolution_package_row(scope) + 5] = 1
+        let mutable edge = work[heads + scope]
+        while edge != 0 {
+            let at = edges + (edge - 1) * 2
+            let owner = work[at]
+            work[owner] = work[owner] - 1
+            if work[owner] == 0 { work[queue + ready] = owner; ready = ready + 1 }
+            edge = work[at + 1]
+        }
+        visited = visited + 1
+    }
+    visited == packages
+}
+
+// Return the provider's declaration of this contract, or zero. A positive
+// result is one plus the declaration's binding index.
+function resolution_implemented_binding(state: &Slice<UnsignedWord>, data: &Slice<UInt8>, binding: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(data) } {
+    let chosen = resolution_binding_row(binding, state)
+    let realization = state[chosen + 4]
+    if realization == state[chosen] { return binding + 1 }
+    let row = resolution_package_row(realization)
+    let mutable first = state[row + 7]
+    let mutable last = first + state[row + 6]
+    while first < last {
+        let middle = first + (last - first) / 2
+        let candidate = resolution_binding_row(middle, state)
+        let order = resolution_lock_order(data, state[candidate + 1], state[candidate + 2],
+            state[chosen + 1], state[chosen + 2])
+        if order == 1 { return if state[candidate + 4] == realization { middle + 1 } else { 0 } }
+        if order == 0 { first = middle + 1 } else { last = middle };
+    }
+    0
+}
+
+// A consumer must use the exact contract named by a provider's declaration.
+function resolution_provider_contracts_match(state: &Slice<UnsignedWord>, data: &Slice<UInt8>)
+    -> Bool effects { read(state), read(data) } {
+    let mutable binding: UnsignedWord = 0
+    while binding < state[1] {
+        let declared = resolution_implemented_binding(state, data, binding)
+        if declared != 0 {
+            let chosen = resolution_binding_row(binding, state)
+            let declaration = resolution_binding_row(declared - 1, state)
+            if state[declaration + 3] != state[chosen + 3] { return false }
+        }
+        binding = binding + 1
+    }
+    true
+}
+
+function resolve_package_graph(
+    root: &Slice<UInt8>, overrides: &Slice<UInt8>, state: &mutable Slice<UnsignedWord>, data: &mutable Slice<UInt8>,
+    backing: ByteRegion,
+) -> ByteRegion imports Storage = Memory effects { host_io, read(root), read(overrides),
+    read(state), write(state), read(data), write(data), write_stderr } {
+    let mutable source = backing
+    let mutable absolute: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let mutable workspace: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if workspace_canonical_directory(root, &mutable absolute) == false {
+        compiler_error_text(&"truss: could not open package directory\n")
+        return resolution_fail(state, source)
+    }
+    let map = match workspace_read_map(&absolute, &mutable workspace) {
+        Success(value) => value,
+        Error(_) => {
+            compiler_error_text(&"truss: could not read workspace source map\n")
+            return resolution_fail(state, source)
+        },
+    }
+    defer Storage.release(map)
+    state[0] = 1
+    state[5] = state[RESOLUTION_COORDINATES_START]
+    let mutable scope: UnsignedWord = 0
+    while scope < state[0] {
+        state[3] = scope
+        source = resolution_expand(&absolute, &workspace, &map, overrides, state, data, source)
+        if state[RESOLUTION_FAILED] != 0 { return source }
+        scope = scope + 1
+    }
+    state[3] = 0
+    if workspace_used_overrides(overrides, &state, &data) == false {
+        compiler_error_text(&"truss: expected unique overrides for packages in the selected graph\n")
+        return resolution_fail(state, source)
+    }
+    if resolution_provider_contracts_match(&state, &data) == false {
+        compiler_error_text(&"truss: selected provider implements a different contract release\n")
+        return resolution_fail(state, source)
+    }
+    if resolution_acyclic(state) { return source }
+    if state[RESOLUTION_FAILED] == 0 { compiler_error_text(&"truss: package dependency cycle\n") }
+    else { compiler_error_text(&"truss: could not allocate dependency cycle workspace\n") }
+    resolution_fail(state, source)
+}

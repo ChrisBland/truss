@@ -1,0 +1,405 @@
+
+implementation LinearWordCounts of WordCounts {
+    const BYTE_LIMIT: UInt64 = 9223372036854775807
+    const ROW_LIMIT: UInt64 = BYTE_LIMIT / 24
+    const COUNT_LIMIT: UInt64 = 18446744073709551615
+
+    function start() -> Result<Counts, AllocationError> {
+        let rows = try allocate<CountEntry>(0)
+        let bytes = match allocate<UInt8>(0) {
+            Success(owner) => owner,
+            Error(error) => { release_storage(rows); return Error(error) },
+        }
+        let buckets = match allocate<UInt64>(0) {
+            Success(owner) => owner,
+            Error(error) => { release_storage(bytes); release_storage(rows); return Error(error) },
+        }
+        Success(Counts { rows: rows, bytes: bytes, buckets: buckets })
+    }
+
+    function find_exact(
+        rows: &Slice<CountEntry>, bytes: &Slice<UInt8>, buckets: &Slice<UInt64>, key: &Slice<UInt8>,
+    ) -> Option<CountHit> {
+        locate_compositional(rows, bytes, key)
+    }
+
+    function find(rows: &Slice<CountEntry>, bytes: &Slice<UInt8>, buckets: &Slice<UInt64>, key: &Slice<UInt8>)
+        -> Option<CountHit>
+    {
+        locate_compositional(rows, bytes, key)
+    }
+
+    private function locate_compositional(rows: &Slice<CountEntry>, bytes: &Slice<UInt8>, key: &Slice<UInt8>)
+        -> Option<CountHit> imports B = Bytes effects { read(rows), read(bytes), read(key) }
+        ensures match result {
+            Some(found) => if found.index < rows.len {
+                found.offset == rows[found.index].offset and found.count == rows[found.index].count
+                    and rows[found.index].length == key.len
+                    and same_bytes(bytes, found.offset, key, 0, key.len)
+                    and key_matches(snapshot(rows), snapshot(bytes), found.index, snapshot(key))
+            } else { false },
+            None => key_absent(snapshot(rows), snapshot(bytes), snapshot(key)),
+        }
+        terminates
+    {
+        let mutable index: UInt64 = 0
+        while index < rows.len
+            invariant index <= rows.len
+            invariant forall(row, index, rejected_row(snapshot(rows), snapshot(bytes), snapshot(key), row))
+            decreases rows.len - index
+        {
+            let entry = rows[index]
+            if entry.length == key.len and entry.offset <= bytes.len and key.len <= bytes.len - entry.offset {
+                let matched = B.matching_prefix(bytes, entry.offset, key)
+                if matched == key.len {
+                    proof { assert key_matches(snapshot(rows), snapshot(bytes), index, snapshot(key)) }
+                    return Some(CountHit { index: index, offset: entry.offset, count: entry.count })
+                }
+                proof {
+                    assert bytes[to_natural(entry.offset) + matched] != key[matched]
+                    assert witness(byte, key.len,
+                        slice(snapshot(bytes), rows[index].offset,
+                            to_natural(rows[index].offset) + rows[index].length)[byte] != key[byte], matched)
+                }
+            }
+            proof {
+                assert rejected_row(snapshot(rows), snapshot(bytes), snapshot(key), index)
+                apply extend_row_rejections(snapshot(rows), snapshot(bytes), snapshot(key), index)
+            }
+            index = index + 1
+        }
+        proof {
+            assert forall(row, rows.len, rejected_row(snapshot(rows), snapshot(bytes), snapshot(key), row))
+            apply rejected_rows_exclude_key(snapshot(rows), snapshot(bytes), snapshot(key))
+        }
+        None
+    }
+
+    private function append_bytes(output: Storage<UInt8>, key: &Slice<UInt8>) -> Storage<UInt8>
+        effects { read(key) }
+        requires key.len <= output.capacity - output.len
+        ensures result.len == old(output.len) + key.len and result.capacity == old(output.capacity)
+            and same_bytes(result, old(output.len), key, 0, key.len)
+            and same_elements_range(result, old(output), 0, old(output.len))
+        terminates
+    {
+        let mutable bytes = output
+        let start = bytes.len
+        let capacity = bytes.capacity
+        let mutable i: UInt64 = 0
+        while i < key.len
+            invariant i <= key.len and bytes.len == start + i and bytes.capacity == capacity
+            invariant same_bytes(bytes, start, key, 0, i)
+            invariant same_elements_range(bytes, old(output), 0, start)
+            decreases key.len - i
+        {
+            let stored = initialize_next(bytes, key[i])
+            proof { assert stored }
+            i = i + 1
+        }
+        bytes
+    }
+
+    private function increment_row(input: Storage<CountEntry>, index: UInt64) -> Storage<CountEntry>
+        requires index < input.len and input[index].count < COUNT_LIMIT
+        ensures if index < result.len {
+            result.len == old(input.len)
+                and result[index].offset == old(input[index].offset)
+                and result[index].length == old(input[index].length)
+                and result[index].count == to_natural(old(input[index].count)) + 1
+                and same_elements_range(result, old(input), 0, index)
+                and same_elements_range(result, old(input), to_natural(index) + 1,
+                    old(input.len) - to_natural(index) - 1)
+                and preserved_key_fields(old(snapshot(input)), snapshot(result), result.len)
+        } else { false }
+        terminates
+    {
+        let mutable rows = input
+        let entry = rows[index]
+        rows[index] = CountEntry { offset: entry.offset, length: entry.length, count: entry.count + 1 }
+        proof {
+            assert prove_forall(row, rows.len, if row < rows.len {
+                old(snapshot(input))[row].offset == snapshot(rows)[row].offset
+                    and old(snapshot(input))[row].length == snapshot(rows)[row].length
+            } else { true }, if row == index {
+                old(snapshot(input))[row].offset == old(snapshot(input))[index].offset
+                    and old(snapshot(input))[row].length == old(snapshot(input))[index].length
+                    and snapshot(rows)[row].offset == snapshot(rows)[index].offset
+                    and snapshot(rows)[row].length == snapshot(rows)[index].length
+            } else { true })
+        }
+        rows
+    }
+
+    function increment_at(
+        rows_input: Storage<CountEntry>, bytes: Storage<UInt8>, buckets: Storage<UInt64>, index: UInt64,
+    ) -> Result<Counts, CountFailure>
+    {
+        let entry = rows_input[index]
+        if entry.count == COUNT_LIMIT {
+            return Error(CountFailure { original: Counts { rows: rows_input, bytes: bytes, buckets: buckets }, reason: CountOverflow })
+        }
+        let rows = increment_row(rows_input, index)
+        Success(Counts { rows: rows, bytes: bytes, buckets: buckets })
+    }
+
+    private function count_reason(error: AllocationError) -> CountReason {
+        match error { SizeOverflow => CountCapacity, OutOfMemory => CountNoMemory }
+    }
+
+    private function append_entry(rows: Storage<CountEntry>, bytes: Storage<UInt8>, key: &Slice<UInt8>)
+        -> ReadyCounts effects { read(key) }
+        requires rows.len < rows.capacity and key.len <= bytes.capacity - bytes.len
+        ensures if old(rows.len) < result.entries.len {
+            result.entries.len == old(rows.len) + 1 and result.bytes.len == old(bytes.len) + key.len
+                and result.entries[old(rows.len)].offset == old(bytes.len) and result.entries[old(rows.len)].length == key.len
+                and result.entries[old(rows.len)].count == 1
+                and same_elements_range(result.entries, old(rows), 0, old(rows.len))
+                and same_elements_range(result.bytes, old(bytes), 0, old(bytes.len))
+                and same_bytes(result.bytes, old(bytes.len), key, 0, key.len)
+        } else { false }
+    {
+        let mutable current = rows
+        // Both owners have reserved the full append before any key is copied.
+        let start = bytes.len
+        let output = append_bytes(bytes, key)
+        let stored = initialize_next(current, CountEntry { offset: start, length: key.len, count: 1 })
+        proof { assert stored }
+        ReadyCounts { entries: current, bytes: output }
+    }
+
+    private function insert_with_bytes(rows_input: Storage<CountEntry>, bytes: Storage<UInt8>, key: &Slice<UInt8>)
+        -> Result<ReadyCounts, CountStorageFailure> imports V = Vec effects { host_io, read(key) }
+        requires key.len <= bytes.capacity - bytes.len
+        ensures match result {
+            Success(table) => if old(rows_input.len) < table.entries.len {
+                table.entries.len == old(rows_input.len) + 1 and table.bytes.len == old(bytes.len) + key.len
+                    and table.entries[old(rows_input.len)].offset == old(bytes.len) and table.entries[old(rows_input.len)].length == key.len
+                    and table.entries[old(rows_input.len)].count == 1
+                    and same_elements_range(table.entries, old(rows_input), 0, old(rows_input.len))
+                    and same_elements_range(table.bytes, old(bytes), 0, old(bytes.len))
+                    and same_bytes(table.bytes, old(bytes.len), key, 0, key.len)
+            } else { false },
+            Error(failure) => same_elements(failure.original.entries, old(rows_input))
+                and same_elements(failure.original.bytes, old(bytes)),
+        }
+    {
+        let rows = match V.reserve_extra<CountEntry>(rows_input, 1, ROW_LIMIT) {
+            Success(owner) => owner,
+            Error(failure) => {
+                return Error(CountStorageFailure {
+                    original: ReadyCounts { entries: failure.original, bytes: bytes }, reason: failure.reason,
+                })
+            },
+        }
+        Success(append_entry(rows, bytes, key))
+    }
+
+    private function insert(
+        rows_input: Storage<CountEntry>, bytes_input: Storage<UInt8>, key: &Slice<UInt8>,
+    ) -> Result<ReadyCounts, CountStorageFailure> imports V = Vec effects { host_io, read(key) }
+        ensures match result {
+            Success(table) => same_elements_range(table.entries, old(rows_input), 0, old(rows_input.len))
+                and if old(rows_input.len) < table.entries.len {
+                table.entries.len == old(rows_input.len) + 1 and table.bytes.len == old(bytes_input.len) + key.len
+                    and table.entries[old(rows_input.len)].offset == old(bytes_input.len) and table.entries[old(rows_input.len)].length == key.len
+                    and table.entries[old(rows_input.len)].count == 1
+                    and same_elements_range(table.bytes, old(bytes_input), 0, old(bytes_input.len))
+                    and same_bytes(table.bytes, old(bytes_input.len), key, 0, key.len)
+            } else { false },
+            Error(failure) => same_elements(failure.original.entries, old(rows_input))
+                and same_elements(failure.original.bytes, old(bytes_input)),
+        }
+    {
+        let bytes = match V.reserve_extra<UInt8>(bytes_input, key.len, BYTE_LIMIT) {
+            Success(owner) => owner,
+            Error(failure) => {
+                return Error(CountStorageFailure {
+                    original: ReadyCounts { entries: rows_input, bytes: failure.original }, reason: failure.reason,
+                })
+            },
+        }
+        // Check each reservation outcome under its own result tag.
+        match insert_with_bytes(rows_input, bytes, key) {
+            Success(table) => Success(table),
+            Error(failure) => Error(failure),
+        }
+    }
+
+    function observe(table: Counts, key: &Slice<UInt8>) -> Result<Counts, CountFailure> {
+        match observe_entry(table.rows, table.bytes, table.buckets, key) {
+            Incremented(change) => Success(change.table),
+            Appended(change) => Success(change.table),
+            Failed(failure) => Error(failure),
+        }
+    }
+
+    function observe_entry(
+        input: Storage<CountEntry>, arena: Storage<UInt8>, buckets: Storage<UInt64>, key: &Slice<UInt8>,
+    ) -> CountObservation
+    {
+        match locate_compositional(&input, &arena, key) {
+            Some(found) => {
+                if found.count == COUNT_LIMIT {
+                    return Failed(CountFailure {
+                        original: Counts { rows: input, bytes: arena, buckets: buckets }, reason: CountOverflow,
+                    })
+                }
+                let rows = increment_row(input, found.index)
+                Incremented(CountChange {
+                    table: Counts { rows: rows, bytes: arena, buckets: buckets },
+                    index: found.index, offset: found.offset, previous: found.count,
+                })
+            },
+            None => {
+                let index = input.len
+                let offset = arena.len
+                match insert(input, arena, key) {
+                    Success(table) => Appended(CountChange {
+                        table: Counts { rows: table.entries, bytes: table.bytes, buckets: buckets },
+                        index: index, offset: offset, previous: 0,
+                    }),
+                    Error(failure) => Failed(CountFailure {
+                        original: Counts { rows: failure.original.entries, bytes: failure.original.bytes, buckets: buckets },
+                        reason: count_reason(failure.reason),
+                    }),
+                }
+            },
+        }
+    }
+
+    function observe_bounded(
+        input: Storage<CountEntry>, arena: Storage<UInt8>, buckets: Storage<UInt64>, key: &Slice<UInt8>, bound: UInt64,
+    ) -> Result<Counts, CountReservationFailure>
+    {
+
+        match locate_compositional(&input, &arena, key) {
+            Some(found) => {
+                proof { assert instantiate(row, input.len, input[row].count <= bound, found.index) }
+                let rows = increment_row(input, found.index)
+                proof { assert forall(row, rows.len, rows[row].count <= to_natural(bound) + 1) }
+                Success(Counts { rows: rows, bytes: arena, buckets: buckets })
+            },
+            None => {
+                let used = input.len
+                match insert(input, arena, key) {
+                    Success(table) => {
+                        proof {
+                            assert table.entries.len == to_natural(used) + 1
+                            assert table.entries[used].count == 1
+                            assert same_elements_range(table.entries, old(input), 0, used)
+                            assert forall(row, table.entries.len, table.entries[row].count <= to_natural(bound) + 1)
+                        }
+                        Success(Counts { rows: table.entries, bytes: table.bytes, buckets: buckets })
+                    },
+                    Error(failure) => Error(CountReservationFailure {
+                        original: Counts { rows: failure.original.entries, bytes: failure.original.bytes, buckets: buckets },
+                        reason: failure.reason,
+                    }),
+                }
+            },
+        }
+    }
+
+    private function empty_index(storage: Storage<UInt64>) -> Storage<UInt64>
+        ensures result.len == 0
+        terminates
+    {
+        let mutable slots = storage
+        while slots.len > 0 decreases slots.len { pop_initialized(slots); }
+        slots
+    }
+
+    function observe_bounded_entry(
+        input: Storage<CountEntry>, arena: Storage<UInt8>, buckets: Storage<UInt64>, key: &Slice<UInt8>, bound: UInt64,
+    ) -> BoundedCountObservation
+    {
+        match locate_compositional(&input, &arena, key) {
+            Some(found) => {
+                proof { assert instantiate(row, input.len, input[row].count <= bound, found.index) }
+                let rows = increment_row(input, found.index)
+                proof {
+                    assert preserved_key_fields(old(snapshot(input)), snapshot(rows), rows.len)
+                    assert preserved_bytes(old(snapshot(arena)), snapshot(arena))
+                    apply retain_unique_rows(old(snapshot(input)), snapshot(rows), old(snapshot(arena)), snapshot(arena))
+                    assert forall(row, rows.len, rows[row].count <= to_natural(bound) + 1)
+                }
+                if buckets.len > 0 {
+                    proof {
+                        assert rows_indexed(old(snapshot(input)), old(snapshot(arena)), snapshot(buckets), old(input.len))
+                        apply extend_indexed_rows(old(snapshot(input)), snapshot(rows), old(snapshot(arena)), snapshot(arena),
+                            snapshot(buckets), old(input.len))
+                    }
+                }
+                proof { assert optional_index(snapshot(rows), snapshot(arena), snapshot(buckets), rows.len) }
+                BoundedIncremented(CountChange {
+                    table: Counts { rows: rows, bytes: arena, buckets: buckets },
+                    index: found.index, offset: found.offset, previous: found.count,
+                })
+            },
+            None => {
+                proof { assert key_absent(old(snapshot(input)), old(snapshot(arena)), snapshot(key)) }
+                let index = input.len
+                let offset = arena.len
+                match insert(input, arena, key) {
+                    Success(table) => {
+                        proof {
+                            assert table.entries.len == to_natural(index) + 1
+                            assert table.entries[index].count == 1
+                            assert same_elements_range(table.entries, old(input), 0, index)
+                            assert forall(row, table.entries.len, table.entries[row].count <= to_natural(bound) + 1)
+                            assert preserved_key_fields(old(snapshot(input)), snapshot(table.entries), index)
+                            assert preserved_bytes(old(snapshot(arena)), snapshot(table.bytes))
+                            assert slice(snapshot(table.bytes), offset, to_natural(offset) + key.len) == snapshot(key)
+                            assert key_matches(snapshot(table.entries), snapshot(table.bytes), index, snapshot(key))
+                            apply append_unique_row(old(snapshot(input)), snapshot(table.entries),
+                                old(snapshot(arena)), snapshot(table.bytes), snapshot(key))
+                        }
+                        let slots = empty_index(buckets)
+                        proof { assert optional_index(snapshot(table.entries), snapshot(table.bytes), snapshot(slots), table.entries.len) }
+                        let prepared = Counts { rows: table.entries, bytes: table.bytes, buckets: slots }
+                        BoundedAppended(CountChange { table: prepared, index: index, offset: offset, previous: 0 })
+                    },
+                    Error(failure) => {
+                        proof {
+                            assert same_elements_range(failure.original.entries, old(input), 0, old(input.len))
+                            assert same_elements_range(failure.original.bytes, old(arena), 0, old(arena.len))
+                            assert snapshot(failure.original.entries) == old(snapshot(input))
+                            assert snapshot(failure.original.bytes) == old(snapshot(arena))
+                            assert preserved_key_fields(old(snapshot(input)), snapshot(failure.original.entries), old(input.len))
+                            assert preserved_bytes(old(snapshot(arena)), snapshot(failure.original.bytes))
+                            apply retain_unique_rows(old(snapshot(input)), snapshot(failure.original.entries),
+                                old(snapshot(arena)), snapshot(failure.original.bytes))
+                        }
+                        if buckets.len > 0 {
+                            proof {
+                                assert rows_indexed(old(snapshot(input)), old(snapshot(arena)),
+                                    snapshot(buckets), old(input.len))
+                                apply extend_indexed_rows(old(snapshot(input)), snapshot(failure.original.entries),
+                                    old(snapshot(arena)), snapshot(failure.original.bytes),
+                                    snapshot(buckets), old(input.len))
+                            }
+                        }
+                        proof { assert optional_index(snapshot(failure.original.entries), snapshot(failure.original.bytes),
+                            snapshot(buckets), failure.original.entries.len) }
+                        BoundedFailed(CountReservationFailure {
+                            original: Counts { rows: failure.original.entries, bytes: failure.original.bytes, buckets: buckets },
+                            reason: failure.reason,
+                        })
+                    },
+                }
+            },
+        }
+    }
+
+    function collect(table: Counts) -> ReadyCounts {
+        release_storage(table.buckets)
+        ReadyCounts { entries: table.rows, bytes: table.bytes }
+    }
+
+    function close(table: Counts) -> () {
+        release_storage(table.buckets)
+        release_storage(table.rows)
+        release_storage(table.bytes)
+    }
+}

@@ -1,0 +1,179 @@
+// Copyright Bret Taylor
+
+const PROOF_DIAGNOSTIC_MAX_FACTS: UnsignedWord = 64
+const PROOF_DIAGNOSTIC_UNESTABLISHED: UnsignedWord = 1
+const PROOF_DIAGNOSTIC_REDUCED_FALSE: UnsignedWord = 2
+const PROOF_DIAGNOSTIC_ROWS: UnsignedWord = 8
+
+// Preserve live caller facts before its proof frame is released. The failed
+// goal's negation belongs to the solver, so it is absent from this snapshot.
+function proof_capture_call_diagnostic(
+    flow: &Slice<UnsignedWord>, predicate: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> () effects { read(flow), read(engine), write(engine) } {
+    if engine[PROOF_FAILURE_KIND] != 0 or engine[PROOF_ENGINE_CACHE_START] == PROOF_ENGINE_CACHE_REPLAY_ONLY {
+        return
+    }
+    let reduced_false = if proof_value_predicate_valid(predicate, &engine) {
+        let row = proof_value_predicate_row(predicate)
+        engine[row] == 1 and engine[row + 1] == 0
+    } else { false }
+    engine[PROOF_DIAGNOSTIC_EVALUATION] = if reduced_false { PROOF_DIAGNOSTIC_REDUCED_FALSE }
+    else { PROOF_DIAGNOSTIC_UNESTABLISHED }
+    let count = flow[3]
+    let available = if count < PROOF_DIAGNOSTIC_MAX_FACTS { count } else { PROOF_DIAGNOSTIC_MAX_FACTS }
+    let start = proof_fact_base(flow) + count - available
+    let mutable i: UnsignedWord = 0
+    while i < available {
+        engine[PROOF_DIAGNOSTIC_FACTS + i] = flow[start + i]
+        i = i + 1
+    }
+    engine[PROOF_DIAGNOSTIC_FACT_COUNT] = available
+}
+
+// The failed compilation's word buffer carries bounded sparse rows. Each
+// row consists of its two constant words, coefficient count, and triples
+// of symbol, coefficient low word, and coefficient high word.
+function save_proof_diagnostic_row(
+    words: &mutable Slice<UnsignedWord>, start: UnsignedWord, row: &Slice<UnsignedWord>, symbols: UnsignedWord,
+) -> UnsignedWord effects { read(words), write(words), read(row) } {
+    if words.len - start < 3 { return start }
+    let mutable end = start + 3
+    let mutable symbol: UnsignedWord = 0
+    while symbol < symbols {
+        let value = linear_coefficient(row, 0, symbol + 1)
+        if proof_integer_zero(value) == false {
+            if words.len - end < 3 { return start }
+            words[end] = symbol
+            words[end + 1] = value.low
+            words[end + 2] = value.high
+            end = end + 3
+        }
+        symbol = symbol + 1
+    }
+    words[start] = row[0]
+    words[start + 1] = row[1]
+    words[start + 2] = (end - start - 3) / 3
+    end
+}
+
+function save_proof_diagnostic_inequality(
+    words: &mutable Slice<UnsignedWord>, start: UnsignedWord, term: UnsignedWord,
+    mode: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(words), write(words), read(engine), write(engine) } {
+    let mutable row: [UnsignedWord; LINEAR_ROW_WORDS] = [0; LINEAR_ROW_WORDS]
+    let mutable path = ProofValuePath { next: 0, pending: 0, premises: 0 }
+    if proof_value_add_row(engine, &mutable row, &mutable path, term, mode) != 0 or path.premises == 0 {
+        return start
+    }
+    save_proof_diagnostic_row(words, start, &row, engine[2])
+}
+
+function save_proof_diagnostic_fact(
+    words: &mutable Slice<UnsignedWord>, start: UnsignedWord, fact: UnsignedWord,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(words), write(words), read(engine), write(engine) } {
+    let mutable predicate = fact / 2
+    let mutable truth = fact modulo 2 != 0
+    while proof_value_predicate_valid(predicate, &engine) {
+        let row = proof_value_predicate_row(predicate)
+        let kind = engine[row]
+        let term = engine[row + 1]
+        if kind == 2 {
+            predicate = term
+            truth = truth == false
+        } else {
+            // Disjunctions and disequalities may require case splitting.
+            // Emit only the inequalities entailed by a single recorded fact.
+            if kind < 30 or kind > 35 { return start }
+            let comparison = if truth { kind } else { proof_value_negated_comparison(kind) }
+            if comparison == 31 { return start }
+            let mode = if comparison == 30 or comparison == 35 { 0 }
+                else if comparison == 34 { 1 } else if comparison == 33 { 2 } else { 3 }
+            let end = save_proof_diagnostic_inequality(words, start, term, mode, engine)
+            if comparison == 30 { return save_proof_diagnostic_inequality(words, end, term, 2, engine) }
+            return end
+        };
+    }
+    start
+}
+
+function save_proof_call_diagnostic(words: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>)
+    -> () effects { read(words), write(words), read(engine), write(engine) }
+{
+    if words.len < PROOF_DIAGNOSTIC_ROWS { return }
+    let status = engine[PROOF_DIAGNOSTIC_EVALUATION]
+    words[6] = status
+    if status == 0 { return }
+    let mutable end = PROOF_DIAGNOSTIC_ROWS
+    let mutable fact = engine[PROOF_DIAGNOSTIC_FACT_COUNT]
+    while fact != 0 {
+        fact = fact - 1
+        let recorded = engine[PROOF_DIAGNOSTIC_FACTS + fact]
+        end = save_proof_diagnostic_fact(words, end, recorded, engine)
+    }
+    // Include the same implicit symbol bounds the affine checker seeds.
+    let mutable row: [UnsignedWord; LINEAR_ROW_WORDS] = [0; LINEAR_ROW_WORDS]
+    let mutable symbol: UnsignedWord = 0
+    let minus_one = proof_integer_negate(proof_integer(1))
+    while symbol < engine[2] {
+        linear_set_coefficient(&mutable row, 0, symbol + 1, proof_integer(1))
+        end = save_proof_diagnostic_row(words, end, &row, engine[2])
+        linear_set_coefficient(&mutable row, 0, 0, proof_integer(engine[4 + symbol]))
+        linear_set_coefficient(&mutable row, 0, symbol + 1, minus_one)
+        end = save_proof_diagnostic_row(words, end, &row, engine[2])
+        linear_set_coefficient(&mutable row, 0, 0, proof_integer(0))
+        linear_set_coefficient(&mutable row, 0, symbol + 1, proof_integer(0))
+        symbol = symbol + 1
+    }
+    words[7] = end
+}
+
+function diagnostic_magnitude_decimal(value: ProofInteger) -> () effects { write_stderr } {
+    if value.high == 0 {
+        compiler_error_number(value.low)
+        return
+    }
+    let step = proof_magnitude_divide(value, proof_integer(10))
+    diagnostic_magnitude_decimal(ProofInteger { low: step.quotient_low, high: step.quotient_high, valid: true })
+    write_error_byte('0' + UInt8(step.remainder_low))
+}
+
+function diagnostic_integer_json(low: UnsignedWord, high: UnsignedWord) -> () effects { write_stderr } {
+    write_error_byte('"')
+    let value = ProofInteger { low: low, high: high, valid: true }
+    if proof_integer_negative(value) { write_error_byte('-') }
+    diagnostic_magnitude_decimal(proof_magnitude(value))
+    write_error_byte('"')
+}
+
+function proof_call_diagnostic_json(words: &Slice<UnsignedWord>) -> () effects { read(words), write_stderr } {
+    if words.len < PROOF_DIAGNOSTIC_ROWS or words[6] == 0 { return }
+    let end = words[7]
+    if end < PROOF_DIAGNOSTIC_ROWS or end > words.len { return }
+    compiler_error_text(&",\"affine_facts\":[")
+    let mutable at = PROOF_DIAGNOSTIC_ROWS
+    while end - at >= 3 {
+        let count = words[at + 2]
+        // The row count comes from the bounded writer above.
+        if at != PROOF_DIAGNOSTIC_ROWS { write_error_byte(',') }
+        compiler_error_text(&"{\"constant\":")
+        diagnostic_integer_json(words[at], words[at + 1])
+        compiler_error_text(&",\"terms\":[")
+        at = at + 3
+        let mutable i: UnsignedWord = 0
+        while i < count {
+            if i != 0 { write_error_byte(',') }
+            compiler_error_text(&"{\"symbol\":")
+            compiler_error_number(words[at])
+            compiler_error_text(&",\"coefficient\":")
+            diagnostic_integer_json(words[at + 1], words[at + 2])
+            write_error_byte('}')
+            at = at + 3
+            i = i + 1
+        }
+        compiler_error_text(&"]}")
+    }
+    compiler_error_text(&"],\"goal_evaluation\":")
+    if words[6] == PROOF_DIAGNOSTIC_REDUCED_FALSE { compiler_error_text(&"\"reduced-false\"") }
+    else { compiler_error_text(&"\"unestablished\"") }
+}

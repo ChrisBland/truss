@@ -1,0 +1,457 @@
+// Copyright Bret Taylor
+
+const FORMAT_INVALID_SOURCE: UInt8 = 1
+const FORMAT_WORKSPACE_FAILURE: UInt8 = 2
+const FORMAT_ANGLE_OPEN: UnsignedWord = 264
+const FORMAT_ANGLE_CLOSE: UnsignedWord = 265
+const FORMAT_COMMENT: UnsignedWord = 266
+const FORMAT_NEGATE: UnsignedWord = 267
+const FORMAT_FUNCTION_HEADER: UnsignedWord = 1
+const FORMAT_WHILE_HEADER: UnsignedWord = 2
+const FORMAT_BRANCH_HEADER: UnsignedWord = 3
+
+record FormattedSource { bytes: ByteRegion, length: UnsignedWord }
+
+record FormatCursor {
+    used: UnsignedWord,
+    breaks: UnsignedWord,
+    indent: UnsignedWord,
+    previous: UnsignedWord,
+    previous_keyword: Bool,
+    starts_code_line: Bool,
+    measuring: Bool,
+}
+
+function format_source(input: &Slice<UInt8>) -> Result<FormattedSource, UInt8>
+    imports Storage = Memory effects { host_io, read(input) }
+{
+    let count = lex_count(input, input.len)
+    if count == 0 { return Error(FORMAT_INVALID_SOURCE) }
+    if count > WORKSPACE_MAX_WORDS / 3 { return Error(FORMAT_WORKSPACE_FAILURE) }
+    let mutable tokens = match workspace_words(3 * count) {
+        Success(words) => words,
+        Error(_) => { return Error(FORMAT_WORKSPACE_FAILURE) },
+    }
+    defer release_storage(tokens)
+    if lex(input, input.len, &mutable tokens) != count { return Error(FORMAT_INVALID_SOURCE) }
+    let mutable stack = match workspace_words(2 * count) {
+        Success(words) => words,
+        Error(_) => { return Error(FORMAT_WORKSPACE_FAILURE) },
+    }
+    defer release_storage(stack)
+    let mutable headers = match workspace_words(3 * count) {
+        Success(words) => words,
+        Error(_) => { return Error(FORMAT_WORKSPACE_FAILURE) },
+    }
+    defer release_storage(headers)
+    format_classify(input, &mutable tokens, count, &mutable stack)
+    // Measure the rendered extent before reserving the result. Nested input can
+    // require substantially more indentation than the source originally had.
+    let mutable unused: [UInt8; 1] = [0]
+    let length = format_render(input, &tokens, count, &mutable stack, &mutable headers, &mutable unused[0..0], true)
+    if length == FILE_FAILURE { return Error(FORMAT_WORKSPACE_FAILURE) }
+    let mutable bytes = Storage.reserve(length)
+    if bytes.len != length
+        or format_render(input, &tokens, count, &mutable stack, &mutable headers, &mutable bytes, false) != length
+    {
+        Storage.release(bytes)
+        return Error(FORMAT_WORKSPACE_FAILURE)
+    }
+    Success(FormattedSource { bytes: bytes, length: length })
+}
+
+function format_advance(cursor: &mutable FormatCursor, output: &Slice<UInt8>, length: UnsignedWord)
+    -> UnsignedWord effects { read(cursor), write(cursor), read(output) }
+{
+    let start = cursor.used
+    let limit = if cursor.measuring { STORAGE_MAP_LIMIT } else { output.len }
+    if start > limit or length > limit - start {
+        cursor.used = FILE_FAILURE
+        return FILE_FAILURE
+    }
+    cursor.used = start + length
+    start
+}
+
+function format_repeat(output: &mutable Slice<UInt8>, cursor: &mutable FormatCursor, byte: UInt8, length: UnsignedWord)
+    -> () effects { read(output), write(output), read(cursor), write(cursor) }
+{
+    let start = format_advance(cursor, &output, length)
+    if start == FILE_FAILURE or cursor.measuring { return }
+    let mutable at = start
+    while at < cursor.used {
+        output[at] = byte
+        at = at + 1
+    }
+}
+
+function format_copy(
+    output: &mutable Slice<UInt8>, cursor: &mutable FormatCursor, input: &Slice<UInt8>,
+    start: UnsignedWord, end: UnsignedWord,
+) -> () effects { read(output), write(output), read(cursor), write(cursor), read(input) } {
+    let into = format_advance(cursor, &output, end - start)
+    if into == FILE_FAILURE or cursor.measuring { return }
+    let mutable at = into
+    while at < cursor.used {
+        output[at] = input[start + (at - into)]
+        at = at + 1
+    }
+}
+
+function format_opening(kind: UnsignedWord) -> Bool {
+    kind == '(' or kind == '[' or kind == '{' or kind == FORMAT_ANGLE_OPEN
+}
+
+function format_matching_open(kind: UnsignedWord) -> UnsignedWord {
+    if kind == ')' { return '(' }
+    if kind == ']' { return '[' }
+    if kind == '}' { return '{' }
+    if kind == FORMAT_ANGLE_CLOSE { return FORMAT_ANGLE_OPEN }
+    0
+}
+
+function format_attaches_left(kind: UnsignedWord) -> Bool {
+    kind == ')' or kind == ']' or kind == ',' or kind == ';' or kind == ':'
+        or kind == '.' or kind == 262 or kind == FORMAT_ANGLE_OPEN or kind == FORMAT_ANGLE_CLOSE
+}
+
+function format_attaches_right(kind: UnsignedWord) -> Bool {
+    kind == '(' or kind == '[' or kind == '.' or kind == 262 or kind == '&'
+        or kind == FORMAT_NEGATE or kind == FORMAT_ANGLE_OPEN
+}
+
+function format_space(previous: UnsignedWord, previous_keyword: Bool, current: UnsignedWord) -> Bool {
+    if previous == FORMAT_COMMENT or current == FORMAT_COMMENT { return true }
+    if previous == '.' and (current == '.' or current == 262) or previous == FORMAT_NEGATE and current == FORMAT_NEGATE {
+        return true
+    }
+    if previous == FORMAT_NEGATE and (current == '>' or current == FORMAT_ANGLE_CLOSE or current == 261) {
+        return true
+    }
+    if format_attaches_left(current) or format_attaches_right(previous) { return false }
+    if current == '(' or current == '[' {
+        return (previous != 1 or previous_keyword) and previous != ')' and previous != ']'
+            and previous != FORMAT_ANGLE_CLOSE and (current != '[' or previous != 3)
+    }
+    previous != '{' or current != '}'
+}
+
+function format_begin(
+    output: &mutable Slice<UInt8>, cursor: &mutable FormatCursor, indent: UnsignedWord, current: UnsignedWord,
+) -> () effects { read(output), write(output), read(cursor), write(cursor) } {
+    if cursor.used == 0 or cursor.breaks != 0 {
+        format_repeat(output, cursor, '\n', cursor.breaks)
+        format_repeat(output, cursor, ' ', 4 * indent)
+        cursor.indent = indent
+    } else if format_space(cursor.previous, cursor.previous_keyword, current) {
+        format_repeat(output, cursor, ' ', 1)
+    };
+    cursor.breaks = 0
+    cursor.previous = current
+}
+
+function format_trivia(
+    input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord, indent: UnsignedWord,
+    output: &mutable Slice<UInt8>, cursor: &mutable FormatCursor,
+) -> () effects { read(input), read(output), write(output), read(cursor), write(cursor) } {
+    let mutable at = start
+    while at < end {
+        let width = whitespace_width(input, at, end)
+        if width != 0 {
+            // The parser uses LF boundaries to separate implicit statements.
+            if input[at] == '\n' {
+                cursor.starts_code_line = true
+                if cursor.used != 0 and cursor.breaks < 2 { cursor.breaks = cursor.breaks + 1 }
+            }
+            at = at + width
+        } else {
+            // The lexical pass established a complete line or block comment.
+            let line = input[at + 1] == '/'
+            let mutable next = if line { at + 2 } else { block_comment_end(input, at, end) }
+            if line {
+                while next < end and input[next] != '\n' { next = next + 1 }
+            }
+            let mutable trimmed = next
+            if line {
+                while trimmed > at + 2
+                    and (input[trimmed - 1] == ' ' or input[trimmed - 1] == '\t' or input[trimmed - 1] == '\r')
+                { trimmed = trimmed - 1 }
+            }
+            format_begin(output, cursor, indent, FORMAT_COMMENT)
+            format_copy(output, cursor, input, at, trimmed)
+            at = next
+        };
+    }
+}
+
+function format_horizontal_gap(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord) -> Bool
+    effects { read(input) }
+{
+    let mutable at = start
+    while at < end {
+        let width = whitespace_width(input, at, end)
+        if width == 0 or input[at] == '\n' { return false }
+        at = at + width
+    }
+    true
+}
+
+function format_leading_closers(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, count: UnsignedWord, start: UnsignedWord,
+    stack: &Slice<UnsignedWord>, depth: UnsignedWord, base: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(stack) } {
+    let mutable at = start
+    let mutable frames = depth
+    let mutable indent = base
+    while frames > 0 and at < count {
+        let opening = format_matching_open(tokens[3 * at])
+        let frame = 2 * (frames - 1)
+        if opening == 0 or stack[frame] != opening { return indent }
+        indent = stack[frame + 1]
+        frames = frames - 1
+        let end = tokens[3 * at + 2]
+        at = at + 1
+        if at >= count or format_horizontal_gap(input, end, tokens[3 * at + 1]) == false { return indent }
+    }
+    indent
+}
+
+function format_prefix(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord) -> Bool
+    effects { read(input), read(tokens) }
+{
+    token_is(input, tokens, at, &"if") or token_is(input, tokens, at, &"while")
+        or token_is(input, tokens, at, &"match") or token_is(input, tokens, at, &"return")
+        or token_is(input, tokens, at, &"try") or token_is(input, tokens, at, &"assert")
+        or token_is(input, tokens, at, &"apply") or token_is(input, tokens, at, &"requires")
+        or token_is(input, tokens, at, &"ensures") or token_is(input, tokens, at, &"invariant")
+        or token_is(input, tokens, at, &"decreases") or token_is(input, tokens, at, &"and")
+        or token_is(input, tokens, at, &"or") or token_is(input, tokens, at, &"modulo")
+        or token_is(input, tokens, at, &"let") or token_is(input, tokens, at, &"mutable")
+        or token_is(input, tokens, at, &"else") or token_is(input, tokens, at, &"defer")
+}
+
+function format_type_word(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord) -> Bool
+    effects { read(input), read(tokens) }
+{
+    format_prefix(input, tokens, at) == false and token_is(input, tokens, at, &"true") == false
+        and token_is(input, tokens, at, &"false") == false
+}
+
+function format_type_follower(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord, kind: UnsignedWord)
+    -> Bool effects { read(input), read(tokens) }
+{
+    if kind != 1 {
+        return kind == 0 or kind == '(' or kind == ')' or kind == ']' or kind == '>'
+            or kind == ',' or kind == ';' or kind == '{' or kind == '}' or kind == '='
+    }
+    token_is(input, tokens, at, &"borrows") or token_is(input, tokens, at, &"imports")
+        or token_is(input, tokens, at, &"effects") or token_is(input, tokens, at, &"requires")
+        or token_is(input, tokens, at, &"ensures") or token_is(input, tokens, at, &"terminates")
+        or token_is(input, tokens, at, &"deterministic_bytes") or token_is(input, tokens, at, &"decreases")
+        or token_is(input, tokens, at, &"function") or token_is(input, tokens, at, &"private")
+        or token_is(input, tokens, at, &"external") or token_is(input, tokens, at, &"const")
+        or token_is(input, tokens, at, &"record") or token_is(input, tokens, at, &"enum")
+        or token_is(input, tokens, at, &"model") or token_is(input, tokens, at, &"opaque")
+        or token_is(input, tokens, at, &"representation") or token_is(input, tokens, at, &"layout")
+}
+
+// Label type-shaped angle pairs for spacing and indentation. Operators and
+// other expression-only tokens cancel unresolved candidates.
+function format_classify(
+    input: &Slice<UInt8>, tokens: &mutable Slice<UnsignedWord>, count: UnsignedWord, stack: &mutable Slice<UnsignedWord>,
+) -> () effects { read(input), read(tokens), write(tokens), read(stack), write(stack) } {
+    let mutable at: UnsignedWord = 0
+    let mutable depth: UnsignedWord = 0
+    let mutable squares: UnsignedWord = 0
+    let mutable previous: UnsignedWord = 0
+    let mutable unit = false
+    while at + 1 < count {
+        let kind = tokens[3 * at]
+        let next = tokens[3 * (at + 1)]
+        let mutable_previous = previous == 1 and token_is(input, &tokens, at - 1, &"mutable")
+        let type_prefix = previous == '<' or previous == ',' or previous == '[' or previous == '&' or mutable_previous
+        let in_array = depth != 0 and squares > stack[2 * depth - 1]
+        if kind == '<' {
+            if previous == 1 and format_prefix(input, &tokens, at - 1) == false
+                and (next == 1 and format_type_word(input, &tokens, at + 1) or next == '&' or next == '[' or next == '(')
+            {
+                stack[2 * depth] = at
+                stack[2 * depth + 1] = squares
+                depth = depth + 1
+            } else { depth = 0 };
+        } else if kind == '>' {
+            if depth != 0 and squares == stack[2 * depth - 1]
+                and (previous == 1 or previous == ')' or previous == ']' or previous == FORMAT_ANGLE_CLOSE or previous == ',')
+                and format_type_follower(input, &tokens, at + 1, next)
+            {
+                depth = depth - 1
+                tokens[3 * stack[2 * depth]] = FORMAT_ANGLE_OPEN
+                tokens[3 * at] = FORMAT_ANGLE_CLOSE
+            } else { depth = 0 };
+        } else if kind == '[' {
+            squares = squares + 1
+            if type_prefix == false { depth = 0 }
+        } else if kind == ']' {
+            if in_array == false { depth = 0 }
+            if squares != 0 { squares = squares - 1 }
+        } else if kind == ':' {
+            if depth == 0 or previous != 1 or format_type_word(input, &tokens, at - 1) == false
+                or generic_domain_name(input, &tokens, at + 1) == 0
+            { depth = 0 }
+        } else if kind == 1 {
+            if (previous == 1 and mutable_previous == false)
+                or (format_type_word(input, &tokens, at) == false and token_is(input, &tokens, at, &"mutable") == false)
+            { depth = 0 }
+        } else if kind == '-' {
+            if (previous < 1 or previous > 4 or previous == 1 and format_prefix(input, &tokens, at - 1))
+                and previous != ')' and previous != ']' and previous != '}' and previous != FORMAT_ANGLE_CLOSE
+            { tokens[3 * at] = FORMAT_NEGATE }
+            depth = 0
+        } else if (kind != '(' or next != ')' or type_prefix == false)
+            and (kind != ')' or unit == false)
+            and (kind != ';' or in_array == false)
+            and (kind != 2 or previous != ';' or in_array == false)
+            and kind != '.' and kind != ',' and kind != '&'
+        {
+            depth = 0
+        };
+        unit = kind == '(' and next == ')' and type_prefix
+        previous = tokens[3 * at]
+        at = at + 1
+    }
+}
+
+function format_operator_continues(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord, kind: UnsignedWord)
+    -> Bool effects { read(input), read(tokens) }
+{
+    if kind != 1 {
+        return kind == '+' or kind == '*' or kind == '/' or kind == '<' or kind == '>'
+            or kind == '.' or kind >= 256 and kind <= 262
+    }
+    token_is(input, tokens, at, &"and") or token_is(input, tokens, at, &"or") or token_is(input, tokens, at, &"modulo")
+}
+
+function format_header_clause(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord, header: UnsignedWord)
+    -> Bool effects { read(input), read(tokens) }
+{
+    if header == FORMAT_WHILE_HEADER {
+        return token_is(input, tokens, at, &"invariant") or token_is(input, tokens, at, &"decreases")
+    }
+    if header != FORMAT_FUNCTION_HEADER { return false }
+    token_is(input, tokens, at, &"borrows") or token_is(input, tokens, at, &"imports")
+        or token_is(input, tokens, at, &"effects") or token_is(input, tokens, at, &"requires")
+        or token_is(input, tokens, at, &"ensures") or token_is(input, tokens, at, &"terminates")
+        or token_is(input, tokens, at, &"deterministic_bytes") or token_is(input, tokens, at, &"decreases")
+}
+
+function format_header_start(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens) } {
+    if token_is(input, tokens, at, &"function") { return FORMAT_FUNCTION_HEADER }
+    if token_is(input, tokens, at, &"while") { return FORMAT_WHILE_HEADER }
+    if token_is(input, tokens, at, &"else") or token_is(input, tokens, at, &"match")
+        or token_is(input, tokens, at, &"if") and (at == 0 or token_is(input, tokens, at - 1, &"else") == false)
+    { return FORMAT_BRANCH_HEADER }
+    0
+}
+
+function format_header_block(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord, count: UnsignedWord)
+    -> Bool effects { read(input), read(tokens) }
+{
+    // Effect sets and record literals can precede a declaration or loop body.
+    at > 0 and token_is(input, tokens, at - 1, &"effects")
+        or at + 2 < count and tokens[3 * (at + 1)] == 1 and tokens[3 * (at + 2)] == ':'
+}
+
+function format_else_indent(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord, leader: UnsignedWord,
+    base: UnsignedWord, previous_indent: UnsignedWord, continued_else: Bool,
+) -> UnsignedWord effects { read(input), read(tokens) } {
+    if at == 0 or tokens[3 * (at - 1)] != '}' or token_is(input, tokens, at, &"else") == false {
+        return base
+    }
+    if tokens[3 * leader] == '}' and previous_indent > base { return previous_indent }
+    if continued_else or token_is(input, tokens, leader, &"let")
+        or token_is(input, tokens, leader, &"const") or token_is(input, tokens, leader, &"return")
+    { return base + 1 }
+    base
+}
+
+function format_render(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, count: UnsignedWord, stack: &mutable Slice<UnsignedWord>,
+    headers: &mutable Slice<UnsignedWord>, output: &mutable Slice<UInt8>, measuring: Bool,
+) -> UnsignedWord effects { read(input), read(tokens), read(stack), write(stack), read(headers), write(headers),
+    read(output), write(output) } {
+    let mutable cursor = FormatCursor {
+        used: 0, breaks: 0, indent: 0, previous: 0, previous_keyword: false,
+        starts_code_line: true, measuring: measuring,
+    }
+    let mutable depth: UnsignedWord = 0
+    let mutable index: UnsignedWord = 0
+    let mutable source_at: UnsignedWord = 0
+    let mutable pending: UnsignedWord = 0
+    let mutable line_leader: UnsignedWord = 0
+    let mutable line_indent: UnsignedWord = 0
+    let mutable continued_else = false
+    let mutable clause_indent = FILE_FAILURE
+    while index + 1 < count {
+        let row = 3 * index
+        let kind = tokens[row]
+        let start = tokens[row + 1]
+        let end = tokens[row + 2]
+        let base = if depth == 0 { 0 } else { stack[2 * depth - 1] + 1 }
+        let active = pending != 0 and headers[3 * pending - 2] == depth
+        let clause = kind == 1 and active and format_header_clause(input, tokens, index, headers[3 * pending - 3])
+        let operator = format_operator_continues(input, tokens, index, kind)
+        format_trivia(input, source_at, start, base, output, &mutable cursor)
+        let mutable indent = base
+        if cursor.used == 0 or cursor.breaks != 0 {
+            indent = format_leading_closers(input, tokens, count, index, &stack, depth, base)
+            let else_indent = format_else_indent(input, tokens, index, line_leader, base, line_indent, continued_else)
+            if else_indent > base { indent = else_indent }
+            if operator or clause { indent = indent + 1 }
+            if operator and clause_indent != FILE_FAILURE and indent <= clause_indent { indent = clause_indent + 1 }
+        }
+        format_begin(output, &mutable cursor, indent, kind)
+        format_copy(output, &mutable cursor, input, start, end)
+        if cursor.starts_code_line {
+            line_leader = index
+            line_indent = cursor.indent
+            continued_else = cursor.indent > base and index > 0 and tokens[3 * (index - 1)] == '}'
+                and token_is(input, tokens, index, &"else")
+            if clause { clause_indent = cursor.indent }
+            else if operator == false { clause_indent = FILE_FAILURE };
+            cursor.starts_code_line = false
+        }
+        cursor.previous_keyword = kind == 1 and format_prefix(input, tokens, index)
+        let opened_header = if kind == 1 { format_header_start(input, tokens, index) } else { 0 }
+        if opened_header != 0 {
+            if opened_header != FORMAT_BRANCH_HEADER {
+                while pending != 0 and headers[3 * pending - 2] >= depth { pending = pending - 1 }
+            }
+            headers[3 * pending] = opened_header
+            headers[3 * pending + 1] = depth
+            headers[3 * pending + 2] = cursor.indent
+            pending = pending + 1
+        }
+        if format_opening(kind) {
+            let mutable opening_indent = cursor.indent
+            if kind == '{' and active and format_header_block(input, tokens, index, count) == false {
+                opening_indent = headers[3 * pending - 1]
+                pending = pending - 1
+            }
+            stack[2 * depth] = kind
+            stack[2 * depth + 1] = opening_indent
+            depth = depth + 1
+        } else if depth != 0 and stack[2 * depth - 2] == format_matching_open(kind) {
+            depth = depth - 1
+            while pending != 0 and headers[3 * pending - 2] > depth { pending = pending - 1 }
+        };
+        source_at = end
+        index = index + 1
+    }
+    let trailing_indent = if depth == 0 { 0 } else { stack[2 * depth - 1] + 1 }
+    format_trivia(input, source_at, input.len, trailing_indent, output, &mutable cursor)
+    if cursor.used != 0 { format_repeat(output, &mutable cursor, '\n', 1) }
+    cursor.used
+}

@@ -1,0 +1,1140 @@
+// Copyright Bret Taylor
+
+// Prefix claims use kinds 30..35 in the path-local range table. They
+// retain one backing-content version, absolute start, lane key,
+// threshold, width, and guard. The high lane-key bit selects a
+// relative threshold and the offset then captures the view origin.
+const PROOF_PREFIX_RELATIVE_KEY: UnsignedWord = 9223372036854775808
+// Each record lane fits in 16 bits. Keep distinct keys for the two
+// projections without changing the scalar, sum, or relative keys.
+const PROOF_PREFIX_SUM_KEY: UnsignedWord = 4294967296
+const PROOF_PREFIX_DIFFERENCE_KEY: UnsignedWord = 8589934592
+const PROOF_PREFIX_PAIR_STRIDE: UnsignedWord = 65536
+
+// Strided prefixes store the sample count in length and the byte stride in
+// source. A separate kind range preserves all existing prefix lane keys.
+const PROOF_STRIDED_COMPARISON_BIAS: UnsignedWord = 32
+const PROOF_ADJACENT_COMPARISON_BIAS: UnsignedWord = 64
+const PROOF_HEAP_LEFT_KIND: UnsignedWord = 131
+const PROOF_HEAP_RIGHT_KIND: UnsignedWord = 163
+// These kinds imply a UInt64 lane. Source holds the mathematical lower
+// endpoint, and Start is still the absolute origin for child arithmetic.
+const PROOF_HEAP_WINDOW_LEFT_KIND: UnsignedWord = 195
+const PROOF_HEAP_WINDOW_RIGHT_KIND: UnsignedWord = 227
+
+function proof_prefix_lex_context(kind: UnsignedWord) -> UnsignedWord {
+    let unmasked = kind modulo PROOF_PREFIX_MASK_STRIDE
+    if unmasked < PROOF_LEX_KIND_BASE { return 0 }
+    (unmasked - PROOF_LEX_KIND_BASE) / PROOF_LEX_KIND_STRIDE
+}
+
+function proof_prefix_base_kind(kind: UnsignedWord) -> UnsignedWord {
+    if kind < PROOF_LEX_KIND_BASE { return kind }
+    kind modulo PROOF_LEX_KIND_STRIDE
+}
+
+function proof_prefix_heap_window(kind: UnsignedWord) -> Bool {
+    let base = proof_prefix_base_kind(kind)
+    base == PROOF_HEAP_WINDOW_LEFT_KIND or base == PROOF_HEAP_WINDOW_RIGHT_KIND
+}
+
+function proof_prefix_heap_child(kind: UnsignedWord) -> UnsignedWord {
+    let base = proof_prefix_base_kind(kind)
+    if base == PROOF_HEAP_LEFT_KIND or base == PROOF_HEAP_WINDOW_LEFT_KIND { return 1 }
+    if base == PROOF_HEAP_RIGHT_KIND or base == PROOF_HEAP_WINDOW_RIGHT_KIND { 2 } else { 0 }
+}
+
+function proof_heap_lane(range: &ProofByteRange) -> UnsignedWord effects { read(range) } {
+    let context = proof_prefix_lex_context(range.kind)
+    if context != 0 { return PROOF_LEX_LANE_BASE + context }
+    if proof_prefix_heap_window(range.kind) { 64 } else { range.source }
+}
+
+function proof_heap_child_position(
+    parent: UnsignedWord, origin: UnsignedWord, child: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(engine), write(engine) } {
+    let relative = proof_term_arithmetic(21, parent, origin, engine)
+    let offset = proof_term_arithmetic(20, relative, proof_term_constant(child, engine), engine)
+    proof_term_arithmetic(20, parent, offset, engine)
+}
+
+function proof_prefix_adjacent(kind: UnsignedWord) -> Bool {
+    let base = proof_prefix_base_kind(kind)
+    base == 33 + PROOF_ADJACENT_COMPARISON_BIAS or base == 35 + PROOF_ADJACENT_COMPARISON_BIAS
+}
+
+function proof_prefix_strided(kind: UnsignedWord) -> Bool {
+    kind >= 30 + PROOF_STRIDED_COMPARISON_BIAS and kind <= 35 + PROOF_STRIDED_COMPARISON_BIAS
+}
+
+function proof_prefix_comparison(kind: UnsignedWord) -> UnsignedWord {
+    if proof_lookup_kind(kind) { return kind - PROOF_LOOKUP_COMPARISON_BIAS }
+    let base = proof_prefix_base_kind(kind)
+    if proof_prefix_adjacent(kind) { return base - PROOF_ADJACENT_COMPARISON_BIAS }
+    if proof_prefix_heap_child(kind) != 0 { return 35 }
+    if proof_prefix_strided(kind) { base - PROOF_STRIDED_COMPARISON_BIAS } else { base }
+}
+
+function proof_prefix_position(
+    range: &ProofByteRange, relative: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(range), read(engine), write(engine) } {
+    if proof_prefix_strided(range.kind) == false { return relative }
+    proof_term_arithmetic(22, relative, proof_term_constant(range.source, engine), engine)
+}
+
+function proof_prefix_span(
+    range: &ProofByteRange, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(range), read(engine), write(engine) } {
+    if proof_prefix_strided(range.kind) == false { return range.length }
+    if range.source == 0 { return 0 }
+    // Last sample plus one. Nonpositive counts are vacuous and this
+    // inequality then holds for every nonnegative view extent.
+    proof_term_arithmetic(21, proof_prefix_position(range, range.length, engine),
+        proof_term_constant(range.source - 1, engine), engine)
+}
+
+function proof_prefix_read_extent(
+    range: &ProofByteRange, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(range), read(engine), write(engine) } {
+    let span = proof_prefix_span(range, engine)
+    if proof_prefix_adjacent(range.kind) {
+        return proof_term_arithmetic(20, span, proof_term_constant(1, engine), engine)
+    }
+    let child = proof_prefix_heap_child(range.kind)
+    if child == 0 { return span }
+    // The last child has relative index 2 * (count - 1) + child.
+    let twice = proof_term_arithmetic(22, span, proof_term_constant(2, engine), engine)
+    proof_term_arithmetic(20, twice, proof_term_constant(child - 1, engine), engine)
+}
+
+record ProofPrefix {
+    range: ProofByteRange,
+    extent: UnsignedWord,
+    pointer: UnsignedWord,
+    selection: UnsignedWord,
+    record_field: Bool,
+    snapshot: Bool,
+    relative: Bool,
+    shift: UnsignedWord,
+    mask_bounds: UnsignedWord,
+}
+
+function proof_prefix_view(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> ProofPrefix effects { host_io, read(parser), read(flow), read(engine), write(engine) } {
+    let outer = proof_node_row(parser, parser[row + 1])
+    let mode = parser[row + 3]
+    let masked = mode == PROOF_PREFIX_MASKED_ADJACENT
+    let window = proof_heap_window_projection(mode)
+    let domain = if window { proof_heap_window(parser, parser[row + 1]) }
+        else { ProofHeapWindow { claim: 0, lower: 0, excluded: 0 } }
+    let heap = if mode == PROOF_PREFIX_HEAP_LEFT { PROOF_HEAP_LEFT_KIND }
+        else if mode == PROOF_PREFIX_HEAP_RIGHT { PROOF_HEAP_RIGHT_KIND }
+        else if mode == PROOF_PREFIX_HEAP_WINDOW_LEFT { PROOF_HEAP_WINDOW_LEFT_KIND }
+        else if mode == PROOF_PREFIX_HEAP_WINDOW_RIGHT { PROOF_HEAP_WINDOW_RIGHT_KIND } else { 0 }
+    let excluded = if window { domain.excluded }
+        else if heap != 0 { proof_heap_excluded(parser, parser[row + 1]) } else { 0 }
+    let claim = if window { proof_node_row(parser, domain.claim) }
+        else if excluded == 0 and masked == false { outer } else { proof_node_row(parser, parser[outer + 2]) }
+    let left = proof_node_row(parser, parser[claim + 1])
+    let explicit_entry = parser[row + 3] == PROOF_PREFIX_ENTRY
+    let paired = parser[row + 3] == PROOF_PREFIX_RECORD_PAIR
+    let strided = parser[row + 3] == PROOF_PREFIX_BYTE_STRIDE
+    let adjacent = parser[row + 3] == PROOF_PREFIX_ADJACENT or masked
+    let ranked = mode == PROOF_PREFIX_RANK_LOOKUP
+    let selected = if ranked and proof_rank_lookup_operand(parser, left, proof_node_row(parser, parser[claim + 2])) {
+        parser[claim + 1]
+    } else { parser[claim + 2] }
+    let indexed = if ranked { proof_node_row(parser, parser[proof_node_row(parser, selected) + 2]) }
+        else if explicit_entry or paired { proof_node_row(parser, parser[left + 1]) } else { left }
+    let operation = parser[indexed]
+    let result = operation == PROOF_RESULT_INDEX or operation == PROOF_RESULT_RECORD_INDEX
+    let place = parser[indexed + 1]
+    let snapshot = explicit_entry or place >= PROOF_ENTRY_SLOT
+    let base = if result { proof_result_base(flow) } else if snapshot { proof_entry_base(flow) }
+        else { PROOF_LOCAL_BASE }
+    let frame = if result { MAX_AGGREGATE_WORDS } else { proof_frame_words(flow) }
+    let resolved = proof_resolve_slot(place, base, frame, flow)
+    let slot = if resolved < frame - 1 { base + resolved } else { 0 }
+    let raw = if slot == 0 { 0 } else { flow[slot] }
+    let pointer = if result and raw < PROOF_PLACE_BASE { proof_find_storage_origin(raw, &engine) } else { raw }
+    let threshold = parser[claim + 2]
+    let relative = parser[proof_node_row(parser, threshold)] == PROOF_QUANTIFIED_INDEX
+    let end = proof_expression(parser[row + 2], parser, flow, engine, false)
+    let index = proof_node_row(parser, parser[indexed + 2])
+    let shifted = if parser[row + 3] == PROOF_PREFIX_CURRENT or adjacent { proof_prefix_shift(parser, index) } else { 0 }
+    let shift = if shifted == 0 { 0 } else { proof_expression(shifted, parser, flow, engine, false) }
+    let start = if shifted == 0 { proof_term_constant(0, engine) } else { shift }
+    let address = proof_bytes_address(pointer, start, flow, engine, snapshot)
+    let lex = operation == PROOF_LEX_RANK
+    let context = if lex {
+        let detail = proof_node_row(parser, parser[indexed + 3])
+        let bytes = base + parser[detail + 1]
+        let arena = proof_lex_arena(flow[bytes], flow[bytes + 1], snapshot, flow, engine)
+        proof_lex_context(arena, parser[detail + 2], engine)
+    } else { 0 }
+    let selection = if lex { PROOF_LEX_LANE_BASE + context } else { parser[indexed + 3] }
+    let record_field = operation == PROOF_RECORD_INDEX or operation == PROOF_RESULT_RECORD_INDEX
+    let lane = if record_field { PROOF_RECORD_FIELD_STRIDE + selection } else { selection }
+    let key = if window { proof_expression(domain.lower, parser, flow, engine, false) }
+        else if strided {
+            proof_sequence_stride(parser, proof_node_row(parser, parser[indexed + 2]))
+        } else if paired {
+            let second = proof_node_row(parser, parser[left + 2])
+            let pair_key = if parser[left] == 21 { PROOF_PREFIX_DIFFERENCE_KEY } else { PROOF_PREFIX_SUM_KEY }
+            pair_key + lane * PROOF_PREFIX_PAIR_STRIDE + PROOF_RECORD_FIELD_STRIDE + parser[second + 3]
+        } else if relative { bitwise_or(lane, PROOF_PREFIX_RELATIVE_KEY) } else { lane }
+    let lookup = mode == PROOF_PREFIX_LOOKUP or ranked
+    let offset = if lookup {
+        proof_lookup_context_for_operand(selected, if ranked { address.index } else { 0 }, parser, flow, engine)
+    } else if heap != 0 {
+        if excluded == 0 {
+            proof_term_arithmetic(21, proof_term_constant(0, engine), proof_term_constant(1, engine), engine)
+        } else {
+            let hole = proof_expression(excluded, parser, flow, engine, false)
+            proof_term_arithmetic(20, address.index, hole, engine)
+        }
+    } else if adjacent { proof_term_constant(0, engine) }
+    else if relative { address.index } else { proof_expression(threshold, parser, flow, engine, false) }
+    let kind = if strided { parser[claim] + PROOF_STRIDED_COMPARISON_BIAS }
+        else if adjacent { parser[claim] + PROOF_ADJACENT_COMPARISON_BIAS }
+        else if heap != 0 { heap }
+        else if lookup { parser[claim] + PROOF_LOOKUP_COMPARISON_BIAS } else { parser[claim] }
+    let mask = if masked {
+        proof_prefix_mask_view(parser, outer, address.index, end, flow, engine)
+    } else { ProofPrefixMaskView { id: 0, bounds: 0 } }
+    let unmasked = if lex { PROOF_LEX_KIND_BASE + context * PROOF_LEX_KIND_STRIDE + kind } else { kind }
+    let range = ProofByteRange {
+        destination: address.root, start: address.index, source: key, offset: offset,
+        length: end, kind: if masked and mask.id == 0 { 0 }
+        else { unmasked + mask.id * PROOF_PREFIX_MASK_STRIDE },
+        guard: guard,
+    }
+    let extent = if shifted == 0 { flow[slot + 1] }
+        else { proof_term_arithmetic(21, flow[slot + 1], shift, engine) }
+    ProofPrefix {
+        range: range, extent: extent, pointer: pointer, selection: selection,
+        record_field: record_field, snapshot: snapshot, relative: relative, shift: shift,
+        mask_bounds: mask.bounds,
+    }
+}
+
+function proof_prefix_valid(prefix: &ProofPrefix, engine: &Slice<UnsignedWord>) -> Bool
+    effects { read(prefix), read(engine) }
+{
+    prefix.range.kind != 0
+        and (prefix.range.kind < PROOF_LEX_KIND_BASE or proof_prefix_lex_context(prefix.range.kind) != 0)
+        and (proof_prefix_mask_row(prefix.range.kind, engine) == 0 or prefix.mask_bounds != 0)
+        and (proof_prefix_heap_window(prefix.range.kind) == false or proof_value_term_valid(prefix.range.source, engine))
+        and (if proof_lookup_kind(prefix.range.kind) { proof_lookup_row(prefix.range.offset, engine) != 0 }
+            else { proof_value_term_valid(prefix.range.offset, engine) })
+        and proof_value_term_valid(prefix.range.length, engine)
+        and proof_value_term_valid(prefix.extent, engine)
+}
+
+function proof_heap_exclusion(range: &ProofByteRange, engine: &Slice<UnsignedWord>) -> Bool
+    effects { read(range), read(engine) }
+{
+    if proof_prefix_heap_child(range.kind) == 0 { return false }
+    let offset = proof_term_value(range.offset, engine)
+    offset.valid == false or proof_integer_negative(offset) == false
+}
+
+function proof_prefix_first(
+    range: &ProofByteRange, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(range), read(engine), write(engine) } {
+    if proof_prefix_heap_window(range.kind) {
+        proof_term_arithmetic(20, range.start, range.source, engine)
+    } else { range.start }
+}
+
+function proof_prefix_covers(
+    range: &ProofByteRange, index: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(range), read(engine), write(engine) } {
+    let last = proof_term_arithmetic(20, range.start, proof_prefix_span(range, engine), engine)
+    let first = proof_prefix_first(range, engine)
+    let inside = proof_predicate_combine(40,
+        proof_compare(35, index, first, engine), proof_compare(32, index, last, engine), engine)
+    let admitted = if proof_heap_exclusion(range, &engine) {
+        proof_predicate_combine(40, inside, proof_compare(31, index, range.offset, engine), engine)
+    } else { inside }
+    if range.guard == 0 { return admitted }
+    proof_predicate_combine(40, range.guard, admitted, engine)
+}
+
+function proof_prefix_selected(
+    range: &ProofByteRange, index: UnsignedWord, relative: UnsignedWord,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(range), read(engine), write(engine) } {
+    if proof_prefix_strided(range.kind) == false { return proof_prefix_covers(range, index, engine) }
+    let within = proof_compare(32, relative, range.length, engine)
+    if range.guard == 0 { return within }
+    proof_predicate_combine(40, range.guard, within, engine)
+}
+
+function proof_prefix_threshold_implies(
+    known: &ProofByteRange, requested: &ProofByteRange,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(known), read(requested), read(flow), read(engine), write(engine) } {
+    if proof_lookup_kind(requested.kind) { return known.offset == requested.offset }
+    if proof_prefix_heap_child(requested.kind) != 0 or proof_term_same(known.offset, requested.offset, &engine) { return true }
+    if proof_prefix_strided(requested.kind) == false and requested.source >= PROOF_PREFIX_RELATIVE_KEY { return false }
+    let comparison = proof_prefix_comparison(requested.kind)
+    if comparison == 32 or comparison == 33 {
+        return proof_bytes_compare(33, known.offset, requested.offset, flow, engine)
+    }
+    if comparison == 34 or comparison == 35 {
+        return proof_bytes_compare(33, requested.offset, known.offset, flow, engine)
+    }
+    false
+}
+
+function proof_prefix_frame_parts(
+    source: UnsignedWord, destination: UnsignedWord, index: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    let mutable covered: UnsignedWord = 0
+    let base = proof_bytes_facts(flow)
+    let mutable at = flow[base]
+    while at != 0 {
+        let mutable frame = proof_bytes_fact(flow[base + at], &engine)
+        if proof_element_frame_kind(frame.kind)
+            and ((frame.destination == destination and frame.source == source)
+                    or (frame.destination == source and frame.source == destination))
+            and proof_bytes_compare(30, frame.start, frame.offset, flow, engine)
+            and (frame.guard == 0 or proof_establish_atomic(flow, frame.guard, true, engine)
+                    or proof_establish(flow, frame.guard, true, engine))
+        {
+            frame.guard = 0
+            let part = proof_prefix_covers(&frame, index, engine)
+            if part == 0 { return 0 }
+            covered = if covered == 0 { part } else { proof_predicate_combine(41, covered, part, engine) }
+            if covered == 0 { return 0 }
+        }
+        at = at - 1
+    }
+    covered
+}
+
+record ProofCompactFrame {
+    start: UnsignedWord,
+    end: UnsignedWord,
+    first: UnsignedWord,
+    second: UnsignedWord,
+}
+
+function proof_compact_frame(
+    source: UnsignedWord, destination: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> ProofCompactFrame effects { read(flow), read(engine), write(engine) } {
+    let missing = ProofCompactFrame { start: 0, end: 0, first: 0, second: 0 }
+    let mutable parts: [UnsignedWord; 3] = [0; 3]
+    let mutable count: UnsignedWord = 0
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    let zero = proof_term_constant(0, engine)
+    let one = proof_term_constant(1, engine)
+    while i > 0 {
+        let id = flow[base + i]
+        let frame = proof_bytes_fact(id, &engine)
+        if frame.kind == PROOF_RANGE_UNCHANGED_ELEMENTS and frame.destination == destination and frame.source == source
+            and proof_term_same(frame.start, frame.offset, &engine)
+            and (frame.guard == 0 or proof_establish_atomic(flow, frame.guard, true, engine)
+                    or proof_establish(flow, frame.guard, true, engine))
+        {
+            if count >= parts.len { return missing }
+            if proof_term_nonnegative(frame.length, &engine) == false
+                and proof_bytes_compare(35, frame.length, zero, flow, engine) == false { return missing }
+            parts[count] = id
+            count = count + 1
+        }
+        i = i - 1
+    }
+    if count != 3 { return missing }
+    i = 0
+    while i < 3 {
+        let prefix = proof_bytes_fact(parts[i], &engine)
+        let first = proof_term_arithmetic(20, prefix.start, prefix.length, engine)
+        let next = proof_term_arithmetic(20, first, one, engine)
+        let mutable j: UnsignedWord = 0
+        while j < 3 {
+            if j != i {
+                let middle = proof_bytes_fact(parts[j], &engine)
+                if proof_term_same(middle.start, next, &engine) {
+                    let second = proof_term_arithmetic(20, middle.start, middle.length, engine)
+                    let after = proof_term_arithmetic(20, second, one, engine)
+                    let suffix = proof_bytes_fact(parts[3 - i - j], &engine)
+                    if proof_term_same(suffix.start, after, &engine) {
+                        let end = proof_term_arithmetic(20, suffix.start, suffix.length, engine)
+                        return ProofCompactFrame { start: prefix.start, end: end, first: first, second: second }
+                    }
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    missing
+}
+
+function proof_compact_frame_covers(frame: &ProofCompactFrame, index: UnsignedWord, full_span: Bool, engine: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(frame), read(engine), write(engine) }
+{
+    let retained = proof_predicate_combine(40, proof_compare(31, index, frame.first, engine),
+        proof_compare(31, index, frame.second, engine), engine)
+    if full_span { return retained }
+    let inside = proof_predicate_combine(40, proof_compare(35, index, frame.start, engine),
+        proof_compare(32, index, frame.end, engine), engine)
+    proof_predicate_combine(40, inside, retained, engine)
+}
+
+function proof_coverage_implied_by_point(
+    covered: UnsignedWord, target: UnsignedWord, scale: UnsignedWord, depth: UnsignedWord,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(engine), write(engine) } {
+    if depth == 0 or proof_value_predicate_valid(covered, &engine) == false { return false }
+    let row = proof_value_predicate_row(covered)
+    if engine[row] == 1 { return engine[row + 1] == 1 }
+    if engine[row] == 30 {
+        let difference = if scale == 0 { engine[row + 1] }
+            else { proof_term_arithmetic(22, engine[row + 1], scale, engine) }
+        return proof_term_same(difference, target, &engine)
+    }
+    if engine[row] != 41 { return false }
+    let left = engine[row + 1]
+    let right = engine[row + 2]
+    proof_coverage_implied_by_point(left, target, scale, depth - 1, engine)
+        or proof_coverage_implied_by_point(right, target, scale, depth - 1, engine)
+}
+
+// A shifted child edge has even coefficients in its parent index.
+// An odd constant with only even coefficients cannot equal zero.
+function proof_affine_odd(term: UnsignedWord, engine: &Slice<UnsignedWord>) -> Bool effects { read(engine) } {
+    let constant = proof_value_term_integer(term, engine)
+    if constant.valid == false or constant.low modulo 2 == 0 { return false }
+    let mutable symbol: UnsignedWord = 0
+    while symbol < engine[2] {
+        let coefficient = proof_value_term_coefficient(term, symbol, engine)
+        if coefficient.valid == false or coefficient.low modulo 2 != 0 { return false }
+        symbol = symbol + 1
+    }
+    true
+}
+
+function proof_coverage_frame_exceptions(
+    frame: &ProofCompactFrame, covered: UnsignedWord, index: UnsignedWord, scale: UnsignedWord,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(frame), read(engine), write(engine) } {
+    let first = proof_term_arithmetic(21, index, frame.first, engine)
+    let second = proof_term_arithmetic(21, index, frame.second, engine)
+    if first == 0 or second == 0 { return false }
+    (scale != 0 and proof_affine_odd(first, &engine)
+            or proof_coverage_implied_by_point(covered, first, scale, 64, engine))
+        and (scale != 0 and proof_affine_odd(second, &engine)
+                or proof_coverage_implied_by_point(covered, second, scale, 64, engine))
+}
+
+// A changed child may repair an edge whose parent retained its old value.
+// Only a read from the current contents supplies the parent of this pair.
+function proof_heap_parent_coverage(
+    range: &ProofByteRange, index: UnsignedWord, position: UnsignedWord, value: UnsignedWord,
+    previous: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(range), read(flow), read(engine), write(engine) } {
+    let child = proof_prefix_heap_child(range.kind)
+    let lane = proof_heap_lane(range)
+    let observations = engine[PROOF_SEQUENCE_START]
+    if observations > PROOF_SEQUENCE_CAPACITY { return 0 }
+    let mutable covered = previous
+    let mutable i: UnsignedWord = 0
+    while i < observations {
+        let observed = PROOF_SEQUENCE_START + 1 + 4 * i
+        let parent = engine[observed + 1]
+        if engine[observed + 2] == lane {
+            let next = proof_heap_child_position(parent, range.start, child, engine)
+            if proof_term_same(position, next, &engine) {
+                let context = proof_prefix_lex_context(range.kind)
+                let held = if context != 0 {
+                    proof_lex_observe(SequenceAddress { root: range.destination, index: parent }, context, flow, engine)
+                } else { proof_bytes_read(range.destination, parent, lane, flow, engine, false) }
+                if proof_bytes_compare(35, held, value, flow, engine) {
+                    covered = proof_predicate_combine(41, covered, proof_compare(30, index, parent, engine), engine)
+                    if covered == 0 { return 0 }
+                }
+            }
+        }
+        i = i + 1
+    }
+    covered
+}
+
+// A checked store can be recovered from its versioned write edge even
+// when reading it at that point did not allocate a new observation.
+function proof_prefix_write_coverage(
+    range: &ProofByteRange, index: UnsignedWord, previous: UnsignedWord, deep: Bool,
+    lane: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(range), read(flow), read(engine), write(engine) } {
+    let mutable covered = previous
+    let mutable content = range.destination
+    let mutable depth: UnsignedWord = 0
+    let comparison = proof_prefix_comparison(range.kind)
+    let adjacent = proof_prefix_adjacent(range.kind)
+    let child = proof_prefix_heap_child(range.kind)
+    let context = proof_prefix_lex_context(range.kind)
+    if lane >= PROOF_RECORD_FIELD_STRIDE and context == 0 { return covered }
+    while content >= PROOF_BYTES_VERSION_BASE and depth < PROOF_SEQUENCE_CAPACITY {
+        let write = proof_sequence_write_row(content)
+        let parent = proof_retained_write_parent(&engine, write, content)
+        if parent == 0 { return covered }
+        let position = engine[write + 2]
+        if engine[write + 4] == lane or context != 0 {
+            let address = SequenceAddress { root: range.destination, index: position }
+            let value = if context != 0 { proof_lex_observe(address, context, flow, engine) }
+                else { proof_read_sequence_write(address, lane, flow, engine) }
+            let outgoing = deep == false or (value != 0 and proof_term_same(position, range.offset, &engine) == false)
+            let threshold = if outgoing == false { 0 } else if adjacent {
+                let next = proof_term_arithmetic(20, position, proof_term_constant(1, engine), engine)
+                if context != 0 {
+                    proof_lex_observe(SequenceAddress { root: range.destination, index: next }, context, flow, engine)
+                } else { proof_bytes_read(range.destination, next, lane, flow, engine, false) }
+            } else if child != 0 {
+                let next = proof_heap_child_position(position, range.start, child, engine)
+                if context != 0 {
+                    proof_lex_observe(SequenceAddress { root: range.destination, index: next }, context, flow, engine)
+                } else { proof_bytes_read(range.destination, next, lane, flow, engine, false) }
+            } else { range.offset }
+            if value != 0 and outgoing and proof_bytes_compare(comparison, value, threshold, flow, engine) {
+                let equal = proof_compare(30, index, position, engine)
+                covered = proof_predicate_combine(41, covered, equal, engine)
+                if covered == 0 { return 0 }
+            }
+            if deep and child != 0 and value != 0 {
+                covered = proof_heap_parent_coverage(range, index, position, value, covered, flow, engine)
+                if covered == 0 { return 0 }
+            }
+        }
+        content = parent
+        depth = depth + 1
+    }
+    covered
+}
+
+// Retain the same proof-search order for earlier guarded root claims.
+// A nonroot guard can additionally need the repaired incoming edge.
+function proof_nonroot_heap_frame(range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &Slice<UnsignedWord>)
+    -> Bool effects { read(range), read(flow), read(engine) }
+{
+    if proof_prefix_heap_child(range.kind) == 0 { return false }
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let old = proof_bytes_fact(flow[base + i], engine)
+        if old.kind == range.kind and old.source == range.source and old.destination != range.destination
+            and proof_term_same(old.start, range.start, engine) and proof_heap_exclusion(&old, engine)
+            and proof_term_same(old.offset, old.start, engine) == false { return true }
+        i = i - 1
+    }
+    false
+}
+
+function proof_literal_byte_prefix(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    let value = proof_term_value(range.offset, &engine)
+    if range.kind != 30 or range.source != 8 or value.valid == false or value.high != 0 or value.low > 255
+        or range.destination < PROOF_BYTES_VERSION_BASE { return false }
+    let mutable repeated = engine[PROOF_BYTE_REPEATS]
+    while repeated != 0 {
+        repeated = repeated - 1
+        let row = PROOF_BYTE_REPEATS + 1 + PROOF_BYTE_REPEAT_WORDS * repeated
+        if engine[row] == range.destination and proof_term_same(engine[row + 2], range.offset, &engine)
+            and proof_bytes_bounds(range.start, range.length, engine[row + 1], flow, engine) { return true }
+    }
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let prior = proof_bytes_fact(flow[base + i], &engine)
+        if prior.kind == 30 and prior.source == 8
+            and prior.destination >= PROOF_BYTES_VERSION_BASE and prior.destination < range.destination
+            and proof_term_same(prior.offset, range.offset, &engine)
+            and proof_frame_guard(prior.guard, flow, engine) {
+            let offset = proof_term_arithmetic(21, range.start, prior.start, engine)
+            let frame = ProofByteRange {
+                destination: range.destination, start: range.start, source: prior.destination,
+                offset: range.start, length: range.length, kind: PROOF_RANGE_BYTES, guard: 0,
+            }
+            if proof_bytes_bounds(offset, range.length, prior.length, flow, engine)
+                and proof_bytes_known(&frame, flow, engine) { return true }
+        }
+        i = i - 1
+    }
+    false
+}
+
+function proof_prefix_coverage(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    if proof_prefix_mask_join(range, flow, engine) { return true }
+    if proof_paired_complement_order(range, flow, engine) { return true }
+    if proof_permuted_prefix_coverage(range, flow, engine) { return true }
+    let prior_failure = engine[PROOF_FAILURE_KIND]
+    if proof_existing_prefix_coverage(range, flow, engine) { return true }
+    let search_failure = engine[PROOF_FAILURE_KIND]
+    if prior_failure != 0 or search_failure != 0 and search_failure != PROOF_BUDGET_FAILURE { return false }
+    engine[PROOF_FAILURE_KIND] = 0
+    let proved = proof_literal_byte_prefix(range, flow, engine)
+        or proof_shifted_byte_prefix(range, flow, engine)
+    if engine[PROOF_FAILURE_KIND] != 0 { return false }
+    if proved == false { engine[PROOF_FAILURE_KIND] = search_failure }
+    proved
+}
+
+function proof_shifted_byte_prefix(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    if range.source != 8 or range.kind < 30 or range.kind > 35 { return false }
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let frame = proof_bytes_fact(flow[base + i], &engine)
+        if frame.kind == PROOF_RANGE_BYTES {
+            if frame.destination == range.destination
+                and proof_shifted_byte_prefix_from(range, &frame, frame.start, frame.source, frame.offset, flow, engine)
+            { return true }
+            if frame.source == range.destination
+                and proof_shifted_byte_prefix_from(range, &frame, frame.offset, frame.destination, frame.start, flow, engine)
+            { return true }
+        }
+        i = i - 1
+    }
+    false
+}
+
+function proof_shifted_byte_prefix_from(
+    range: &ProofByteRange, frame: &ProofByteRange, destination_start: UnsignedWord,
+    source: UnsignedWord, source_start: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(frame), read(flow), read(engine), write(engine) } {
+    let offset = proof_term_arithmetic(21, range.start, destination_start, engine)
+    let translated = proof_term_arithmetic(20, source_start, offset, engine)
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], &engine)
+        if known.kind == range.kind and known.source == 8 and known.destination == source
+            and proof_prefix_threshold_implies(&known, range, flow, engine)
+            and proof_frame_guard(frame.guard, flow, engine) and proof_frame_guard(known.guard, flow, engine)
+            and proof_bytes_bounds(offset, range.length, frame.length, flow, engine)
+        {
+            // Both intervals are in the equality's live content versions.
+            let prior_offset = proof_term_arithmetic(21, translated, known.start, engine)
+            if proof_bytes_bounds(prior_offset, range.length, known.length, flow, engine) { return true }
+        }
+        i = i - 1
+    }
+    false
+}
+
+function proof_paired_complement_order(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    if proof_prefix_adjacent(range.kind) == false or proof_prefix_lex_context(range.kind) != 0
+        or range.source < PROOF_RECORD_FIELD_STRIDE
+        or range.source >= PROOF_PREFIX_SUM_KEY { return false }
+    let lane = proof_term_constant(range.source - PROOF_RECORD_FIELD_STRIDE, engine)
+    let key_kind = PROOF_ADJACENT_COMPARISON_BIAS + (if proof_prefix_comparison(range.kind) == 35 { 33 } else { 35 })
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let sum = proof_bytes_fact(flow[base + i], &engine)
+        if sum.kind == PROOF_PAIR_SUM_FACT and proof_term_same(sum.start, lane, &engine) {
+            let window = proof_bytes_fact(sum.destination, &engine)
+            if window.source == range.destination
+                and (sum.guard == 0 or proof_establish_atomic(flow, sum.guard, true, engine)
+                        or proof_establish(flow, sum.guard, true, engine))
+            {
+                let shift = proof_term_arithmetic(21, range.start, window.offset, engine)
+                let extent = proof_prefix_read_extent(range, engine)
+                if proof_bytes_bounds(shift, extent, sum.length, flow, engine) {
+                    let key_start = proof_term_arithmetic(20, window.start, shift, engine)
+                    let key_order = ProofByteRange {
+                        destination: window.destination, start: key_start, source: 64,
+                        offset: proof_term_constant(0, engine), length: range.length, kind: key_kind, guard: 0,
+                    }
+                    if proof_existing_prefix_coverage(&key_order, flow, engine) { return true }
+                }
+            }
+        }
+        i = i - 1
+    }
+    false
+}
+
+// A live fact with the exact geometry needs no fresh sample index.
+function proof_exact_prefix_known(range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &Slice<UnsignedWord>)
+    -> Bool effects { read(range), read(flow), read(engine) }
+{
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], engine)
+        if known.kind == range.kind and known.destination == range.destination
+            and (if proof_prefix_heap_window(range.kind) { proof_term_same(known.source, range.source, engine) }
+                else { known.source == range.source })
+            and proof_term_same(known.start, range.start, engine)
+            and proof_term_same(known.length, range.length, engine)
+            and (if proof_lookup_kind(range.kind) { known.offset == range.offset }
+                else { proof_term_same(known.offset, range.offset, engine) })
+        {
+            if known.guard == 0 { return true }
+            let guard = proof_value_predicate_row(known.guard)
+            if engine[guard] == 1 and engine[guard + 1] == 1 { return true }
+            if engine[PROOF_PRUNE_LOGICAL_BRANCHES] == PROOF_SEARCH_ADMITTED_ROWS {
+                let mutable remaining: [UnsignedWord; 1] = [512]
+                if proof_live_guard_exact(known.guard, true, &mutable remaining, flow, engine) {
+                    return true
+                }
+            }
+        }
+        i = i - 1
+    }
+    false
+}
+
+function proof_existing_prefix_coverage(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    let endpoint = proof_term_value(range.length, &engine)
+    if endpoint.valid and (proof_integer_zero(endpoint) or proof_integer_negative(endpoint)) {
+        return true
+    }
+    if engine[PROOF_PRUNE_LOGICAL_BRANCHES] == PROOF_SEARCH_ADMITTED_ROWS {
+        let zero = proof_term_constant(0, engine)
+        let empty = proof_compare(30, range.length, zero, engine)
+        let mutable checks: [UnsignedWord; 1] = [512]
+        if proof_live_guard_exact(empty, true, &mutable checks, flow, &engine) { return true }
+        let nonpositive = proof_compare(33, range.length, zero, engine)
+        checks[0] = 512
+        if proof_live_guard_exact(nonpositive, true, &mutable checks, flow, &engine) { return true }
+    }
+    if range.destination == 0 or range.start == 0 {
+        return proof_bytes_compare(33, range.length, proof_term_constant(0, engine), flow, engine)
+    }
+    if engine[PROOF_REPLAY_LEGACY_TRAVERSAL] == 0 and proof_exact_prefix_known(range, flow, &engine) { return true }
+
+    // The UInt64 extent bounds the fresh relative index. The absolute
+    // index adds the view offset in the mathematical term arena.
+    let relative = proof_term_symbol(64, engine)
+    let window = proof_prefix_heap_window(range.kind)
+    let upper = proof_compare(32, relative, range.length, engine)
+    let inside = if window {
+        proof_predicate_combine(40, proof_compare(35, relative, range.source, engine), upper, engine)
+    } else { upper }
+    let index = proof_term_arithmetic(20, range.start, proof_prefix_position(range, relative, engine), engine)
+    let strided = proof_prefix_strided(range.kind)
+    let adjacent = proof_prefix_adjacent(range.kind)
+    let child = proof_prefix_heap_child(range.kind)
+    let context = proof_prefix_lex_context(range.kind)
+    let outside = proof_predicate_negate(inside, engine)
+    let mutable covered = if proof_heap_exclusion(range, &engine) {
+        proof_predicate_combine(41, outside, proof_compare(30, index, range.offset, engine), engine)
+    } else { outside }
+    if covered == 0 or index == 0 { return false }
+    let mask = proof_prefix_mask_row(range.kind, &engine)
+    if mask != 0 {
+        covered = proof_prefix_mask_seams(mask, index, covered, flow, engine)
+        if covered == 0 { return false }
+    }
+    let deep = proof_nonroot_heap_frame(range, flow, &engine)
+    if deep and engine[PROOF_REUSE_HEAP_TERMS] == 0 { engine[PROOF_REUSE_HEAP_TERMS] = 1 }
+    if child != 0 {
+        covered = proof_prefix_write_coverage(range, index, covered, deep, proof_heap_lane(range), flow, engine)
+        if covered == 0 { return false }
+    }
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], &engine)
+        let exact_kind = (known.kind == range.kind
+                or mask != 0 and known.kind == range.kind modulo PROOF_PREFIX_MASK_STRIDE)
+            and known.source == range.source
+        let same_heap_side = child != 0 and proof_prefix_heap_child(known.kind) == child
+            and proof_prefix_lex_context(known.kind) == context
+        if (exact_kind or same_heap_side)
+            and (strided == false and child == 0 or proof_term_same(known.start, range.start, &engine))
+            and (known.destination == range.destination or adjacent or child != 0 or flow[PROOF_TRACK_ELEMENTS] != 0)
+            and proof_prefix_threshold_implies(&known, range, flow, engine)
+        {
+            if known.destination != range.destination and (adjacent or child != 0) {
+                let next = if adjacent { proof_term_arithmetic(20, index, proof_term_constant(1, engine), engine) }
+                    else { proof_heap_child_position(index, range.start, child, engine) }
+                let compact = if deep { proof_compact_frame(known.destination, range.destination, flow, engine) }
+                    else { ProofCompactFrame { start: 0, end: 0, first: 0, second: 0 } }
+                let full_span = if compact.start != 0 and proof_term_same(compact.start, range.start, &engine) {
+                    let last = proof_term_arithmetic(20, range.start, proof_prefix_read_extent(range, engine), engine)
+                    proof_bytes_compare(33, last, compact.end, flow, engine)
+                } else { false }
+                let parents = if compact.start == 0 { proof_prefix_frame_parts(known.destination, range.destination, index, flow, engine) }
+                    else { proof_compact_frame_covers(&compact, index, full_span, engine) }
+                let children = if compact.start == 0 { proof_prefix_frame_parts(known.destination, range.destination, next, flow, engine) }
+                    else { proof_compact_frame_covers(&compact, next, full_span, engine) }
+                if parents != 0 and children != 0 {
+                    let same_extent = exact_kind and proof_term_same(known.start, range.start, &engine)
+                        and proof_term_same(known.length, range.length, &engine)
+                    let domain = if deep and same_extent {
+                        let admitted = if proof_heap_exclusion(&known, &engine) {
+                            proof_compare(31, index, known.offset, engine)
+                        } else { proof_predicate_constant(true, engine) }
+                        if known.guard == 0 { admitted }
+                        else { proof_predicate_combine(40, known.guard, admitted, engine) }
+                    } else { proof_prefix_selected(&known, index, relative, engine) }
+                    let parent_ok = if deep { proof_predicate_combine(41, parents, covered, engine) }
+                        else { proof_predicate_combine(41, covered, parents, engine) }
+                    let child_ok = if deep { proof_predicate_combine(41, children, covered, engine) }
+                        else { proof_predicate_combine(41, covered, children, engine) }
+                    let domain_ok = if deep { proof_predicate_combine(41, domain, covered, engine) }
+                        else { proof_predicate_combine(41, covered, domain, engine) }
+                    let direct_parents = full_span and proof_coverage_frame_exceptions(&compact, covered, index, 0, engine)
+                    let direct_children = full_span and child != 0
+                        and proof_coverage_frame_exceptions(&compact, covered, next, proof_term_constant(2, engine), engine)
+                    if (proof_establish_atomic(flow, domain_ok, true, engine)
+                            or proof_establish(flow, domain_ok, true, engine))
+                        and (direct_parents or proof_establish_atomic(flow, parent_ok, true, engine)
+                                or proof_establish(flow, parent_ok, true, engine))
+                        and (direct_children or proof_establish_atomic(flow, child_ok, true, engine)
+                                or proof_establish(flow, child_ok, true, engine)) { return true }
+                    let both = proof_predicate_combine(40, parents, children, engine)
+                    let covered_pair = proof_predicate_combine(40, both, proof_prefix_selected(&known, index, relative, engine), engine)
+                    covered = proof_predicate_combine(41, covered, covered_pair, engine)
+                    if covered == 0 { return false }
+                }
+            } else if known.destination != range.destination {
+                // Transport only the whole requested interval at its original coordinates.
+                let offset = proof_term_arithmetic(21, range.start, known.start, engine)
+                if known.guard == 0 or proof_establish_atomic(flow, known.guard, true, engine)
+                    or proof_establish(flow, known.guard, true, engine)
+                {
+                    let span = proof_prefix_span(range, engine)
+                    let contains = proof_bytes_bounds(offset, span, proof_prefix_span(&known, engine), flow, engine)
+                    if contains {
+                        let unchanged = ProofByteRange {
+                            destination: range.destination, start: range.start, source: known.destination,
+                            offset: range.start, length: span, kind: PROOF_RANGE_UNCHANGED_ELEMENTS, guard: 0,
+                        }
+                        if proof_bytes_known(&unchanged, flow, engine) { return true }
+                    }
+                    let parts = proof_prefix_frame_parts(known.destination, range.destination, index, flow, engine)
+                    if parts != 0 {
+                        let coverage = if contains { parts } else {
+                            proof_predicate_combine(40, parts, proof_prefix_selected(&known, index, relative, engine), engine)
+                        }
+                        covered = proof_predicate_combine(41, covered, coverage, engine)
+                        if covered == 0 { return false }
+                    }
+                }
+            } else {
+                // Exact symbolic intervals need only their path guard. Avoid
+                // reintroducing the same two affine bounds into the solver.
+                let exact = exact_kind and proof_term_same(known.start, range.start, &engine)
+                    and proof_term_same(known.length, range.length, &engine)
+                    and (proof_heap_exclusion(&known, &engine) == false
+                            or proof_term_same(known.offset, range.offset, &engine))
+                if exact and known.guard == 0 { return true }
+                let coverage = if exact { known.guard } else { proof_prefix_selected(&known, index, relative, engine) }
+                covered = proof_predicate_combine(41, covered, coverage, engine)
+                if covered == 0 { return false }
+            }
+        }
+        i = i - 1
+    }
+
+    let relative_threshold = window == false and strided == false and range.source >= PROOF_PREFIX_RELATIVE_KEY
+    let paired = window == false and strided == false and range.source >= PROOF_PREFIX_SUM_KEY and relative_threshold == false
+    let difference = paired and range.source >= PROOF_PREFIX_DIFFERENCE_KEY
+    let lane = if context != 0 { PROOF_LEX_LANE_BASE + context }
+        else if window { 64 } else if strided { 8 }
+        else if paired {
+            let operation = if difference { PROOF_PREFIX_DIFFERENCE_KEY } else { PROOF_PREFIX_SUM_KEY }
+            (range.source - operation) / PROOF_PREFIX_PAIR_STRIDE
+        }
+        else if relative_threshold { range.source - PROOF_PREFIX_RELATIVE_KEY } else { range.source }
+    let other = if paired { range.source modulo PROOF_PREFIX_PAIR_STRIDE } else { 0 }
+    let observations = engine[PROOF_SEQUENCE_START]
+    i = 0
+    while i < observations {
+        let observed = PROOF_SEQUENCE_START + 1 + 4 * i
+        let observed_content = engine[observed]
+        let position = engine[observed + 1]
+        if engine[observed + 2] == lane and (observed_content == range.destination
+                or lane >= PROOF_RECORD_FIELD_STRIDE and observed_content < range.destination
+                and proof_record_observation_version(
+                    SequenceAddress { root: range.destination, index: position }, lane, flow, engine
+                ) == observed_content)
+        {
+            let threshold = if proof_lookup_kind(range.kind) {
+                let descriptor = SequenceAddress { root: range.destination, index: position }
+                proof_lookup_observed_threshold(range.offset, descriptor, flow, engine)
+            } else if context != 0 and (adjacent or child != 0) {
+                let next = if adjacent { proof_term_arithmetic(20, position, proof_term_constant(1, engine), engine) }
+                    else { proof_heap_child_position(position, range.start, child, engine) }
+                proof_lex_observe(SequenceAddress { root: range.destination, index: next }, context, flow, engine)
+            } else if adjacent {
+                let next = proof_term_arithmetic(20, position, proof_term_constant(1, engine), engine)
+                let root = if lane >= PROOF_RECORD_FIELD_STRIDE {
+                    let address = SequenceAddress { root: range.destination, index: next }
+                    proof_record_observation_version(address, lane, flow, engine)
+                } else { range.destination }
+                proof_observed_sequence(root, next, lane, &engine)
+            } else if child != 0 {
+                let next = proof_heap_child_position(position, range.start, child, engine)
+                proof_observed_sequence(range.destination, next, lane, &engine)
+            } else if relative_threshold {
+                proof_term_arithmetic(21, position, range.offset, engine)
+            } else { range.offset }
+            let value = if proof_lookup_kind(range.kind) and proof_lookup_ranked(range.offset, &engine) {
+                proof_lookup_observed_rank(range.offset, position, flow, engine)
+            } else if paired {
+                let address = SequenceAddress { root: range.destination, index: position }
+                let content = proof_record_observation_version(address, other, flow, engine)
+                let second = proof_observed_sequence(content, position, other, &engine)
+                if second == 0 { 0 } else {
+                    let operation = if difference { 21 } else { 20 }
+                    proof_term_arithmetic(operation, engine[observed + 3], second, engine)
+                }
+            } else { engine[observed + 3] }
+            if value != 0 and threshold != 0 and proof_bytes_compare(proof_prefix_comparison(range.kind), value, threshold, flow, engine) {
+                let equal = proof_compare(30, index, position, engine)
+                covered = proof_predicate_combine(41, covered, equal, engine)
+                if covered == 0 { return false }
+            }
+        }
+        i = i + 1
+    }
+    if strided or adjacent {
+        let written_lane = if adjacent { range.source } else { 8 }
+        covered = proof_prefix_write_coverage(range, index, covered, false, written_lane, flow, engine)
+        if covered == 0 { return false }
+    }
+    // Try the atomic facts first to avoid splitting unrelated guards.
+    // The full path entails every fact kept by this check.
+    if proof_establish_atomic(flow, covered, true, engine) or proof_establish(flow, covered, true, engine) {
+        return true
+    }
+    // A retained scalar write can cover a point beyond a framed prefix.
+    if strided or adjacent or child != 0 or paired or relative_threshold
+        or native_width(lane) == false or flow[PROOF_TRACK_ELEMENTS] == 0
+        or range.destination < PROOF_BYTES_VERSION_BASE { return false }
+    let with_stores = proof_prefix_write_coverage(range, index, covered, false, lane, flow, engine)
+    with_stores != 0 and (proof_establish_atomic(flow, with_stores, true, engine)
+            or proof_establish(flow, with_stores, true, engine))
+}
+
+function proof_prefix_fit(prefix: &ProofPrefix, engine: &mutable Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(prefix), read(engine), write(engine) }
+{
+    let needed = proof_prefix_read_extent(&prefix.range, engine)
+    let descriptor_fits = proof_compare(33, needed, prefix.extent, engine)
+    let fits = if proof_lookup_kind(prefix.range.kind) and proof_lookup_ranked(prefix.range.offset, &engine) {
+        let context = proof_lookup_row(prefix.range.offset, &engine)
+        let source_fits = proof_compare(33, prefix.range.length, engine[context + 2], engine)
+        proof_predicate_combine(40, descriptor_fits, source_fits, engine)
+    } else { descriptor_fits }
+    let zero = proof_term_constant(0, engine)
+    let floored = if prefix.mask_bounds == 0 { fits }
+        else { proof_predicate_combine(40, fits, prefix.mask_bounds, engine) }
+    let floor = if proof_prefix_heap_window(prefix.range.kind) { prefix.range.source } else { prefix.shift }
+    if floor == 0 { return floored }
+    let lower = proof_compare(35, floor, zero, engine)
+    proof_predicate_combine(40, lower, floored, engine)
+}
+
+function proof_prefix_formula(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    if proof_row_prefix_mode_valid(parser[row + 3]) {
+        return proof_row_prefix_formula(row, 0, parser, flow, engine, guard)
+    }
+    let saved = flow[3]
+    if guard != 0 and proof_fact(flow, guard, true) == false { return false }
+    let prefix = proof_prefix_view(row, parser, &flow, engine, guard)
+    flow[3] = saved
+    if proof_prefix_valid(&prefix, &engine) == false { return false }
+    let fits = proof_prefix_fit(&prefix, engine)
+    if guard == 0 {
+        return (proof_establish_atomic(&flow, fits, true, engine)
+                or proof_establish(&flow, fits, true, engine))
+            and proof_prefix_coverage(&prefix.range, &flow, engine)
+    }
+    let bounds = proof_predicate_combine(41, proof_predicate_negate(guard, engine), fits, engine)
+    proof_fact(flow, bounds, true)
+        and (prefix.range.destination == 0 or prefix.range.start == 0
+                or proof_bytes_add(&prefix.range, flow, engine))
+}
+
+function proof_prefix_observe(
+    prefix: &ProofPrefix, index: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(prefix), read(flow), read(engine), write(engine) } {
+    let position = proof_prefix_position(&prefix.range, index, engine)
+    let absolute = if prefix.shift == 0 { position }
+        else { proof_term_arithmetic(20, prefix.shift, position, engine) }
+    let context = proof_prefix_lex_context(prefix.range.kind)
+    if context != 0 {
+        let address = proof_bytes_address(prefix.pointer, absolute, flow, engine, prefix.snapshot)
+        return proof_lex_observe(address, context, flow, engine)
+    }
+    if prefix.record_field {
+        let address = proof_bytes_address(prefix.pointer, absolute, flow, engine, prefix.snapshot)
+        let first = proof_record_field_value(address, prefix.selection, 0, flow, engine)
+        if prefix.range.source >= PROOF_PREFIX_SUM_KEY and prefix.relative == false {
+            let other = prefix.range.source modulo PROOF_PREFIX_PAIR_STRIDE - PROOF_RECORD_FIELD_STRIDE
+            let second = proof_record_field_value(address, other, 0, flow, engine)
+            let operation = if prefix.range.source >= PROOF_PREFIX_DIFFERENCE_KEY { 21 } else { 20 }
+            return proof_term_arithmetic(operation, first, second, engine)
+        }
+        return first
+    }
+    proof_bytes_read(prefix.pointer, absolute, prefix.selection, flow, engine, prefix.snapshot)
+}
+
+function proof_heap_child_observe(
+    prefix: &ProofPrefix, index: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(prefix), read(flow), read(engine), write(engine) } {
+    let address = proof_bytes_address(prefix.pointer, index, flow, engine, false)
+    let count = engine[PROOF_SEQUENCE_START]
+    if count > PROOF_SEQUENCE_CAPACITY { return 0 }
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let row = PROOF_SEQUENCE_START + 1 + 4 * i
+        if engine[row] == address.root and engine[row + 2] == prefix.selection
+            and proof_bytes_compare(30, address.index, engine[row + 1], flow, engine)
+        { return engine[row + 3] }
+        i = i + 1
+    }
+    proof_prefix_observe(prefix, index, flow, engine)
+}
+
+function proof_prefix_instance(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let universal = proof_node_row(parser, parser[row + 1])
+    if proof_row_prefix_mode_valid(parser[universal + 3]) {
+        return proof_row_prefix_formula(universal, parser[row + 2], parser, flow, engine, guard)
+    }
+    let saved = flow[3]
+    if guard != 0 and proof_fact(flow, guard, true) == false { return false }
+    let prefix = proof_prefix_view(universal, parser, &flow, engine, guard)
+    let index = proof_expression(parser[row + 2], parser, &flow, engine, false)
+    flow[3] = saved
+    if proof_prefix_valid(&prefix, &engine) == false or index == 0 { return false }
+    let floor = if proof_prefix_heap_window(prefix.range.kind) { prefix.range.source }
+        else { proof_term_constant(0, engine) }
+    let lower = proof_compare(35, index, floor, engine)
+    let upper = proof_compare(32, index, prefix.range.length, engine)
+    let bounds = proof_predicate_combine(40, lower, upper, engine)
+    let admitted = if proof_heap_exclusion(&prefix.range, &engine) {
+        let absolute = proof_term_arithmetic(20, prefix.range.start, index, engine)
+        proof_predicate_combine(40, bounds, proof_compare(31, absolute, prefix.range.offset, engine), engine)
+    } else { bounds }
+    if guard == 0 {
+        let fits = proof_prefix_fit(&prefix, engine)
+        return (proof_establish_atomic(&flow, fits, true, engine) or proof_establish(&flow, fits, true, engine))
+            and proof_prefix_coverage(&prefix.range, &flow, engine)
+            and (proof_establish_atomic(&flow, admitted, true, engine) or proof_establish(&flow, admitted, true, engine))
+    }
+
+    // The assertion check already established the universal and its
+    // witness. Add the comparison for the actual observed element.
+    if proof_fact(flow, guard, true) == false { return false }
+    let value = proof_prefix_observe(&prefix, index, &flow, engine)
+    if proof_lookup_kind(prefix.range.kind) {
+        let absolute = proof_term_arithmetic(20, prefix.range.start, index, engine)
+        let descriptor = SequenceAddress { root: prefix.range.destination, index: absolute }
+        let relative = proof_lookup_observe_index(prefix.range.offset, descriptor, &flow, engine)
+        flow[3] = saved
+        return proof_lookup_instance(&prefix.range, relative, value, index, guard, flow, engine)
+    }
+    let child = proof_prefix_heap_child(prefix.range.kind)
+    let threshold = if proof_prefix_adjacent(prefix.range.kind) {
+        let next = proof_term_arithmetic(20, index, proof_term_constant(1, engine), engine)
+        proof_prefix_observe(&prefix, next, &flow, engine)
+    } else if child != 0 {
+        let next = proof_heap_child_position(index, proof_term_constant(0, engine), child, engine)
+        proof_heap_child_observe(&prefix, next, &flow, engine)
+    } else if prefix.relative { index } else { prefix.range.offset }
+    flow[3] = saved
+    let comparison = proof_compare(proof_prefix_comparison(prefix.range.kind), value, threshold, engine)
+    let mask = proof_prefix_mask_row(prefix.range.kind, &engine)
+    let condition = if mask == 0 { comparison } else {
+        let absolute = proof_term_arithmetic(20, prefix.range.start, index, engine)
+        let different = proof_prefix_mask_diff(mask, absolute, &flow, engine)
+        if different == 0 { return false }
+        proof_predicate_combine(41, different, comparison, engine)
+    }
+    let instance = proof_predicate_combine(41, proof_predicate_negate(guard, engine), condition, engine)
+    proof_fact(flow, instance, true)
+}
+
+function proof_strided_write_disjoint(
+    prior: &ProofByteRange, start: UnsignedWord, write_end: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(prior), read(flow), read(engine), write(engine) } {
+    let relative = proof_term_symbol(64, engine)
+    let inactive = proof_compare(35, relative, prior.length, engine)
+    let point = proof_term_arithmetic(20, prior.start, proof_prefix_position(prior, relative, engine), engine)
+    let before = proof_compare(32, point, start, engine)
+    let after = proof_compare(33, write_end, point, engine)
+    let outside = proof_predicate_combine(41, inactive, proof_predicate_combine(41, before, after, engine), engine)
+    let condition = if prior.guard == 0 { outside }
+        else { proof_predicate_combine(41, proof_predicate_negate(prior.guard, engine), outside, engine) }
+    proof_establish_atomic(flow, condition, true, engine) or proof_establish(flow, condition, true, engine)
+}
+
+// Keep disjoint facts in the new content version. For a write inside
+// a prefix, keep the disjoint pieces and their original view origin.
+function proof_range_destination_after_write(
+    prior: &ProofByteRange, content: UnsignedWord, start: UnsignedWord, length: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(prior), read(flow), write(flow), read(engine), write(engine) } {
+    if prior.kind == PROOF_RANGE_FOLD_PREFIX or prior.kind == PROOF_RANGE_PROBE_INDEX
+        or prior.kind == PROOF_RANGE_PROBE_REJECT or prior.kind == PROOF_RANGE_PROBE_STOP
+        or prior.kind == PROOF_RANGE_PROBE_ABSENT or prior.kind == PROOF_RANGE_PROBE_VACANCY
+        or prior.kind == PROOF_RANGE_ROW_KEY_PREFIX
+        or prior.kind == PROOF_RANGE_PROBE_INDEX_OR_EMPTY or prior.kind == PROOF_RANGE_BLOCK_HISTORY { return true }
+    let pair = proof_prefix_adjacent(prior.kind) or proof_prefix_heap_child(prior.kind) != 0
+    let read_extent = proof_prefix_read_extent(prior, engine)
+    let end = proof_term_arithmetic(20, prior.start, read_extent, engine)
+    let write_end = proof_term_arithmetic(20, start, length, engine)
+    let before = proof_compare(33, end, start, engine)
+    let after = proof_compare(33, write_end, proof_prefix_first(prior, engine), engine)
+    let disjoint = proof_predicate_combine(41, before, after, engine)
+    let condition = if prior.guard == 0 { disjoint }
+        else { proof_predicate_combine(41, proof_predicate_negate(prior.guard, engine), disjoint, engine) }
+    if proof_establish(&flow, condition, true, engine)
+        or proof_prefix_strided(prior.kind) and proof_strided_write_disjoint(prior, start, write_end, &flow, engine)
+    {
+        let migrated = ProofByteRange {
+            destination: content, start: prior.start, source: prior.source, offset: prior.offset,
+            length: prior.length, kind: prior.kind, guard: prior.guard,
+        }
+        return proof_bytes_add(&migrated, flow, engine)
+    }
+    let kind = proof_prefix_base_kind(prior.kind)
+    if pair or (kind < 30 or kind > 35) and proof_lookup_kind(prior.kind) == false { return true }
+    if proof_bytes_compare(33, prior.start, start, &flow, engine) == false
+        or proof_bytes_compare(33, write_end, end, &flow, engine) == false { return true }
+    if proof_term_same(prior.start, start, &engine) == false {
+        let before_write = ProofByteRange {
+            destination: content, start: prior.start, source: prior.source, offset: prior.offset,
+            length: proof_term_arithmetic(21, start, prior.start, engine), kind: prior.kind, guard: prior.guard,
+        }
+        if proof_bytes_add(&before_write, flow, engine) == false { return false }
+    }
+    if proof_term_same(write_end, end, &engine) { return true }
+    let after_write = ProofByteRange {
+        destination: content, start: write_end, source: prior.source, offset: prior.offset,
+        length: proof_term_arithmetic(21, end, write_end, engine), kind: prior.kind, guard: prior.guard,
+    }
+    proof_bytes_add(&after_write, flow, engine)
+}

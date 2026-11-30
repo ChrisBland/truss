@@ -1,0 +1,103 @@
+implementation InlineGzipReader of GzipReader {
+    const MEMBER_HEADER: UInt8 = 0
+    const MEMBER_BODY: UInt8 = 1
+    const MEMBER_TRAILER: UInt8 = 2
+    const MEMBER_DONE: UInt8 = 3
+    const MEMBER_REJECTED: UInt8 = 4
+    const ISIZE_MODULUS: UnsignedWord = 4294967296
+
+    representation Decoder {
+        raw_phase: UInt8, raw_bit: UnsignedWord, raw_final: Bool, raw_next: UnsignedWord,
+        raw_history: UnsignedWord, raw_remaining: UnsignedWord, raw_back: UnsignedWord,
+        phase: UInt8, crc: UInt32, size: UnsignedWord,
+    }
+
+    function begin() -> Decoder {
+        Decoder { raw_phase: 0, raw_bit: 0, raw_final: false, raw_next: 0, raw_history: 0,
+            raw_remaining: 0, raw_back: 0, phase: 0, crc: 0, size: 0 }
+    }
+
+    function reset(decoder: &mutable Decoder) -> () {
+        decoder.raw_phase = 0
+        decoder.raw_bit = 0
+        decoder.raw_final = false
+        decoder.raw_next = 0
+        decoder.raw_history = 0
+        decoder.raw_remaining = 0
+        decoder.raw_back = 0
+        decoder.phase = MEMBER_HEADER
+        decoder.crc = 0
+        decoder.size = 0
+    }
+
+    function read_step(input: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+        state: &mutable Decoder, history: &mutable Slice<UInt8>,
+        literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>) -> GzipReadStep
+        imports G = Gzip, D = Deflate, C = Crc32 {
+        if output.len > 65535 or state.size >= ISIZE_MODULUS or history.len != 32768
+            or literals.len != 304 or distances.len != 304 {
+            state.phase = MEMBER_REJECTED
+            return GzipRejected(GzipReaderWorkspace)
+        }
+        if state.phase == MEMBER_HEADER {
+            let header = G.inspect_header(input, 4096)
+            return match header {
+                GzipHeaderReady(count) => {
+                    state.phase = MEMBER_BODY
+                    GzipProvisional(GzipStreamExtent { consumed: count, written: 0 })
+                },
+                GzipHeaderPartial => {
+                    if input.len < 4096 { return GzipNeedsInput }
+                    state.phase = MEMBER_REJECTED
+                    GzipRejected(GzipReaderHeaderLimit)
+                },
+                GzipHeaderTooLong => { state.phase = MEMBER_REJECTED; GzipRejected(GzipReaderHeaderLimit) },
+                GzipHeaderInvalid => { state.phase = MEMBER_REJECTED; GzipRejected(GzipReaderBadHeader) },
+                GzipHeaderCrc => { state.phase = MEMBER_REJECTED; GzipRejected(GzipReaderBadHeaderChecksum) },
+            }
+        }
+        if state.phase == MEMBER_TRAILER {
+            let trailer = G.verify_trailer(input, state.crc, UInt32(state.size))
+            return match trailer {
+                GzipTrailerValid => { state.phase = MEMBER_DONE; GzipVerified(8) },
+                GzipTrailerPartial => GzipNeedsInput,
+                GzipTrailerCrc => { state.phase = MEMBER_REJECTED; GzipRejected(GzipReaderBadChecksum) },
+                GzipTrailerSize => { state.phase = MEMBER_REJECTED; GzipRejected(GzipReaderBadSize) },
+            }
+        }
+        if state.phase != MEMBER_BODY { return GzipRejected(GzipReaderInactive) }
+        let mutable raw = D.InflateCursor { phase: state.raw_phase, bit: state.raw_bit,
+            final_block: state.raw_final, next: state.raw_next, history: state.raw_history,
+            remaining: state.raw_remaining, back: state.raw_back, window: 32768 }
+        let observed = D.inflate_step(input, output, &mutable raw, history, literals, distances)
+        state.raw_phase = raw.phase
+        state.raw_bit = raw.bit
+        state.raw_final = raw.final_block
+        state.raw_next = raw.next
+        state.raw_history = raw.history
+        state.raw_remaining = raw.remaining
+        state.raw_back = raw.back
+        match observed {
+            InflateAdvance(extent) => {
+                if extent.written > output.len or extent.consumed > input.len {
+                    state.phase = MEMBER_REJECTED
+                    return GzipRejected(GzipReaderBadDeflate)
+                }
+                let total = state.size + extent.written
+                let crc = C.update(state.crc, &output[0..extent.written], Crc32Ieee)
+                state.size = if total < ISIZE_MODULUS { total } else { total - ISIZE_MODULUS }
+                state.crc = crc
+                GzipProvisional(GzipStreamExtent { consumed: extent.consumed, written: extent.written })
+            },
+            InflateNeedInput => GzipNeedsInput,
+            InflateNeedOutput => GzipNeedsOutput,
+            InflateFinished(consumed) => {
+                state.phase = MEMBER_TRAILER
+                GzipProvisional(GzipStreamExtent { consumed: consumed, written: 0 })
+            },
+            InflateInvalid => { state.phase = MEMBER_REJECTED; GzipRejected(GzipReaderBadDeflate) },
+        }
+    }
+
+    function close(decoder: Decoder) -> () { consume(decoder); }
+}

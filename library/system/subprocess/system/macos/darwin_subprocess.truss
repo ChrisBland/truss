@@ -1,0 +1,360 @@
+implementation DarwinSubprocess of Subprocess {
+    const PATH_LIMIT: UInt64 = 4096
+    const PACKED_LIMIT: UInt64 = 65536
+    const ITEM_LIMIT: UInt64 = 120
+    const NAME_LIMIT: UInt64 = 255
+
+    external function host_replace(path: &Slice<UInt8>, arguments: &Slice<UInt8>, environment: &Slice<UInt8>)
+        -> UInt32 effects { host_io, read(path), read(arguments), read(environment) } = "darwin_subprocess_replace";
+
+    const INVALID_FD: UInt32 = 4294967295
+    const BAD_PAIR: UInt64 = 18446744073709551615
+    const FD_BASE: UInt64 = 4294967296
+    const SIGNED_INT_LIMIT: UInt32 = 2147483648
+    const SIGNED_WORD_LIMIT: UInt64 = 9223372036854775808
+    const EINTR: UInt32 = 4
+    const EAGAIN: UInt32 = 35
+    const ESRCH: UInt32 = 3
+    const ECHILD: UInt32 = 10
+
+    representation Child { input: UInt32, output: UInt32, pid: UInt32, status: UInt32, setup: StdioStart }
+
+    external function host_spawn_stdio(path: &Slice<UInt8>, arguments: &Slice<UInt8>, environment: &Slice<UInt8>,
+        child_fds: UInt64) -> UInt32 effects { host_io, read(path), read(arguments), read(environment) } = "darwin_subprocess_spawn_stdio";
+    external function host_stdio_pipe() -> UInt64 effects { host_io } = "pipe_create";
+    external function host_stdio_read(descriptor: UInt32, output: &mutable Slice<UInt8>) -> UInt64
+        effects { host_io, write(output) } = "read";
+    external function host_stdio_write(descriptor: UInt32, input: &Slice<UInt8>) -> UInt64
+        effects { host_io, read(input) } = "write";
+    external function host_stdio_close(descriptor: UInt32) -> UInt32 effects { host_io } = "close";
+    external function host_stdio_wait(pid: UInt32, nonblocking: Bool) -> UInt64 effects { host_io } = "process_wait";
+    external function host_stdio_terminate(pid: UInt32, force: Bool) -> UInt32 effects { host_io } = "process_terminate";
+
+    external function host_stdio_errno() -> UInt32 effects { host_io } = "host_errno";
+    external function host_stdio_cloexec(fd: UInt32) -> UInt32 effects { host_io } = "set_close_on_exec";
+    external function host_stdio_nonblocking(fd: UInt32) -> UInt32 effects { host_io } = "set_socket_nonblocking";
+    external function host_stdio_no_signal(fd: UInt32) -> UInt32 effects { host_io } = "pipe_no_signal";
+
+    external function host_stdio_poll(rows: &mutable Slice<UInt8>, milliseconds: UInt32) -> UInt32
+        effects { host_io, read(rows), write(rows) } = "darwin_poll_batch";
+
+    function start_stdio(path: &Slice<UInt8>, arguments: &Slice<UInt8>, environment: &Slice<UInt8>) -> Child {
+        if valid_path(path) == false { return Child { input: INVALID_FD, output: INVALID_FD, pid: 0, status: 256, setup: StdioInvalidPath } }
+        if arguments.len > PACKED_LIMIT or valid_arguments(arguments) == false { return Child { input: INVALID_FD, output: INVALID_FD, pid: 0, status: 256, setup: StdioInvalidArguments } }
+        if environment.len > PACKED_LIMIT or valid_environment(environment) == false { return Child { input: INVALID_FD, output: INVALID_FD, pid: 0, status: 256, setup: StdioInvalidEnvironment } }
+        let input = open_stdio_pipe(true)
+        if input == BAD_PAIR { return Child { input: INVALID_FD, output: INVALID_FD, pid: 0, status: 256, setup: StdioLaunchFailed } }
+        let input_child = UInt32(input modulo FD_BASE)
+        let input_parent = UInt32(input / FD_BASE)
+        let output = open_stdio_pipe(false)
+        if output == BAD_PAIR {
+            close_stdio_fd(input_child);
+            close_stdio_fd(input_parent);
+            return Child { input: INVALID_FD, output: INVALID_FD, pid: 0, status: 256, setup: StdioLaunchFailed }
+        }
+        let output_parent = UInt32(output modulo FD_BASE)
+        let output_child = UInt32(output / FD_BASE)
+        // The host borrows the child ends only. The parent still owns all four.
+        let target = UInt64(input_child) + UInt64(output_child) * FD_BASE
+        let pid = host_spawn_stdio(path, arguments, environment, target)
+        close_stdio_fd(input_child);
+        close_stdio_fd(output_child);
+        if pid == 0 or pid >= SIGNED_INT_LIMIT {
+            close_stdio_fd(input_parent);
+            close_stdio_fd(output_parent);
+            return Child { input: INVALID_FD, output: INVALID_FD, pid: 0, status: 256, setup: StdioLaunchFailed }
+        }
+        Child { input: input_parent, output: output_parent, pid: pid, status: 256, setup: StdioStarted }
+    }
+
+    function stdio_setup(child: &Child) -> StdioStart { child.setup }
+
+    function read_stdout(child: &Child, output: &mutable Slice<UInt8>) -> StdioTransfer {
+        if child.output == INVALID_FD { return StdioFailed(INVALID_FD) }
+        if output.len == 0 { return StdioIdle }
+        let offered = if output.len <= 4096 { output.len } else { 4096 }
+        let count = host_stdio_read(child.output, &mutable output[0..offered])
+        if count == 0 { return StdioEnd }
+        if count >= SIGNED_WORD_LIMIT { return stdio_transfer_error(count) }
+        if count > offered { return StdioFailed(INVALID_FD) }
+        StdioProgress(count)
+    }
+
+    function write_stdin(child: &Child, input: &Slice<UInt8>) -> StdioTransfer {
+        if child.input == INVALID_FD { return StdioFailed(INVALID_FD) }
+        if input.len == 0 { return StdioIdle }
+        let offered = if input.len <= 4096 { input.len } else { 4096 }
+        let count = host_stdio_write(child.input, &input[0..offered])
+        if count >= SIGNED_WORD_LIMIT { return stdio_transfer_error(count) }
+        if count == 0 or count > offered { return StdioFailed(INVALID_FD) }
+        StdioProgress(count)
+    }
+
+    function wait_stdio_ready(child: &Child, interest: StdioInterest, deadline: UnsignedWord,
+        cancelled: Bool, max_pause: UInt32) -> StdioWaitOutcome imports C = Clock, W = StreamWait
+    {
+        if cancelled { return StdioWaitCancelled }
+        let now = match C.monotonic_nanoseconds() {
+            Reading(value) => value,
+            ClockUnavailable => { return StdioWaitClockUnavailable },
+        }
+        let pause = match W.plan(now, deadline, false, true, max_pause) {
+            StreamAttempt => UInt32(0),
+            StreamPause(milliseconds) => milliseconds,
+            StreamCancelled => { return StdioWaitFailed(INVALID_FD) },
+            StreamExpired => { return StdioWaitExpired },
+        }
+        let input = if interest.stdin_writable and child.input < SIGNED_INT_LIMIT { child.input } else { INVALID_FD }
+        let output = if interest.stdout_readable and child.output < SIGNED_INT_LIMIT { child.output } else { INVALID_FD }
+        if input == INVALID_FD and output == INVALID_FD { return StdioWaitIdle }
+
+        let mutable rows: [UInt8; 16] = [0; 16]
+        stdio_ready_row(&mutable rows[0..8], input, if input == INVALID_FD { 0 } else { 4 })
+        stdio_ready_row(&mutable rows[8..16], output, if output == INVALID_FD { 0 } else { 1 })
+        let result = host_stdio_poll(&mutable rows, pause)
+        // Capture errno before making another host call on Darwin.
+        let error = if result > 2 { stdio_int_error(result) } else { 0 }
+        let checked = match C.monotonic_nanoseconds() {
+            Reading(value) => value,
+            ClockUnavailable => { return StdioWaitClockUnavailable },
+        }
+        if deadline <= checked { return StdioWaitExpired }
+        if result > 2 {
+            if error == EINTR { return StdioWaitInterrupted }
+            return StdioWaitFailed(error)
+        }
+        if result == 0 { return StdioNotReady }
+
+        let input_flags: UInt8 = if input != INVALID_FD and interest.stdin_writable { rows[6] } else { 0 }
+        let output_flags: UInt8 = if output != INVALID_FD and interest.stdout_readable { rows[14] } else { 0 }
+        if bitwise_and(input_flags, 32) != 0 or bitwise_and(output_flags, 32) != 0 { return StdioWaitFailed(INVALID_FD) }
+        let writable = bitwise_and(input_flags, 4) != 0
+        let readable = bitwise_and(output_flags, 1) != 0
+        let input_terminal = bitwise_and(input_flags, 24) != 0
+        let output_terminal = bitwise_and(output_flags, 24) != 0
+        if writable == false and readable == false and input_terminal == false and output_terminal == false {
+            return StdioNotReady
+        }
+        StdioReady(StdioReadiness { stdin_writable: writable, stdout_readable: readable,
+            stdin_terminal: input_terminal, stdout_terminal: output_terminal })
+    }
+
+    private function stdio_ready_row(row: &mutable Slice<UInt8>, descriptor: UInt32, events: UInt16)
+        -> () imports B = ByteOrder effects { write(row) } requires row.len == 8
+    {
+        B.write_little_32(&mutable row[0..4], descriptor)
+        B.write_little_16(&mutable row[4..6], events)
+        B.write_little_16(&mutable row[6..8], 0)
+    }
+
+    function close_stdin(child: &mutable Child) -> UInt32 {
+        let descriptor = child.input
+        child.input = INVALID_FD
+        close_stdio_fd(descriptor)
+    }
+
+    function poll_stdio(child: &mutable Child) -> StdioEvent {
+        if child.pid == 0 {
+            if child.status < 256 { return StdioExited(UInt8(child.status)) }
+            return StdioWaitFailed(ECHILD)
+        }
+        match wait_stdio(child.pid, true) {
+            StdioRunning => StdioRunning,
+            StdioExited(status) => {
+                child.pid = 0
+                child.status = UInt32(status)
+                StdioExited(status)
+            },
+            StdioWaitFailed(error) => {
+                if error == ECHILD { child.pid = 0 }
+                StdioWaitFailed(error)
+            },
+        }
+    }
+
+    function close_stdio(child: Child) -> UInt32 {
+        let pid = child.pid
+        let closed_input = close_stdio_fd(child.input)
+        let closed_output = close_stdio_fd(child.output)
+        let waited: UInt32 = if pid == 0 { 0 } else {
+            match wait_stdio(pid, true) {
+                StdioRunning => match cancel_stdio(pid) {
+                    StdioExited(_) => 0,
+                    StdioRunning => INVALID_FD,
+                    StdioWaitFailed(error) => error,
+                },
+                StdioExited(_) => 0,
+                StdioWaitFailed(error) => error,
+            }
+        }
+        consume(child);
+        if closed_input != 0 { return closed_input }
+        if closed_output != 0 { return closed_output }
+        waited
+    }
+
+    private function cancel_stdio(pid: UInt32) -> StdioEvent effects { host_io } {
+        if pid == 0 or pid >= SIGNED_INT_LIMIT { return StdioWaitFailed(INVALID_FD) }
+        let error = stdio_int_error(host_stdio_terminate(pid, true))
+        if error != 0 and error != ESRCH { return StdioWaitFailed(error) }
+        wait_stdio(pid, false)
+    }
+
+    private function wait_stdio(pid: UInt32, nonblocking: Bool) -> StdioEvent effects { host_io } {
+        if pid == 0 or pid >= SIGNED_INT_LIMIT { return StdioWaitFailed(INVALID_FD) }
+        while true {
+            let observed = host_stdio_wait(pid, nonblocking)
+            let process = UInt32(observed modulo FD_BASE)
+            if process == 0 { return StdioRunning }
+            if process == pid {
+                let status = observed / FD_BASE
+                let signal = status modulo 128
+                if signal == 0 { return StdioExited(UInt8(status / 256 modulo 256)) }
+                if signal != 127 { return StdioExited(UInt8(128 + signal)) }
+            } else {
+                if process < SIGNED_INT_LIMIT { return StdioWaitFailed(INVALID_FD) }
+                let error = stdio_int_error(process)
+                if error != EINTR { return StdioWaitFailed(error) }
+            };
+            if nonblocking { return StdioRunning }
+        }
+        StdioWaitFailed(INVALID_FD)
+    }
+
+    private function close_stdio_fd(descriptor: UInt32) -> UInt32 effects { host_io } {
+        if descriptor == INVALID_FD { 0 } else { stdio_int_error(host_stdio_close(descriptor)) }
+    }
+
+    private function open_stdio_pipe(protect_writer: Bool) -> UInt64 effects { host_io } {
+        let packed = host_stdio_pipe()
+        if packed == BAD_PAIR { return BAD_PAIR }
+        let reader = UInt32(packed modulo FD_BASE)
+        let writer = UInt32(packed / FD_BASE)
+        if reader < 3 or writer < 3 or reader == writer or reader >= SIGNED_INT_LIMIT or writer >= SIGNED_INT_LIMIT {
+            close_stdio_fd(reader);
+            if reader != writer { close_stdio_fd(writer); }
+            return BAD_PAIR
+        }
+        if host_stdio_cloexec(reader) != 0 or host_stdio_cloexec(writer) != 0
+            or host_stdio_nonblocking(reader) != 0 or host_stdio_nonblocking(writer) != 0
+            or protect_writer and host_stdio_no_signal(writer) != 0 {
+            close_stdio_fd(reader);
+            close_stdio_fd(writer);
+            return BAD_PAIR
+        }
+        packed
+    }
+
+    private function stdio_int_error(status: UInt32) -> UInt32 effects { host_io } {
+        if status == 0 { return 0 }
+        let error = host_stdio_errno()
+        if error == 0 { INVALID_FD } else { error }
+    }
+
+    private function stdio_transfer_error(raw: UInt64) -> StdioTransfer effects { host_io }
+        ensures match result {
+            StdioProgress(_) => false, StdioEnd => false, StdioIdle => false,
+            StdioInterrupted => true, StdioWouldBlock => true, StdioFailed(_) => true,
+        }
+    {
+        let error = stdio_int_error(UInt32(raw modulo FD_BASE))
+        if error == EINTR { return StdioInterrupted }
+        if error == EAGAIN { return StdioWouldBlock }
+        StdioFailed(error)
+    }
+
+    private function valid_path(path: &Slice<UInt8>) -> Bool imports B = Bytes
+        effects { read(path) } terminates
+        ensures result == false or (path.len >= 2 and path.len <= PATH_LIMIT and path[path.len - 1] == 0)
+    {
+        if path.len < 2 or path.len > PATH_LIMIT { return false }
+        if path[path.len - 1] != 0 { return false }
+        match B.find_byte(path, 0) {
+            Some(at) => at == path.len - 1,
+            None => false,
+        }
+    }
+
+    function run_replace(path: &Slice<UInt8>, arguments: &Slice<UInt8>, environment: &Slice<UInt8>)
+        -> SubprocessResult
+    {
+        if valid_path(path) == false { return SubprocessInvalidPath }
+        if arguments.len > PACKED_LIMIT or valid_arguments(arguments) == false {
+            return SubprocessInvalidArguments
+        }
+        if environment.len > PACKED_LIMIT or valid_environment(environment) == false {
+            return SubprocessInvalidEnvironment
+        }
+        let status = host_replace(path, arguments, environment)
+        if status > 255 { return SubprocessFailed }
+        SubprocessStatus(UInt8(status))
+    }
+
+    function run_inherit(path: &Slice<UInt8>, arguments: &Slice<UInt8>)
+        -> SubprocessResult imports P = Process
+    {
+        if valid_path(path) == false { return SubprocessInvalidPath }
+        if arguments.len > PACKED_LIMIT or valid_arguments(arguments) == false {
+            return SubprocessInvalidArguments
+        }
+        match P.run(path, arguments) {
+            Status(status) => SubprocessStatus(status),
+            RunFailed => SubprocessFailed,
+        }
+    }
+
+    private function valid_arguments(arguments: &Slice<UInt8>) -> Bool
+        effects { read(arguments) } terminates
+        ensures result == false or arguments.len == 0 or arguments[arguments.len - 1] == 0
+    {
+        if arguments.len == 0 { return true }
+        if arguments[arguments.len - 1] != 0 { return false }
+        let mutable offset: UInt64 = 0
+        let mutable count: UInt64 = 0
+        while offset < arguments.len
+            invariant offset <= arguments.len and count <= ITEM_LIMIT
+            decreases arguments.len - offset
+        {
+            if arguments[offset] == 0 {
+                if count == ITEM_LIMIT { return false }
+                count = count + 1
+            };
+            offset = offset + 1
+        }
+        true
+    }
+
+    private function valid_environment(environment: &Slice<UInt8>) -> Bool
+        effects { read(environment) } terminates
+        ensures result == false or environment.len == 0 or environment[environment.len - 1] == 0
+    {
+        if environment.len == 0 { return true }
+        if environment[environment.len - 1] != 0 { return false }
+        let mutable offset: UInt64 = 0
+        let mutable count: UInt64 = 0
+        let mutable name: UInt64 = 0
+        let mutable assignment = false
+        while offset < environment.len
+            invariant offset <= environment.len and count <= ITEM_LIMIT and name <= NAME_LIMIT
+            decreases environment.len - offset
+        {
+            let byte = environment[offset]
+            if byte == 0 {
+                if assignment == false or count == ITEM_LIMIT { return false }
+                count = count + 1
+                name = 0
+                assignment = false
+            } else if assignment == false {
+                if byte == 61 {
+                    if name == 0 { return false }
+                    assignment = true
+                } else {
+                    if name == NAME_LIMIT { return false }
+                    name = name + 1
+                }
+            };
+            offset = offset + 1
+        }
+        true
+    }
+}

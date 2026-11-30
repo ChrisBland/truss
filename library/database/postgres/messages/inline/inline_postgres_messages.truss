@@ -1,0 +1,83 @@
+implementation InlinePostgresMessages of PostgresMessages {
+    function ready_status(input: &Slice<UInt8>) -> ReadyStatus {
+        if input.len != 1 { return InvalidReadyStatus }
+        let status = input[0]
+        if status == 73 { return ReadyIdle }
+        if status == 84 { return ReadyInTransaction }
+        if status == 69 { return ReadyFailedTransaction }
+        InvalidReadyStatus
+    }
+
+    function error_field(input: &Slice<UInt8>, at: UnsignedWord, max_value: UnsignedWord) -> ErrorStep
+        imports B = Bytes
+    {
+        if at >= input.len { return ErrorMalformed }
+        let code = input[at]
+        if code == 0 {
+            if at > 0 and at + 1 == input.len { return ErrorEnd }
+            return ErrorMalformed
+        }
+        let start = at + 1
+        let available = input.len - start
+        let observed = if available <= max_value { available } else { max_value + 1 }
+        let stop = start + observed
+        match B.find_byte(&input[start..stop], 0) {
+            Some(offset) => {
+                let end = start + offset
+                ErrorField(ErrorFieldSpan { code: code, start: start, end: end, next: end + 1 })
+            },
+            None => if stop < input.len { ErrorValueLimit } else { ErrorMalformed },
+        }
+    }
+
+    function row_header(input: &Slice<UInt8>, max_columns: UInt16) -> RowHeader {
+        if input.len < 2 { return MalformedRowHeader }
+        let count = UInt16(input[0]) * 256 + UInt16(input[1])
+        if 2 + UnsignedWord(count) * 4 > input.len { return MalformedRowHeader }
+        if count > max_columns { return RowColumnLimit(count) }
+        RowColumns(count)
+    }
+
+    function read_row_length(input: &Slice<UInt8>, at: UnsignedWord) -> UInt32 {
+        UInt32(input[at]) * 16777216 + UInt32(input[at + 1]) * 65536
+            + UInt32(input[at + 2]) * 256 + UInt32(input[at + 3])
+    }
+
+    function row_value(input: &Slice<UInt8>, at: UnsignedWord, max_value: UInt32) -> RowValue {
+        if at < 2 or at > input.len { return InvalidRowOffset }
+        if input.len - at < 4 { return InvalidRowOffset }
+        let length = read_row_length(input, at)
+        let start = at + 4
+        if length == NULL_FIELD_LENGTH { return NullRowValue(start) }
+        if length > MAX_FIELD_LENGTH { return InvalidRowLength(length) }
+        if length > max_value { return RowValueLimit(length) }
+        if UnsignedWord(length) > input.len - start { return MissingRowValue(length) }
+        RowBytes(RowValueSpan { start: start, end: start + UnsignedWord(length) })
+    }
+
+    function validate_row(input: &Slice<UInt8>, max_columns: UInt16, max_value: UInt32) -> RowShape {
+        let columns = match row_header(input, max_columns) {
+            MalformedRowHeader => { return MalformedRow },
+            RowColumnLimit(_) => { return RowColumnsExceedLimit },
+            RowColumns(count) => count,
+        }
+        let mutable cursor: UnsignedWord = 2
+        let mutable consumed: UInt16 = 0
+        while consumed < columns
+            invariant consumed <= columns and cursor >= 2 and cursor <= input.len
+            decreases to_natural(columns) - to_natural(consumed)
+        {
+            match row_value(input, cursor, max_value) {
+                InvalidRowOffset => { return MalformedRow },
+                InvalidRowLength(_) => { return MalformedRow },
+                MissingRowValue(_) => { return MalformedRow },
+                RowValueLimit(_) => { return RowBytesExceedLimit },
+                NullRowValue(next) => { cursor = next },
+                RowBytes(value) => { cursor = value.end },
+            }
+            consumed = consumed + 1
+        }
+        if cursor != input.len { return MalformedRow }
+        RowComplete(RowExtent { columns: columns, end: cursor })
+    }
+}

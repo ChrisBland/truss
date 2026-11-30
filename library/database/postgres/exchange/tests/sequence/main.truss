@@ -1,0 +1,130 @@
+function event_code(event: X.ExchangeEvent) -> UInt8 imports X = PostgresExchange {
+    match event {
+        ExchangeParseComplete => 1,
+        ExchangeBindComplete => 2,
+        ExchangeRowDescription => 3,
+        ExchangeNoData => 4,
+        ExchangeDataRow => 5,
+        ExchangeCommandComplete => 6,
+        ExchangeEmptyQuery => 7,
+        ExchangePortalSuspended => 8,
+        ExchangeErrorResponse => 9,
+        ExchangeReadyForQuery => 10,
+        ExchangeRejected => 11,
+        ExchangeBudgetExceeded => 12,
+    }
+}
+
+function disposition(state: &X.ExchangeState) -> UInt8 imports X = PostgresExchange effects { read(state) } {
+    match state.disposition {
+        PendingDisposition => 0,
+        CommandDisposition => 1,
+        EmptyDisposition => 2,
+        SuspendedDisposition => 3,
+        ErrorDisposition => 4,
+    }
+}
+
+function transaction(state: &X.ExchangeState) -> UInt8 imports X = PostgresExchange effects { read(state) } {
+    match state.transaction {
+        UnknownTransaction => 0,
+        IdleTransaction => 1,
+        OpenTransaction => 2,
+        FailedTransaction => 3,
+    }
+}
+
+function row_state(limits: &X.ExchangeLimits) -> Option<X.ExchangeState>
+    imports X = PostgresExchange effects { read(limits) }
+    ensures match result {
+        Some(state) => state.rows <= limits.max_rows and state.columns <= limits.max_columns,
+        None => true,
+    }
+{
+    let metadata: [UInt8; 22] = [0, 1, 118, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 255, 255, 255, 255, 0, 0]
+    let payload: [UInt8; 7] = [0, 1, 0, 0, 0, 1, 42]
+    let entry = X.begin()
+    let parsed = X.advance(&entry, '1', &"", limits)
+    if event_code(parsed.event) != 1 { return None }
+    let bound = X.advance(&parsed.state, '2', &"", limits)
+    if event_code(bound.event) != 2 { return None }
+    let described = X.advance(&bound.state, 'T', &metadata, limits)
+    if event_code(described.event) != 3 { return None }
+    let row = X.advance(&described.state, 'D', &payload, limits)
+    if event_code(row.event) != 5 or row.state.rows != 1 or row.state.columns != 1 { return None }
+    Some(row.state)
+}
+
+function run_command(row: &X.ExchangeState, limits: &X.ExchangeLimits) -> Bool
+    imports X = PostgresExchange effects { read(row), read(limits) }
+    requires row.rows <= limits.max_rows and row.columns <= limits.max_columns
+{
+    let command = X.advance(row, 'C', &"SELECT 1\0", limits)
+    if event_code(command.event) != 6 or command.state.rows != 1 or disposition(&command.state) != 1
+        or transaction(&command.state) != 0 { return false }
+    let ready = X.advance(&command.state, 'Z', &"I", limits)
+    event_code(ready.event) == 10 and disposition(&ready.state) == 1 and transaction(&ready.state) == 1
+        and ready.state.rows == 1
+}
+
+function run_late_error(row: &X.ExchangeState, limits: &X.ExchangeLimits) -> Bool
+    imports X = PostgresExchange effects { read(row), read(limits) }
+    requires row.rows <= limits.max_rows and row.columns <= limits.max_columns
+{
+    let command = X.advance(row, 'C', &"SELECT 1\0", limits)
+    // Sync can report an error after Execute reported completion.
+    let late = X.advance(&command.state, 'E', &"C23505\0Mlate\0\0", limits)
+    if event_code(late.event) != 9 or disposition(&late.state) != 4 or late.state.rows != 1 { return false }
+    let recovered = X.advance(&late.state, 'Z', &"E", limits)
+    event_code(recovered.event) == 10 and disposition(&recovered.state) == 4
+        and transaction(&recovered.state) == 3 and recovered.state.rows == 1
+}
+
+function run_suspended(row: &X.ExchangeState, limits: &X.ExchangeLimits) -> Bool
+    imports X = PostgresExchange effects { read(row), read(limits) }
+    requires row.rows <= limits.max_rows and row.columns <= limits.max_columns
+{
+    let suspended = X.advance(row, 's', &"", limits)
+    if event_code(suspended.event) != 8 or disposition(&suspended.state) != 3 { return false }
+    let ready = X.advance(&suspended.state, 'Z', &"T", limits)
+    event_code(ready.event) == 10 and disposition(&ready.state) == 3 and transaction(&ready.state) == 2
+}
+
+function run_empty() -> UInt8 imports X = PostgresExchange {
+    let limits = X.ExchangeLimits { max_rows: 0, max_columns: 0, max_name: 0, max_value: 0, max_error_value: 8 }
+    let entry = X.begin()
+    let parsed = X.advance(&entry, '1', &"", &limits)
+    let bound = X.advance(&parsed.state, '2', &"", &limits)
+    let described = X.advance(&bound.state, 'n', &"", &limits)
+    if event_code(described.event) != 4 { return 11 }
+    let closed = X.advance(&described.state, 'I', &"", &limits)
+    if event_code(closed.event) != 7 or disposition(&closed.state) != 2 { return 12 }
+    let ready = X.advance(&closed.state, 'Z', &"T", &limits)
+    if event_code(ready.event) != 10 or disposition(&ready.state) != 2 or transaction(&ready.state) != 2 { return 13 }
+    0
+}
+
+function run_early_error() -> UInt8 imports X = PostgresExchange {
+    let limits = X.ExchangeLimits { max_rows: 0, max_columns: 0, max_name: 0, max_value: 0, max_error_value: 8 }
+    let entry = X.begin()
+    let early = X.advance(&entry, 'E', &"C42601\0Msyntax\0\0", &limits)
+    if event_code(early.event) != 9 or disposition(&early.state) != 4 { return 14 }
+    let recovered = X.advance(&early.state, 'Z', &"I", &limits)
+    if event_code(recovered.event) != 10 or disposition(&recovered.state) != 4
+        or transaction(&recovered.state) != 1 or recovered.state.rows != 0 { return 15 }
+    0
+}
+
+function main() -> UInt8 imports X = PostgresExchange {
+    let limits = X.ExchangeLimits { max_rows: 1, max_columns: 1, max_name: 1, max_value: 1, max_error_value: 6 }
+    let row = match row_state(&limits) {
+        Some(state) => state,
+        None => { return 1 },
+    }
+    if run_command(&row, &limits) == false { return 2 }
+    if run_late_error(&row, &limits) == false { return 3 }
+    if run_suspended(&row, &limits) == false { return 4 }
+    let empty_status = run_empty()
+    if empty_status != 0 { return empty_status }
+    run_early_error()
+}

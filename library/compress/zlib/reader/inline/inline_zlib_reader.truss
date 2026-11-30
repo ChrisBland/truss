@@ -1,0 +1,147 @@
+implementation InlineZlibReader of ZlibReader {
+    const STREAM_HEADER: UInt8 = 0
+    const STREAM_BODY: UInt8 = 1
+    const STREAM_TRAILER: UInt8 = 2
+    const STREAM_DONE: UInt8 = 3
+    const STREAM_REJECTED: UInt8 = 4
+    const STREAM_DICTIONARY: UInt8 = 5
+    const HISTORY_SIZE: UnsignedWord = 32768
+
+    representation Decoder {
+        raw_phase: UInt8, raw_bit: UnsignedWord, raw_final: Bool, raw_next: UnsignedWord,
+        raw_history: UnsignedWord, raw_remaining: UnsignedWord, raw_back: UnsignedWord,
+        phase: UInt8, window: UInt16, checksum: UInt32, dictionary_id: UInt32,
+    }
+
+    function begin() -> Decoder {
+        Decoder { raw_phase: 0, raw_bit: 0, raw_final: false, raw_next: 0, raw_history: 0,
+            raw_remaining: 0, raw_back: 0, phase: STREAM_HEADER, window: 0, checksum: 1, dictionary_id: 0 }
+    }
+
+    function reset(decoder: &mutable Decoder) -> () {
+        decoder.raw_phase = 0
+        decoder.raw_bit = 0
+        decoder.raw_final = false
+        decoder.raw_next = 0
+        decoder.raw_history = 0
+        decoder.raw_remaining = 0
+        decoder.raw_back = 0
+        decoder.phase = STREAM_HEADER
+        decoder.window = 0
+        decoder.checksum = 1
+        decoder.dictionary_id = 0
+    }
+
+    function read_step(input: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+        state: &mutable Decoder, history: &mutable Slice<UInt8>,
+        literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>) -> ZlibReadStep
+        imports Z = Zlib, D = Deflate, A = Adler32 {
+        if output.len > 65535 or history.len != HISTORY_SIZE or literals.len != 304 or distances.len != 304 {
+            state.phase = STREAM_REJECTED
+            return ZlibRejected(ZlibReaderWorkspace)
+        }
+        if state.phase == STREAM_HEADER {
+            let header = Z.inspect_header(input)
+            return match header {
+                ZlibHeaderReady(window) => {
+                    state.phase = STREAM_BODY
+                    state.window = window
+                    ZlibProvisional(ZlibStreamExtent { consumed: 2, written: 0 })
+                },
+                ZlibHeaderPartial => ZlibNeedsInput,
+                ZlibHeaderInvalid => { state.phase = STREAM_REJECTED; ZlibRejected(ZlibReaderBadHeader) },
+                ZlibHeaderUsesDictionary(id) => {
+                    // The one-shot header probe has already validated CMF and FLG.
+                    let width = UnsignedWord(input[0] / 16)
+                    if width > 7 {
+                        state.phase = STREAM_REJECTED
+                        return ZlibRejected(ZlibReaderBadHeader)
+                    }
+                    let window = shift_left(UInt16(256), width)
+                    state.window = window
+                    state.dictionary_id = id
+                    state.phase = STREAM_DICTIONARY
+                    ZlibDictionaryRequired(ZlibDictionaryRequest { consumed: 6, id: id })
+                },
+            }
+        }
+        if state.phase == STREAM_TRAILER {
+            let trailer = Z.verify_trailer(input, state.checksum)
+            return match trailer {
+                ZlibTrailerValid => { state.phase = STREAM_DONE; ZlibVerified(4) },
+                ZlibTrailerPartial => ZlibNeedsInput,
+                ZlibTrailerMismatch => { state.phase = STREAM_REJECTED; ZlibRejected(ZlibReaderBadChecksum) },
+            }
+        }
+        if state.phase != STREAM_BODY { return ZlibRejected(ZlibReaderInactive) }
+        let mutable raw = D.InflateCursor { phase: state.raw_phase, bit: state.raw_bit,
+            final_block: state.raw_final, next: state.raw_next, history: state.raw_history,
+            remaining: state.raw_remaining, back: state.raw_back, window: state.window }
+        let observed = D.inflate_step(input, output, &mutable raw, history, literals, distances)
+        state.raw_phase = raw.phase
+        state.raw_bit = raw.bit
+        state.raw_final = raw.final_block
+        state.raw_next = raw.next
+        state.raw_history = raw.history
+        state.raw_remaining = raw.remaining
+        state.raw_back = raw.back
+        match observed {
+            InflateAdvance(extent) => {
+                if extent.written > output.len or extent.consumed > input.len {
+                    state.phase = STREAM_REJECTED
+                    return ZlibRejected(ZlibReaderBadDeflate)
+                }
+                state.checksum = A.update(state.checksum, &output[0..extent.written])
+                ZlibProvisional(ZlibStreamExtent { consumed: extent.consumed, written: extent.written })
+            },
+            InflateNeedInput => ZlibNeedsInput,
+            InflateNeedOutput => ZlibNeedsOutput,
+            InflateFinished(consumed) => {
+                state.phase = STREAM_TRAILER
+                ZlibProvisional(ZlibStreamExtent { consumed: consumed, written: 0 })
+            },
+            InflateInvalid => { state.phase = STREAM_REJECTED; ZlibRejected(ZlibReaderBadDeflate) },
+        }
+    }
+
+    private function seed_history(dictionary: &Slice<UInt8>, history: &mutable Slice<UInt8>,
+        window: UnsignedWord) -> UnsignedWord
+        effects { read(dictionary), write(history) }
+        requires history.len == HISTORY_SIZE and window <= history.len
+        ensures result <= dictionary.len and result <= window and
+    (if dictionary.len < window { result == dictionary.len } else { result == window })
+        and same_bytes(history, 0, dictionary, dictionary.len - result, result)
+        and same_bytes(history, result, old(history), result, history.len - result)
+        terminates
+    {
+        let retained = if dictionary.len < window { dictionary.len } else { window }
+        let offset = dictionary.len - retained
+        let mutable at: UnsignedWord = 0
+        while at < retained invariant at <= retained and same_bytes(history, 0, dictionary, offset, at)
+            and same_bytes(history, retained, old(history), retained, history.len - retained)
+            decreases retained - at
+        {
+            history[at] = dictionary[offset + at]
+            at = at + 1
+        }
+        retained
+    }
+
+    function install_dictionary(state: &mutable Decoder, dictionary: &Slice<UInt8>,
+        history: &mutable Slice<UInt8>) -> ZlibDictionaryInstall imports A = Adler32
+    {
+        if state.phase != STREAM_DICTIONARY { return ZlibDictionaryInactive }
+        let window = UInt64(state.window)
+        if history.len != HISTORY_SIZE or window < 256 or window > HISTORY_SIZE { return ZlibDictionaryWorkspace }
+        if A.update(1, dictionary) != state.dictionary_id { return ZlibDictionaryMismatch }
+        let retained = seed_history(dictionary, history, window)
+        let next = retained modulo HISTORY_SIZE
+        proof { assert retained <= window and next < HISTORY_SIZE }
+        state.raw_history = retained
+        state.raw_next = next
+        state.phase = STREAM_BODY
+        ZlibDictionaryInstalled(retained)
+    }
+
+    function close(decoder: Decoder) -> () { consume(decoder); }
+}

@@ -1,0 +1,527 @@
+// Copyright Bret Taylor
+
+// A paired window identifies the exact two content versions and their
+// view-relative origins. A rearrangement edge relates two such windows.
+const PROOF_PAIR_WINDOW: UnsignedWord = 4
+const PROOF_PAIR_EDGE: UnsignedWord = 5
+const PROOF_PAIR_VISIT_CAPACITY: UnsignedWord = PROOF_BYTES_FLOW_CAPACITY + 1
+
+function proof_pair_window(
+    keys: UnsignedWord, values: UnsignedWord, entry: Bool, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> ProofByteRange effects { read(flow), read(engine), write(engine) } {
+    let base = if entry { proof_entry_base(flow) } else { PROOF_LOCAL_BASE }
+    let zero = proof_term_constant(0, engine)
+    let key = proof_bytes_address(flow[base + keys], zero, flow, engine, entry)
+    let value = proof_bytes_address(flow[base + values], zero, flow, engine, entry)
+    ProofByteRange {
+        destination: key.root, start: key.index, source: value.root, offset: value.index,
+        length: flow[base + keys + 1], kind: PROOF_PAIR_WINDOW, guard: 0,
+    }
+}
+
+function proof_pair_reaches(
+    before: UnsignedWord, after: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    let mutable pending: [UnsignedWord; PROOF_PAIR_VISIT_CAPACITY] = [0; PROOF_PAIR_VISIT_CAPACITY]
+    let limit = pending.len
+    pending[0] = before
+    let mutable visited: UnsignedWord = 0
+    let mutable end: UnsignedWord = 1
+    let base = proof_bytes_facts(flow)
+    while visited < end and visited < limit {
+        let reached = pending[visited]
+        if reached == after { return true }
+        let mutable i = flow[base]
+        while i != 0 {
+            let edge = proof_bytes_fact(flow[base + i], &engine)
+            if edge.kind == PROOF_PAIR_EDGE and edge.source == reached
+                and (edge.guard == 0 or proof_establish_atomic(flow, edge.guard, true, engine)
+                        or proof_establish(flow, edge.guard, true, engine))
+            {
+                let mutable found: UnsignedWord = 0
+                while found < end and found < limit and pending[found] != edge.destination {
+                    found = found + 1
+                }
+                if found == end {
+                    if end >= limit { return false }
+                    pending[end] = edge.destination
+                    end = end + 1
+                }
+            }
+            i = i - 1
+        }
+        visited = visited + 1
+    }
+    false
+}
+
+function proof_pair_lane(
+    pointer: UnsignedWord, width: UnsignedWord, first: UnsignedWord, second: UnsignedWord,
+    extent: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    let zero = proof_term_constant(0, engine)
+    let current = proof_bytes_address(pointer, zero, flow, engine, false)
+    let original = proof_bytes_address(pointer, zero, flow, engine, true)
+    let left = proof_bytes_read(pointer, first, width, flow, engine, false)
+    let right = proof_bytes_read(pointer, second, width, flow, engine, false)
+    let old_left = proof_bytes_read(pointer, first, width, flow, engine, true)
+    let old_right = proof_bytes_read(pointer, second, width, flow, engine, true)
+    if proof_bytes_compare(30, left, old_right, flow, engine) == false
+        or proof_bytes_compare(30, right, old_left, flow, engine) == false { return false }
+    let excluded_left = proof_term_arithmetic(20, current.index, first, engine)
+    let excluded_right = proof_term_arithmetic(20, current.index, second, engine)
+    let window = ProofByteWindow { content: current.root, start: current.index, extent: extent }
+    excluded_left != 0 and excluded_right != 0
+        and proof_elements_except_writes(&window, original.root, excluded_left, excluded_right, flow, engine)
+}
+
+// A row is completely observed only if every occupied lane has a
+// scalar integer model. Do not treat the observed lanes of mixed or
+// nested shapes as proof of an entire record.
+function proof_pair_record_payload(parser: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(parser) }
+{
+    if record_sequence_element(parser, ty) == false { return false }
+    let schema = aggregate_layout(parser, aggregate_id(ty))
+    let fields = parser[schema + 5]
+    if fields == 0 or fields != value_words(ty) { return false }
+    let mutable lane: UnsignedWord = 0
+    while lane < fields {
+        let field = schema + LAYOUT_HEADER_WORDS + 3 * lane
+        if integer_type(parser[field + 1]) == false or parser[field + 2] != lane { return false }
+        lane = lane + 1
+    }
+    true
+}
+
+function proof_pair_record_lane(
+    pointer: UnsignedWord, ty: UnsignedWord, first: UnsignedWord, second: UnsignedWord,
+    extent: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(parser), read(flow), read(engine), write(engine) } {
+    if proof_pair_record_payload(parser, ty) == false { return false }
+    let zero = proof_term_constant(0, engine)
+    let current = proof_bytes_address(pointer, zero, flow, engine, false)
+    let original = proof_bytes_address(pointer, zero, flow, engine, true)
+    let left = proof_bytes_address(pointer, first, flow, engine, false)
+    let right = proof_bytes_address(pointer, second, flow, engine, false)
+    let old_left = proof_bytes_address(pointer, first, flow, engine, true)
+    let old_right = proof_bytes_address(pointer, second, flow, engine, true)
+    let schema = aggregate_layout(parser, aggregate_id(ty))
+    let fields = parser[schema + 5]
+    let mutable lane: UnsignedWord = 0
+    while lane < fields {
+        let field_type = parser[schema + LAYOUT_HEADER_WORDS + 3 * lane + 1]
+        let selection = lane * PROOF_RECORD_FIELD_STRIDE + field_type
+        let live_left = proof_record_field_value(left, selection, 0, flow, engine)
+        let live_right = proof_record_field_value(right, selection, 0, flow, engine)
+        let entry_left = proof_record_field_value(old_left, selection, 0, flow, engine)
+        let entry_right = proof_record_field_value(old_right, selection, 0, flow, engine)
+        if proof_bytes_compare(30, live_left, entry_right, flow, engine) == false
+            or proof_bytes_compare(30, live_right, entry_left, flow, engine) == false { return false }
+        lane = lane + 1
+    }
+    let excluded_left = proof_term_arithmetic(20, current.index, first, engine)
+    let excluded_right = proof_term_arithmetic(20, current.index, second, engine)
+    let window = ProofByteWindow { content: current.root, start: current.index, extent: extent }
+    excluded_left != 0 and excluded_right != 0
+        and proof_elements_except_writes(&window, original.root, excluded_left, excluded_right, flow, engine)
+}
+
+function proof_pair_formula(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let keys = parser[row + 1]
+    let values = parser[row + 2]
+    let entry = proof_entry_base(&flow)
+    let key_slot = PROOF_LOCAL_BASE + keys
+    let value_slot = PROOF_LOCAL_BASE + values
+    let extent = flow[key_slot + 1]
+    if flow[key_slot] != flow[entry + keys] or flow[value_slot] != flow[entry + values]
+        or proof_term_same(extent, flow[entry + keys + 1], &engine) == false
+        or proof_term_same(flow[value_slot + 1], flow[entry + values + 1], &engine) == false
+    { return false }
+
+    let saved = flow[3]
+    if guard != 0 and proof_fact(flow, guard, true) == false { return false }
+    let before = proof_pair_window(keys, values, true, &flow, engine)
+    let after = proof_pair_window(keys, values, false, &flow, engine)
+    flow[3] = saved
+    if before.destination == 0 or before.source == 0 or after.destination == 0 or after.source == 0
+        or before.start == 0 or before.offset == 0 or after.start == 0 or after.offset == 0
+    { return false }
+
+    if guard != 0 {
+        let equal = proof_compare(30, extent, flow[value_slot + 1], engine)
+        let shape = proof_predicate_combine(41, proof_predicate_negate(guard, engine), equal, engine)
+        if proof_fact(flow, shape, true) == false { return false }
+        if proof_bytes_add(&before, flow, engine) == false or proof_bytes_add(&after, flow, engine) == false {
+            return false
+        }
+        let edge = ProofByteRange {
+            destination: proof_bytes_find_fact(&after, 0, &engine), start: after.start,
+            source: proof_bytes_find_fact(&before, 0, &engine), offset: before.start,
+            length: extent, kind: PROOF_PAIR_EDGE, guard: guard,
+        }
+        return edge.destination != 0 and edge.source != 0 and proof_bytes_add(&edge, flow, engine)
+    }
+    if proof_bytes_compare(30, extent, flow[value_slot + 1], &flow, engine) == false { return false }
+    if parser[row] == PROOF_PAIR_TRANSPOSED {
+        let points = proof_node_row(parser, parser[row + 3])
+        let first = proof_expression(parser[points + 1], parser, &flow, engine, false)
+        let second = proof_expression(parser[points + 2], parser, &flow, engine, false)
+        let one = proof_term_constant(1, engine)
+        return first != 0 and second != 0
+            and proof_bytes_bounds(first, one, extent, &flow, engine)
+            and proof_bytes_bounds(second, one, extent, &flow, engine)
+            and proof_bytes_compare(32, first, second, &flow, engine)
+            and (keys == values or proof_pair_lane(flow[key_slot], 64, first, second, extent, &flow, engine))
+            and (if parser[points + 3] == 0 {
+                proof_pair_lane(flow[value_slot], 8, first, second, extent, &flow, engine)
+            } else if native_width(parser[points + 3]) {
+                proof_pair_lane(flow[value_slot], parser[points + 3], first, second, extent, &flow, engine)
+            } else {
+                proof_pair_record_lane(
+                    flow[value_slot], parser[points + 3], first, second, extent, parser, &flow, engine,
+                )
+            })
+    }
+
+    if before.destination == after.destination and before.source == after.source
+        and proof_term_same(before.start, after.start, &engine)
+        and proof_term_same(before.offset, after.offset, &engine)
+    { return true }
+    let source = proof_bytes_find_fact(&before, 0, &engine)
+    let destination = proof_bytes_find_fact(&after, 0, &engine)
+    (source != 0 and destination != 0 and proof_pair_reaches(source, destination, &flow, engine))
+        or proof_lift_pair(&before, &after, &flow, engine)
+}
+
+// A sum fact indexes a paired window and keeps the type, projected field,
+// constant term and certified prefix extent for that particular window.
+const PROOF_PAIR_SUM_FACT: UnsignedWord = 6
+
+record PairSumOperands {
+    keys: UnsignedWord,
+    rows: UnsignedWord,
+    selected: UnsignedWord,
+}
+
+function proof_pair_sum_frame(
+    target: UnsignedWord, source: UnsignedWord, start: UnsignedWord, count: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    let mutable range = ProofByteRange {
+        destination: target, start: start, source: source, offset: start,
+        length: count, kind: PROOF_RANGE_UNCHANGED_ELEMENTS, guard: 0,
+    }
+    while proof_bytes_known(&range, flow, engine) == false {
+        if range.destination < PROOF_BYTES_VERSION_BASE { return false }
+        let write = proof_sequence_write_row(range.destination)
+        let previous = proof_retained_write_parent(&engine, write, range.destination)
+        if previous == 0 or proof_bytes_disjoint(start, count, engine[write + 2], engine[write + 3], flow, engine) == false {
+            return false
+        }
+        range.destination = previous
+    }
+    true
+}
+
+function proof_pair_sum_value(
+    keys: UnsignedWord, rows: UnsignedWord, selected: UnsignedWord, index: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    let key = proof_bytes_read(keys, index, 64, flow, engine, false)
+    let address = proof_bytes_address(rows, index, flow, engine, false)
+    let value = proof_record_field_value(address, selected, 0, flow, engine)
+    proof_term_arithmetic(20, key, value, engine)
+}
+
+function proof_pair_sum_known(
+    wanted: &ProofByteRange, window: &ProofByteRange, operands: &PairSumOperands,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(wanted), read(window), read(operands), read(flow), read(engine), write(engine) } {
+    let zero = proof_term_constant(0, engine)
+    let one = proof_term_constant(1, engine)
+    if proof_bytes_compare(30, wanted.length, zero, flow, engine) { return true }
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let prior = proof_bytes_fact(flow[base + i], &engine)
+        if prior.kind == PROOF_PAIR_SUM_FACT and prior.source == wanted.source
+            and proof_term_same(prior.start, wanted.start, &engine)
+            and proof_bytes_compare(30, prior.offset, wanted.offset, flow, engine)
+            and (prior.guard == 0 or proof_establish_atomic(flow, prior.guard, true, engine)
+                    or proof_establish(flow, prior.guard, true, engine))
+        {
+            let prior_window = proof_bytes_fact(prior.destination, &engine)
+            let covered = proof_bytes_compare(33, wanted.length, prior.length, flow, engine)
+
+            if covered and proof_bytes_compare(30, prior.length, prior_window.length, flow, engine)
+                and (wanted.destination != 0 and proof_pair_reaches(prior.destination, wanted.destination, flow, engine)
+                        or proof_lift_pair(&prior_window, window, flow, engine)) { return true }
+
+            let next = proof_term_arithmetic(20, prior.length, one, engine)
+            if proof_term_same(window.start, prior_window.start, &engine)
+                and proof_term_same(window.offset, prior_window.offset, &engine)
+                and (covered or proof_bytes_compare(30, wanted.length, next, flow, engine))
+            {
+                let prefix = if covered { wanted.length } else { prior.length }
+                if proof_pair_sum_frame(window.destination, prior_window.destination, window.start, prefix, flow, engine)
+                    and proof_pair_sum_frame(window.source, prior_window.source, window.offset, prefix, flow, engine)
+                {
+                    if covered { return true }
+                    let value = proof_pair_sum_value(operands.keys, operands.rows, operands.selected, prior.length, flow, engine)
+                    if proof_bytes_compare(30, value, wanted.offset, flow, engine) { return true }
+                }
+            }
+        }
+        i = i - 1
+    }
+    if proof_bytes_compare(30, wanted.length, one, flow, engine) == false { return false }
+    let value = proof_pair_sum_value(operands.keys, operands.rows, operands.selected, zero, flow, engine)
+    proof_bytes_compare(30, value, wanted.offset, flow, engine)
+}
+
+function proof_pair_sum_formula(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let key_slot = parser[row + 1]
+    let row_slot = parser[row + 2]
+    let keys = flow[PROOF_LOCAL_BASE + key_slot]
+    let rows = flow[PROOF_LOCAL_BASE + row_slot]
+    let detail = proof_node_row(parser, parser[row + 3])
+    let field = proof_node_row(parser, parser[detail + 3])
+    let selected = parser[field + 2]
+    let witness = parser[field + 3]
+    let saved = flow[3]
+    if guard != 0 and proof_fact(flow, guard, true) == false { return false }
+    let bound = proof_expression(parser[detail + 1], parser, &flow, engine, false)
+    let total = proof_expression(parser[detail + 2], parser, &flow, engine, false)
+    let point = if witness == 0 { 0 } else { proof_expression(witness, parser, &flow, engine, false) }
+    let window = proof_pair_window(key_slot, row_slot, false, &flow, engine)
+    let zero = proof_term_constant(0, engine)
+    let fits = if bound == 0 { 0 } else {
+        let lower = proof_compare(35, bound, zero, engine)
+        let key_upper = proof_compare(33, bound, window.length, engine)
+        let row_upper = proof_compare(33, bound, flow[PROOF_LOCAL_BASE + row_slot + 1], engine)
+        proof_predicate_combine(40, lower, proof_predicate_combine(40, key_upper, row_upper, engine), engine)
+    }
+    if bound == 0 or total == 0 or fits == 0 or witness != 0 and point == 0
+        or window.destination == 0 or window.source == 0 or window.start == 0 or window.offset == 0
+    { flow[3] = saved; return false }
+
+    let owner = ProofByteRange {
+        destination: proof_bytes_find_fact(&window, 0, &engine),
+        start: proof_term_constant(selected, engine), source: parser[field + 1],
+        offset: total, length: bound, kind: PROOF_PAIR_SUM_FACT, guard: guard,
+    }
+    if guard == 0 {
+        if proof_establish(&flow, fits, true, engine) == false { return false }
+        if point != 0 and proof_bytes_bounds(point, proof_term_constant(1, engine), bound, &flow, engine) == false {
+            return false
+        }
+        let operands = PairSumOperands { keys: keys, rows: rows, selected: selected }
+        return proof_pair_sum_known(&owner, &window, &operands, &flow, engine)
+    }
+    if point != 0 {
+        let value = proof_pair_sum_value(keys, rows, selected, point, &flow, engine)
+        let equality = proof_compare(30, value, total, engine)
+        flow[3] = saved
+        if value == 0 or equality == 0 { return false }
+        return proof_fact(flow, proof_predicate_combine(41, proof_predicate_negate(guard, engine), equality, engine), true)
+    }
+    flow[3] = saved
+    let valid = proof_predicate_combine(41, proof_predicate_negate(guard, engine), fits, engine)
+    if proof_fact(flow, valid, true) == false or proof_bytes_add(&window, flow, engine) == false { return false }
+    let fact = ProofByteRange {
+        destination: proof_bytes_find_fact(&window, 0, &engine),
+        start: owner.start, source: owner.source, offset: owner.offset,
+        length: owner.length, kind: owner.kind, guard: guard,
+    }
+    fact.destination != 0 and proof_bytes_add(&fact, flow, engine)
+}
+
+function proof_pair_outside_retained(
+    window: &ProofByteRange, source: &ProofByteRange, target: &ProofByteRange,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(window), read(source), read(target), read(flow), read(engine), write(engine) } {
+    let zero = proof_term_constant(0, engine)
+    let lead = proof_term_arithmetic(21, source.start, window.start, engine)
+    let value_lead = proof_term_arithmetic(21, source.offset, window.offset, engine)
+    let active_end = proof_term_arithmetic(20, lead, source.length, engine)
+    let tail = proof_term_arithmetic(21, window.length, active_end, engine)
+    if zero == 0 or lead == 0 or value_lead == 0 or tail == 0
+        or proof_term_same(lead, value_lead, &engine) == false
+        or proof_bytes_compare(35, lead, zero, flow, engine) == false
+        or proof_bytes_compare(35, source.length, zero, flow, engine) == false
+        or proof_bytes_compare(35, tail, zero, flow, engine) == false { return false }
+    let key_end = proof_term_arithmetic(20, source.start, source.length, engine)
+    let value_end = proof_term_arithmetic(20, source.offset, source.length, engine)
+    key_end != 0 and value_end != 0
+        and proof_pair_sum_frame(target.destination, source.destination, window.start, lead, flow, engine)
+        and proof_pair_sum_frame(target.source, source.source, window.offset, lead, flow, engine)
+        and proof_pair_sum_frame(target.destination, source.destination, key_end, tail, flow, engine)
+        and proof_pair_sum_frame(target.source, source.source, value_end, tail, flow, engine)
+}
+
+const PROOF_PAIR_LIFT_VISIT_CAPACITY: UnsignedWord = 2 * PROOF_PAIR_VISIT_CAPACITY
+
+function proof_project_pair(window: &ProofByteRange, first: Bool) -> ProofByteRange effects { read(window) } {
+    let content = if first { window.destination } else { window.source }
+    let origin = if first { window.start } else { window.offset }
+    ProofByteRange {
+        destination: content, start: origin, source: content, offset: origin,
+        length: window.length, kind: window.kind, guard: window.guard,
+    }
+}
+
+function proof_permuted_prefix_coverage(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    // A whole record carries its own fields and any lookup they select in
+    // the exact same source snapshot. Positional comparisons may change.
+    if (range.kind < 30 or range.kind > 35) and proof_lookup_kind(range.kind) == false { return false }
+    if range.source < PROOF_RECORD_FIELD_STRIDE or range.source >= PROOF_PREFIX_RELATIVE_KEY { return false }
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    let mutable arrives = false
+    while i != 0 and arrives == false {
+        let edge = proof_bytes_fact(flow[base + i], &engine)
+        if edge.kind == PROOF_PAIR_EDGE {
+            let target = proof_bytes_fact(edge.destination, &engine)
+            arrives = target.destination == range.destination or target.source == range.destination
+        }
+        i = i - 1
+    }
+    if arrives == false { return false }
+    i = flow[base]
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], &engine)
+        i = i - 1
+        if known.kind == range.kind and known.source == range.source and known.destination != range.destination
+            and (known.guard == 0 or proof_establish_atomic(flow, known.guard, true, engine)
+                    or proof_establish(flow, known.guard, true, engine))
+            and proof_prefix_threshold_implies(&known, range, flow, engine)
+        {
+            let shift = proof_term_arithmetic(21, range.start, known.start, engine)
+            if proof_bytes_bounds(shift, range.length, known.length, flow, engine) {
+                let before = ProofByteRange {
+                    destination: known.destination, start: known.start, source: known.destination, offset: known.start,
+                    length: known.length, kind: PROOF_PAIR_WINDOW, guard: 0,
+                }
+                let after = ProofByteRange {
+                    destination: range.destination, start: known.start, source: range.destination, offset: known.start,
+                    length: known.length, kind: PROOF_PAIR_WINDOW, guard: 0,
+                }
+                let ranked = proof_lookup_kind(range.kind) and proof_lookup_ranked(range.offset, &engine)
+                if ranked {
+                    if proof_lift_ranked_lookup(&before, &after, range.offset, flow, engine) { return true }
+                } else if proof_lift_pair(&before, &after, flow, engine) { return true }
+            }
+        }
+    }
+    false
+}
+
+function proof_lift_ranked_lookup(
+    before: &ProofByteRange, after: &ProofByteRange, context: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(before), read(after), read(flow), read(engine), write(engine) } {
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let edge = proof_bytes_fact(flow[base + i], &engine)
+        i = i - 1
+        if edge.kind == PROOF_PAIR_EDGE {
+            let pair_source = proof_bytes_fact(edge.source, &engine)
+            let pair_target = proof_bytes_fact(edge.destination, &engine)
+            let mutable lane: UnsignedWord = 0
+            while lane < 2 {
+                let source = proof_project_pair(&pair_source, lane == 0)
+                let target = proof_project_pair(&pair_target, lane == 0)
+                lane = lane + 1
+                if source.destination == before.destination and target.destination == after.destination
+                    and proof_term_same(source.start, target.start, &engine)
+                    and proof_term_same(source.length, target.length, &engine)
+                    and (edge.guard == 0 or proof_establish_atomic(flow, edge.guard, true, engine)
+                            or proof_establish(flow, edge.guard, true, engine))
+                    and proof_lookup_uniform_window(context, source.start, source.length, flow, engine)
+                    and proof_pair_outside_retained(before, &source, &target, flow, engine)
+                { return true }
+            }
+        }
+    }
+    false
+}
+
+// A subview permutation extends to the enclosing window when both lanes
+// use the same relative positions and retain both exterior intervals.
+function proof_lift_pair(
+    before: &ProofByteRange, after: &ProofByteRange, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(before), read(after), read(flow), read(engine), write(engine) } {
+    if proof_term_same(before.length, after.length, &engine) == false
+        or proof_term_same(before.start, after.start, &engine) == false
+        or proof_term_same(before.offset, after.offset, &engine) == false { return false }
+    // A joint permutation also preserves the multiset of either lane.
+    let project = before.destination == before.source and after.destination == after.source
+        and proof_term_same(before.start, before.offset, &engine)
+    let base = proof_bytes_facts(flow)
+    let mutable pending: [UnsignedWord; PROOF_PAIR_LIFT_VISIT_CAPACITY] = [0; PROOF_PAIR_LIFT_VISIT_CAPACITY]
+    let capacity = pending.len
+    let mutable cursor: UnsignedWord = 0
+    let mutable end: UnsignedWord = 2
+    pending[0] = before.destination
+    pending[1] = before.source
+    while cursor + 1 < end and cursor + 1 < capacity {
+        let live = ProofByteRange {
+            destination: pending[cursor], source: pending[cursor + 1], start: before.start, offset: before.offset,
+            length: before.length, kind: PROOF_PAIR_WINDOW, guard: 0,
+        }
+        if live.destination == after.destination and live.source == after.source { return true }
+        let mutable i = flow[base]
+        while i != 0 {
+            let edge = proof_bytes_fact(flow[base + i], &engine)
+            i = i - 1
+            if edge.kind == PROOF_PAIR_EDGE {
+                let pair_source = proof_bytes_fact(edge.source, &engine)
+                let pair_target = proof_bytes_fact(edge.destination, &engine)
+                let project_edge = project and (pair_source.destination != pair_source.source
+                        or proof_term_same(pair_source.start, pair_source.offset, &engine) == false
+                        or pair_target.destination != pair_target.source
+                        or proof_term_same(pair_target.start, pair_target.offset, &engine) == false)
+                let mutable lane: UnsignedWord = 0
+                let limit: UnsignedWord = if project_edge { 2 } else { 1 }
+                while lane < limit {
+                    let source = if project_edge { proof_project_pair(&pair_source, lane == 0) } else { pair_source }
+                    let target = if project_edge { proof_project_pair(&pair_target, lane == 0) } else { pair_target }
+                    lane = lane + 1
+                    if live.destination == source.destination and live.source == source.source
+                        and proof_term_same(target.start, source.start, &engine)
+                        and proof_term_same(target.offset, source.offset, &engine)
+                        and proof_term_same(source.length, target.length, &engine)
+                        and (edge.guard == 0 or proof_establish_atomic(flow, edge.guard, true, engine)
+                                or proof_establish(flow, edge.guard, true, engine))
+                    {
+                        let mutable found: UnsignedWord = 0
+                        while found + 1 < end and found + 1 < capacity
+                            and (pending[found] != target.destination or pending[found + 1] != target.source)
+                        { found = found + 2 }
+                        if found == end and proof_pair_outside_retained(before, &source, &target, flow, engine) {
+                            if end + 1 >= capacity { return false }
+                            pending[end] = target.destination
+                            pending[end + 1] = target.source
+                            end = end + 2
+                        }
+                    }
+                }
+            }
+        }
+        cursor = cursor + 2
+    }
+    false
+}

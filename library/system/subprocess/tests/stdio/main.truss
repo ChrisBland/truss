@@ -1,0 +1,132 @@
+function env_equals(name: &Slice<UInt8>, expected: &Slice<UInt8>) -> Bool
+    imports E = Env effects { host_io, read(name), read(expected) }
+{
+    let mutable bytes: [UInt8; 16] = [255; 16]
+    let count = match E.lookup(name, &mutable bytes) {
+        EnvWritten(count) => count,
+        EnvMissing => { return false }, EnvEmpty => { return false }, EnvInsufficient(_) => { return false },
+        EnvInvalidName => { return false }, EnvValueLimit => { return false }, EnvEntryLimit => { return false },
+    }
+    if count != expected.len or count > bytes.len { return false }
+    let mutable index: UInt64 = 0
+    while index < count {
+        if bytes[index] != expected[index] { return false }
+        index = index + 1
+    }
+    true
+}
+
+function echo_child() -> UInt8 imports F = Files effects { host_io } {
+    if env_equals(&"TRUSS_CHILD", &"stdio") == false { return 71 }
+    let mutable scratch: [UInt8; 997] = [0; 997]
+    while true {
+        match F.read_input(&mutable scratch) {
+            Progress(count) => {
+                if count == 0 or count > scratch.len or F.write_all_output(&scratch[0..count]) == false { return 72 }
+            },
+            EndOfInput => { return 127 },
+            Interrupted => {},
+            Failed(_) => { return 73 },
+        };
+    }
+    74
+}
+
+function transfer(child: &mutable S.Child) -> UInt8
+    imports S = Subprocess, W = ProcessWorkers effects { host_io, read(child), write(child) }
+{
+    let mutable payload: [UInt8; 10003] = [193; 10003]
+    payload[0] = 0
+    payload[4095] = 254
+    payload[4096] = 255
+    payload[10002] = 0
+    let mutable output: [UInt8; 10004] = [91; 10004]
+    let mutable sent: UInt64 = 0
+    let mutable total: UInt64 = 0
+    let mutable closed = false
+    let mutable ended = false
+    let mutable attempts: UInt64 = 0
+    while ended == false and attempts < 1000 {
+        attempts = attempts + 1
+        if sent < payload.len {
+            match S.write_stdin(&child, &payload[sent..payload.len]) {
+                StdioProgress(count) => { sent = sent + count },
+                StdioInterrupted => {}, StdioWouldBlock => {},
+                StdioIdle => { return 12 }, StdioEnd => { return 12 }, StdioFailed(_) => { return 12 },
+            };
+        };
+        if sent == payload.len and closed == false {
+            if S.close_stdin(child) != 0 or S.close_stdin(child) != 0 { return 13 }
+            closed = true
+        };
+        if total >= output.len { return 14 }
+        match S.read_stdout(&child, &mutable output[total..output.len]) {
+            StdioProgress(count) => { total = total + count },
+            StdioEnd => { ended = true },
+            StdioInterrupted => {}, StdioWouldBlock => {},
+            StdioIdle => { return 14 }, StdioFailed(_) => { return 14 },
+        };
+        if ended == false { W.pause(1); }
+    }
+    if ended == false or total != payload.len or output[payload.len] != 91 { return 15 }
+    let mutable index: UInt64 = 0
+    while index < payload.len {
+        if output[index] != payload[index] { return 16 }
+        index = index + 1
+    }
+    attempts = 0
+    while attempts < 1000 {
+        attempts = attempts + 1
+        match S.poll_stdio(child) {
+            StdioRunning => { W.pause(1); },
+            StdioExited(status) => {
+                if status != 127 { return 17 }
+                match S.poll_stdio(child) {
+                    StdioExited(cached) => { return if cached == 127 { 0 } else { 18 } },
+                    StdioRunning => { return 18 }, StdioWaitFailed(_) => { return 18 },
+                }
+            },
+            StdioWaitFailed(_) => { return 17 },
+        }
+    }
+    19
+}
+
+function launch_echo(path: &Slice<UInt8>) -> UInt8 imports S = Subprocess effects { host_io, read(path) } {
+    let mutable child = S.start_stdio(path, &"echo\0", &"TRUSS_CHILD=stdio\0")
+    let status: UInt8 = if S.stdio_setup(&child) == StdioStarted { transfer(&mutable child) } else { 11 }
+    let cleanup = S.close_stdio(child)
+    if status != 0 { return status }
+    if cleanup == 0 { 0 } else { 20 }
+}
+
+function rejects(path: &Slice<UInt8>, arguments: &Slice<UInt8>, environment: &Slice<UInt8>, expected: S.StdioStart)
+    -> Bool imports S = Subprocess effects { host_io, read(path), read(arguments), read(environment) }
+{
+    let child = S.start_stdio(path, arguments, environment)
+    let matched = S.stdio_setup(&child) == expected
+    S.close_stdio(child) == 0 and matched
+}
+
+function cancel() -> Bool imports S = Subprocess effects { host_io } {
+    let mutable child = S.start_stdio(&"/bin/sleep\0", &"30\0", &"")
+    let started = S.stdio_setup(&child) == StdioStarted
+    let running = started and match S.poll_stdio(&mutable child) {
+        StdioRunning => true, StdioExited(_) => false, StdioWaitFailed(_) => false,
+    }
+    S.close_stdio(child) == 0 and running
+}
+
+function main() -> UInt8 imports P = Process, S = Subprocess effects { host_io } {
+    if P.argument_count() == 2 { return echo_child() }
+    let mutable path: [UInt8; 4096] = [0; 4096]
+    let count = match P.copy_argument(0, &mutable path) {
+        Present(count) => count, Missing => { return 1 }, Truncated => { return 1 },
+    }
+    if count < 2 or count > path.len { return 1 }
+    if rejects(&"/truss-fixture-nonexistent/exec\0", &"", &"", StdioLaunchFailed) == false { return 2 }
+    if rejects(&path[0..count], &"unterminated", &"", StdioInvalidArguments) == false { return 3 }
+    if rejects(&path[0..count], &"", &"bad\0", StdioInvalidEnvironment) == false { return 4 }
+    if cancel() == false { return 5 }
+    launch_echo(&path[0..count])
+}

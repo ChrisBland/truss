@@ -1,0 +1,135 @@
+enum TlsPolicy { Tls13Only }
+enum TlsAlpn { TlsNoAlpn, TlsHttpOne, TlsHttpTwo, TlsPostgresql }
+
+enum TlsDirection { TlsRead, TlsWrite }
+
+record TlsInterest { socket_read: Bool, socket_write: Bool, plaintext: Bool }
+record TlsEvents { socket_read: Bool, socket_write: Bool, plaintext: Bool, terminal: Bool }
+enum TlsReadiness { TlsReady(TlsEvents), TlsWaitTimeout, TlsWaitInterrupted, TlsWaitFailed }
+
+enum TlsHandshakeState {
+    TlsPending(TlsDirection), TlsAuthenticated, TlsVersionRejected, TlsIdentityRejected, TlsTrustRejected,
+    TlsAlpnRejected, TlsInvalidConfiguration, TlsHandshakeFailed, TlsHandshakeTimedOut, TlsHandshakeClosed,
+}
+enum TlsAcceptStatus { AcceptPending, AcceptStarted, AcceptFailed }
+enum TlsChannelState { TlsChannelAuthenticated, TlsChannelClosed }
+enum TlsTransfer {
+    TlsProgress(UnsignedWord), TlsIdle, TlsWouldBlock(TlsDirection), TlsTransferTimedOut, TlsClosed, TlsTruncated, TlsTransferIo,
+}
+
+contract TlsStream {
+    opaque resource type Handshake
+    opaque resource type ChannelSession
+    opaque resource type Listener
+
+    // Bind a native listener to one bare numeric IPv4 or IPv6 address with a
+    // PEM chain and key. Port zero requests an ephemeral port. The result
+    // always owns a listener handle, including failures.
+    function listen(endpoint: &Slice<UInt8>, port: UInt16, certificate: &Slice<UInt8>,
+        private_key: &Slice<UInt8>, policy: TlsPolicy, alpn: TlsAlpn) -> Listener
+        effects { host_io, read(endpoint), read(certificate), read(private_key) }
+    function listener_port(listener: &Listener) -> UInt16 effects { read(listener) } terminates
+    function close_listener(listener: Listener) -> () effects { host_io }
+
+    // Attempt one nonblocking accept. Only AcceptStarted yields a handshake
+    // that can advance. Retire pending and unusable owners before retrying.
+    // The accepted handshake owns its session independently of the listener.
+    function accept(listener: &mutable Listener, deadline: UInt64) -> Handshake
+        effects { host_io, read(listener), write(listener) }
+    function accept_status(handshake: &Handshake) -> TlsAcceptStatus effects { read(handshake) } terminates
+
+    // Dial a bare numeric IPv4 or IPv6 literal without a zone. Pass the
+    // expected certificate DNS identity separately. Trust uses explicit local
+    // anchors. A requested ALPN must be negotiated. This produces a handshake owner.
+    function start_client(endpoint: &Slice<UInt8>, port: UInt16, identity: &Slice<UInt8>,
+        local_anchors: &Slice<UInt8>, policy: TlsPolicy, alpn: TlsAlpn, deadline: UInt64)
+        -> Handshake effects { host_io, read(endpoint), read(identity), read(local_anchors) }
+
+    // Advance without waiting for readiness. Pass the original absolute
+    // monotonic deadline. Changing it fails the handshake.
+    function advance(handshake: &mutable Handshake, now: UInt64, deadline: UInt64) -> TlsHandshakeState
+        effects { host_io, read(handshake), write(handshake) }
+        ensures match result {
+            TlsPending(_) => now < deadline,
+            TlsAuthenticated => now < deadline,
+            TlsVersionRejected => now < deadline,
+            TlsIdentityRejected => now < deadline,
+            TlsTrustRejected => now < deadline,
+            TlsAlpnRejected => now < deadline,
+            TlsInvalidConfiguration => now < deadline,
+            TlsHandshakeFailed => now < deadline,
+            TlsHandshakeTimedOut => now >= deadline,
+            TlsHandshakeClosed => now < deadline,
+        }
+
+    // Wait up to 50 milliseconds for the socket direction reported by advance.
+    // Terminal readiness asks the caller to try advance and classify the outcome.
+    function wait_handshake(handshake: &Handshake, direction: TlsDirection, milliseconds: UInt32) -> TlsReadiness
+        effects { host_io, read(handshake) }
+        ensures match result {
+            TlsReady(events) => (events.socket_read or events.socket_write or events.terminal)
+                and events.plaintext == false,
+            TlsWaitTimeout => true,
+            TlsWaitInterrupted => true,
+            TlsWaitFailed => true,
+        }
+
+    // The server profile authenticates the configured server identity to the
+    // peer. It makes no client-certificate authentication claim.
+    // Consume the handshake. Only an authenticated handshake can produce an
+    // open session. Every other attempt produces an inert closed owner.
+    function finish(handshake: Handshake) -> ChannelSession effects { host_io }
+    function channel_state(channel: &ChannelSession) -> TlsChannelState effects { read(channel) } terminates
+    function application_protocol(channel: &ChannelSession) -> TlsAlpn effects { read(channel) } terminates
+
+    // Poll the requested socket directions and processed plaintext.
+    // The caller chooses a nonempty interest and a timeout from 0 to 50 ms.
+    // Terminal readiness asks the caller to run an operation and classify
+    // the outcome. It does not establish authenticated TLS close.
+    function wait(channel: &ChannelSession, interest: TlsInterest, milliseconds: UInt32) -> TlsReadiness
+        effects { host_io, read(channel) }
+        ensures match result {
+            TlsReady(events) => (events.socket_read or events.socket_write or events.plaintext or events.terminal)
+                and (events.socket_read == false or interest.socket_read)
+                and (events.socket_write == false or interest.socket_write)
+                and (events.plaintext == false or interest.plaintext),
+            TlsWaitTimeout => true,
+            TlsWaitInterrupted => true,
+            TlsWaitFailed => true,
+        }
+
+    // Timed out, idle, or would-block attempts preserve the channel for
+    // retry. After a would-block send, retry with the same offered prefix
+    // (up to 4096 bytes) or close the channel. Another receive cannot consume
+    // bytes while this write is suspended. A clean close, truncation, or
+    // transfer failure retires the channel.
+    function send(channel: &mutable ChannelSession, input: &Slice<UInt8>, now: UInt64, deadline: UInt64) -> TlsTransfer
+        effects { host_io, read(channel), write(channel), read(input) }
+        ensures match result {
+            TlsProgress(count) => now < deadline and count > 0 and count <= input.len,
+            TlsIdle => now < deadline and input.len == 0,
+            TlsWouldBlock(_) => now < deadline and input.len > 0,
+            TlsTransferTimedOut => now >= deadline,
+            TlsClosed => now < deadline,
+            TlsTruncated => now < deadline,
+            TlsTransferIo => now < deadline,
+        }
+
+    // Only the reported prefix can change. A clean TLS close and an EOF
+    // without an authenticated close indication have distinct outcomes.
+    function receive(channel: &mutable ChannelSession, output: &mutable Slice<UInt8>, now: UInt64, deadline: UInt64)
+        -> TlsTransfer effects { host_io, read(channel), write(channel), write(output) }
+        ensures match result {
+            TlsProgress(count) => now < deadline and count > 0 and count <= output.len
+                and same_bytes(output, count, old(output), count, output.len - count),
+            TlsIdle => now < deadline and output.len == 0 and unchanged(output),
+            TlsWouldBlock(_) => now < deadline and output.len > 0 and unchanged(output),
+            TlsTransferTimedOut => now >= deadline and unchanged(output),
+            TlsClosed => now < deadline and unchanged(output),
+            TlsTruncated => now < deadline and unchanged(output),
+            TlsTransferIo => now < deadline and unchanged(output),
+        }
+
+    function close_handshake(handshake: Handshake) -> () effects { host_io }
+    function close(channel: ChannelSession) -> () effects { host_io }
+}

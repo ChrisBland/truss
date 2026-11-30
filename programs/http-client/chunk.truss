@@ -1,0 +1,408 @@
+record ReadChunkedBody<Stream> {
+    connection: Stream,
+    status: FetchStatus,
+    // A short write leaves the physical window at the start of its offer.
+    committed: UnsignedWord,
+    logical: UnsignedWord,
+    published: UnsignedWord,
+}
+
+// The offered bytes and retained metadata refer to one received transcript.
+function append_aligned_chunk_offer(line: &mutable Slice<UInt8>, input: &Slice<UInt8>, retained: UnsignedWord,
+    framing: UnsignedWord, committed: UnsignedWord, delimiter: &Slice<UInt8>) -> H.FirstChunkLine imports H = HttpClient
+    effects { read(line), write(line), read(input), read(delimiter) }
+    requires erased_byte_argument(history)
+    requires retained < line.len and retained <= committed and framing > 0 and input.len > 0
+    requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+    requires to_natural(committed) + input.len <= captured_length(history)
+    requires byte_pattern_absent(byte_window(line, 0, retained), 13, 10)
+    requires same_sequence(byte_window(line, 0, retained),
+        byte_window(captured_bytes(history), committed - retained, retained))
+    requires same_sequence(byte_window(input, 0, input.len), byte_window(captured_bytes(history), committed, input.len))
+    ensures 0 < result.consumed and result.consumed <= input.len and result.consumed <= framing
+        and to_natural(retained) + result.consumed <= line.len
+        and same_sequence(byte_window(line, 0, retained + result.consumed),
+            byte_window(captured_bytes(history), committed - retained, retained + result.consumed))
+    and (if result.complete {
+        to_natural(retained) + result.consumed >= 2
+            and same_sequence(byte_window(captured_bytes(history), to_natural(committed) + result.consumed - 2, 2),
+                byte_window(delimiter, 0, 2))
+            and byte_pattern_absent(byte_window(captured_bytes(history), committed - retained,
+                to_natural(retained) + result.consumed - 1), 13, 10)
+    } else {
+        (result.consumed == input.len or result.consumed == framing or retained + result.consumed == line.len)
+            and byte_pattern_absent(byte_window(line, 0, retained + result.consumed), 13, 10)
+    })
+    terminates
+{
+    let line_start = committed - retained
+    let step = H.append_chunk_metadata_offer(line, input, delimiter, retained, framing)
+    let consumed = step.consumed
+    let end = retained + consumed
+    proof {
+        assert same_sequence(byte_window(line, 0, retained),
+            byte_window(captured_bytes(history), line_start, retained))
+        assert same_sequence(byte_window(line, retained, consumed),
+            byte_window(captured_bytes(history), committed, consumed))
+        assert same_sequence(byte_window(line, 0, end), byte_window(captured_bytes(history), line_start, end))
+    }
+    if step.complete {
+        proof {
+            assert same_sequence(byte_window(captured_bytes(history), committed + consumed - 2, 2),
+                byte_window(delimiter, 0, 2))
+            assert byte_pattern_absent(byte_window(captured_bytes(history), line_start, end - 1), 13, 10)
+        }
+    }
+    step
+}
+
+// Apply the selected line's decision before the next offer can observe the cursor.
+function apply_completed_chunk_metadata(body: &mutable H.ClientBodyCursor, decision: H.ChunkMetadataDecision)
+    -> UInt8 imports H = HttpClient effects { read(body), write(body) }
+    requires decision.action <= 3 and decision.length <= body.body_left
+    ensures result == decision.action and body.phase == decision.phase and body.body_left == old(body.body_left)
+        and body.framing_left == old(body.framing_left) and body.line_used == 0 and body.line_match == 0
+        and (if decision.length == 0 { body.remaining == old(body.remaining) } else { body.remaining == decision.length })
+    terminates
+{
+    body.line_used = 0
+    body.line_match = 0
+    H.apply_chunk_metadata(body, decision)
+}
+
+function step_aligned_chunk_body(body: &mutable H.ClientBodyCursor, line: &mutable Slice<UInt8>,
+    input: &Slice<UInt8>, committed: UnsignedWord, delimiter: &Slice<UInt8>) -> H.ClientBodyStep imports H = HttpClient
+    effects { read(body), write(body), read(line), write(line), read(input), read(delimiter) }
+    requires erased_byte_argument(history)
+    requires body.line_used < line.len and body.line_used <= committed
+    requires (body.phase == 3 or body.phase == 7) and body.framing_left > 0 and input.len > 0
+    requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+    requires to_natural(committed) + input.len <= captured_length(history)
+    requires byte_pattern_absent(byte_window(line, 0, body.line_used), 13, 10)
+    requires same_sequence(byte_window(line, 0, body.line_used),
+        byte_window(captured_bytes(history), committed - body.line_used, body.line_used))
+    requires same_sequence(byte_window(input, 0, input.len), byte_window(captured_bytes(history), committed, input.len))
+    ensures result.payload == 0 and result.line_copied and 0 < result.consumed and result.consumed <= input.len
+        and body.body_left == old(body.body_left)
+        and to_natural(body.framing_left) + result.consumed == old(body.framing_left)
+        and body.line_used <= line.len
+        and byte_pattern_absent(byte_window(line, 0, body.line_used), 13, 10)
+        and body.line_used <= to_natural(committed) + result.consumed
+        and same_sequence(byte_window(line, 0, body.line_used),
+            byte_window(captured_bytes(history), to_natural(committed) + result.consumed - body.line_used, body.line_used))
+    and (if body.line_used == 0 {
+        body.line_match == 0 and to_natural(old(body.line_used)) + result.consumed >= 2
+            and to_natural(old(body.line_used)) + result.consumed <= line.len
+            and same_sequence(byte_window(line, 0, to_natural(old(body.line_used)) + result.consumed),
+                byte_window(captured_bytes(history), committed - old(body.line_used),
+                    to_natural(old(body.line_used)) + result.consumed))
+            and same_sequence(byte_window(captured_bytes(history), to_natural(committed) + result.consumed - 2, 2),
+                byte_window(delimiter, 0, 2))
+            and byte_pattern_absent(byte_window(captured_bytes(history), committed - old(body.line_used),
+                to_natural(old(body.line_used)) + result.consumed - 1), 13, 10)
+    } else {
+        body.line_used == to_natural(old(body.line_used)) + result.consumed
+            and body.remaining == old(body.remaining)
+            and (result.consumed == input.len or body.line_used == line.len or body.framing_left == 0)
+    })
+    terminates
+{
+    let retained = body.line_used
+    let step = with_erased(append_aligned_chunk_offer(line, input, retained, body.framing_left, committed, delimiter),
+        erased_in(history))
+    let consumed = step.consumed
+    let end = retained + consumed
+    body.framing_left = body.framing_left - consumed
+    if step.complete {
+        let decision = H.decide_chunk_metadata(&line[0..end], body.body_left, body.phase)
+        let action = apply_completed_chunk_metadata(body, decision)
+        let status: H.ClientBodyStatus = if action == 0 { ClientBodyProgress } else {
+            if action == 1 { ClientBodyFinished } else {
+                if action == 2 { ClientBodyMalformed } else { ClientBodyLimit }
+            }
+        }
+        return H.ClientBodyStep { status: status, consumed: consumed, payload: 0, line_copied: true }
+    }
+    body.line_used = end
+    body.line_match = if line[end - 1] == '\r' { 1 } else { 0 }
+    let status: H.ClientBodyStatus = if end == line.len or body.framing_left == 0 {
+        body.phase = 8
+        ClientBodyLimit
+    } else { ClientBodyProgress }
+    H.ClientBodyStep { status: status, consumed: consumed, payload: 0, line_copied: true }
+}
+
+function take_chunk_data(body: &mutable H.ClientBodyCursor, offer: UnsignedWord)
+    -> H.ClientBodyStep imports H = HttpClient effects { read(body), write(body) }
+    requires body.phase == 4 and 0 < body.remaining and body.remaining <= body.body_left and offer > 0
+    ensures result.consumed == result.payload and 0 < result.payload and result.payload <= offer
+        and result.payload <= old(body.remaining) and body.remaining <= body.body_left
+        and to_natural(body.remaining) + result.payload == old(body.remaining)
+        and to_natural(body.body_left) + result.payload == old(body.body_left)
+        and body.framing_left == old(body.framing_left) and body.line_used == 0 and result.line_copied == false
+        and (if body.remaining == 0 { body.phase == 5 } else { body.phase == 4 and result.payload == offer })
+        and (match result.status {
+            ClientBodyData => true,
+            ClientBodyWaiting => false,
+            ClientBodyProgress => false,
+            ClientBodyFinished => false,
+            ClientBodyMalformed => false,
+            ClientBodyTruncated => false,
+            ClientBodyLimit => false,
+        })
+    terminates
+{
+    let step = H.take_chunk_payload(body, offer)
+    body.line_used = 0
+    H.ClientBodyStep { status: ClientBodyData, consumed: step.payload, payload: step.payload, line_copied: false }
+}
+
+function dispatch_aligned_chunk_body(body: &mutable H.ClientBodyCursor, line: &mutable Slice<UInt8>,
+    input: &Slice<UInt8>, committed: UnsignedWord, eof: Bool, delimiter: &Slice<UInt8>) -> H.ClientBodyStep imports H = HttpClient
+    effects { read(body), write(body), read(line), write(line), read(input), read(delimiter) }
+    requires erased_byte_argument(history)
+    requires body.line_used <= line.len and body.line_used <= committed
+    requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+    requires to_natural(committed) + input.len <= captured_length(history)
+    requires byte_pattern_absent(byte_window(line, 0, body.line_used), 13, 10)
+    requires same_sequence(byte_window(line, 0, body.line_used),
+        byte_window(captured_bytes(history), committed - body.line_used, body.line_used))
+    requires same_sequence(byte_window(input, 0, input.len), byte_window(captured_bytes(history), committed, input.len))
+    ensures result.payload <= result.consumed and result.consumed <= input.len
+        and to_natural(body.body_left) + result.payload == old(body.body_left)
+        and to_natural(body.framing_left) + result.consumed == to_natural(old(body.framing_left)) + result.payload
+        and body.line_used <= line.len
+        and byte_pattern_absent(byte_window(line, 0, body.line_used), 13, 10)
+        and body.line_used <= to_natural(committed) + result.consumed
+        and same_sequence(byte_window(line, 0, body.line_used),
+            byte_window(captured_bytes(history), to_natural(committed) + result.consumed - body.line_used, body.line_used))
+    and (if (old(body.phase) == 3 or old(body.phase) == 7) and result.line_copied and body.line_used == 0 {
+        0 < result.consumed and result.payload == 0
+            and to_natural(old(body.line_used)) + result.consumed >= 2
+            and same_sequence(byte_window(captured_bytes(history), to_natural(committed) + result.consumed - 2, 2),
+                byte_window(delimiter, 0, 2))
+            and byte_pattern_absent(byte_window(captured_bytes(history), committed - old(body.line_used),
+                to_natural(old(body.line_used)) + result.consumed - 1), 13, 10)
+    } else { true })
+    terminates
+{
+    if input.len == 0 {
+        let status: H.ClientBodyStatus = if body.phase == 0 { ClientBodyFinished } else {
+            if body.phase == 8 { ClientBodyLimit } else {
+                if body.phase == 9 { ClientBodyMalformed } else {
+                    if body.phase == 10 { ClientBodyTruncated } else {
+                        if eof == false { ClientBodyWaiting } else {
+                            if body.phase == 2 {
+                                body.phase = 0
+                                ClientBodyFinished
+                            } else {
+                                body.phase = 10
+                                ClientBodyTruncated
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return H.ClientBodyStep { status: status, consumed: 0, payload: 0, line_copied: false }
+    }
+    if H.reading_line(body.phase) {
+        if body.line_used == line.len or body.framing_left == 0 {
+            body.phase = 8
+            return H.ClientBodyStep { status: ClientBodyLimit, consumed: 0, payload: 0, line_copied: false }
+        }
+        return with_erased(step_aligned_chunk_body(body, line, input, committed, delimiter), erased_in(history))
+    }
+    if body.phase == 4 and 0 < body.remaining and body.remaining <= body.body_left {
+        return take_chunk_data(body, input.len)
+    }
+    let step = H.step_chunk_body(body, line, input, eof)
+    body.line_used = 0
+    step
+}
+
+enum ChunkAdvance {
+    ChunkAdvanceProgress, ChunkAdvanceReceive, ChunkAdvanceFinished, ChunkAdvanceMalformed,
+    ChunkAdvanceTruncated, ChunkAdvanceLimit,
+}
+
+function next_chunk_advance(step: H.ClientBodyStep) -> ChunkAdvance imports H = HttpClient
+    requires step.payload <= step.consumed
+    ensures match result {
+        ChunkAdvanceProgress => step.consumed > 0,
+        ChunkAdvanceReceive => true,
+        ChunkAdvanceFinished => true,
+        ChunkAdvanceMalformed => true,
+        ChunkAdvanceTruncated => true,
+        ChunkAdvanceLimit => true,
+    }
+    terminates
+{
+    match step.status {
+        ClientBodyWaiting => ChunkAdvanceReceive,
+        ClientBodyProgress => if step.consumed > 0 { ChunkAdvanceProgress } else { ChunkAdvanceMalformed },
+        ClientBodyData => if step.payload > 0 { ChunkAdvanceProgress } else { ChunkAdvanceMalformed },
+        ClientBodyFinished => ChunkAdvanceFinished,
+        ClientBodyMalformed => ChunkAdvanceMalformed,
+        ClientBodyTruncated => ChunkAdvanceTruncated,
+        ClientBodyLimit => ChunkAdvanceLimit,
+    }
+}
+
+function read_chunked_body(
+    connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>, window: &mutable B.BufferWindow,
+    body: &mutable H.ClientBodyCursor, deadline: UInt64,
+) -> ReadChunkedBody<Result<Net.Stream, Secure.Stream>> imports Net = Tcp, Secure = Tls, B = BufferedBytes, H = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(body), write(body) }
+    requires window.first <= window.last and window.last <= input.len and input.len <= READ_BYTES
+    requires body.body_left <= DECODED_LIMIT and body.framing_left <= FRAMING_LIMIT and body.line_used == 0
+// Received wire bytes followed by acknowledged output bytes.
+    ensures erased_byte_result(transcript, to_natural(result.published) + sum_returns(emit_body),
+        window.first <= window.last and window.last <= input.len
+            and old(window.last) - old(window.first) <= result.published
+            and same_sequence(byte_window(captured_bytes(transcript), 0, old(window.last) - old(window.first)),
+                byte_window(old(input), old(window.first), old(window.last) - old(window.first)))
+            and same_sequence(byte_window(captured_bytes(transcript), result.committed, window.last - window.first),
+                byte_window(input, window.first, window.last - window.first))
+            and to_natural(result.committed) + to_natural(window.last) == to_natural(result.published) + to_natural(window.first)
+            and to_natural(result.committed) + to_natural(body.body_left) + to_natural(body.framing_left)
+            <= to_natural(old(body.body_left)) + to_natural(old(body.framing_left))
+            and body.framing_left <= old(body.framing_left)
+            and to_natural(body.body_left) + sum_returns(emit_body) <= to_natural(old(body.body_left))
+            and (if to_natural(body.body_left) + sum_returns(emit_body) == to_natural(old(body.body_left)) {
+                to_natural(result.committed) + to_natural(body.body_left) + to_natural(body.framing_left)
+                    == to_natural(old(body.body_left)) + to_natural(old(body.framing_left))
+            } else { true })
+            and result.committed <= result.logical and result.logical <= result.published
+            and match result.status {
+                OutputFailure => window.first < window.last and result.logical < result.published
+                    and to_natural(body.body_left) + sum_returns(emit_body) < to_natural(old(body.body_left)),
+                FetchComplete => result.logical == result.committed and to_natural(body.body_left) + sum_returns(emit_body) == to_natural(old(body.body_left)),
+                TruncatedResponse => result.logical == result.committed and to_natural(body.body_left) + sum_returns(emit_body) == to_natural(old(body.body_left)),
+                ResponseLimit => result.logical == result.committed and to_natural(body.body_left) + sum_returns(emit_body) == to_natural(old(body.body_left)),
+                InvalidResponse => result.logical == result.committed and to_natural(body.body_left) + sum_returns(emit_body) == to_natural(old(body.body_left)),
+                ExchangeTimedOut => result.logical == result.committed and window.first == window.last
+                    and to_natural(body.body_left) + sum_returns(emit_body) == to_natural(old(body.body_left)),
+                NetworkFailure => result.logical == result.committed and window.first == window.last
+                    and to_natural(body.body_left) + sum_returns(emit_body) == to_natural(old(body.body_left)),
+                InvalidArguments => false,
+                HttpFailure => false,
+                NameResolutionFailure => false,
+                PeerAuthenticationFailure => false,
+    })
+{
+    let mutable stream = connection
+    let mutable line: [UInt8; LINE_BYTES] = [0; LINE_BYTES]
+    let mutable delimiter: [UInt8; 2] = [0; 2]
+    delimiter[0] = '\r'
+    delimiter[1] = '\n'
+    let mutable eof = false
+    let mutable committed: UnsignedWord = 0
+    let initial = window.last - window.first
+    let mutable published = initial
+    proof {
+        assert capture_bytes(history, byte_window(input, window.first, published))
+        assert capture_bytes(stdout, arbitrary_bytes(0))
+    }
+    while true
+        invariant window.first <= window.last and window.last <= input.len
+        invariant if eof { window.first == window.last } else { true }
+        invariant capture_extent(history, published)
+        invariant initial <= published
+        invariant same_sequence(byte_window(captured_bytes(history), 0, initial),
+            byte_window(old(input), old(window.first), initial))
+        invariant capture_extent(stdout, sum_returns(emit_body))
+        invariant same_sequence(byte_window(captured_bytes(history), committed, window.last - window.first),
+            byte_window(input, window.first, window.last - window.first))
+        invariant to_natural(committed) + to_natural(window.last) == to_natural(published) + to_natural(window.first)
+        invariant to_natural(committed) + to_natural(body.body_left) + to_natural(body.framing_left)
+            == to_natural(old(body.body_left)) + to_natural(old(body.framing_left))
+        invariant body.framing_left <= old(body.framing_left)
+        invariant body.line_used <= LINE_BYTES and body.line_used <= committed
+        invariant delimiter[0] == '\r' and delimiter[1] == '\n'
+        invariant same_sequence(byte_window(line, 0, body.line_used),
+            byte_window(captured_bytes(history), committed - body.line_used, body.line_used))
+        invariant byte_pattern_absent(byte_window(line, 0, body.line_used), 13, 10)
+        invariant to_natural(body.body_left) + sum_returns(emit_body) == to_natural(old(body.body_left))
+    {
+        let first = window.first
+        let step = with_erased(dispatch_aligned_chunk_body(body, &mutable line, &input[first..window.last],
+            committed, eof, &delimiter), erased_in(history))
+        let acknowledged = emit_body(&input, first, step.payload)
+        proof {
+            assert capture_bytes(stdout, byte_concat(
+                byte_window(captured_bytes(stdout), 0, captured_length(stdout)),
+                byte_window(input, first, acknowledged)))
+            assert captured_length(stdout) == sum_returns(emit_body)
+            assert capture_bytes(transcript, byte_concat(
+                byte_window(captured_bytes(history), 0, published),
+                byte_window(captured_bytes(stdout), 0, sum_returns(emit_body))))
+        }
+        if acknowledged < step.payload {
+            return ReadChunkedBody { connection: stream, status: OutputFailure,
+                committed: committed, logical: committed + acknowledged, published: published }
+        }
+        let consumed = step.consumed
+        let last = window.last
+        proof {
+            assert consumed <= last - first
+            assert same_sequence(byte_window(captured_bytes(history), committed + consumed, last - first - consumed),
+                byte_window(input, first + consumed, last - first - consumed))
+        }
+        B.discard(window, consumed)
+        committed = committed + consumed
+        proof {
+            assert same_sequence(byte_window(captured_bytes(history), committed, window.last - window.first),
+                byte_window(input, window.first, window.last - window.first))
+        }
+        match next_chunk_advance(step) {
+            ChunkAdvanceReceive => {
+                if window.first != window.last or eof {
+                    return ReadChunkedBody { connection: stream, status: InvalidResponse,
+                        committed: committed, logical: committed, published: published }
+                }
+                let received = refill(stream, input, window, deadline)
+                stream = received.connection
+                match received.state {
+                    WireProgress => {
+                        proof { assert capture_bytes(history, byte_concat(
+                            byte_window(captured_bytes(history), 0, published), byte_window(input, 0, received.count))) }
+                        proof {
+                            assert committed == published
+                            assert same_sequence(byte_window(captured_bytes(history), committed, received.count),
+                                byte_window(input, 0, received.count))
+                        }
+                        published = published + UnsignedWord(received.count)
+                    },
+                    WireEnded => { eof = true },
+                    WireTimeout => {
+                        return ReadChunkedBody { connection: stream, status: ExchangeTimedOut,
+                            committed: committed, logical: committed, published: published }
+                    },
+                    WireFailed => {
+                        return ReadChunkedBody { connection: stream, status: NetworkFailure,
+                            committed: committed, logical: committed, published: published }
+                    },
+                };
+            },
+            ChunkAdvanceProgress => {},
+            ChunkAdvanceFinished => {
+                return ReadChunkedBody { connection: stream, status: FetchComplete,
+                    committed: committed, logical: committed, published: published }
+            },
+            ChunkAdvanceMalformed => {
+                return ReadChunkedBody { connection: stream, status: InvalidResponse,
+                    committed: committed, logical: committed, published: published }
+            },
+            ChunkAdvanceTruncated => {
+                return ReadChunkedBody { connection: stream, status: TruncatedResponse,
+                    committed: committed, logical: committed, published: published }
+            },
+            ChunkAdvanceLimit => {
+                return ReadChunkedBody { connection: stream, status: ResponseLimit,
+                    committed: committed, logical: committed, published: published }
+            },
+        };
+    }
+    ReadChunkedBody { connection: stream, status: InvalidResponse, committed: committed, logical: committed, published: published }
+}

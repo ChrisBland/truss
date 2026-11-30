@@ -1,0 +1,148 @@
+function portal_column(row: &O.Row, expected: Int64) -> Bool imports O = SqlOwnedPool
+    effects { read(row) } requires O.row_ready(row)
+{
+    match O.column(row, 0) {
+        PoolColumnInteger(value) => value == expected,
+        PoolColumnText(_) => false, PoolColumnBlob(_) => false, PoolColumnNull => false, PoolColumnMissing => false,
+    }
+}
+
+function portal_byte(row: &O.Row, column: UInt32, offset: UnsignedWord, expected: Int16) -> Bool imports O = SqlOwnedPool
+    effects { read(row) } requires O.row_ready(row)
+{
+    match O.column_byte(row, column, offset) {
+        Some(value) => Int16(value) == expected,
+        None => expected == -1,
+    }
+}
+
+function portal_text(row: &O.Row) -> Bool imports O = SqlOwnedPool
+    effects { read(row) } requires O.row_ready(row)
+{
+    let count = match O.column(row, 0) {
+        PoolColumnText(count) => count,
+        PoolColumnInteger(_) => { return false }, PoolColumnBlob(_) => { return false },
+        PoolColumnNull => { return false }, PoolColumnMissing => { return false },
+    }
+    count == 4 and portal_byte(row, 0, 0, 65) and portal_byte(row, 0, 1, 195)
+        and portal_byte(row, 0, 2, 169) and portal_byte(row, 0, 3, 90) and portal_byte(row, 0, 4, -1)
+}
+
+function portal_blob(row: &O.Row) -> Bool imports O = SqlOwnedPool
+    effects { read(row) } requires O.row_ready(row)
+{
+    let count = match O.column(row, 1) {
+        PoolColumnBlob(count) => count,
+        PoolColumnInteger(_) => { return false }, PoolColumnText(_) => { return false },
+        PoolColumnNull => { return false }, PoolColumnMissing => { return false },
+    }
+    count == 2 and portal_byte(row, 1, 0, 0) and portal_byte(row, 1, 1, 255) and portal_byte(row, 1, 2, -1)
+}
+
+function portal_null(row: &O.Row) -> Bool imports O = SqlOwnedPool
+    effects { read(row) } requires O.row_ready(row)
+{
+    match O.column(row, 2) {
+        PoolColumnNull => portal_byte(row, 2, 0, -1),
+        PoolColumnInteger(_) => false, PoolColumnBlob(_) => false, PoolColumnMissing => false, PoolColumnText(_) => false,
+    }
+}
+
+function portal_missing(row: &O.Row) -> Bool imports O = SqlOwnedPool
+    effects { read(row) } requires O.row_ready(row)
+{
+    match O.column(row, 3) {
+        PoolColumnMissing => portal_byte(row, 3, 0, -1),
+        PoolColumnInteger(_) => false, PoolColumnBlob(_) => false, PoolColumnNull => false, PoolColumnText(_) => false,
+    }
+}
+
+function portal_typed_columns(row: &O.Row) -> Bool imports O = SqlOwnedPool
+    effects { read(row) } requires O.row_ready(row)
+{
+    portal_text(row) and portal_blob(row) and portal_null(row) and portal_missing(row)
+}
+
+function portal_prepare(owner: O.DirtyLease, text: &Slice<UInt8>) -> Result<O.Rows, UInt8>
+    imports O = SqlOwnedPool effects { host_io, read(text) }
+{
+    match O.prepare(owner, text) {
+        PoolPrepared(statement) => Success(O.rows(statement)),
+        PoolPrepareFailed => Error(62),
+    }
+}
+
+function portal_cancel(rows: O.Rows) -> Result<O.Rows, UInt8> imports O = SqlOwnedPool effects { host_io } {
+    match O.next_row(rows, true) {
+        PoolRowsCancelled(current) => Success(current),
+        PoolRowReady(row) => { O.retire_rows(O.resume(row)); Error(63) },
+        PoolRowsDone(owner) => { O.retire_dirty(owner); Error(63) },
+        PoolRowsFailed => Error(63),
+    }
+}
+
+function portal_step(rows: O.Rows, expected: Int64) -> Result<O.Rows, UInt8>
+    imports O = SqlOwnedPool effects { host_io }
+{
+    match O.next_row(rows, false) {
+        PoolRowReady(row) => {
+            if portal_column(&row, expected) { Success(O.resume(row)) }
+            else { O.retire_rows(O.resume(row)); Error(64) }
+        },
+        PoolRowsCancelled(current) => { O.retire_rows(current); Error(65) },
+        PoolRowsDone(owner) => { O.retire_dirty(owner); Error(65) },
+        PoolRowsFailed => Error(65),
+    }
+}
+
+function portal_exhausted(rows: O.Rows) -> Result<O.DirtyLease, UInt8> imports O = SqlOwnedPool effects { host_io } {
+    match O.next_row(rows, false) {
+        PoolRowsDone(owner) => Success(owner),
+        PoolRowReady(row) => { O.retire_rows(O.resume(row)); Error(66) },
+        PoolRowsCancelled(cursor) => { O.retire_rows(cursor); Error(66) },
+        PoolRowsFailed => Error(66),
+    }
+}
+
+function portal_early(rows: O.Rows) -> Result<O.DirtyLease, UInt8> imports O = SqlOwnedPool effects { host_io } {
+    let cursor = match O.next_row(rows, false) {
+        PoolRowReady(row) => {
+            if portal_typed_columns(&row) == false { O.retire_rows(O.resume(row)); return Error(67) }
+            O.resume(row)
+        },
+        PoolRowsCancelled(current) => { O.retire_rows(current); return Error(68) },
+        PoolRowsDone(owner) => { O.retire_dirty(owner); return Error(68) },
+        PoolRowsFailed => { return Error(68) },
+    }
+    match O.finish_rows(cursor) {
+        PoolRowsReleased(owner) => Success(owner),
+        PoolRowsReleaseFailed => Error(69),
+    }
+}
+
+function portal_rows(owner: O.DirtyLease) -> Result<O.DirtyLease, UInt8> imports O = SqlOwnedPool effects { host_io } {
+    let cursor = try portal_prepare(owner, &"SELECT n::bigint FROM generate_series(1, 3) AS n ORDER BY n")
+    let first = try portal_step(cursor, 1)
+    let cancelled = try portal_cancel(first)
+    let second = try portal_step(cancelled, 2)
+    let third = try portal_step(second, 3)
+    let dirty = try portal_exhausted(third)
+    let typed = try portal_prepare(dirty, &"SELECT 'AéZ'::text, decode('00ff', 'hex')::bytea, NULL::text FROM generate_series(1, 2)")
+    portal_early(typed)
+}
+
+function exercises_portal_rows(target: &Slice<UInt8>) -> UInt8 imports O = SqlOwnedPool effects { host_io, read(target) } {
+    let parked = match O.open(target) {
+        PoolOpened(owner) => owner, PoolOpenFailed => { return 60 }, PoolOpenInvalid => { return 60 },
+    }
+    let dirty = match O.begin(O.checkout(parked)) {
+        PoolStarted(owner) => owner, PoolBeginFailed => { return 61 },
+    }
+    let ready = match portal_rows(dirty) {
+        Success(owner) => owner, Error(code) => { return code },
+    }
+    match O.rollback(ready) {
+        PoolResetClean(owner) => { O.close(owner); 0 },
+        PoolResetFailed => 70, PoolResetUnknown => 70,
+    }
+}

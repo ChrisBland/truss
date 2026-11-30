@@ -1,0 +1,137 @@
+// Copyright Bret Taylor
+
+// Recognize a zero-based unsigned byte equality reduction whose only effects
+// are reads through the loop's unchanged descriptor. Keep the entire original
+// scalar loop for the tail and leave all its source labels bound there.
+const A64_BYTE_COUNT_LOOP_WORDS: UnsignedWord = 116
+const A64_DUP_16B: UnsignedWord = 1308691457 // 4E010C01 DUP V1.16B, Wn
+const A64_LOAD_INDEXED_Q0: UnsignedWord = 1021339648 // 3CE06800 LDR Q0, [Xn, Xm]
+const A64_CMEQ_16B: UnsignedWord = 1847692288 // 6E218C00 CMEQ V0.16B, V0.16B, V1.16B
+const A64_NEG_16B: UnsignedWord = 1847638016 // 6E20B800 NEG V0.16B, V0.16B
+const A64_ADDV_16B: UnsignedWord = 1311881216 // 4E31B800 ADDV B0, V0.16B
+const A64_UMOV_B0: UnsignedWord = 234961920 // 0E013C00 UMOV W0, V0.B[0]
+const A64_LOAD_4Q_X0: UnsignedWord = 1279270912 // 4C402000 LD1 {V0.16B-V3.16B}, [X0]
+const A64_CMEQ_V4_16B: UnsignedWord = 1847888896 // 6E248C00 CMEQ Vn.16B, Vn.16B, V4.16B
+const A64_ADD_VECTOR_16B: UnsignedWord = 1310753792 // 4E208400 ADD Vd.16B, Vn.16B, Vm.16B
+
+function a64_byte_count_shape(
+    loop: &Slice<UnsignedWord>, index: UnsignedWord, count: UnsignedWord, base: UnsignedWord,
+    marker: UnsignedWord, head: UnsignedWord,
+) -> Bool effects { read(loop) } {
+    let length = base + 1
+    let exit = loop[41]
+    let miss = loop[69]
+    // Match the full typed sequence, including both checked increments.
+    let expected: [UnsignedWord; A64_BYTE_COUNT_LOOP_WORDS] = [
+        3, 0, 0, 0, 5, index, 64, 0,
+        3, 0, 0, 0, 5, count, 64, 0,
+        7, head, 0, 0,
+        4, index, 0, 0, 4, base, 0, 0, 4, length, 0, 0, 19, 0, 0, 0,
+        32, 64, 0, 0, 9, exit, 0, 0,
+        4, base, 0, 0, 4, length, 0, 0, 4, index, 0, 0, 17, 8, 0, 0,
+        4, marker, 0, 0, 30, 8, 0, 0, 9, miss, 0, 0,
+        4, count, 0, 0, 3, 1, 0, 0, 20, 64, 0, 0, 5, count, 64, 0, 7, miss, 0, 0,
+        4, index, 0, 0, 3, 1, 0, 0, 20, 64, 0, 0, 5, index, 64, 0,
+        8, head, 0, 0, 7, exit, 0, 0,
+    ]
+    let mutable at: UnsignedWord = 0
+    while at < A64_BYTE_COUNT_LOOP_WORDS {
+        if expected[at] != loop[at] { return false }
+        at = at + 1
+    }
+    true
+}
+
+function a64_byte_count_latch(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    index: UnsignedWord, count: UnsignedWord, lanes: UnsignedWord, loop: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    // A group runs only where index + lanes <= length. Its contribution is
+    // at most lanes, so both additions preserve count <= index <= length.
+    a64_write(code, state, a64_three_registers(A64_ADD, count, count, 0))
+    a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, index, index, lanes))
+    a64_write(code, state, a64_three_registers(A64_SUBS, 31, index, 9))
+    let delta = a64_conditional_delta(state.position, loop)
+    a64_write(code, state, A64_CONDITIONAL + 32 * delta + 9)
+}
+
+function a64_byte_count_wide(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    address: UnsignedWord, length: UnsignedWord, marker: UnsignedWord,
+    index: UnsignedWord, count: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE, 31, length, 64))
+    let guard = state.position
+    a64_write(code, state, A64_CONDITIONAL)
+    a64_write(code, state, a64_immediate(A64_SUB_IMMEDIATE, 9, length, 64))
+    let loop = state.position
+    a64_write(code, state, A64_DUP_16B + 3 + 32 * marker)
+    a64_write(code, state, a64_three_registers(A64_ADD, 0, address, index))
+    a64_write(code, state, A64_LOAD_4Q_X0)
+    let mutable lane: UnsignedWord = 0
+    while lane < 4 {
+        a64_write(code, state, a64_registers(A64_CMEQ_V4_16B, lane, lane))
+        lane = lane + 1
+    }
+    // Equality contributes -1 modulo 256. Sum all 64 lanes, then negate
+    // the reduced byte. The nonnegative count fits in that byte.
+    a64_write(code, state, a64_three_registers(A64_ADD_VECTOR_16B, 0, 0, 1))
+    a64_write(code, state, a64_three_registers(A64_ADD_VECTOR_16B, 2, 2, 3))
+    a64_write(code, state, a64_three_registers(A64_ADD_VECTOR_16B, 0, 0, 2))
+    a64_write(code, state, A64_ADDV_16B)
+    a64_write(code, state, A64_NEG_16B)
+    a64_write(code, state, A64_UMOV_B0)
+    a64_byte_count_latch(code, state, index, count, 64, loop)
+    if state.exhausted == false and state.counting == false {
+        let delta = a64_conditional_delta(guard, state.position)
+        code[guard] = A64_CONDITIONAL + 32 * delta + 3
+    }
+}
+
+function a64_byte_count_prefix(
+    words: &Slice<UnsignedWord>, cursor: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, leaf: &mutable A64RegisterLeaf,
+) -> UnsignedWord effects { read(words), write(code), read(state), write(state), read(leaf), write(leaf) } {
+    if leaf.depth != 0 or leaf.end - cursor < A64_BYTE_COUNT_LOOP_WORDS
+        or words[cursor + 4] != 5 or words[cursor + 8] != 3 or words[cursor + 9] != 0
+        or words[cursor + 12] != 5 or words[cursor + 16] != 7 or words[cursor + 56] != 17 {
+        return cursor
+    }
+    let index = words[cursor + 5]
+    let count = words[cursor + 13]
+    let base = words[cursor + 25]
+    let marker = words[cursor + 61]
+    let head = words[cursor + 17]
+    // The typed UInt8 equality supplies a canonical byte in a separate local.
+    if index >= A64_REGISTER_LOCAL_COUNT or count >= A64_REGISTER_LOCAL_COUNT
+        or marker >= A64_REGISTER_LOCAL_COUNT or base >= A64_REGISTER_LOCAL_COUNT - 1
+        or index == count or index == marker or count == marker
+        or marker == base or marker == base + 1
+        or index == base or index == base + 1 or count == base or count == base + 1
+        or a64_byte_count_shape(&words[cursor..cursor + A64_BYTE_COUNT_LOOP_WORDS], index, count, base, marker, head) == false {
+        return cursor
+    }
+    let index_register = a64_register_local(index)
+    let count_register = a64_register_local(count)
+    let address = a64_register_local(base)
+    let length = a64_register_local(base + 1)
+    a64_move_immediate(code, state, index_register, 0)
+    a64_move_immediate(code, state, count_register, 0)
+    a64_register_forget_bound(leaf, index_register)
+    a64_register_forget_bound(leaf, count_register)
+    let marker_register = a64_register_local(marker)
+    a64_byte_count_wide(code, state, address, length, marker_register, index_register, count_register)
+    a64_write(code, state, a64_three_registers(A64_SUB, 9, length, index_register))
+    a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE, 31, 9, 16))
+    a64_write(code, state, A64_PENDING_CONDITIONAL + 16 * head + 3)
+    a64_write(code, state, a64_immediate(A64_SUB_IMMEDIATE, 9, length, 16))
+    let vector_loop = state.position
+    a64_write(code, state, A64_DUP_16B + 32 * marker_register)
+    a64_write(code, state, a64_three_registers(A64_LOAD_INDEXED_Q0, 0, address, index_register))
+    a64_write(code, state, A64_CMEQ_16B)
+    a64_write(code, state, A64_NEG_16B)
+    a64_write(code, state, A64_ADDV_16B)
+    a64_write(code, state, A64_UMOV_B0)
+    a64_byte_count_latch(code, state, index_register, count_register, 16, vector_loop)
+    cursor + 16
+}

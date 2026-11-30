@@ -1,0 +1,175 @@
+// Copyright Bret Taylor
+
+// Resolve declaration chains with an explicit DFS. Type-expression nesting
+// is scanned iteratively and does not add one native frame per declaration.
+record LayoutDependencyStep { child: UnsignedWord, next: UnsignedWord }
+
+function layout_parameter_name(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    owner: UnsignedWord, name: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state) } {
+    let row = aggregate_layout(state, owner)
+    let count = generic_record_arity(state, row)
+    let mutable parameter: UnsignedWord = 0
+    while parameter < count {
+        if same_name(input, tokens, state[row + GENERIC_RECORD_PARAMETERS + parameter], name) { return true }
+        parameter = parameter + 1
+    }
+    false
+}
+
+// Inspect one field or variant payload type. Only type identifiers add
+// dependencies: field/variant names and array-length constants do not.
+// Generic declarations are graph nodes, but their parameters are not names
+// of concrete layouts. Their concrete instances are resolved separately.
+function layout_type_dependency(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, owner: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let end = state[aggregate_layout(&state, owner) + 2]
+    let marks = state[PARSER_LAYOUT_MARK_OFFSET]
+    let mutable angles: UnsignedWord = 0
+    let mutable arrays: UnsignedWord = 0
+    let mutable parentheses: UnsignedWord = 0
+    let mutable array_length = false
+    while state[0] < end {
+        let at = state[0]
+        let kind = token_kind(tokens, state[1], at)
+        if angles == 0 and arrays == 0 and parentheses == 0
+            and (kind == ',' or kind == ')' or kind == '}') { return 0 }
+        if kind == '<' { angles = angles + 1 }
+        if kind == '>' {
+            if angles == 0 { return parse_error_at(state, 12, at) }
+            angles = angles - 1
+        }
+        if kind == '[' { arrays = arrays + 1 }
+        if kind == ';' and arrays != 0 { array_length = true }
+        if kind == ']' {
+            if arrays == 0 { return parse_error_at(state, 12, at) }
+            arrays = arrays - 1
+            array_length = false
+        }
+        if kind == '(' { parentheses = parentheses + 1 }
+        if kind == ')' {
+            if parentheses == 0 { return parse_error_at(state, 12, at) }
+            parentheses = parentheses - 1
+        }
+        state[0] = at + 1
+        if kind == 1 and array_length == false {
+            // Concrete record resolution checks direct, package-bound
+            // resource fields in the declaring scope.
+            if token_kind(tokens, state[1], at + 1) == '.' {
+                state[0] = at + 3
+            } else if layout_parameter_name(input, tokens, &state, owner, at) == false {
+                let named = find_layout(input, tokens, &state, at)
+                if named != 0 {
+                    let id = named - 1
+                    if state[marks + id] == 0 { return named }
+                    if state[marks + id] == 1
+                        and generic_record_arity(&state, aggregate_layout(&state, id)) == 0
+                    { return parse_error_at(state, 12, at) }
+                }
+            }
+        }
+    }
+    if angles != 0 or arrays != 0 or parentheses != 0 { parse_error(state, 12); }
+    0
+}
+
+// The cursor's low bit distinguishes an enum payload type from the next
+// variant header. The other bits hold a token position; records use headers.
+function layout_dependency_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    id: UnsignedWord, cursor: UnsignedWord,
+) -> LayoutDependencyStep effects { read(input), read(tokens), read(state), write(state) } {
+    let row = aggregate_layout(&state, id)
+    let at = cursor / 2
+    let end = state[row + 2]
+    if state[row + 6] == 0 {
+        if token_kind(tokens, state[1], at) != 1 or token_kind(tokens, state[1], at + 1) != ':' {
+            parse_error_at(state, 12, at);
+            return LayoutDependencyStep { child: 0, next: cursor }
+        }
+        state[0] = at + 2
+        let child = layout_type_dependency(input, tokens, state, id)
+        if child != 0 { return LayoutDependencyStep { child: child, next: cursor } }
+        let after = state[0]
+        let next = if after < end and token_kind(tokens, state[1], after) == ',' { after + 1 } else { after }
+        return LayoutDependencyStep { child: 0, next: 2 * next }
+    }
+    if cursor modulo 2 == 0 {
+        if token_kind(tokens, state[1], at) != 1 {
+            parse_error_at(state, 12, at);
+            return LayoutDependencyStep { child: 0, next: cursor }
+        }
+        if token_kind(tokens, state[1], at + 1) == '(' {
+            return LayoutDependencyStep { child: 0, next: 2 * (at + 2) + 1 }
+        }
+        let next = if at + 1 < end and token_kind(tokens, state[1], at + 1) == ',' { at + 2 } else { at + 1 }
+        return LayoutDependencyStep { child: 0, next: 2 * next }
+    }
+    if token_kind(tokens, state[1], at) == ')' {
+        let next = if at + 1 < end and token_kind(tokens, state[1], at + 1) == ',' { at + 2 } else { at + 1 }
+        return LayoutDependencyStep { child: 0, next: 2 * next }
+    }
+    state[0] = at
+    let child = layout_type_dependency(input, tokens, state, id)
+    if child != 0 { return LayoutDependencyStep { child: child, next: cursor } }
+    let after = state[0]
+    let next = if after < end and token_kind(tokens, state[1], after) == ',' { after + 1 } else { after }
+    LayoutDependencyStep { child: 0, next: 2 * next + 1 }
+}
+
+function evaluate_layout_graph(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let scratch = state[PARSER_LAYOUT_WORK_OFFSET]
+    let marks = state[PARSER_LAYOUT_MARK_OFFSET]
+    let previous_context = state[SCOPE_CONTEXT]
+    let previous_owner = state[SCOPE_SIGNATURE_OWNER]
+    state[SCOPE_SIGNATURE_OWNER] = 0
+    let mutable root: UnsignedWord = 0
+    while root < state[17] {
+        if state[marks + root] == 0 {
+            let mutable depth: UnsignedWord = 1
+            state[scratch] = root
+            state[scratch + 1] = 2 * state[aggregate_layout(&state, root) + 1]
+            state[marks + root] = 1
+            while depth > 0 {
+                let frame = scratch + 2 * (depth - 1)
+                let id = state[frame]
+                let row = aggregate_layout(&state, id)
+                let cursor = state[frame + 1]
+                let context = state[state[PARSER_LAYOUT_SCOPE_OFFSET] + id]
+                state[SCOPE_CONTEXT] = if opaque_layout_flag(state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id]) {
+                    scope_provider(scope_binding(context))
+                } else { context }
+                if cursor / 2 < state[row + 2] {
+                    let step = layout_dependency_step(input, tokens, state, id, cursor)
+                    if state[15] != 0 { return false }
+                    state[frame + 1] = step.next
+                    if step.child != 0 {
+                        let child = step.child - 1
+                        if depth >= state[17] { return false }
+                        state[scratch + 2 * depth] = child
+                        state[scratch + 2 * depth + 1] = 2 * state[aggregate_layout(&state, child) + 1]
+                        state[marks + child] = 1
+                        depth = depth + 1
+                    } else if step.next == cursor {
+                        parse_error_at(state, 12, cursor / 2);
+                        return false
+                    }
+                } else {
+                    if generic_record_arity(&state, row) == 0 and resolve_layout(input, tokens, state, id) == 0 {
+                        return false
+                    }
+                    state[marks + id] = 2
+                    depth = depth - 1
+                }
+            }
+        }
+        root = root + 1
+    }
+    state[SCOPE_CONTEXT] = previous_context
+    state[SCOPE_SIGNATURE_OWNER] = previous_owner
+    true
+}

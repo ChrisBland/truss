@@ -1,0 +1,1406 @@
+implementation HttpOneClient of HttpClient {
+    const MAX_DECIMAL_PREFIX: UnsignedWord = 1844674407370955161
+    const NO_TRANSFER: UInt8 = 0
+    const CHUNKED_TRANSFER: UInt8 = 1
+    const OTHER_TRANSFER: UInt8 = 2
+    const BODY_DONE: UInt8 = 0
+    const BODY_FIXED: UInt8 = 1
+    const BODY_CLOSE: UInt8 = 2
+    const BODY_SIZE: UInt8 = 3
+    const BODY_CHUNK: UInt8 = 4
+    const BODY_CR: UInt8 = 5
+    const BODY_LF: UInt8 = 6
+    const BODY_TRAILERS: UInt8 = 7
+    const BODY_LIMIT: UInt8 = 8
+    const BODY_INVALID: UInt8 = 9
+    const BODY_TRUNCATED: UInt8 = 10
+    const METADATA_PROGRESS: UInt8 = 0
+    const METADATA_FINISHED: UInt8 = 1
+    const METADATA_MALFORMED: UInt8 = 2
+    const METADATA_LIMIT: UInt8 = 3
+    const REQUEST_LINE_SUFFIX: UnsignedWord = 17
+    const REQUEST_LENGTH_FIELD: UnsignedWord = 18
+    const REQUEST_CLOSE_FIELD: UnsignedWord = 21
+    const REQUEST_FIXED: UnsignedWord = REQUEST_LINE_SUFFIX + REQUEST_CLOSE_FIELD
+
+    private record ClientStatusLine { first_field: UnsignedWord, status: UInt16, minor: UInt8 }
+    private record DecimalValue { valid: Bool, value: UnsignedWord }
+    private record ResponseFields {
+        valid: Bool, has_length: Bool, length: UnsignedWord, transfer: UInt8,
+    }
+
+    private function bounded_count(available: UnsignedWord, budget: UnsignedWord) -> UnsignedWord
+        requires available > 0 and budget > 0
+        ensures result > 0 and result <= available and result <= budget and (result == available or result == budget)
+        terminates
+    {
+        if available < budget { available } else { budget }
+    }
+
+    private function bounded_head_count(available: UnsignedWord, budget: UnsignedWord) -> UnsignedWord
+        requires available > 0 and budget > 0
+        ensures result > 0 and result <= available and result <= budget
+            and (if result < budget { result == available } else { true })
+        terminates
+    {
+        if available < budget { available } else { budget }
+    }
+
+    function begin_head() -> ClientHeadCursor {
+        ClientHeadCursor { used: 0, matched: 0, complete: false }
+    }
+
+    private function copy_fragment(
+        storage: &mutable Slice<UInt8>, at: UInt64, input: &Slice<UInt8>, count: UInt64,
+    ) -> UInt64 imports B = Bytes effects { read(storage), write(storage), read(input) }
+        requires to_natural(at) + to_natural(count) <= to_natural(storage.len) and count <= input.len
+        ensures to_natural(result) == to_natural(at) + to_natural(count)
+            and same_bytes(storage, 0, old(storage), 0, at)
+            and same_bytes(storage, at, old(input), 0, count)
+            and same_bytes(storage, result, old(storage), result, storage.len - result)
+        terminates
+    {
+        let end = at + count
+        proof {
+            assert same_bytes(storage, 0, old(storage), 0, at)
+            assert same_bytes(storage, end, old(storage), end, storage.len - end)
+        }
+        B.copy(&mutable storage[at..end], 0, input, 0, count);
+        end
+    }
+
+    private function copy_head(
+        storage: &mutable Slice<UInt8>, cursor: &mutable ClientHeadCursor,
+        input: &Slice<UInt8>, scanned: H.HttpDelimiterScan,
+    ) -> ClientHeadStep imports H = Http
+        effects { read(storage), write(storage), read(cursor), write(cursor), read(input) }
+        requires scanned.consumed > 0 and scanned.consumed <= input.len and scanned.matched < 4
+        requires to_natural(cursor.used) + to_natural(scanned.consumed) <= to_natural(storage.len)
+        ensures result.consumed == scanned.consumed
+            and cursor.matched == scanned.matched
+            and (match result.status {
+                ClientHeadWaiting => scanned.complete == false and cursor.used < storage.len,
+                ClientHeadReady => scanned.complete,
+                ClientHeadLimit => scanned.complete == false and cursor.used >= storage.len,
+            })
+            and to_natural(cursor.used) == to_natural(old(cursor.used)) + to_natural(result.consumed)
+            and cursor.used <= storage.len and cursor.matched < 4
+            and same_bytes(storage, 0, old(storage), 0, old(cursor.used))
+            and same_bytes(storage, old(cursor.used), old(input), 0, result.consumed)
+            and same_bytes(storage, cursor.used, old(storage), cursor.used, storage.len - cursor.used)
+        terminates
+    {
+        cursor.used = copy_fragment(storage, cursor.used, input, scanned.consumed)
+        cursor.matched = scanned.matched
+        let status = if scanned.complete { ClientHeadReady } else {
+            if cursor.used == storage.len { ClientHeadLimit } else { ClientHeadWaiting }
+        }
+        ClientHeadStep { status: status, consumed: scanned.consumed }
+    }
+
+    private function append_head_fragment(
+        storage: &mutable Slice<UInt8>, cursor: &mutable ClientHeadCursor, input: &Slice<UInt8>,
+    ) -> ClientHeadStep imports H = Http
+        effects { read(storage), write(storage), read(cursor), write(cursor), read(input) }
+        requires cursor.used < storage.len and input.len > 0
+        ensures result.consumed > 0 and result.consumed <= input.len
+            and (match result.status {
+                ClientHeadWaiting => cursor.complete == false and cursor.used < storage.len,
+                ClientHeadReady => cursor.complete,
+                ClientHeadLimit => cursor.complete == false and cursor.used >= storage.len,
+            })
+            and to_natural(cursor.used) == to_natural(old(cursor.used)) + to_natural(result.consumed)
+            and cursor.used <= storage.len and cursor.matched < 4
+            and same_bytes(storage, 0, old(storage), 0, old(cursor.used))
+            and same_bytes(storage, old(cursor.used), old(input), 0, result.consumed)
+            and same_bytes(storage, cursor.used, old(storage), cursor.used, storage.len - cursor.used)
+            and (if cursor.complete == false and cursor.used < storage.len { result.consumed == input.len } else { true })
+            and (if cursor.complete { cursor.matched == 0 } else { true })
+            and (if cursor.complete and result.consumed > 0 {
+                input[result.consumed - 1] == '\n'
+                    and (if result.consumed >= 2 { input[result.consumed - 2] == '\r' }
+                        else { old(cursor.matched) == 3 })
+                    and (if result.consumed >= 3 { input[result.consumed - 3] == '\n' }
+                        else { if result.consumed == 2 { old(cursor.matched) == 2 } else { true } })
+                    and (if result.consumed >= 4 { input[result.consumed - 4] == '\r' }
+                        else { if result.consumed == 3 { old(cursor.matched) == 1 } else { true } })
+            } else { true })
+            and (if cursor.complete and result.consumed > 0 and cursor.used > 0 and cursor.used <= storage.len {
+                storage[cursor.used - 1] == '\n'
+            } else { true })
+        terminates
+    {
+        let used = cursor.used
+        let space = storage.len - used
+        let limit = bounded_head_count(input.len, space)
+        let matched = cursor.matched
+        let scanned = H.scan_head_delimiter(&input[0..limit], matched)
+        proof {
+            assert limit > 0
+            assert scanned.consumed <= limit
+            assert scanned.matched < 4
+            assert if scanned.complete { scanned.consumed > 0 } else { scanned.consumed == limit }
+            assert scanned.consumed > 0
+            assert to_natural(used) + to_natural(limit) <= to_natural(storage.len)
+            assert to_natural(used) + to_natural(scanned.consumed) <= to_natural(storage.len)
+        }
+        let consumed = scanned.consumed
+        let complete = scanned.complete
+        proof { apply completed_head_offer(input, consumed, matched, complete) }
+        let copied = copy_head(storage, cursor, input, scanned)
+        cursor.complete = complete
+        proof {
+            assert (if limit < space { limit == input.len } else { true })
+                and (if cursor.complete == false { copied.consumed == limit } else { true })
+                and (if cursor.used < storage.len { copied.consumed < space } else { true })
+            assert if cursor.complete == false and cursor.used < storage.len { copied.consumed == input.len } else { true }
+        }
+        proof {
+            assert cursor.used > 0
+            assert same_bytes(storage, cursor.used - 1, input, consumed - 1, 1)
+            assert storage[cursor.used - 1] == input[consumed - 1]
+        }
+        ClientHeadStep { status: copied.status, consumed: consumed }
+    }
+
+    function append_head(
+        storage: &mutable Slice<UInt8>, cursor: &mutable ClientHeadCursor, input: &Slice<UInt8>,
+    ) -> ClientHeadStep {
+        if cursor.complete { return ClientHeadStep { status: ClientHeadReady, consumed: 0 } }
+        if cursor.used >= storage.len { return ClientHeadStep { status: ClientHeadLimit, consumed: 0 } }
+        if input.len == 0 { return ClientHeadStep { status: ClientHeadWaiting, consumed: 0 } }
+        append_head_fragment(storage, cursor, input)
+    }
+
+    // The delimiter is CRLFCRLF. On a mismatch, only a CR can start a
+    // new match. When the match crosses the offer boundary, the complete
+    // entry carry contributes to it because no fallback has occurred.
+    private function scan_head_suffix(input: &Slice<UInt8>, delimiter: &Slice<UInt8>, prefix: UnsignedWord) -> ClientHeadMatch
+        effects { read(input), read(delimiter) }
+        requires delimiter.len == 4 and prefix < delimiter.len
+        requires delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+        ensures result.consumed <= input.len and result.matched <= 4
+            and to_natural(result.matched) <= to_natural(prefix) + to_natural(result.consumed)
+            and (if result.matched == 4 { result.consumed > 0 } else { result.consumed == input.len })
+            and (if result.matched > result.consumed {
+                to_natural(result.matched) == to_natural(prefix) + to_natural(result.consumed)
+            } else { true })
+            and (if result.matched <= result.consumed {
+                same_bytes(input, result.consumed - result.matched, delimiter, 0, result.matched)
+            } else {
+                same_bytes(input, 0, delimiter, result.matched - result.consumed, result.consumed)
+            })
+        terminates
+    {
+        let mutable consumed: UnsignedWord = 0
+        let mutable matched = prefix
+        while consumed < input.len
+            invariant consumed <= input.len and matched < delimiter.len
+            invariant to_natural(matched) <= to_natural(prefix) + to_natural(consumed)
+            invariant if matched > consumed { to_natural(matched) == to_natural(prefix) + to_natural(consumed) }
+                else { true }
+            invariant if matched <= consumed {
+                same_bytes(input, consumed - matched, delimiter, 0, matched)
+            } else {
+                same_bytes(input, 0, delimiter, matched - consumed, consumed)
+            }
+            decreases input.len - consumed
+        {
+            let byte = input[consumed]
+            if byte == delimiter[matched] {
+                proof {
+                    assert if matched <= consumed {
+                        same_bytes(input, consumed - matched, delimiter, 0, matched + 1)
+                    } else {
+                        same_bytes(input, 0, delimiter, matched - consumed, consumed + 1)
+                    }
+                }
+                matched = matched + 1
+                consumed = consumed + 1
+                if matched == delimiter.len { return ClientHeadMatch { consumed: consumed, matched: matched } }
+            } else {
+                if byte == delimiter[0] {
+                    proof {
+                        assert same_bytes(input, consumed, delimiter, 0, 0)
+                        assert byte == input[consumed]
+                        assert input[consumed] == delimiter[0]
+                        assert same_bytes(input, consumed, delimiter, 0, 1)
+                    }
+                    matched = 1
+                } else { matched = 0 }
+                consumed = consumed + 1
+            }
+        }
+        ClientHeadMatch { consumed: consumed, matched: matched }
+    }
+
+    private function append_head_suffix(
+        storage: &mutable Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+        used: UnsignedWord, prefix: UnsignedWord,
+    ) -> ClientHeadMatch effects { read(storage), write(storage), read(input), read(delimiter) }
+        requires prefix < delimiter.len and delimiter.len == 4
+        requires delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+        requires prefix <= used and to_natural(used) + to_natural(input.len) <= to_natural(storage.len)
+        requires same_bytes(storage, used - prefix, delimiter, 0, prefix)
+        ensures result.consumed <= input.len and result.matched <= 4
+            and to_natural(result.matched) <= to_natural(used) + to_natural(result.consumed)
+            and (if result.matched == 4 { result.consumed > 0 } else { result.consumed == input.len })
+            and same_bytes(storage, 0, old(storage), 0, used)
+            and same_bytes(storage, used, input, 0, result.consumed)
+            and same_bytes(storage, used + result.consumed, old(storage), used + result.consumed,
+                storage.len - (used + result.consumed))
+            and same_bytes(storage, used + result.consumed - result.matched, delimiter, 0, result.matched)
+        terminates
+    {
+        let scan = scan_head_suffix(input, delimiter, prefix)
+        let count = scan.consumed
+        let matched = scan.matched
+        copy_fragment(storage, used, input, count);
+        proof {
+            assert same_bytes(storage, used - prefix, delimiter, 0, prefix)
+            apply joined_head_suffix(storage, input, delimiter, used, count, matched, prefix)
+        }
+        scan
+    }
+
+    function append_retained_head(
+        storage: &mutable Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+        used: UnsignedWord, prefix: UnsignedWord,
+    ) -> ClientHeadMatch {
+        if used == storage.len or input.len == 0 { return ClientHeadMatch { consumed: 0, matched: prefix } }
+        let space = storage.len - used
+        if input.len <= space { return append_head_suffix(storage, input, delimiter, used, prefix) }
+        append_head_suffix(storage, &input[0..space], delimiter, used, prefix)
+    }
+
+    // Only LF can complete a head. The first three positions in an
+    // offer can finish a window that starts in the retained prefix.
+    private function scan_first_head(
+        head: &Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>, used: UnsignedWord,
+    ) -> FirstHeadStep
+        effects { read(head), read(input), read(delimiter) }
+        requires used <= head.len and to_natural(used) + to_natural(input.len) <= 18446744073709551615
+        requires delimiter.len == 4
+            and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+        requires byte_pattern_absent(byte_window(head, 0, used), 13, 10, 13, 10)
+        ensures result.consumed <= input.len
+            and (if result.complete {
+                result.consumed > 0 and to_natural(used) + to_natural(result.consumed) >= 4
+                    and byte_pattern_absent(byte_concat(byte_window(head, 0, used), byte_window(input, 0, result.consumed - 1)), 13, 10, 13, 10)
+                    and (if result.consumed >= 4 {
+                        same_bytes(input, result.consumed - 4, delimiter, 0, 4)
+                    } else {
+                        same_bytes(head, used + result.consumed - 4, delimiter, 0, 4 - result.consumed)
+                        and same_bytes(input, 0, delimiter, 4 - result.consumed, result.consumed)
+                    })
+            } else {
+                result.consumed == input.len
+                    and byte_pattern_absent(byte_concat(byte_window(head, 0, used), byte_window(input, 0, result.consumed)), 13, 10, 13, 10)
+            })
+        terminates
+    {
+        let mutable consumed: UnsignedWord = 0
+        while consumed < input.len
+            invariant consumed <= input.len
+            invariant byte_pattern_absent(byte_concat(byte_window(head, 0, used), byte_window(input, 0, consumed)), 13, 10, 13, 10)
+            decreases input.len - consumed
+        {
+            let end = consumed + 1
+            if input[consumed] == '\n' {
+                if end >= 4 {
+                    if input[end - 4] == '\r' and input[end - 4 + 1] == '\n' and input[end - 4 + 2] == '\r' {
+                        proof {
+                            assert same_bytes(input, end - 4, delimiter, 0, 0)
+                            assert input[end - 4] == delimiter[0]
+                            assert same_bytes(input, end - 4, delimiter, 0, 1)
+                            assert input[end - 4 + 1] == delimiter[1]
+                            assert same_bytes(input, end - 4, delimiter, 0, 2)
+                            assert input[end - 4 + 2] == delimiter[2]
+                            assert same_bytes(input, end - 4, delimiter, 0, 3)
+                            assert input[end - 4 + 3] == delimiter[3]
+                            assert same_bytes(input, end - 4, delimiter, 0, 4)
+                        }
+                        return FirstHeadStep { consumed: end, complete: true }
+                    }
+                } else if end == 3 {
+                    if used >= 1 and head[used + end - 4] == '\r' and input[end - 3] == '\n' and input[end - 2] == '\r' {
+                        proof {
+                            assert same_bytes(head, used + end - 4, delimiter, 0, 0)
+                            assert head[used + end - 4] == delimiter[0]
+                            assert same_bytes(head, used + end - 4, delimiter, 0, 1)
+                            assert same_bytes(input, end - 3, delimiter, 1, 0)
+                            assert input[end - 3] == delimiter[1]
+                            assert same_bytes(input, end - 3, delimiter, 1, 1)
+                            assert input[end - 2] == delimiter[2]
+                            assert same_bytes(input, end - 3, delimiter, 1, 2)
+                            assert input[end - 1] == delimiter[3]
+                            assert same_bytes(input, end - 3, delimiter, 1, 3)
+                        }
+                        return FirstHeadStep { consumed: end, complete: true }
+                    }
+                } else if end == 2 {
+                    if used >= 2 and head[used + end - 4] == '\r' and head[used + end - 4 + 1] == '\n' and input[end - 2] == '\r' {
+                        proof {
+                            assert same_bytes(head, used + end - 4, delimiter, 0, 0)
+                            assert head[used + end - 4] == delimiter[0]
+                            assert same_bytes(head, used + end - 4, delimiter, 0, 1)
+                            assert head[used + end - 4 + 1] == delimiter[1]
+                            assert same_bytes(head, used + end - 4, delimiter, 0, 2)
+                            assert same_bytes(input, end - 2, delimiter, 2, 0)
+                            assert input[end - 2] == delimiter[2]
+                            assert same_bytes(input, end - 2, delimiter, 2, 1)
+                            assert input[end - 1] == delimiter[3]
+                            assert same_bytes(input, end - 2, delimiter, 2, 2)
+                        }
+                        return FirstHeadStep { consumed: end, complete: true }
+                    }
+                } else {
+                    proof { assert end == 1 }
+                    if used >= 3 and head[used + end - 4] == '\r' and head[used + end - 4 + 1] == '\n' and head[used + end - 4 + 2] == '\r' {
+                        proof {
+                            assert same_bytes(head, used + end - 4, delimiter, 0, 0)
+                            assert head[used + end - 4] == delimiter[0]
+                            assert same_bytes(head, used + end - 4, delimiter, 0, 1)
+                            assert head[used + end - 4 + 1] == delimiter[1]
+                            assert same_bytes(head, used + end - 4, delimiter, 0, 2)
+                            assert head[used + end - 4 + 2] == delimiter[2]
+                            assert same_bytes(head, used + end - 4, delimiter, 0, 3)
+                            assert same_bytes(input, end - 1, delimiter, 3, 0)
+                            assert input[end - 1] == delimiter[3]
+                            assert same_bytes(input, end - 1, delimiter, 3, 1)
+                        }
+                        return FirstHeadStep { consumed: end, complete: true }
+                    }
+                }
+            }
+            proof { assert byte_pattern_absent(byte_concat(byte_window(head, 0, used), byte_window(input, 0, end)), 13, 10, 13, 10) }
+            consumed = end
+        }
+        FirstHeadStep { consumed: consumed, complete: false }
+    }
+
+    private function append_first_head_fragment(
+        storage: &mutable Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>, used: UnsignedWord,
+    ) -> FirstHeadStep effects { read(storage), write(storage), read(input), read(delimiter) }
+        requires to_natural(used) + to_natural(input.len) <= to_natural(storage.len)
+        requires delimiter.len == 4
+            and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+        requires byte_pattern_absent(byte_window(storage, 0, used), 13, 10, 13, 10)
+        ensures result.consumed <= input.len
+            and to_natural(used) + to_natural(result.consumed) <= to_natural(storage.len)
+            and same_bytes(storage, 0, old(storage), 0, used)
+            and same_bytes(storage, used, input, 0, result.consumed)
+            and same_bytes(storage, used + result.consumed, old(storage), used + result.consumed,
+                storage.len - (used + result.consumed))
+            and (if result.complete {
+                result.consumed > 0 and to_natural(used) + to_natural(result.consumed) >= 4
+                    and byte_pattern_absent(byte_window(storage, 0, used + result.consumed - 1), 13, 10, 13, 10)
+                    and same_bytes(storage, used + result.consumed - 4, delimiter, 0, 4)
+            } else {
+                result.consumed == input.len
+                    and byte_pattern_absent(byte_window(storage, 0, used + result.consumed), 13, 10, 13, 10)
+            })
+        terminates
+    {
+        let step = scan_first_head(&storage, input, delimiter, used)
+        let count = step.consumed
+        let end = copy_fragment(storage, used, input, count)
+        let complete = step.complete
+        proof {
+            assert if step.complete and count < 4 {
+                same_bytes(storage, end - 4, delimiter, 0, 4 - count)
+                    and same_bytes(storage, used, delimiter, 4 - count, count)
+            } else { true }
+            assert if step.complete and count >= 4 {
+                same_bytes(storage, end - 4, delimiter, 0, 4)
+            } else { true }
+            apply join_completed_head(storage, delimiter, end, count, complete)
+            assert if step.complete {
+                byte_pattern_absent(byte_window(storage, 0, end - 1), 13, 10, 13, 10)
+            } else { true }
+            assert if step.complete == false {
+                byte_pattern_absent(byte_window(storage, 0, end), 13, 10, 13, 10)
+            } else { true }
+        }
+        step
+    }
+
+    function append_first_head(
+        storage: &mutable Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>, used: UnsignedWord,
+    ) -> FirstHeadStep {
+        if used == storage.len or input.len == 0 { return FirstHeadStep { consumed: 0, complete: false } }
+        let space = storage.len - used
+        if input.len <= space { return append_first_head_fragment(storage, input, delimiter, used) }
+        append_first_head_fragment(storage, &input[0..space], delimiter, used)
+    }
+
+    private function ascii_lower(byte: UInt8) -> UInt8 terminates {
+        if byte >= 'A' and byte <= 'Z' { byte + 32 } else { byte }
+    }
+
+    private function field_name_is(name: &Slice<UInt8>, lowercase: &Slice<UInt8>) -> Bool
+        effects { read(name), read(lowercase) }
+        terminates
+    {
+        if name.len != lowercase.len { return false }
+        let mutable at: UnsignedWord = 0
+        while at < name.len
+            invariant at <= name.len
+            decreases to_natural(name.len) - to_natural(at)
+        {
+            if ascii_lower(name[at]) != lowercase[at] { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function field_value_valid(value: &Slice<UInt8>) -> Bool effects { read(value) } terminates {
+        let mutable at: UnsignedWord = 0
+        while at < value.len
+            invariant at <= value.len
+            decreases to_natural(value.len) - to_natural(at)
+        {
+            let byte = value[at]
+            if byte != '\t' and (byte < ' ' or byte == 127) { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function response_minor(input: &Slice<UInt8>) -> UInt8
+        effects { read(input) }
+        requires input.len >= 9
+        ensures result <= 2
+        terminates
+    {
+        if input[0] != 'H' or input[1] != 'T' or input[2] != 'T' or input[3] != 'P'
+            or input[4] != '/' or input[5] != '1' or input[6] != '.' or input[8] != ' ' { return 2 }
+        let byte = input[7]
+        if byte == '0' { return 0 }
+        if byte == '1' { return 1 }
+        2
+    }
+
+    private function status_number(input: &Slice<UInt8>) -> UInt16
+        effects { read(input) }
+        requires input.len >= 13
+        ensures result == 0 or (100 <= result and result <= 599)
+        terminates
+    {
+        let first = input[9]
+        let second = input[10]
+        let third = input[11]
+        if first < '1' or first > '5' { return 0 }
+        if second < '0' or second > '9' { return 0 }
+        if third < '0' or third > '9' { return 0 }
+        100 * (UInt16(first) - 48) + 10 * (UInt16(second) - 48) + (UInt16(third) - 48)
+    }
+
+    private function parse_status_line(input: &Slice<UInt8>) -> ClientStatusLine
+        imports H = Http effects { read(input) }
+        ensures result.first_field <= input.len and result.minor <= 1
+            and (if result.status == 0 { true } else { 100 <= result.status and result.status <= 599 })
+        terminates
+    {
+        let bad = ClientStatusLine { first_field: 0, status: 0, minor: 0 }
+        if input.len < 15 { return bad }
+        let end = H.framing_line_end(input, 0)
+        if end < 15 { return bad }
+        if end > input.len { return bad }
+        let minor = response_minor(input)
+        if minor > 1 { return bad }
+        if input[12] != ' ' { return bad }
+        let status = status_number(input)
+        if status < 100 { return bad }
+        if status > 599 { return bad }
+        if field_value_valid(&input[13..end - 2]) == false { return bad }
+        ClientStatusLine { first_field: end, status: status, minor: minor }
+    }
+
+    private function append_decimal(value: UnsignedWord, digit: UnsignedWord) -> DecimalValue
+        requires digit <= 9
+        terminates
+    {
+        if value > MAX_DECIMAL_PREFIX or (value == MAX_DECIMAL_PREFIX and digit > 5) {
+            return DecimalValue { valid: false, value: 0 }
+        }
+        DecimalValue { valid: true, value: value * 10 + digit }
+    }
+
+    private function decimal_value(input: &Slice<UInt8>) -> DecimalValue effects { read(input) } terminates {
+        let invalid = DecimalValue { valid: false, value: 0 }
+        if input.len == 0 { return invalid }
+        let mutable at: UnsignedWord = 0
+        let mutable value: UnsignedWord = 0
+        while at < input.len
+            invariant at <= input.len
+            decreases to_natural(input.len) - to_natural(at)
+        {
+            let byte = input[at]
+            if byte < '0' or byte > '9' { return invalid }
+            let item = append_decimal(value, UnsignedWord(byte) - 48)
+            if item.valid == false { return invalid }
+            value = item.value
+            at = at + 1
+        }
+        DecimalValue { valid: true, value: value }
+    }
+
+    private record RecordedFraming { fields: ResponseFields, accepted: Bool }
+
+    private function record_framing(
+        previous: ResponseFields, name: &Slice<UInt8>, value: &Slice<UInt8>,
+    ) -> RecordedFraming effects { read(name), read(value) } terminates
+    {
+        let rejected = RecordedFraming { fields: previous, accepted: false }
+        let mutable fields = previous
+        if field_name_is(name, &"content-length") {
+            if fields.has_length or fields.transfer != NO_TRANSFER { return rejected }
+            let length = decimal_value(value)
+            if length.valid == false { return rejected }
+            fields.has_length = true
+            fields.length = length.value
+        } else if field_name_is(name, &"transfer-encoding") {
+            if fields.has_length or fields.transfer != NO_TRANSFER or value.len == 0 { return rejected }
+            fields.transfer = if field_name_is(value, &"chunked") { CHUNKED_TRANSFER } else { OTHER_TRANSFER }
+        };
+        RecordedFraming { fields: fields, accepted: true }
+    }
+
+    private function parse_fields(input: &Slice<UInt8>, first: UnsignedWord) -> ResponseFields
+        imports H = Http effects { read(input) }
+        requires first <= input.len
+        terminates
+    {
+        let mutable fields = ResponseFields { valid: false, has_length: false, length: 0, transfer: NO_TRANSFER }
+        let mutable at = first
+        while at < input.len
+            invariant at <= input.len
+            decreases to_natural(input.len) - to_natural(at)
+        {
+            let header = H.next_header(input, at)
+            if header.next <= at { return fields }
+            if header.kind == HeaderEnd {
+                fields.valid = header.next == input.len
+                return fields
+            }
+            if header.kind != HeaderField { return fields }
+            let next = record_framing(fields, &input[header.name_start..header.name_end],
+                &input[header.value_start..header.value_end])
+            if next.accepted == false { return fields }
+            fields = next.fields
+            at = header.next
+        }
+        fields
+    }
+
+    private function payload_framing(fields: ResponseFields) -> ClientResponseKind terminates
+    {
+        if fields.transfer == OTHER_TRANSFER { return ClientUnsupportedHead }
+        if fields.transfer == CHUNKED_TRANSFER { return ClientChunkedBody }
+        if fields.has_length { ClientFixedBody } else { ClientCloseBody }
+    }
+
+    private function response_framing(line: ClientStatusLine, fields: ResponseFields, method: ClientMethod)
+        -> ClientResponseKind terminates
+    {
+        if line.minor == 0 and fields.transfer != NO_TRANSFER { return ClientMalformedHead }
+        if line.status == 101 { return ClientUnsupportedHead }
+        if line.status < 200 or line.status == 204 {
+            if fields.has_length or fields.transfer != NO_TRANSFER { return ClientMalformedHead }
+            return if line.status < 200 { ClientInformational } else { ClientNoBody }
+        }
+        if method == ClientHead or line.status == 304 { return ClientNoBody }
+        payload_framing(fields)
+    }
+
+    function parse_response(input: &Slice<UInt8>, method: ClientMethod) -> ClientResponse {
+        let line = parse_status_line(input)
+        if line.status == 0 {
+            return ClientResponse { kind: ClientMalformedHead, status: 0, minor: 0, length: 0 }
+        }
+        let fields = parse_fields(input, line.first_field)
+        let kind = if fields.valid { response_framing(line, fields, method) } else { ClientMalformedHead }
+        ClientResponse {
+            kind: kind, status: line.status, minor: line.minor,
+            length: if kind == ClientFixedBody { fields.length } else { 0 },
+        }
+    }
+
+    private function response_codes(parsed: ClientResponse) -> ClientParsedGetHead
+        requires parsed.minor <= 1 and (if parsed.status == 0 { true } else { 100 <= parsed.status and parsed.status <= 599 })
+        ensures result.framing <= 6 and result.minor == parsed.minor and result.status == parsed.status
+            and result.length == parsed.length
+        terminates
+    {
+        let framing: UInt8 = match parsed.kind {
+            ClientMalformedHead => 0,
+            ClientUnsupportedHead => 1,
+            ClientInformational => 2,
+            ClientNoBody => 3,
+            ClientFixedBody => 4,
+            ClientChunkedBody => 5,
+            ClientCloseBody => 6,
+        }
+        ClientParsedGetHead { framing: framing, status: parsed.status, minor: parsed.minor, length: parsed.length }
+    }
+
+    function parse_get_response(input: &Slice<UInt8>) -> ClientParsedGetHead {
+        response_codes(parse_response(input, ClientGet))
+    }
+
+    function parse_head_response(input: &Slice<UInt8>) -> ClientParsedGetHead {
+        response_codes(parse_response(input, ClientHead))
+    }
+
+    function decoded_get_head(parsed: ClientParsedGetHead) -> ClientResponse {
+        let kind: ClientResponseKind = if parsed.framing == 0 { ClientMalformedHead } else {
+            if parsed.framing == 1 { ClientUnsupportedHead } else {
+                if parsed.framing == 2 { ClientInformational } else {
+                    if parsed.framing == 3 { ClientNoBody } else {
+                        if parsed.framing == 4 { ClientFixedBody } else {
+                            if parsed.framing == 5 { ClientChunkedBody } else { ClientCloseBody }
+                        }
+                    }
+                }
+            }
+        }
+        ClientResponse { kind: kind, status: parsed.status, minor: parsed.minor, length: parsed.length }
+    }
+
+    private function initial_body_phase(response: ClientResponse, limit: UnsignedWord) -> UInt8 terminates {
+        if response.kind == ClientNoBody or response.kind == ClientInformational { return BODY_DONE }
+        if response.kind == ClientCloseBody { return BODY_CLOSE }
+        if response.kind == ClientChunkedBody { return BODY_SIZE }
+        if response.kind != ClientFixedBody { return BODY_INVALID }
+        if response.length > limit { return BODY_LIMIT }
+        if response.length == 0 { BODY_DONE } else { BODY_FIXED }
+    }
+
+    function begin_body(response: ClientResponse, max_body_bytes: UnsignedWord, max_framing_bytes: UnsignedWord)
+        -> ClientBodyCursor
+    {
+        ClientBodyCursor {
+            phase: initial_body_phase(response, max_body_bytes), remaining: response.length,
+            body_left: max_body_bytes, framing_left: max_framing_bytes, line_used: 0, line_match: 0,
+        }
+    }
+
+    function mark_chunk_truncated(cursor: &mutable ClientBodyCursor) -> () {
+        cursor.phase = BODY_TRUNCATED
+    }
+
+    private function empty_body_step(cursor: &mutable ClientBodyCursor, eof: Bool) -> ClientBodyStep
+        effects { read(cursor), write(cursor) }
+        ensures result.consumed == 0 and result.payload == 0
+            and cursor.body_left == old(cursor.body_left) and cursor.framing_left == old(cursor.framing_left)
+            and result.line_copied == false
+        terminates
+    {
+        if eof == false { return ClientBodyStep { status: ClientBodyWaiting, consumed: 0, payload: 0, line_copied: false } }
+        if cursor.phase == BODY_CLOSE {
+            cursor.phase = BODY_DONE
+            return ClientBodyStep { status: ClientBodyFinished, consumed: 0, payload: 0, line_copied: false }
+        }
+        cursor.phase = BODY_TRUNCATED
+        ClientBodyStep { status: ClientBodyTruncated, consumed: 0, payload: 0, line_copied: false }
+    }
+
+    private function body_limit(cursor: &mutable ClientBodyCursor) -> ClientBodyStep
+        effects { write(cursor) }
+        ensures result.consumed == 0 and result.payload == 0
+            and cursor.body_left == old(cursor.body_left) and cursor.framing_left == old(cursor.framing_left)
+            and result.line_copied == false
+        terminates
+    {
+        cursor.phase = BODY_LIMIT
+        ClientBodyStep { status: ClientBodyLimit, consumed: 0, payload: 0, line_copied: false }
+    }
+
+    private function payload_bytes(
+        cursor: &mutable ClientBodyCursor, available: UnsignedWord, requested: UnsignedWord,
+    ) -> ClientBodyStep imports H = Http effects { read(cursor), write(cursor) }
+        requires requested > 0 and requested <= cursor.body_left and available > 0
+        ensures result.payload == result.consumed and result.consumed <= available
+            and to_natural(cursor.body_left) + to_natural(result.payload) == to_natural(old(cursor.body_left))
+            and cursor.framing_left == old(cursor.framing_left)
+            and result.line_copied == false
+        terminates
+    {
+        let span = H.take_payload(available, requested)
+        let count = span.consumed
+        cursor.body_left = cursor.body_left - count
+        if cursor.phase != BODY_CLOSE {
+            cursor.remaining = span.remaining
+            if cursor.remaining == 0 {
+                cursor.phase = if cursor.phase == BODY_CHUNK { BODY_CR } else { BODY_DONE }
+            }
+        };
+        ClientBodyStep { status: ClientBodyData, consumed: count, payload: count, line_copied: false }
+    }
+
+    function take_chunk_payload(cursor: &mutable ClientBodyCursor, available: UnsignedWord)
+        -> ClientBodyStep imports H = Http
+    {
+        let span = H.take_payload(available, cursor.remaining)
+        let count = span.consumed
+        cursor.body_left = cursor.body_left - count
+        cursor.remaining = span.remaining
+        if span.remaining == 0 { cursor.phase = BODY_CR };
+        ClientBodyStep { status: ClientBodyData, consumed: count, payload: count, line_copied: false }
+    }
+
+    private function consume_payload(cursor: &mutable ClientBodyCursor, available: UnsignedWord) -> ClientBodyStep
+        effects { read(cursor), write(cursor) }
+        requires available > 0
+        ensures result.payload == result.consumed and result.consumed <= available
+            and to_natural(cursor.body_left) + to_natural(result.payload) == to_natural(old(cursor.body_left))
+            and cursor.framing_left == old(cursor.framing_left)
+            and result.line_copied == false
+        terminates
+    {
+        let requested = if cursor.phase == BODY_CLOSE { cursor.body_left } else { cursor.remaining }
+        if requested > cursor.body_left or (requested == 0 and cursor.phase == BODY_CLOSE) {
+            return body_limit(cursor)
+        }
+        if requested == 0 {
+            cursor.phase = BODY_INVALID
+            return ClientBodyStep { status: ClientBodyMalformed, consumed: 0, payload: 0, line_copied: false }
+        }
+        payload_bytes(cursor, available, requested)
+    }
+
+    function chunk_separator_action(phase: UInt8, framing_left: UnsignedWord, byte: UInt8) -> UInt8 {
+        if framing_left == 0 { return METADATA_LIMIT }
+        let expected: UInt8 = if phase == BODY_CR { '\r' } else { '\n' }
+        if byte != expected { METADATA_MALFORMED } else { METADATA_PROGRESS }
+    }
+
+    private function take_chunk_separator(cursor: &mutable ClientBodyCursor, byte: UInt8) -> ClientBodyStep
+        effects { read(cursor), write(cursor) }
+        requires cursor.phase == BODY_CR or cursor.phase == BODY_LF
+        ensures result.consumed <= 1 and result.payload == 0
+            and cursor.body_left == old(cursor.body_left)
+            and to_natural(cursor.framing_left) + to_natural(result.consumed) == to_natural(old(cursor.framing_left))
+            and result.line_copied == false
+            and cursor.remaining == old(cursor.remaining)
+            and (match result.status {
+                ClientBodyProgress => result.consumed == 1 and old(cursor.framing_left) > 0
+                    and (if old(cursor.phase) == 5 { byte == '\r' and cursor.phase == 6 }
+                        else { byte == '\n' and cursor.phase == 3 }),
+                ClientBodyMalformed => result.consumed == 0 and old(cursor.framing_left) > 0
+                    and cursor.phase == 9 and (if old(cursor.phase) == 5 { byte != '\r' }
+                        else { byte != '\n' }),
+                ClientBodyLimit => result.consumed == 0 and old(cursor.framing_left) == 0 and cursor.phase == 8,
+                ClientBodyWaiting => false,
+                ClientBodyData => false,
+                ClientBodyFinished => false,
+                ClientBodyTruncated => false,
+            })
+        terminates
+    {
+        let action = chunk_separator_action(cursor.phase, cursor.framing_left, byte)
+        if action == METADATA_PROGRESS {
+            cursor.framing_left = cursor.framing_left - 1
+            cursor.phase = if cursor.phase == BODY_CR { BODY_LF } else { BODY_SIZE }
+            return ClientBodyStep { status: ClientBodyProgress, consumed: 1, payload: 0, line_copied: false }
+        }
+        if action == METADATA_LIMIT {
+            cursor.phase = BODY_LIMIT
+            return ClientBodyStep { status: ClientBodyLimit, consumed: 0, payload: 0, line_copied: false }
+        }
+        cursor.phase = BODY_INVALID
+        ClientBodyStep { status: ClientBodyMalformed, consumed: 0, payload: 0, line_copied: false }
+    }
+
+    function decide_chunk_metadata(line: &Slice<UInt8>, body_left: UnsignedWord, phase: UInt8)
+        -> ChunkMetadataDecision imports H = Http
+    {
+        if phase == BODY_SIZE {
+            let chunk = H.parse_chunk_head(line)
+            if chunk.kind == LastChunk {
+                return ChunkMetadataDecision { phase: BODY_TRAILERS, length: 0, action: METADATA_PROGRESS }
+            }
+            if chunk.kind == ChunkSizeOverflow {
+                return ChunkMetadataDecision { phase: BODY_LIMIT, length: 0, action: METADATA_LIMIT }
+            }
+            if chunk.kind != DataChunk or chunk.length == 0 {
+                return ChunkMetadataDecision { phase: BODY_INVALID, length: 0, action: METADATA_MALFORMED }
+            }
+            if chunk.length > body_left {
+                return ChunkMetadataDecision { phase: BODY_LIMIT, length: 0, action: METADATA_LIMIT }
+            }
+            return ChunkMetadataDecision { phase: BODY_CHUNK, length: chunk.length, action: METADATA_PROGRESS }
+        }
+        let trailer = H.parse_trailer_line(line)
+        if trailer == TrailerField {
+            return ChunkMetadataDecision { phase: phase, length: 0, action: METADATA_PROGRESS }
+        }
+        if trailer == TrailersDone {
+            return ChunkMetadataDecision { phase: BODY_DONE, length: 0, action: METADATA_FINISHED }
+        }
+        ChunkMetadataDecision { phase: BODY_INVALID, length: 0, action: METADATA_MALFORMED }
+    }
+
+    function apply_chunk_metadata(cursor: &mutable ClientBodyCursor, decision: ChunkMetadataDecision)
+        -> UInt8
+    {
+        cursor.phase = decision.phase
+        if decision.length != 0 { cursor.remaining = decision.length }
+        decision.action
+    }
+
+    private function chunk_metadata_status(action: UInt8) -> ClientBodyStatus terminates {
+        if action == METADATA_PROGRESS { return ClientBodyProgress }
+        if action == METADATA_FINISHED { return ClientBodyFinished }
+        if action == METADATA_MALFORMED { return ClientBodyMalformed }
+        ClientBodyLimit
+    }
+
+    private function inspect_completed_line(
+        cursor: &mutable ClientBodyCursor, line: &Slice<UInt8>,
+    ) -> ClientBodyStatus effects { read(cursor), write(cursor), read(line) }
+        ensures cursor.body_left == old(cursor.body_left) and cursor.framing_left == old(cursor.framing_left)
+        terminates
+    {
+        cursor.line_used = 0
+        cursor.line_match = 0
+        let decision = decide_chunk_metadata(line, cursor.body_left, cursor.phase)
+        chunk_metadata_status(apply_chunk_metadata(cursor, decision))
+    }
+
+    private function keep_line_fragment(
+        cursor: &mutable ClientBodyCursor, line: &mutable Slice<UInt8>,
+        input: &Slice<UInt8>, scanned: H.HttpDelimiterScan,
+    ) -> ClientBodyStep imports H = Http
+        effects { read(cursor), write(cursor), read(line), write(line), read(input) }
+        requires scanned.consumed > 0 and scanned.consumed <= input.len and scanned.matched < 2
+        requires to_natural(cursor.line_used) + to_natural(scanned.consumed) <= to_natural(line.len)
+            and scanned.consumed <= cursor.framing_left
+        ensures result.consumed == scanned.consumed and result.payload == 0
+            and cursor.body_left == old(cursor.body_left)
+            and to_natural(cursor.framing_left) + to_natural(result.consumed) == to_natural(old(cursor.framing_left))
+            and result.line_copied
+            and to_natural(old(cursor.line_used)) + to_natural(result.consumed) <= to_natural(line.len)
+            and same_bytes(line, 0, old(line), 0, old(cursor.line_used))
+            and same_bytes(line, old(cursor.line_used), old(input), 0, result.consumed)
+            and same_bytes(line, old(cursor.line_used) + result.consumed, old(line),
+                old(cursor.line_used) + result.consumed, line.len - (old(cursor.line_used) + result.consumed))
+        terminates
+    {
+        let end = copy_fragment(line, cursor.line_used, input, scanned.consumed)
+        cursor.line_used = end
+        cursor.line_match = scanned.matched
+        cursor.framing_left = cursor.framing_left - scanned.consumed
+        if scanned.complete {
+            let status = inspect_completed_line(cursor, &line[0..end])
+            return ClientBodyStep { status: status, consumed: scanned.consumed, payload: 0, line_copied: true }
+        }
+        if cursor.line_used == line.len or cursor.framing_left == 0 {
+            cursor.phase = BODY_LIMIT
+            return ClientBodyStep { status: ClientBodyLimit, consumed: scanned.consumed, payload: 0, line_copied: true }
+        }
+        ClientBodyStep { status: ClientBodyProgress, consumed: scanned.consumed, payload: 0, line_copied: true }
+    }
+
+    function step_line(cursor: &mutable ClientBodyCursor, line: &mutable Slice<UInt8>, input: &Slice<UInt8>)
+        -> ClientBodyStep imports H = Http
+    {
+        let used = cursor.line_used
+        if used >= line.len or cursor.framing_left == 0 {
+            return body_limit(cursor)
+        }
+        let space = bounded_count(line.len - used, cursor.framing_left)
+        let length = bounded_count(input.len, space)
+        let scanned = H.scan_line_delimiter(&input[0..length], cursor.line_match)
+        keep_line_fragment(cursor, line, input, scanned)
+    }
+
+    private function payload_phase(phase: UInt8) -> Bool terminates {
+        phase == BODY_FIXED or phase == BODY_CLOSE or phase == BODY_CHUNK
+    }
+
+    function reading_line(phase: UInt8) -> Bool {
+        phase == BODY_SIZE or phase == BODY_TRAILERS
+    }
+
+    private function metadata_step(
+        cursor: &mutable ClientBodyCursor, line: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+    ) -> ClientBodyStep effects { read(cursor), write(cursor), read(line), write(line), read(input) }
+        requires input.len > 0
+        ensures result.consumed <= input.len and result.payload == 0
+            and cursor.body_left == old(cursor.body_left)
+            and to_natural(cursor.framing_left) + to_natural(result.consumed) == to_natural(old(cursor.framing_left))
+        terminates
+    {
+        if cursor.phase == BODY_CR or cursor.phase == BODY_LF { return take_chunk_separator(cursor, input[0]) }
+        if reading_line(cursor.phase) { return step_line(cursor, line, input) }
+        cursor.phase = BODY_INVALID
+        ClientBodyStep { status: ClientBodyMalformed, consumed: 0, payload: 0, line_copied: false }
+    }
+
+    function step_body(
+        cursor: &mutable ClientBodyCursor, line: &mutable Slice<UInt8>, input: &Slice<UInt8>, eof: Bool,
+    ) -> ClientBodyStep {
+        if cursor.phase == BODY_DONE { return ClientBodyStep { status: ClientBodyFinished, consumed: 0, payload: 0, line_copied: false } }
+        if cursor.phase == BODY_LIMIT { return ClientBodyStep { status: ClientBodyLimit, consumed: 0, payload: 0, line_copied: false } }
+        if cursor.phase == BODY_INVALID { return ClientBodyStep { status: ClientBodyMalformed, consumed: 0, payload: 0, line_copied: false } }
+        if cursor.phase == BODY_TRUNCATED { return ClientBodyStep { status: ClientBodyTruncated, consumed: 0, payload: 0, line_copied: false } }
+        if input.len == 0 { return empty_body_step(cursor, eof) }
+        if payload_phase(cursor.phase) {
+            let step = consume_payload(cursor, input.len)
+            proof { assert step.payload == step.consumed }
+            return step
+        }
+        let step = metadata_step(cursor, line, input)
+        proof { assert step.payload == 0 }
+        step
+    }
+
+    private function scan_first_chunk_line(storage: &Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+        used: UnsignedWord) -> FirstChunkLine
+        effects { read(storage), read(input), read(delimiter) }
+        requires used <= storage.len and to_natural(used) + to_natural(input.len) <= 18446744073709551615
+        requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+        requires byte_pattern_absent(byte_window(storage, 0, used), 13, 10)
+        ensures result.consumed <= input.len
+            and (if result.complete {
+                result.consumed > 0 and to_natural(used) + to_natural(result.consumed) >= 2
+                    and byte_pattern_absent(byte_concat(byte_window(storage, 0, used), byte_window(input, 0, result.consumed - 1)), 13, 10)
+                    and (if result.consumed >= 2 {
+                        same_bytes(input, result.consumed - 2, delimiter, 0, 2)
+                    } else {
+                        same_bytes(storage, used + result.consumed - 2, delimiter, 0, 2 - result.consumed)
+                            and same_bytes(input, 0, delimiter, 2 - result.consumed, result.consumed)
+                    })
+            } else {
+                result.consumed == input.len
+                    and byte_pattern_absent(byte_concat(byte_window(storage, 0, used), byte_window(input, 0, result.consumed)), 13, 10)
+            })
+        terminates
+    {
+        let mutable consumed: UnsignedWord = 0
+        while consumed < input.len
+            invariant consumed <= input.len
+            invariant byte_pattern_absent(byte_concat(byte_window(storage, 0, used), byte_window(input, 0, consumed)), 13, 10)
+            decreases input.len - consumed
+        {
+            let end = consumed + 1
+            if input[consumed] == '\n' {
+                if end >= 2 {
+                    if input[end - 2] == '\r' {
+                        proof {
+                            assert same_bytes(input, end - 2, delimiter, 0, 0)
+                            assert input[end - 2] == delimiter[0]
+                            assert same_bytes(input, end - 2, delimiter, 0, 1)
+                            assert input[end - 2 + 1] == delimiter[1]
+                            assert same_bytes(input, end - 2, delimiter, 0, 2)
+                        }
+                        return FirstChunkLine { consumed: end, complete: true }
+                    }
+                } else {
+                    proof { assert end == 1 }
+                    if used >= 1 and storage[used + end - 2] == '\r' {
+                        proof {
+                            assert same_bytes(storage, used + end - 2, delimiter, 0, 0)
+                            assert storage[used + end - 2] == delimiter[0]
+                            assert same_bytes(storage, used + end - 2, delimiter, 0, 1)
+                            assert same_bytes(input, end - 1, delimiter, 1, 0)
+                            assert input[end - 1] == delimiter[1]
+                            assert same_bytes(input, end - 1, delimiter, 1, 1)
+                        }
+                        return FirstChunkLine { consumed: end, complete: true }
+                    }
+                }
+            }
+            proof { assert byte_pattern_absent(byte_concat(byte_window(storage, 0, used), byte_window(input, 0, end)), 13, 10) }
+            consumed = end
+        }
+        FirstChunkLine { consumed: consumed, complete: false }
+    }
+
+    function append_first_chunk_line(storage: &mutable Slice<UInt8>, input: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+        used: UnsignedWord) -> FirstChunkLine
+    {
+        let step = scan_first_chunk_line(&storage, input, delimiter, used)
+        let end = copy_fragment(storage, used, input, step.consumed)
+        if step.complete {
+            if step.consumed >= 2 {
+                proof { assert same_bytes(storage, end - 2, delimiter, 0, 2) }
+            } else {
+                proof {
+                    assert step.consumed == 1 and end - 2 == used - 1
+                    assert same_bytes(storage, end - 2, delimiter, 0, 1)
+                    assert same_bytes(storage, used, delimiter, 1, 1)
+                    assert same_bytes(storage, end - 2, delimiter, 0, 2)
+                }
+            }
+            proof { assert byte_pattern_absent(byte_window(storage, 0, end - 1), 13, 10) }
+        } else {
+            proof { assert byte_pattern_absent(byte_window(storage, 0, end), 13, 10) }
+        }
+        step
+    }
+
+
+    function append_chunk_metadata_offer(storage: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+        delimiter: &Slice<UInt8>, used: UnsignedWord, framing: UnsignedWord) -> FirstChunkLine
+    {
+        let space = bounded_count(storage.len - used, framing)
+        let length = bounded_count(input.len, space)
+        append_first_chunk_line(storage, &input[0..length], delimiter, used)
+    }
+
+    private function step_first_chunk_line(cursor: &mutable ClientBodyCursor, line: &mutable Slice<UInt8>,
+        input: &Slice<UInt8>, delimiter: &Slice<UInt8>) -> ClientBodyStep
+        effects { read(cursor), write(cursor), read(line), write(line), read(input), read(delimiter) }
+        requires input.len > 0
+        requires cursor.line_used <= line.len
+        requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+        requires byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+        ensures result.consumed <= input.len and result.payload == 0 and cursor.body_left == old(cursor.body_left)
+            and to_natural(cursor.framing_left) + to_natural(result.consumed) == to_natural(old(cursor.framing_left))
+            and cursor.line_used <= line.len and byte_pattern_absent(byte_window(line, 0, cursor.line_used), 13, 10)
+            and (if result.line_copied {
+                result.consumed > 0 and to_natural(old(cursor.line_used)) + result.consumed <= line.len
+                    and same_bytes(line, 0, old(line), 0, old(cursor.line_used))
+                    and same_bytes(line, old(cursor.line_used), input, 0, result.consumed)
+                    and same_bytes(line, old(cursor.line_used) + result.consumed, old(line),
+                        old(cursor.line_used) + result.consumed, line.len - old(cursor.line_used) - result.consumed)
+                    and (if cursor.line_used == 0 {
+                        to_natural(old(cursor.line_used)) + result.consumed >= 2
+                            and line[old(cursor.line_used) + result.consumed - 2] == '\r'
+                            and line[old(cursor.line_used) + result.consumed - 1] == '\n'
+                            and byte_pattern_absent(byte_window(line, 0, old(cursor.line_used) + result.consumed - 1), 13, 10)
+                    } else { cursor.line_used == to_natural(old(cursor.line_used)) + result.consumed })
+            } else { result.consumed == 0 and unchanged(line) })
+        terminates
+    {
+        let used = cursor.line_used
+        if used == line.len or cursor.framing_left == 0 {
+            let stop = body_limit(cursor)
+            cursor.line_used = used
+            return stop
+        }
+        let step = append_chunk_metadata_offer(line, input, delimiter, used, cursor.framing_left)
+        let end = used + step.consumed
+        cursor.framing_left = cursor.framing_left - step.consumed
+        if step.complete {
+            proof {
+                assert same_bytes(line, end - 2, delimiter, 0, 2)
+                assert line[end - 2] == delimiter[0]
+                assert line[end - 1] == delimiter[1]
+                assert byte_pattern_absent(byte_window(line, 0, end - 1), 13, 10)
+            }
+            let decision = decide_chunk_metadata(&line[0..end], cursor.body_left, cursor.phase)
+            cursor.line_used = 0
+            cursor.line_match = 0
+            let status = chunk_metadata_status(apply_chunk_metadata(cursor, decision))
+            return ClientBodyStep { status: status, consumed: step.consumed, payload: 0, line_copied: true }
+        }
+        cursor.line_used = end
+        cursor.line_match = if end > 0 and line[end - 1] == '\r' { 1 } else { 0 }
+        if end == line.len or cursor.framing_left == 0 {
+            cursor.phase = BODY_LIMIT
+            return ClientBodyStep { status: ClientBodyLimit, consumed: step.consumed, payload: 0, line_copied: true }
+        }
+        ClientBodyStep { status: ClientBodyProgress, consumed: step.consumed, payload: 0, line_copied: true }
+    }
+
+    function step_chunk_body(
+        cursor: &mutable ClientBodyCursor, line: &mutable Slice<UInt8>, input: &Slice<UInt8>, eof: Bool,
+    ) -> ClientBodyStep {
+        if input.len == 0 {
+            if cursor.phase == BODY_DONE { return ClientBodyStep { status: ClientBodyFinished, consumed: 0, payload: 0, line_copied: false } }
+            if cursor.phase == BODY_LIMIT { return ClientBodyStep { status: ClientBodyLimit, consumed: 0, payload: 0, line_copied: false } }
+            if cursor.phase == BODY_INVALID { return ClientBodyStep { status: ClientBodyMalformed, consumed: 0, payload: 0, line_copied: false } }
+            if cursor.phase == BODY_TRUNCATED { return ClientBodyStep { status: ClientBodyTruncated, consumed: 0, payload: 0, line_copied: false } }
+            if eof == false { return ClientBodyStep { status: ClientBodyWaiting, consumed: 0, payload: 0, line_copied: false } }
+            if cursor.phase == BODY_CLOSE {
+                cursor.phase = BODY_DONE
+                return ClientBodyStep { status: ClientBodyFinished, consumed: 0, payload: 0, line_copied: false }
+            }
+            mark_chunk_truncated(cursor)
+            return ClientBodyStep { status: ClientBodyTruncated, consumed: 0, payload: 0, line_copied: false }
+        }
+        if reading_line(cursor.phase) {
+            let mutable delimiter: [UInt8; 2] = [0; 2]
+            delimiter[0] = '\r'
+            delimiter[1] = '\n'
+            return step_first_chunk_line(cursor, line, input, &delimiter)
+        }
+        if cursor.phase == BODY_CHUNK and cursor.remaining > 0 and cursor.remaining <= cursor.body_left {
+            let taken = take_chunk_payload(cursor, input.len)
+            cursor.line_used = 0
+            return taken
+        }
+        if cursor.phase == BODY_CR or cursor.phase == BODY_LF {
+            let taken = take_chunk_separator(cursor, input[0])
+            cursor.line_used = 0
+            return taken
+        }
+        let step = step_body(cursor, line, input, eof)
+        cursor.line_used = 0
+        step
+    }
+
+    private function ascii_digit(byte: UInt8) -> Bool terminates { byte >= '0' and byte <= '9' }
+
+    private function ascii_alphanumeric(byte: UInt8) -> Bool terminates {
+        let lowercase = ascii_lower(byte)
+        ascii_digit(lowercase) or (lowercase >= 'a' and lowercase <= 'z')
+    }
+
+    private function authority_host_end(input: &Slice<UInt8>) -> UnsignedWord
+        effects { read(input) }
+        ensures result <= input.len
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        while at < input.len
+            invariant at <= input.len
+            decreases to_natural(input.len) - to_natural(at)
+        {
+            let byte = input[at]
+            if byte != '-' and byte != '.' and ascii_alphanumeric(byte) == false { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function clean_ipv6_authority(input: &Slice<UInt8>) -> Bool
+        imports B = Bytes, H = Http effects { read(input) }
+        terminates
+    {
+        let mutable uri: [UInt8; 519] = [0; 519]
+        let scheme = B.copy(&mutable uri, 0, &"http://", 0, 7)
+        if scheme.ok == false { return false }
+        let authority = B.copy(&mutable uri, scheme.next, input, 0, input.len)
+        if authority.ok == false { return false }
+        let parsed = H.parse_request_target(&uri, 0, authority.next)
+        parsed.kind == AbsoluteTarget and parsed.authority_end == authority.next
+    }
+
+    private function clean_authority(input: &Slice<UInt8>) -> Bool effects { read(input) } terminates {
+        if input.len == 0 { return false }
+        if input[0] == '[' { return clean_ipv6_authority(input) }
+        if ascii_alphanumeric(input[0]) == false { return false }
+        let host = authority_host_end(input)
+        if host == input.len { return true }
+        if input[host] != ':' { return false }
+        let port = decimal_value(&input[host + 1..input.len])
+        port.valid and port.value <= 65535
+    }
+
+    private function origin_target(target: &Slice<UInt8>, method: ClientMethod) -> Bool
+        imports H = Http effects { read(target) }
+        terminates
+    {
+        let parsed = H.parse_request_target(target, 0, target.len)
+        parsed.kind == OriginTarget or (method == ClientOptions and parsed.kind == AsteriskTarget)
+    }
+
+    private function append_bytes(output: &mutable Slice<UInt8>, at: UnsignedWord, input: &Slice<UInt8>)
+        -> UnsignedWord imports B = Bytes effects { write(output), read(input) }
+        requires to_natural(at) + to_natural(input.len) <= to_natural(output.len)
+        ensures to_natural(result) == to_natural(at) + to_natural(input.len)
+        terminates
+    {
+        let copied = B.copy(output, at, input, 0, input.len)
+        copied.next
+    }
+
+    private function format_method(output: &mutable Slice<UInt8>, method: ClientMethod) -> UnsignedWord
+        effects { write(output) }
+        requires output.len >= 8
+        ensures result <= 8
+        terminates
+    {
+        match method {
+            ClientGet => append_bytes(output, 0, &"GET "),
+            ClientHead => append_bytes(output, 0, &"HEAD "),
+            ClientPost => append_bytes(output, 0, &"POST "),
+            ClientPut => append_bytes(output, 0, &"PUT "),
+            ClientPatch => append_bytes(output, 0, &"PATCH "),
+            ClientDelete => append_bytes(output, 0, &"DELETE "),
+            ClientOptions => append_bytes(output, 0, &"OPTIONS "),
+        }
+    }
+
+    private function format_decimal(output: &mutable Slice<UInt8>, value: UnsignedWord) -> UnsignedWord
+        effects { write(output) }
+        requires output.len >= 20
+        ensures result < 20
+        terminates
+    {
+        let mutable at: UnsignedWord = 20
+        let mutable rest = value
+        while at > 0
+            invariant at <= 20
+            decreases at
+        {
+            at = at - 1
+            output[at] = UInt8(48 + rest modulo 10)
+            rest = rest / 10
+            if rest == 0 { return at }
+        }
+        0
+    }
+
+    private function request_size(
+        capacity: UnsignedWord, method: UnsignedWord, target: UnsignedWord,
+        authority: UnsignedWord, length_field: UnsignedWord,
+    ) -> UnsignedWord
+        requires method <= 8 and length_field <= REQUEST_LENGTH_FIELD + 20
+        ensures result == 0 or (result <= capacity
+            and to_natural(result) == to_natural(method) + to_natural(target) + to_natural(authority)
+                + to_natural(length_field) + REQUEST_FIXED)
+        terminates
+    {
+        if target > capacity { return 0 }
+        let left = capacity - target
+        if authority > left { return 0 }
+        let fixed = method + length_field + REQUEST_FIXED
+        if fixed > left - authority { return 0 }
+        target + authority + fixed
+    }
+
+    private function emit_request_line(
+        output: &mutable Slice<UInt8>, method: &Slice<UInt8>, target: &Slice<UInt8>,
+    ) -> UnsignedWord effects { write(output), read(method), read(target) }
+        requires to_natural(method.len) + to_natural(target.len) + REQUEST_LINE_SUFFIX <= to_natural(output.len)
+        ensures to_natural(result) == to_natural(method.len) + to_natural(target.len) + REQUEST_LINE_SUFFIX
+        terminates
+    {
+        let at = append_bytes(output, 0, method)
+        let end = append_bytes(output, at, target)
+        append_bytes(output, end, &" HTTP/1.1\r\nHost: ")
+    }
+
+    private function emit_request_fields(
+        output: &mutable Slice<UInt8>, authority: &Slice<UInt8>, decimal: &Slice<UInt8>,
+    ) -> ()
+        effects { write(output), read(authority), read(decimal) }
+        requires to_natural(authority.len) + to_natural(decimal.len) + REQUEST_LENGTH_FIELD + REQUEST_CLOSE_FIELD
+            <= to_natural(output.len)
+        terminates
+    {
+        let at = append_bytes(output, 0, authority)
+        let length_at = append_bytes(output, at, &"\r\nContent-Length: ")
+        let length_end = append_bytes(output, length_at, decimal)
+        append_bytes(output, length_end, &"\r\nConnection: close\r\n");
+    }
+
+    private function emit_bodyless_fields(output: &mutable Slice<UInt8>, authority: &Slice<UInt8>) -> ()
+        effects { write(output), read(authority) }
+        requires to_natural(authority.len) + REQUEST_CLOSE_FIELD <= to_natural(output.len)
+        terminates
+    {
+        let at = append_bytes(output, 0, authority)
+        append_bytes(output, at, &"\r\nConnection: close\r\n");
+    }
+
+    private function request_has_length(method: ClientMethod, content_length: UnsignedWord) -> Bool terminates {
+        content_length > 0 or method == ClientPost or method == ClientPut or method == ClientPatch
+    }
+
+    function write_request_prefix(
+        output: &mutable Slice<UInt8>, method: ClientMethod, target: &Slice<UInt8>,
+        authority: &Slice<UInt8>, content_length: UnsignedWord,
+    ) -> UnsignedWord {
+        if origin_target(target, method) == false or clean_authority(authority) == false { return 0 }
+        let mutable spelling: [UInt8; 8] = [0; 8]
+        let mutable digits: [UInt8; 20] = [0; 20]
+        let method_length = format_method(&mutable spelling, method)
+        if request_has_length(method, content_length) == false {
+            let size = request_size(output.len, method_length, target.len, authority.len, 0)
+            if size == 0 { return 0 }
+            let line_end = emit_request_line(output, &spelling[0..method_length], target)
+            emit_bodyless_fields(&mutable output[line_end..size], authority)
+            return size
+        }
+        let digit_start = format_decimal(&mutable digits, content_length)
+        let length_field = REQUEST_LENGTH_FIELD + 20 - digit_start
+        let size = request_size(output.len, method_length, target.len, authority.len, length_field)
+        if size == 0 { return 0 }
+        let line_end = emit_request_line(output, &spelling[0..method_length], target)
+        emit_request_fields(&mutable output[line_end..size], authority, &digits[digit_start..20])
+        size
+    }
+
+    private function punctuation(byte: UInt8, allowed: &Slice<UInt8>) -> Bool effects { read(allowed) } terminates {
+        let mutable at: UnsignedWord = 0
+        while at < allowed.len
+            invariant at <= allowed.len
+            decreases to_natural(allowed.len) - to_natural(at)
+        {
+            if byte == allowed[at] { return true }
+            at = at + 1
+        }
+        false
+    }
+
+    private function field_token_valid(name: &Slice<UInt8>) -> Bool effects { read(name) } terminates {
+        if name.len == 0 { return false }
+        let mutable at: UnsignedWord = 0
+        while at < name.len
+            invariant at <= name.len
+            decreases to_natural(name.len) - to_natural(at)
+        {
+            let byte = name[at]
+            if ascii_alphanumeric(byte) == false and punctuation(byte, &"!#$%&'*+-.^_|~") == false {
+                if byte != 96 { return false }
+            };
+            at = at + 1
+        }
+        true
+    }
+
+    private function reserved_connection_field(name: &Slice<UInt8>) -> Bool effects { read(name) } terminates {
+        if field_name_is(name, &"connection") or field_name_is(name, &"upgrade") { return true }
+        if field_name_is(name, &"expect") or field_name_is(name, &"keep-alive") { return true }
+        field_name_is(name, &"proxy-connection")
+    }
+
+    private function reserved_request_field(name: &Slice<UInt8>) -> Bool effects { read(name) } terminates {
+        if field_name_is(name, &"host") or field_name_is(name, &"content-length") { return true }
+        if field_name_is(name, &"transfer-encoding") or field_name_is(name, &"trailer") { return true }
+        if field_name_is(name, &"te") { return true }
+        reserved_connection_field(name)
+    }
+
+    private function request_field_valid(name: &Slice<UInt8>, value: &Slice<UInt8>) -> Bool
+        effects { read(name), read(value) }
+        terminates
+    {
+        field_token_valid(name) and reserved_request_field(name) == false and field_value_valid(value)
+    }
+
+    private function emit_request_field(output: &mutable Slice<UInt8>, name: &Slice<UInt8>, value: &Slice<UInt8>)
+        -> UnsignedWord effects { write(output), read(name), read(value) }
+        requires to_natural(name.len) + to_natural(value.len) + 4 <= to_natural(output.len)
+        ensures to_natural(result) == to_natural(name.len) + to_natural(value.len) + 4
+        terminates
+    {
+        let at = append_bytes(output, 0, name)
+        let value_at = append_bytes(output, at, &": ")
+        let value_end = append_bytes(output, value_at, value)
+        append_bytes(output, value_end, &"\r\n")
+    }
+
+    function write_request_field(output: &mutable Slice<UInt8>, name: &Slice<UInt8>, value: &Slice<UInt8>)
+        -> UnsignedWord
+    {
+        if name.len > output.len { return 0 }
+        let left = output.len - name.len
+        if value.len > left or left - value.len < 4 { return 0 }
+        if request_field_valid(name, value) == false { return 0 }
+        emit_request_field(output, name, value)
+    }
+
+    function finish_request_head(output: &mutable Slice<UInt8>) -> UnsignedWord imports B = Bytes {
+        if output.len < 2 { return 0 }
+        let copied = B.copy(output, 0, &"\r\n", 0, 2)
+        copied.next
+    }
+}

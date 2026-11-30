@@ -1,0 +1,575 @@
+// Copyright Bret Taylor
+
+// Operands use the compiler's 16-byte slots. Runtime entry points and worker
+// thunks use SysV, with an aligned stack before each call.
+record Amd64ConcurrencyCalls {
+    functions: UnsignedWord,
+    next: UnsignedWord,
+}
+
+record Amd64ConcurrencyOperands {
+    operation: UnsignedWord,
+    first: UnsignedWord,
+    second: UnsignedWord,
+    third: UnsignedWord,
+}
+
+function amd64_concurrency_operation(operation: UnsignedWord) -> Bool {
+    operation == NATIVE_PARALLEL_EACH
+        or operation >= NATIVE_SPAWN_TASK and operation <= NATIVE_REQUEST_CANCELLATION
+        or native_channel_operation(operation) or native_mutex_operation(operation)
+}
+
+function amd64_concurrency_callback_operation(operation: UnsignedWord) -> Bool {
+    operation == NATIVE_SPAWN_TASK or operation == NATIVE_PARALLEL_EACH
+        or operation == NATIVE_MUTEX_CREATE or operation == NATIVE_MUTEX_UPDATE
+}
+
+function amd64_concurrency_call(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, target: UnsignedWord)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites) } {
+    if out.writing { calls[sites.next] = Amd64ElfCall { offset: out.position, target: target } }
+    sites.next = sites.next + 1
+    amd64_put(code, out, 5, 232)
+}
+
+function amd64_concurrency_host(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls,
+    used: &mutable Slice<UInt8>, slot: UnsignedWord)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used) } {
+    if out.writing == false { used[slot] = 1 }
+    amd64_concurrency_call(code, out, calls, sites, sites.functions + slot)
+}
+
+function amd64_concurrency_mov(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    into: UnsignedWord, source: UnsignedWord) -> () effects { write(code), read(out), write(out) } {
+    let rex = 72 + 4 * (source / 8) + into / 8
+    amd64_put(code, out, 3, rex + 256 * 137 + 65536 * (192 + 8 * (source modulo 8) + into modulo 8))
+}
+
+function amd64_concurrency_immediate(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    into: UnsignedWord, value: UnsignedWord) -> () effects { write(code), read(out), write(out) } {
+    amd64_put(code, out, 2, 72 + into / 8 + 256 * (184 + into modulo 8))
+    amd64_put(code, out, 8, value)
+}
+
+function amd64_concurrency_access(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    operation: UnsignedWord, register: UnsignedWord, base: UnsignedWord, offset: UnsignedWord)
+    -> () effects { write(code), read(out), write(out) } {
+    let rex = 72 + 4 * (register / 8) + base / 8
+    let modrm = 128 + 8 * (register modulo 8) + base modulo 8
+    amd64_put(code, out, 3, rex + 256 * operation + 65536 * modrm)
+    if base modulo 8 == 4 { amd64_put(code, out, 1, 36) }
+    amd64_put(code, out, 4, offset)
+}
+
+function amd64_concurrency_load(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    into: UnsignedWord, base: UnsignedWord, offset: UnsignedWord) -> () effects { write(code), read(out), write(out) } {
+    amd64_concurrency_access(code, out, 139, into, base, offset)
+}
+
+function amd64_concurrency_store(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    source: UnsignedWord, base: UnsignedWord, offset: UnsignedWord) -> () effects { write(code), read(out), write(out) } {
+    amd64_concurrency_access(code, out, 137, source, base, offset)
+}
+
+function amd64_concurrency_push(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    register: UnsignedWord) -> () effects { write(code), read(out), write(out) } {
+    amd64_put(code, out, 4, 149717832) // sub rsp, 8
+    if register >= 8 { amd64_put(code, out, 1, 65) }
+    amd64_put(code, out, 1, 80 + register modulo 8)
+}
+
+function amd64_concurrency_stack(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    bytes: UnsignedWord, reserve: Bool) -> () effects { write(code), read(out), write(out) } {
+    amd64_put(code, out, 3, if reserve { 15499592 } else { 12878152 })
+    amd64_put(code, out, 4, bytes)
+}
+
+function amd64_concurrency_test(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, register: UnsignedWord)
+    -> () effects { write(code), read(out), write(out) } {
+    amd64_put(code, out, 3, 72 + 5 * (register / 8) + 256 * 133 + 65536 * (192 + 9 * (register modulo 8)))
+}
+
+function amd64_concurrency_branch(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    condition: UnsignedWord) -> UnsignedWord effects { write(code), read(out), write(out) } {
+    if condition == 0 { amd64_put(code, out, 1, 233) }
+    else { amd64_put(code, out, 2, 15 + 256 * condition) };
+    let site = out.position
+    amd64_put(code, out, 4, 0)
+    site
+}
+
+function amd64_concurrency_patch(code: &mutable Slice<UInt8>, out: &Amd64Encoder,
+    site: UnsignedWord) -> () effects { write(code), read(out) } {
+    if out.writing and out.exhausted == false { elf_put(code, site, 4, amd64_elf_rel32(site + 4, out.position)) }
+}
+
+function amd64_concurrency_thunk(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    register: UnsignedWord) -> UnsignedWord effects { write(code), read(out), write(out) } {
+    // lea register, [rip + rel32]
+    amd64_put(code, out, 3, 72 + 4 * (register / 8) + 256 * 141 + 65536 * (5 + 8 * (register modulo 8)))
+    let site = out.position
+    amd64_put(code, out, 4, 0)
+    site
+}
+
+function amd64_concurrency_callback(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls,
+    target: UnsignedWord, parameters: UnsignedWord)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites) } {
+    amd64_concurrency_call(code, out, calls, sites, target)
+    amd64_drop_arguments(code, out, parameters)
+}
+
+function amd64_concurrency_spawn(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, used: &mutable Slice<UInt8>,
+    worker: UnsignedWord, inputs: UnsignedWord, shape: UnsignedWord)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used) } {
+    amd64_concurrency_stack(code, out, 16, true)
+    amd64_concurrency_immediate(code, out, 7, TASK_CONTEXT_BYTES)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_MAP)
+    amd64_concurrency_test(code, out, 0)
+    let map_failed = amd64_concurrency_branch(code, out, 132)
+    amd64_concurrency_store(code, out, 0, 4, 0)
+    let mutable i: UnsignedWord = 0
+    while i < inputs {
+        amd64_rsp_load(code, out, 1, 16 * (inputs - i))
+        amd64_concurrency_store(code, out, 1, 0, 8 * (TASK_INPUT_WORD + i))
+        i = i + 1
+    }
+    amd64_concurrency_mov(code, out, 6, 0)
+    let thunk = amd64_concurrency_thunk(code, out, 7)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_THREAD_SPAWN)
+    amd64_concurrency_test(code, out, 0)
+    let spawn_failed = amd64_concurrency_branch(code, out, 132)
+    amd64_rsp_load(code, out, 1, 0)
+    amd64_concurrency_store(code, out, 0, 1, 0)
+    amd64_concurrency_mov(code, out, 0, 1)
+    let succeeded = amd64_concurrency_branch(code, out, 0)
+    amd64_concurrency_patch(code, &out, spawn_failed)
+    amd64_rsp_load(code, out, 7, 0)
+    amd64_concurrency_immediate(code, out, 6, TASK_CONTEXT_BYTES)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_UNMAP)
+    amd64_concurrency_immediate(code, out, 0, 0)
+    amd64_concurrency_patch(code, &out, map_failed)
+    amd64_concurrency_patch(code, &out, succeeded)
+    amd64_drop_arguments(code, out, inputs + 1)
+    amd64_concurrency_push(code, out, 0)
+    let skip = amd64_concurrency_branch(code, out, 0)
+
+    amd64_concurrency_patch(code, &out, thunk)
+    amd64_concurrency_stack(code, out, 24, true)
+    amd64_concurrency_store(code, out, 7, 4, 0)
+    i = 0
+    while i < inputs {
+        amd64_concurrency_load(code, out, 0, 7, 8 * (TASK_INPUT_WORD + i))
+        amd64_concurrency_push(code, out, 0)
+        i = i + 1
+    }
+    let cancellable = shape >= TASK_CANCELLABLE
+    if cancellable {
+        amd64_concurrency_access(code, out, 141, 0, 7, TASK_CANCELLATION_OFFSET)
+        amd64_concurrency_push(code, out, 0)
+    };
+    amd64_concurrency_callback(code, out, calls, sites, worker, inputs + (if cancellable { 1 } else { 0 }))
+    amd64_rsp_load(code, out, 11, 0)
+    i = 0
+    while i < shape modulo TASK_CANCELLABLE {
+        amd64_concurrency_store(code, out, amd64_return_register(i), 11, 8 * (TASK_OUTPUT_WORD + i))
+        i = i + 1
+    }
+    amd64_concurrency_stack(code, out, 24, false)
+    amd64_put(code, out, 1, 195)
+    amd64_concurrency_patch(code, &out, skip)
+}
+
+function amd64_concurrency_join(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, used: &mutable Slice<UInt8>,
+    outputs: UnsignedWord) -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used) } {
+    amd64_rsp_load(code, out, 0, 0)
+    amd64_concurrency_load(code, out, 7, 0, 0)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_THREAD_JOIN)
+    amd64_rsp_load(code, out, 7, 0)
+    amd64_drop_arguments(code, out, 1)
+    let mutable i: UnsignedWord = 0
+    while i < outputs {
+        amd64_concurrency_load(code, out, 0, 7, 8 * (TASK_OUTPUT_WORD + i))
+        amd64_concurrency_push(code, out, 0)
+        i = i + 1
+    }
+    amd64_concurrency_immediate(code, out, 6, TASK_CONTEXT_BYTES)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_UNMAP)
+}
+
+function amd64_concurrency_cancel(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, operation: UnsignedWord)
+    -> () effects { write(code), read(out), write(out) } {
+    amd64_put(code, out, 5, AMD64_POP_RAX)
+    // Aligned x86-64 loads and stores supply acquire and release ordering.
+    if operation == NATIVE_CANCELLATION_REQUESTED {
+        amd64_concurrency_load(code, out, 0, 0, 0)
+        amd64_concurrency_push(code, out, 0)
+    } else {
+        amd64_concurrency_immediate(code, out, 1, 1)
+        amd64_concurrency_store(code, out, 1, 0, TASK_CANCELLATION_OFFSET)
+    };
+}
+
+function amd64_concurrency_parallel(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, used: &mutable Slice<UInt8>,
+    worker: UnsignedWord, shared: Bool)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used) } {
+    let width = if shared { 6 } else { 4 }
+    let pass = width - 2
+    let scratch: UnsignedWord = 48
+    amd64_concurrency_stack(code, out, scratch, true)
+    let mutable i: UnsignedWord = 0
+    while i < pass {
+        let operand = if i < 2 { i } else { i + 2 }
+        amd64_rsp_load(code, out, 0, scratch + 16 * (width - 1 - operand))
+        amd64_concurrency_store(code, out, 0, 4, 8 * i)
+        i = i + 1
+    }
+    amd64_concurrency_mov(code, out, 6, 4)
+    let thunk = amd64_concurrency_thunk(code, out, 7)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_THREAD_SPAWN)
+    amd64_concurrency_test(code, out, 0)
+    let failed = amd64_concurrency_branch(code, out, 132)
+    amd64_concurrency_store(code, out, 0, 4, 32)
+    amd64_concurrency_mov(code, out, 11, 4)
+    i = 0
+    while i < pass {
+        amd64_concurrency_load(code, out, 0, 11, scratch + 16 * (width - 3 - i))
+        amd64_concurrency_push(code, out, 0)
+        i = i + 1
+    }
+    amd64_concurrency_callback(code, out, calls, sites, worker, pass)
+    amd64_rsp_load(code, out, 7, 32)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_THREAD_JOIN)
+    amd64_concurrency_immediate(code, out, 0, 1)
+    amd64_concurrency_patch(code, &out, failed)
+    amd64_drop_arguments(code, out, width + scratch / 16)
+    amd64_concurrency_push(code, out, 0)
+    let skip = amd64_concurrency_branch(code, out, 0)
+
+    amd64_concurrency_patch(code, &out, thunk)
+    amd64_concurrency_stack(code, out, 8, true)
+    i = 0
+    while i < pass {
+        amd64_concurrency_load(code, out, 0, 7, 8 * i)
+        amd64_concurrency_push(code, out, 0)
+        i = i + 1
+    }
+    amd64_concurrency_callback(code, out, calls, sites, worker, pass)
+    amd64_concurrency_stack(code, out, 8, false)
+    amd64_put(code, out, 1, 195)
+    amd64_concurrency_patch(code, &out, skip)
+}
+
+function amd64_concurrency_channel_create(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, used: &mutable Slice<UInt8>,
+    stride: UnsignedWord) -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used) } {
+    amd64_rsp_load(code, out, 7, 0)
+    amd64_concurrency_immediate(code, out, 6, stride)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_CHANNEL_CREATE)
+    amd64_concurrency_test(code, out, 0)
+    let failed = amd64_concurrency_branch(code, out, 132)
+    amd64_concurrency_mov(code, out, 1, 2)
+    amd64_concurrency_mov(code, out, 6, 0)
+    amd64_concurrency_mov(code, out, 7, 2)
+    amd64_concurrency_mov(code, out, 2, 0)
+    amd64_concurrency_immediate(code, out, 0, 0)
+    let done = amd64_concurrency_branch(code, out, 0)
+    amd64_concurrency_patch(code, &out, failed)
+    amd64_concurrency_immediate(code, out, 0, 1)
+    amd64_concurrency_immediate(code, out, 1, 0)
+    amd64_concurrency_immediate(code, out, 6, 0)
+    amd64_concurrency_immediate(code, out, 7, 0)
+    amd64_concurrency_patch(code, &out, done)
+    amd64_drop_arguments(code, out, 1)
+    amd64_push_results(code, out, 5)
+}
+
+function amd64_concurrency_buffer_results(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    width: UnsignedWord, present: Bool, reverse: Bool) -> () effects { write(code), read(out), write(out) } {
+    let mutable i: UnsignedWord = 0
+    while i < width {
+        let into = amd64_return_register(i + 1)
+        if present {
+            amd64_rsp_load(code, out, into, 8 * (if reverse { MUTEX_CANDIDATE_WORDS - 1 - i } else { i }))
+        } else { amd64_concurrency_immediate(code, out, into, 0) };
+        i = i + 1
+    }
+}
+
+function amd64_concurrency_channel_payload(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, used: &mutable Slice<UInt8>,
+    send: Bool, stride: UnsignedWord, width: UnsignedWord)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used) } {
+    let scratch = (width + 1) / 2 * 16
+    amd64_concurrency_stack(code, out, scratch, true)
+    let payload = if send { width } else { 0 }
+    if send {
+        // Checked sends stage the payload before the endpoint descriptor.
+        let mutable i: UnsignedWord = 0
+        while i < width {
+            amd64_rsp_load(code, out, 0, scratch + 16 * (width + 1 - i))
+            amd64_concurrency_store(code, out, 0, 4, 8 * i)
+            i = i + 1
+        }
+    };
+    amd64_rsp_load(code, out, 7, scratch + 16)
+    amd64_rsp_load(code, out, 6, scratch)
+    amd64_concurrency_mov(code, out, 2, 4)
+    amd64_concurrency_immediate(code, out, 1, stride)
+    let slot = if send { AMD64_HOST_CHANNEL_SEND } else { AMD64_HOST_CHANNEL_RECEIVE }
+    amd64_concurrency_host(code, out, calls, sites, used, slot)
+    amd64_concurrency_test(code, out, 0)
+    let no_payload = amd64_concurrency_branch(code, out, if send { 132 } else { 133 })
+    amd64_concurrency_buffer_results(code, out, width, true, false)
+    let done = amd64_concurrency_branch(code, out, 0)
+    amd64_concurrency_patch(code, &out, no_payload)
+    amd64_concurrency_buffer_results(code, out, width, false, false)
+    amd64_concurrency_patch(code, &out, done)
+    amd64_drop_arguments(code, out, payload + 2 + scratch / 16)
+    amd64_push_results(code, out, width + 1)
+}
+
+function amd64_concurrency_channel_close(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, used: &mutable Slice<UInt8>,
+    operation: UnsignedWord, stride: UnsignedWord)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used) } {
+    amd64_rsp_load(code, out, 7, 16)
+    if operation != NATIVE_CHANNEL_CLOSE_RECEIVER {
+        // Aligned x86-64 stores release all earlier payload writes.
+        amd64_concurrency_immediate(code, out, 0, 1)
+        let offset = if operation == NATIVE_CHANNEL_REQUEST_CLOSE { CHANNEL_RECEIVER_CLOSING } else { CHANNEL_SENDER_CLOSED }
+        amd64_concurrency_store(code, out, 0, 7, offset)
+        amd64_drop_arguments(code, out, 2)
+        return
+    }
+    amd64_rsp_load(code, out, 6, 0)
+    amd64_concurrency_immediate(code, out, 2, stride)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_CHANNEL_RECLAIM)
+    amd64_concurrency_test(code, out, 0)
+    let reclaimed = amd64_concurrency_branch(code, out, 132)
+    amd64_rsp_load(code, out, 2, 16)
+    amd64_rsp_load(code, out, 1, 0)
+    let done = amd64_concurrency_branch(code, out, 0)
+    amd64_concurrency_patch(code, &out, reclaimed)
+    amd64_concurrency_immediate(code, out, 2, 0)
+    amd64_concurrency_immediate(code, out, 1, 0)
+    amd64_concurrency_patch(code, &out, done)
+    amd64_drop_arguments(code, out, 2)
+    amd64_push_results(code, out, 3)
+}
+
+function amd64_concurrency_channel(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, used: &mutable Slice<UInt8>,
+    operation: UnsignedWord, element: UnsignedWord, width: UnsignedWord)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used) } {
+    let stride = channel_stride(element)
+    if operation == NATIVE_CHANNEL_CREATE {
+        amd64_concurrency_channel_create(code, out, calls, sites, used, stride)
+    } else if operation == NATIVE_CHANNEL_SEND or operation == NATIVE_CHANNEL_RECEIVE {
+        amd64_concurrency_channel_payload(code, out, calls, sites, used, operation == NATIVE_CHANNEL_SEND, stride, width)
+    } else {
+        amd64_concurrency_channel_close(code, out, calls, sites, used, operation, stride)
+    };
+}
+
+const AMD64_MUTEX_SCRATCH: UnsignedWord = MUTEX_CANDIDATE_BYTES + 16
+const AMD64_MUTEX_HANDLE: UnsignedWord = MUTEX_CANDIDATE_BYTES
+const AMD64_MUTEX_OUTCOME: UnsignedWord = MUTEX_CANDIDATE_BYTES + 8
+
+function amd64_concurrency_candidate_copy(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    width: UnsignedWord, write_state: Bool) -> () effects { write(code), read(out), write(out) } {
+    let mutable i: UnsignedWord = 0
+    while i < width {
+        let shared = 8 * (MUTEX_STATE_WORD + i)
+        let local = 8 * (MUTEX_CANDIDATE_WORDS - 1 - i)
+        if write_state {
+            amd64_rsp_load(code, out, 0, local)
+            amd64_concurrency_store(code, out, 0, 2, shared)
+        } else {
+            amd64_concurrency_load(code, out, 0, 2, shared)
+            amd64_concurrency_store(code, out, 0, 4, local)
+        };
+        i = i + 1
+    }
+}
+
+function amd64_concurrency_mutex_callback(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, target: UnsignedWord)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites) } {
+    // Field zero is at the highest address of the private candidate.
+    amd64_concurrency_access(code, out, 141, 0, 4, MUTEX_CANDIDATE_BYTES - 8)
+    amd64_concurrency_push(code, out, 0)
+    amd64_concurrency_callback(code, out, calls, sites, target, 1)
+}
+
+function amd64_concurrency_mutex_create(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, used: &mutable Slice<UInt8>,
+    predicate: UnsignedWord, width: UnsignedWord)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used) } {
+    amd64_concurrency_stack(code, out, MUTEX_CANDIDATE_BYTES, true)
+    let mutable i: UnsignedWord = 0
+    while i < width {
+        amd64_rsp_load(code, out, 0, MUTEX_CANDIDATE_BYTES + 16 * (width - 1 - i))
+        amd64_concurrency_store(code, out, 0, 4, (MUTEX_CANDIDATE_WORDS - 1 - i) * 8)
+        i = i + 1
+    }
+    amd64_concurrency_mutex_callback(code, out, calls, sites, predicate)
+    amd64_concurrency_test(code, out, 0)
+    let invalid = amd64_concurrency_branch(code, out, 132)
+    amd64_concurrency_immediate(code, out, 7, MUTEX_CONTEXT_BYTES)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_MAP)
+    amd64_concurrency_test(code, out, 0)
+    let unavailable = amd64_concurrency_branch(code, out, 132)
+    amd64_concurrency_mov(code, out, 2, 0)
+    amd64_concurrency_immediate(code, out, 0, 1)
+    amd64_concurrency_store(code, out, 0, 2, 8 * MUTEX_REFS_WORD)
+    let thunk = amd64_concurrency_thunk(code, out, 0)
+    amd64_concurrency_store(code, out, 0, 2, 8 * MUTEX_INVARIANT_WORD)
+    amd64_concurrency_candidate_copy(code, out, width, true)
+    amd64_concurrency_immediate(code, out, 0, 0)
+    let created = amd64_concurrency_branch(code, out, 0)
+    amd64_concurrency_patch(code, &out, invalid)
+    amd64_concurrency_immediate(code, out, 2, MUTEX_INVARIANT_REJECTED)
+    let rejected = amd64_concurrency_branch(code, out, 0)
+    amd64_concurrency_patch(code, &out, unavailable)
+    amd64_concurrency_immediate(code, out, 2, MUTEX_ALLOCATION_FAILED)
+    amd64_concurrency_patch(code, &out, rejected)
+    amd64_concurrency_immediate(code, out, 0, 1)
+    amd64_concurrency_patch(code, &out, created)
+    amd64_drop_arguments(code, out, width + MUTEX_CANDIDATE_BYTES / 16)
+    amd64_push_results(code, out, 2)
+    let skip = amd64_concurrency_branch(code, out, 0)
+
+    amd64_concurrency_patch(code, &out, thunk)
+    amd64_concurrency_stack(code, out, 8, true)
+    amd64_concurrency_push(code, out, 7)
+    amd64_concurrency_callback(code, out, calls, sites, predicate, 1)
+    amd64_concurrency_stack(code, out, 8, false)
+    amd64_put(code, out, 1, 195)
+    amd64_concurrency_patch(code, &out, skip)
+}
+
+function amd64_concurrency_mutex_candidate(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, used: &mutable Slice<UInt8>,
+    operation: UnsignedWord, worker: UnsignedWord, width: UnsignedWord)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used) } {
+    let update = operation == NATIVE_MUTEX_UPDATE
+    amd64_rsp_load(code, out, 7, 0)
+    amd64_concurrency_stack(code, out, AMD64_MUTEX_SCRATCH, true)
+    amd64_concurrency_store(code, out, 7, 4, AMD64_MUTEX_HANDLE)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_MUTEX_TRY_LOCK)
+    amd64_concurrency_test(code, out, 0)
+    let busy = amd64_concurrency_branch(code, out, 132)
+    amd64_rsp_load(code, out, 2, AMD64_MUTEX_HANDLE)
+    amd64_concurrency_candidate_copy(code, out, width, false)
+    if update {
+        amd64_concurrency_mutex_callback(code, out, calls, sites, worker)
+        amd64_rsp_load(code, out, 2, AMD64_MUTEX_HANDLE)
+        amd64_concurrency_access(code, out, 141, 7, 4, MUTEX_CANDIDATE_BYTES - 8)
+        // Call the constructor's predicate through the private SysV thunk.
+        amd64_concurrency_load(code, out, 0, 2, 8 * MUTEX_INVARIANT_WORD)
+        amd64_put(code, out, 2, 53503) // call rax
+        amd64_concurrency_test(code, out, 0)
+        let invalid = amd64_concurrency_branch(code, out, 132)
+        amd64_rsp_load(code, out, 2, AMD64_MUTEX_HANDLE)
+        amd64_concurrency_candidate_copy(code, out, width, true)
+        amd64_concurrency_immediate(code, out, 0, MUTEX_UPDATED)
+        let outcome = amd64_concurrency_branch(code, out, 0)
+        amd64_concurrency_patch(code, &out, invalid)
+        amd64_concurrency_immediate(code, out, 0, MUTEX_REJECTED)
+        amd64_concurrency_patch(code, &out, outcome)
+        amd64_concurrency_store(code, out, 0, 4, AMD64_MUTEX_OUTCOME)
+    };
+    amd64_rsp_load(code, out, 7, AMD64_MUTEX_HANDLE)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_MUTEX_UNLOCK)
+    if update { amd64_rsp_load(code, out, 0, AMD64_MUTEX_OUTCOME) }
+    else {
+        amd64_concurrency_immediate(code, out, 0, 1)
+        amd64_concurrency_buffer_results(code, out, width, true, true)
+    };
+    let done = amd64_concurrency_branch(code, out, 0)
+    amd64_concurrency_patch(code, &out, busy)
+    amd64_concurrency_immediate(code, out, 0, if update { MUTEX_BUSY } else { 0 })
+    if update == false { amd64_concurrency_buffer_results(code, out, width, false, true) };
+    amd64_concurrency_patch(code, &out, done)
+    amd64_drop_arguments(code, out, 1 + AMD64_MUTEX_SCRATCH / 16)
+    amd64_push_results(code, out, if update { 1 } else { width + 1 })
+}
+
+function amd64_concurrency_mutex_share(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, used: &mutable Slice<UInt8>)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used) } {
+    amd64_rsp_load(code, out, 7, 0)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_MUTEX_TRY_LOCK)
+    amd64_concurrency_test(code, out, 0)
+    let busy = amd64_concurrency_branch(code, out, 132)
+    amd64_rsp_load(code, out, 7, 0)
+    amd64_concurrency_load(code, out, 0, 7, 8 * MUTEX_REFS_WORD)
+    amd64_put(code, out, 3, 12648264) // inc rax
+    let overflow = amd64_concurrency_branch(code, out, 132)
+    amd64_concurrency_store(code, out, 0, 7, 8 * MUTEX_REFS_WORD)
+    amd64_concurrency_immediate(code, out, 0, 1)
+    amd64_concurrency_patch(code, &out, overflow)
+    amd64_concurrency_store(code, out, 0, 4, 8)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_MUTEX_UNLOCK)
+    amd64_rsp_load(code, out, 0, 8)
+    amd64_concurrency_test(code, out, 0)
+    let none = amd64_concurrency_branch(code, out, 132)
+    amd64_rsp_load(code, out, 2, 0)
+    let done = amd64_concurrency_branch(code, out, 0)
+    amd64_concurrency_patch(code, &out, busy)
+    amd64_concurrency_patch(code, &out, none)
+    amd64_concurrency_immediate(code, out, 2, 0)
+    amd64_concurrency_patch(code, &out, done)
+    amd64_drop_arguments(code, out, 1)
+    amd64_push_results(code, out, 2)
+}
+
+function amd64_concurrency_mutex_release(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, used: &mutable Slice<UInt8>)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used) } {
+    amd64_rsp_load(code, out, 7, 0)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_MUTEX_LOCK)
+    amd64_rsp_load(code, out, 7, 0)
+    amd64_concurrency_load(code, out, 0, 7, 8 * MUTEX_REFS_WORD)
+    amd64_put(code, out, 3, 13172552) // dec rax
+    amd64_concurrency_store(code, out, 0, 7, 8 * MUTEX_REFS_WORD)
+    amd64_concurrency_store(code, out, 0, 4, 8)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_MUTEX_UNLOCK)
+    amd64_rsp_load(code, out, 0, 8)
+    amd64_concurrency_test(code, out, 0)
+    let live = amd64_concurrency_branch(code, out, 133)
+    amd64_rsp_load(code, out, 7, 0)
+    amd64_concurrency_immediate(code, out, 6, MUTEX_CONTEXT_BYTES)
+    amd64_concurrency_host(code, out, calls, sites, used, AMD64_HOST_UNMAP)
+    amd64_concurrency_patch(code, &out, live)
+    amd64_drop_arguments(code, out, 1)
+}
+
+function amd64_concurrency_emit(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    calls: &mutable Slice<Amd64ElfCall>, sites: &mutable Amd64ConcurrencyCalls, used: &mutable Slice<UInt8>,
+    operands: &Amd64ConcurrencyOperands)
+    -> () effects { write(code), read(out), write(out), write(calls), read(sites), write(sites), write(used), read(operands) } {
+    let operation = operands.operation
+    let first = operands.first
+    let second = operands.second
+    let third = operands.third
+    if operation == NATIVE_SPAWN_TASK { amd64_concurrency_spawn(code, out, calls, sites, used, first, second, third) }
+    else if operation == NATIVE_JOIN_TASK { amd64_concurrency_join(code, out, calls, sites, used, first) }
+    else if operation == NATIVE_PARALLEL_EACH { amd64_concurrency_parallel(code, out, calls, sites, used, first, third != 0) }
+    else if native_channel_operation(operation) {
+        amd64_concurrency_channel(code, out, calls, sites, used, operation, first, second)
+    } else if operation == NATIVE_MUTEX_CREATE {
+        amd64_concurrency_mutex_create(code, out, calls, sites, used, first, record_storage_width(second))
+    } else if operation == NATIVE_MUTEX_UPDATE or operation == NATIVE_MUTEX_SNAPSHOT {
+        amd64_concurrency_mutex_candidate(code, out, calls, sites, used, operation, first, record_storage_width(second))
+    } else if operation == NATIVE_MUTEX_SHARE { amd64_concurrency_mutex_share(code, out, calls, sites, used) }
+    else if operation == NATIVE_MUTEX_RELEASE { amd64_concurrency_mutex_release(code, out, calls, sites, used) }
+    else { amd64_concurrency_cancel(code, out, operation) };
+}

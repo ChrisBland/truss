@@ -1,0 +1,112 @@
+const MAX_FIELD_LENGTH: UInt32 = 2147483647
+const NULL_FIELD_LENGTH: UInt32 = 4294967295
+
+enum ReadyStatus { ReadyIdle, ReadyInTransaction, ReadyFailedTransaction, InvalidReadyStatus }
+
+record ErrorFieldSpan { code: UInt8, start: UnsignedWord, end: UnsignedWord, next: UnsignedWord }
+enum ErrorStep { ErrorEnd, ErrorMalformed, ErrorValueLimit, ErrorField(ErrorFieldSpan) }
+
+enum RowHeader { MalformedRowHeader, RowColumnLimit(UInt16), RowColumns(UInt16) }
+record RowValueSpan { start: UnsignedWord, end: UnsignedWord }
+
+enum RowValue {
+    InvalidRowOffset,
+    InvalidRowLength(UInt32),
+    RowValueLimit(UInt32),
+    MissingRowValue(UInt32),
+    NullRowValue(UnsignedWord),
+    RowBytes(RowValueSpan),
+}
+
+record RowExtent { columns: UInt16, end: UnsignedWord }
+enum RowShape { MalformedRow, RowColumnsExceedLimit, RowBytesExceedLimit, RowComplete(RowExtent) }
+
+contract PostgresMessages {
+    // Interpret the one-byte payload of a ReadyForQuery frame.
+    function ready_status(input: &Slice<UInt8>) -> ReadyStatus effects { read(input) }
+        ensures match result {
+            ReadyIdle => input.len == 1 and input[0] == 73,
+            ReadyInTransaction => input.len == 1 and input[0] == 84,
+            ReadyFailedTransaction => input.len == 1 and input[0] == 69,
+            InvalidReadyStatus => if input.len == 1 { input[0] != 73 and input[0] != 84 and input[0] != 69 }
+                else { true },
+        }
+        terminates
+
+    // Read one field at the beginning or the cursor of a previous field.
+    // The value excludes its NUL and the budget counts value bytes only.
+    function error_field(input: &Slice<UInt8>, at: UnsignedWord, max_value: UnsignedWord) -> ErrorStep
+        effects { read(input) }
+        ensures match result {
+            ErrorEnd => at > 0 and at < input.len and at + 1 == input.len and input[at] == 0,
+            ErrorMalformed => true,
+            ErrorValueLimit => at < input.len and input[at] != 0
+                and to_natural(input.len) > to_natural(at) + to_natural(max_value) + 2,
+            ErrorField(field) => at < input.len and field.code == input[at] and field.code != 0
+                and field.start == at + 1 and field.start <= field.end and field.end < input.len
+                and field.end - field.start <= max_value and field.next == field.end + 1 and input[field.end] == 0
+                and forall(value_index, field.end - field.start, input[field.start + value_index] != 0),
+        }
+        terminates
+
+    // Check the advertised count and the minimum space for its length fields.
+    function row_header(input: &Slice<UInt8>, max_columns: UInt16) -> RowHeader effects { read(input) }
+        ensures match result {
+            MalformedRowHeader => if input.len < 2 { true } else {
+                2 + 4 * (256 * to_natural(input[0]) + to_natural(input[1])) > to_natural(input.len)
+            },
+            RowColumnLimit(count) => input.len >= 2 and count > max_columns
+                and to_natural(count) == 256 * to_natural(input[0]) + to_natural(input[1])
+                and 2 + 4 * to_natural(count) <= to_natural(input.len),
+            RowColumns(count) => input.len >= 2 and count <= max_columns
+                and to_natural(count) == 256 * to_natural(input[0]) + to_natural(input[1])
+                and 2 + 4 * to_natural(count) <= to_natural(input.len),
+        }
+        terminates
+
+    // Read the raw network-order length bits at a checked field offset.
+    function read_row_length(input: &Slice<UInt8>, at: UnsignedWord) -> UInt32 effects { read(input) }
+        requires to_natural(at) + 4 <= to_natural(input.len)
+        ensures to_natural(result) == 16777216 * to_natural(input[at]) + 65536 * to_natural(input[at + 1])
+            + 256 * to_natural(input[at + 2]) + to_natural(input[at + 3])
+        terminates
+
+    // Read a value cursor within a DataRow payload. An empty value is a
+    // zero-length RowBytes span. A NULL value yields its next cursor alone.
+    function row_value(input: &Slice<UInt8>, at: UnsignedWord, max_value: UInt32) -> RowValue
+        effects { read(input) }
+        ensures match result {
+            InvalidRowOffset => at < 2 or to_natural(at) + 4 > to_natural(input.len),
+            InvalidRowLength(length) => at >= 2 and to_natural(at) + 4 <= to_natural(input.len)
+                and length > MAX_FIELD_LENGTH and length < NULL_FIELD_LENGTH,
+            RowValueLimit(length) => at >= 2 and to_natural(at) + 4 <= to_natural(input.len)
+                and length <= MAX_FIELD_LENGTH and length > max_value,
+            MissingRowValue(length) => at >= 2 and to_natural(at) + 4 <= to_natural(input.len)
+                and length <= MAX_FIELD_LENGTH and length <= max_value
+                and to_natural(at) + 4 + to_natural(length) > to_natural(input.len),
+            NullRowValue(next) => at >= 2 and to_natural(next) == to_natural(at) + 4 and next <= input.len
+                and to_natural(NULL_FIELD_LENGTH) == 16777216 * to_natural(input[at])
+                    + 65536 * to_natural(input[at + 1]) + 256 * to_natural(input[at + 2]) + to_natural(input[at + 3]),
+            RowBytes(value) => at >= 2 and to_natural(value.start) == to_natural(at) + 4
+                and value.start <= value.end and value.end <= input.len
+                and value.end - value.start <= MAX_FIELD_LENGTH and value.end - value.start <= max_value
+                and to_natural(value.end) - to_natural(value.start) == 16777216 * to_natural(input[at])
+                    + 65536 * to_natural(input[at + 1]) + 256 * to_natural(input[at + 2]) + to_natural(input[at + 3]),
+        }
+        terminates
+
+    // Check an entire DataRow payload. A complete row has exactly the
+    // advertised number of fields and no extra trailing bytes.
+    function validate_row(input: &Slice<UInt8>, max_columns: UInt16, max_value: UInt32) -> RowShape
+        effects { read(input) }
+        ensures match result {
+            MalformedRow => true,
+            RowColumnsExceedLimit => input.len >= 2
+                and 256 * to_natural(input[0]) + to_natural(input[1]) > to_natural(max_columns),
+            RowBytesExceedLimit => input.len >= 2,
+            RowComplete(extent) => input.len >= 2 and extent.columns <= max_columns and extent.end == input.len
+                and 2 + 4 * to_natural(extent.columns) <= to_natural(extent.end)
+                and to_natural(extent.columns) == 256 * to_natural(input[0]) + to_natural(input[1]),
+        }
+        terminates
+}

@@ -1,0 +1,75 @@
+enum ResponseOutcome { ResponseWaiting, ResponseHeadLimit, ResponseInvalid, ResponseBodyLimit, ResponseInformational, ResponseReady }
+enum ResponseFraming { NoResponseFraming, ResponseNoBody, ResponseFixedBody, ResponseChunkedBody, ResponseCloseBody }
+enum BodyOutcome { BodyWaiting, BodyProgress, BodyData, BodyFinished, BodyMalformed, BodyTruncated, BodyLimit }
+
+enum RequestMethod { RequestGet, RequestHead, RequestPost, RequestPut, RequestPatch, RequestDelete, RequestOptions }
+
+record ResponsePlan {
+    outcome: ResponseOutcome,
+    head_bytes: UnsignedWord,
+    status: UInt16,
+    minor: UInt8,
+    framing: ResponseFraming,
+    length: UnsignedWord,
+    body_limit: UnsignedWord,
+    reuse_candidate: Bool,
+}
+
+record ResponseBodyCursor {
+    phase: UInt8,
+    remaining: UnsignedWord,
+    body_left: UnsignedWord,
+    framing_left: UnsignedWord,
+    line_used: UnsignedWord,
+    line_match: UInt8,
+}
+
+record ResponseBodyStep { outcome: BodyOutcome, consumed: UnsignedWord, payload: UnsignedWord }
+
+contract HttpTransport {
+    // Write a complete request head for a single-exchange connection.
+    function write_closing_request(output: &mutable Slice<UInt8>, method: RequestMethod, target: &Slice<UInt8>,
+        authority: &Slice<UInt8>, content_length: UnsignedWord) -> UnsignedWord
+        effects { write(output), read(target), read(authority) }
+        ensures result <= output.len
+        terminates
+
+    // Inspect the first response head in a contiguous receive window.
+    function inspect_response(input: &Slice<UInt8>, head_only: Bool, request_closes: Bool,
+        max_head: UnsignedWord, max_body: UnsignedWord) -> ResponsePlan
+        effects { read(input) }
+        ensures result.minor <= 1 and result.head_bytes <= input.len and result.head_bytes <= max_head
+            and result.length <= max_body and result.body_limit <= max_body
+            and (match result.framing {
+                NoResponseFraming => result.reuse_candidate == false,
+                ResponseNoBody => true,
+                ResponseFixedBody => true,
+                ResponseChunkedBody => true,
+                ResponseCloseBody => result.reuse_candidate == false,
+            })
+        and (if result.reuse_candidate { request_closes == false and result.head_bytes >= 4 } else { true })
+        terminates
+
+    function begin_body(plan: &ResponsePlan, max_framing: UnsignedWord) -> ResponseBodyCursor
+        effects { read(plan) }
+        ensures result.body_left == plan.body_limit and result.framing_left == max_framing
+            and result.line_used == 0 and result.line_match == 0
+        terminates
+
+    // The reported payload is the initial prefix of the offered input.
+    function receive_body(cursor: &mutable ResponseBodyCursor, line: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+        eof: Bool) -> ResponseBodyStep
+        effects { read(cursor), write(cursor), read(line), write(line), read(input) }
+        ensures result.payload <= result.consumed and result.consumed <= input.len
+            and to_natural(cursor.body_left) + result.payload == to_natural(old(cursor.body_left))
+            and to_natural(cursor.framing_left) + result.consumed
+            == to_natural(old(cursor.framing_left)) + result.payload
+        terminates
+
+    // The caller supplies completion of the response body and the current
+    // transport state. The sequential driver retires unexpected unread bytes.
+    function can_reuse(plan: &ResponsePlan, drained: Bool, connected: Bool, unread: UnsignedWord) -> Bool
+        effects { read(plan) }
+        ensures result == (plan.reuse_candidate and drained and connected and unread == 0)
+        terminates
+}

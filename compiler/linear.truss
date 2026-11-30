@@ -1,0 +1,664 @@
+// Copyright Bret Taylor
+
+// A bounded implication checker for affine inequalities over integers.
+// Each row states constant + sum(coefficient * symbol) >= 0. The solver
+// uses Fourier–Motzkin elimination on the premises and the negated goal.
+// Replay recomputes every certificate row from its referenced parents.
+const LINEAR_SYMBOLS: UnsignedWord = 128
+const LINEAR_ROWS: UnsignedWord = 256
+// Failure status only; accepted derivations and certificate bytes are unchanged.
+const LINEAR_DERIVATION_BUDGET: UInt8 = 3
+const LINEAR_PAIR_BUDGET: UnsignedWord = 16384
+const LINEAR_MAX_STEPS: UnsignedWord = LINEAR_PAIR_BUDGET + LINEAR_ROWS + 1
+const LINEAR_CERTIFICATE_WORDS: UnsignedWord = LINEAR_MAX_STEPS + 1
+const LINEAR_ROW_WORDS: UnsignedWord = 2 * (LINEAR_SYMBOLS + 1)
+const LINEAR_SCRATCH_ROW: UnsignedWord = 2 * LINEAR_ROWS
+const LINEAR_ARENA_ROWS: UnsignedWord = LINEAR_SCRATCH_ROW + 1
+const LINEAR_ROW_IDS: UnsignedWord = LINEAR_ARENA_ROWS * LINEAR_ROW_WORDS
+const LINEAR_ROW_FINGERPRINTS: UnsignedWord = LINEAR_ROW_IDS + LINEAR_ARENA_ROWS
+const LINEAR_PIVOT_COUNTS: UnsignedWord = LINEAR_ROW_FINGERPRINTS + LINEAR_ARENA_ROWS
+const LINEAR_ROW_INDICES: UnsignedWord = LINEAR_PIVOT_COUNTS + LINEAR_SYMBOLS
+const LINEAR_FREE_ROWS: UnsignedWord = LINEAR_ROW_INDICES + 2 * LINEAR_ROWS
+const LINEAR_FREE_COUNT: UnsignedWord = LINEAR_FREE_ROWS + 2 * LINEAR_ROWS
+const LINEAR_ROW_CURSOR: UnsignedWord = LINEAR_FREE_COUNT + 1
+const LINEAR_ARENA_WORDS: UnsignedWord = LINEAR_ROW_CURSOR + 1
+// Each sign has its own lane, with at most LINEAR_ROWS contributors.
+const LINEAR_PIVOT_COUNT_RADIX: UnsignedWord = 65536
+
+// The certificate starts with a step count. Each step is a premise index,
+// the negated goal, or a pair of earlier steps
+// with a pivot column. Replay derives positive weights from the pivot.
+const LINEAR_NEGATED_GOAL: UnsignedWord = LINEAR_ROWS
+const LINEAR_COMBINATION: UnsignedWord = LINEAR_NEGATED_GOAL + 1
+const LINEAR_STEP_INDEX_RADIX: UnsignedWord = 32768
+const LINEAR_STEP_PAIR_RADIX: UnsignedWord = LINEAR_STEP_INDEX_RADIX * LINEAR_STEP_INDEX_RADIX
+const LINEAR_REPLAY_REF_RADIX: UnsignedWord = 65536
+const LINEAR_SMALL_REPLAY_ROWS: UnsignedWord = 64
+const LINEAR_SMALL_REPLAY_STEPS: UnsignedWord = 512
+const LINEAR_SMALL_REPLAY_WORDS: UnsignedWord = LINEAR_SMALL_REPLAY_ROWS * LINEAR_ROW_WORDS
+
+record LinearRows {
+    start: UnsignedWord,
+    count: UnsignedWord,
+    symbols: UnsignedWord,
+    steps: UnsignedWord,
+}
+
+record LinearPivot {
+    column: UnsignedWord,
+    pairs: UnsignedWord,
+}
+
+record LinearDerivation {
+    steps: UnsignedWord,
+    status: UInt8,
+}
+
+record LinearWeights {
+    left_low: UnsignedWord,
+    left_high: UnsignedWord,
+    right_low: UnsignedWord,
+    right_high: UnsignedWord,
+    valid: Bool,
+}
+
+// Rows use a fixed stride. Column zero is the constant and column s + 1
+// is the coefficient of symbol s. Each column occupies two words.
+function linear_coefficient(
+    rows: &Slice<UnsignedWord>, row: UnsignedWord, column: UnsignedWord,
+) -> ProofInteger effects { read(rows) } {
+    let at = row * LINEAR_ROW_WORDS + 2 * column
+    ProofInteger { low: rows[at], high: rows[at + 1], valid: true }
+}
+
+function linear_set_coefficient(
+    rows: &mutable Slice<UnsignedWord>, row: UnsignedWord, column: UnsignedWord, value: ProofInteger,
+) -> Bool effects { write(rows) } {
+    if value.valid == false { return false }
+    let at = row * LINEAR_ROW_WORDS + 2 * column
+    rows[at] = value.low
+    rows[at + 1] = value.high
+    true
+}
+
+function linear_copy_row(
+    rows: &mutable Slice<UnsignedWord>, row: UnsignedWord, input: &Slice<UnsignedWord>,
+    source: UnsignedWord, symbols: UnsignedWord,
+) -> () effects { write(rows), read(input) } {
+    let mutable destination = row * LINEAR_ROW_WORDS
+    let mutable at = source * LINEAR_ROW_WORDS
+    let end = at + 2 * (symbols + 1)
+    while at < end {
+        rows[destination] = input[at]
+        rows[destination + 1] = input[at + 1]
+        destination = destination + 2
+        at = at + 2
+    }
+}
+
+function linear_same_row(
+    rows: &Slice<UnsignedWord>, left: UnsignedWord, right: UnsignedWord, symbols: UnsignedWord,
+) -> Bool effects { read(rows) } {
+    let first = left * LINEAR_ROW_WORDS
+    let second = right * LINEAR_ROW_WORDS
+    let end = 2 * (symbols + 1)
+    let mutable cell: UnsignedWord = 0
+    while cell < end {
+        if rows[first + cell] != rows[second + cell] { return false }
+        cell = cell + 1
+    }
+    true
+}
+
+// Use this only to rule out duplicates. A hit still needs exact row equality.
+function linear_row_fingerprint(rows: &Slice<UnsignedWord>, row: UnsignedWord, symbols: UnsignedWord)
+    -> UnsignedWord effects { read(rows) } {
+    let start = row * LINEAR_ROW_WORDS
+    let end = 2 * (symbols + 1)
+    let mutable fingerprint: UnsignedWord = 0
+    let mutable cell: UnsignedWord = 0
+    while cell < end {
+        let word = rows[start + cell]
+        if word != 0 {
+            fingerprint = wrapping_multiply(bitwise_xor(fingerprint, bitwise_xor(word, cell)), 1099511628211)
+        }
+        cell = cell + 1
+    }
+    fingerprint
+}
+
+function linear_constant_row(
+    rows: &Slice<UnsignedWord>, row: UnsignedWord, symbols: UnsignedWord,
+) -> Bool effects { read(rows) } {
+    let start = row * LINEAR_ROW_WORDS
+    let mutable cell: UnsignedWord = 2
+    while cell < 2 * (symbols + 1) {
+        if rows[start + cell] != 0 { return false }
+        cell = cell + 1
+    }
+    true
+}
+
+function linear_zero_tail(
+    rows: &Slice<UnsignedWord>, count: UnsignedWord, symbols: UnsignedWord,
+) -> Bool effects { read(rows) } {
+    let mutable row: UnsignedWord = 0
+    while row < count {
+        let start = row * LINEAR_ROW_WORDS
+        let mutable cell = 2 * (symbols + 1)
+        while cell < LINEAR_ROW_WORDS {
+            if rows[start + cell] != 0 { return false }
+            cell = cell + 1
+        }
+        row = row + 1
+    }
+    true
+}
+
+function linear_valid_input(
+    premises: &Slice<UnsignedWord>, count: UnsignedWord, goal: &Slice<UnsignedWord>, symbols: UnsignedWord,
+) -> Bool effects { read(premises), read(goal) } {
+    symbols <= LINEAR_SYMBOLS and count <= LINEAR_ROWS
+        and count <= premises.len / LINEAR_ROW_WORDS and goal.len >= LINEAR_ROW_WORDS
+        and linear_zero_tail(premises, count, symbols) and linear_zero_tail(goal, 1, symbols)
+}
+
+function linear_normalize(
+    rows: &mutable Slice<UnsignedWord>, row: UnsignedWord, symbols: UnsignedWord,
+) -> Bool effects { read(rows), write(rows) } {
+    let base = row * LINEAR_ROW_WORDS
+    let end = base + 2 * (symbols + 1)
+    let mutable divisor = proof_integer(0)
+    let mutable at = base + 2
+    while at < end and (divisor.low != 1 or divisor.high != 0) {
+        let low = rows[at]
+        let high = rows[at + 1]
+        if low != 0 or high != 0 {
+            let coefficient = ProofInteger { low: low, high: high, valid: true }
+            divisor = proof_magnitude_gcd(divisor, proof_magnitude(coefficient))
+        }
+        at = at + 2
+    }
+    if proof_integer_zero(divisor) or proof_integer_negative(divisor)
+        or divisor.low == 1 and divisor.high == 0
+    { return true }
+
+    // The variable part is a multiple of the divisor for integer symbols.
+    // Floor division of the constant preserves the integer inequality.
+    at = base
+    while at < end {
+        let low = rows[at]
+        let high = rows[at + 1]
+        if low != 0 or high != 0 {
+            let coefficient = ProofInteger { low: low, high: high, valid: true }
+            let value = proof_integer_floor_divide(coefficient, divisor)
+            if value.valid == false { return false }
+            rows[at] = value.low
+            rows[at + 1] = value.high
+        }
+        at = at + 2
+    }
+    true
+}
+
+function linear_seed_goal(
+    rows: &mutable Slice<UnsignedWord>, row: UnsignedWord, goal: &Slice<UnsignedWord>,
+    symbols: UnsignedWord,
+) -> Bool effects { read(rows), write(rows), read(goal) } {
+    linear_copy_row(rows, row, goal, 0, symbols)
+    linear_negate_goal_row(rows, row, symbols)
+}
+
+function linear_negate_goal_row(
+    rows: &mutable Slice<UnsignedWord>, row: UnsignedWord, symbols: UnsignedWord,
+) -> Bool effects { read(rows), write(rows) } {
+    if linear_normalize(rows, row, symbols) == false { return false }
+    let minus_one = proof_integer_negate(proof_integer(1))
+    let constant = proof_integer_subtract(minus_one, linear_coefficient(&rows, row, 0))
+    if linear_set_coefficient(rows, row, 0, constant) == false { return false }
+    let mutable column: UnsignedWord = 1
+    while column <= symbols {
+        let coefficient = proof_integer_negate(linear_coefficient(&rows, row, column))
+        if linear_set_coefficient(rows, row, column, coefficient) == false { return false }
+        column = column + 1
+    }
+    linear_normalize(rows, row, symbols)
+}
+
+function linear_positive_quotient(value: ProofInteger, divisor: ProofInteger) -> ProofInteger {
+    let quotient = proof_magnitude_divide(value, divisor)
+    if quotient.valid == false or quotient.quotient_high >= PROOF_SIGN_BIT
+        or quotient.remainder_low != 0 or quotient.remainder_high != 0
+    { return proof_integer_invalid() }
+    ProofInteger { low: quotient.quotient_low, high: quotient.quotient_high, valid: true }
+}
+
+function linear_pivot_weights(
+    rows: &Slice<UnsignedWord>, left: UnsignedWord, right: UnsignedWord, pivot: UnsignedWord,
+) -> LinearWeights effects { read(rows) } {
+    let positive = linear_coefficient(rows, left, pivot)
+    let signed_negative = linear_coefficient(rows, right, pivot)
+    if proof_integer_zero(positive) or proof_integer_negative(positive)
+        or proof_integer_negative(signed_negative) == false
+    {
+        return LinearWeights { left_low: 0, left_high: 0, right_low: 0, right_high: 0, valid: false }
+    }
+    let negative = proof_magnitude(signed_negative)
+    let divisor = proof_magnitude_gcd(positive, negative)
+    let left_weight = linear_positive_quotient(negative, divisor)
+    let right_weight = linear_positive_quotient(positive, divisor)
+    LinearWeights {
+        left_low: left_weight.low, left_high: left_weight.high,
+        right_low: right_weight.low, right_high: right_weight.high,
+        valid: left_weight.valid and right_weight.valid,
+    }
+}
+
+function linear_combine_weighted(
+    rows: &mutable Slice<UnsignedWord>, destination: UnsignedWord, left: UnsignedWord,
+    right: UnsignedWord, symbols: UnsignedWord, weights: &LinearWeights,
+) -> Bool effects { read(rows), write(rows), read(weights) } {
+    let left_weight = ProofInteger { low: weights.left_low, high: weights.left_high, valid: weights.valid }
+    let right_weight = ProofInteger { low: weights.right_low, high: weights.right_high, valid: weights.valid }
+    if weights.valid == false or proof_integer_negative(left_weight) or proof_integer_zero(left_weight)
+        or proof_integer_negative(right_weight) or proof_integer_zero(right_weight)
+    { return false }
+
+    let left_base = left * LINEAR_ROW_WORDS
+    let right_base = right * LINEAR_ROW_WORDS
+    let destination_base = destination * LINEAR_ROW_WORDS
+    let end = 2 * (symbols + 1)
+    let mutable word: UnsignedWord = 0
+    while word < end {
+        let left_low = rows[left_base + word]
+        let left_high = rows[left_base + word + 1]
+        let right_low = rows[right_base + word]
+        let right_high = rows[right_base + word + 1]
+        let left_zero = left_low == 0 and left_high == 0
+        let right_zero = right_low == 0 and right_high == 0
+        if left_zero and right_zero {
+            rows[destination_base + word] = 0
+            rows[destination_base + word + 1] = 0
+        } else {
+            let a = ProofInteger { low: left_low, high: left_high, valid: true }
+            let b = ProofInteger { low: right_low, high: right_high, valid: true }
+            let value = if left_zero { proof_integer_scale(b, right_weight) }
+                else if right_zero { proof_integer_scale(a, left_weight) }
+                else { proof_integer_add(proof_integer_scale(a, left_weight), proof_integer_scale(b, right_weight)) }
+            if value.valid == false { return false }
+            rows[destination_base + word] = value.low
+            rows[destination_base + word + 1] = value.high
+        };
+        word = word + 2
+    }
+    linear_normalize(rows, destination, symbols)
+}
+
+function linear_combine(
+    rows: &mutable Slice<UnsignedWord>, destination: UnsignedWord, left: UnsignedWord,
+    right: UnsignedWord, pivot: UnsignedWord, symbols: UnsignedWord,
+) -> Bool effects { read(rows), write(rows) } {
+    let weights = linear_pivot_weights(&rows, left, right, pivot)
+    linear_combine_weighted(rows, destination, left, right, symbols, &weights)
+}
+
+function linear_choose_pivot(rows: &Slice<UnsignedWord>, symbols: UnsignedWord, eliminated: &Slice<UInt8>) -> LinearPivot
+    effects { read(rows), read(eliminated) }
+{
+    let mutable best = LinearPivot { column: 0, pairs: LINEAR_ROWS * LINEAR_ROWS + 1 }
+    let mutable symbol: UnsignedWord = 0
+    while symbol < symbols and best.pairs != 0 {
+        let counts = rows[LINEAR_PIVOT_COUNTS + symbol]
+        if counts != 0 and eliminated[symbol] == 0 {
+            let pairs = (counts modulo LINEAR_PIVOT_COUNT_RADIX) * (counts / LINEAR_PIVOT_COUNT_RADIX)
+            if pairs < best.pairs {
+                best = LinearPivot { column: symbol + 1, pairs: pairs }
+            }
+        }
+        symbol = symbol + 1
+    }
+    best
+}
+
+// Install a new unique row and count the sign of each nonzero coefficient.
+function linear_install_candidate(rows: &mutable Slice<UnsignedWord>, row: UnsignedWord, symbols: UnsignedWord)
+    -> () effects { read(rows), write(rows) }
+{
+    let source = LINEAR_SCRATCH_ROW * LINEAR_ROW_WORDS
+    let destination = row * LINEAR_ROW_WORDS
+    rows[destination] = rows[source]
+    rows[destination + 1] = rows[source + 1]
+    let mutable symbol: UnsignedWord = 0
+    while symbol < symbols {
+        let offset = 2 * (symbol + 1)
+        let low = rows[source + offset]
+        let high = rows[source + offset + 1]
+        rows[destination + offset] = low
+        rows[destination + offset + 1] = high
+        let count_at = LINEAR_PIVOT_COUNTS + symbol
+        if high >= PROOF_SIGN_BIT {
+            rows[count_at] = rows[count_at] + LINEAR_PIVOT_COUNT_RADIX
+        } else if high != 0 or low != 0 {
+            rows[count_at] = rows[count_at] + 1
+        }
+        symbol = symbol + 1
+    }
+}
+
+function linear_retire_row(rows: &mutable Slice<UnsignedWord>, row: UnsignedWord, symbols: UnsignedWord)
+    -> () effects { read(rows), write(rows) }
+{
+    let mutable coefficient = row * LINEAR_ROW_WORDS + 2
+    let mutable symbol: UnsignedWord = 0
+    while symbol < symbols {
+        let high = rows[coefficient + 1]
+        let count_at = LINEAR_PIVOT_COUNTS + symbol
+        if high >= PROOF_SIGN_BIT {
+            rows[count_at] = rows[count_at] - LINEAR_PIVOT_COUNT_RADIX
+        } else if high != 0 or rows[coefficient] != 0 {
+            rows[count_at] = rows[count_at] - 1
+        }
+        coefficient = coefficient + 2
+        symbol = symbol + 1
+    }
+}
+
+// Physical rows are shared by the two logical banks when they survive a pivot.
+// A new row can use a retired slot or the next untouched slot before scratch.
+function linear_reserve_row(rows: &mutable Slice<UnsignedWord>) -> UnsignedWord effects { read(rows), write(rows) } {
+    let free = rows[LINEAR_FREE_COUNT]
+    if free != 0 {
+        rows[LINEAR_FREE_COUNT] = free - 1
+        return rows[LINEAR_FREE_ROWS + free - 1]
+    }
+    let row = rows[LINEAR_ROW_CURSOR]
+    if row < LINEAR_SCRATCH_ROW { rows[LINEAR_ROW_CURSOR] = row + 1 }
+    row
+}
+
+function linear_release_rows(rows: &mutable Slice<UnsignedWord>, retired: &Slice<UnsignedWord>)
+    -> () effects { read(rows), write(rows), read(retired) }
+{
+    let free = rows[LINEAR_FREE_COUNT]
+    let mutable index: UnsignedWord = 0
+    while index < retired.len {
+        rows[LINEAR_FREE_ROWS + free + index] = retired[index]
+        index = index + 1
+    }
+    rows[LINEAR_FREE_COUNT] = free + retired.len
+}
+
+// Return 0 to continue, 1 for a contradiction, and 3 on exhausted storage.
+// A nonconstant row is stored once per elimination round.
+function linear_add_candidate(
+    rows: &mutable Slice<UnsignedWord>, active: &mutable LinearRows,
+    certificate: &mutable Slice<UnsignedWord>, step: UnsignedWord, known_unique: Bool,
+) -> UInt8 effects {
+    read(rows), write(rows), read(active), write(active), write(certificate),
+} {
+    let constant = linear_constant_row(&rows, LINEAR_SCRATCH_ROW, active.symbols)
+    if constant and proof_integer_negative(linear_coefficient(&rows, LINEAR_SCRATCH_ROW, 0)) == false {
+        return 0
+    }
+    let fingerprint = if constant { 0 } else { linear_row_fingerprint(&rows, LINEAR_SCRATCH_ROW, active.symbols) }
+    let mutable index = active.start
+    if constant == false and known_unique == false {
+        let end = active.start + active.count
+        while index < end {
+            let row = rows[LINEAR_ROW_INDICES + index]
+            if rows[LINEAR_ROW_FINGERPRINTS + row] == fingerprint
+                and linear_same_row(&rows, row, LINEAR_SCRATCH_ROW, active.symbols) { return 0 }
+            index = index + 1
+        }
+    }
+    if active.steps + 1 >= certificate.len or active.steps >= LINEAR_MAX_STEPS { return LINEAR_DERIVATION_BUDGET }
+    if constant == false and active.count == LINEAR_ROWS { return LINEAR_DERIVATION_BUDGET }
+    if constant == false {
+        let row = linear_reserve_row(rows)
+        if row == LINEAR_SCRATCH_ROW { return LINEAR_DERIVATION_BUDGET }
+        linear_install_candidate(rows, row, active.symbols)
+        rows[LINEAR_ROW_IDS + row] = active.steps
+        rows[LINEAR_ROW_FINGERPRINTS + row] = fingerprint
+        rows[LINEAR_ROW_INDICES + active.start + active.count] = row
+        active.count = active.count + 1
+    }
+    certificate[active.steps + 1] = step
+    active.steps = active.steps + 1
+    certificate[0] = active.steps
+    if constant { 1 } else { 0 }
+}
+
+function linear_eliminate(
+    rows: &mutable Slice<UnsignedWord>, current: &LinearRows, next: &mutable LinearRows,
+    pivot: UnsignedWord, certificate: &mutable Slice<UnsignedWord>,
+) -> UInt8 effects {
+    read(rows), write(rows), read(current), read(next), write(next), write(certificate),
+} {
+    let mutable positive_rows: [UnsignedWord; LINEAR_ROWS] = [0; LINEAR_ROWS]
+    let mutable negative_rows: [UnsignedWord; LINEAR_ROWS] = [0; LINEAR_ROWS]
+    let mutable positive_count: UnsignedWord = 0
+    let mutable negative_count: UnsignedWord = 0
+    let mutable index: UnsignedWord = 0
+    while index < current.count {
+        let row = rows[LINEAR_ROW_INDICES + current.start + index]
+        let cell = row * LINEAR_ROW_WORDS + 2 * pivot
+        let high = rows[cell + 1]
+        if high == 0 and rows[cell] == 0 {
+            rows[LINEAR_ROW_INDICES + next.start + next.count] = row
+            next.count = next.count + 1
+        } else {
+            // Rows carried into the next round are already counted.
+            linear_retire_row(rows, row, current.symbols)
+            if high >= PROOF_SIGN_BIT {
+                negative_rows[negative_count] = row
+                negative_count = negative_count + 1
+            } else {
+                positive_rows[positive_count] = row
+                positive_count = positive_count + 1
+            }
+        }
+        index = index + 1
+    }
+
+    let mutable left_index: UnsignedWord = 0
+    while left_index < positive_count and negative_count != 0 {
+        let left = positive_rows[left_index]
+        let mutable right_index: UnsignedWord = 0
+        while right_index < negative_count {
+            let right = negative_rows[right_index]
+            if linear_combine(rows, LINEAR_SCRATCH_ROW, left, right, pivot, current.symbols) == false {
+                return 2
+            }
+            let step = LINEAR_COMBINATION + rows[LINEAR_ROW_IDS + left]
+                + LINEAR_STEP_INDEX_RADIX * rows[LINEAR_ROW_IDS + right]
+                + LINEAR_STEP_PAIR_RADIX * (pivot - 1)
+            let status = linear_add_candidate(rows, next, certificate, step, false)
+            if status != 0 { return status }
+            right_index = right_index + 1
+        }
+        left_index = left_index + 1
+    }
+    // No remaining pair can read these parents, so later rounds can reuse them.
+    linear_release_rows(rows, &positive_rows[0..positive_count])
+    linear_release_rows(rows, &negative_rows[0..negative_count])
+    0
+}
+
+function linear_derive(
+    premises: &Slice<UnsignedWord>, count: UnsignedWord, goal: &Slice<UnsignedWord>,
+    symbols: UnsignedWord, certificate: &mutable Slice<UnsignedWord>,
+) -> LinearDerivation effects { read(premises), read(goal), write(certificate) } {
+    if linear_valid_input(premises, count, goal, symbols) == false {
+        return LinearDerivation { steps: 0, status: 2 }
+    }
+    linear_derive_active_rows(premises, count, goal, symbols, certificate, &premises[0..0])
+}
+
+// The caller validates the row and column extents. Indexed premises are
+// already normalized and distinct in canonical order.
+function linear_derive_active_rows(
+    premises: &Slice<UnsignedWord>, count: UnsignedWord, goal: &Slice<UnsignedWord>,
+    symbols: UnsignedWord, certificate: &mutable Slice<UnsignedWord>, order: &Slice<UnsignedWord>,
+) -> LinearDerivation effects { read(premises), read(goal), read(order), write(certificate) } {
+    let failure = LinearDerivation { steps: 0, status: 2 }
+    if certificate.len == 0 { return LinearDerivation { steps: 0, status: LINEAR_DERIVATION_BUDGET } }
+    certificate[0] = 0
+    let mutable rows: [UnsignedWord; LINEAR_ARENA_WORDS] = [0; LINEAR_ARENA_WORDS]
+    let mutable active = LinearRows { start: 0, count: 0, symbols: symbols, steps: 0 }
+
+    if linear_constant_row(goal, 0, symbols) and proof_integer_negative(linear_coefficient(goal, 0, 0)) == false {
+        if certificate.len < 2 { return LinearDerivation { steps: 0, status: LINEAR_DERIVATION_BUDGET } }
+        certificate[0] = 1
+        certificate[1] = LINEAR_NEGATED_GOAL
+        return LinearDerivation { steps: 1, status: 1 }
+    }
+
+    let mutable premise: UnsignedWord = 0
+    while premise < count {
+        let indexed = order.len != 0
+        let source = if indexed { order[premise] } else { premise }
+        linear_copy_row(&mutable rows, LINEAR_SCRATCH_ROW, premises, source, symbols)
+        if indexed == false and linear_normalize(&mutable rows, LINEAR_SCRATCH_ROW, symbols) == false { return failure }
+        let status = linear_add_candidate(&mutable rows, &mutable active, certificate, premise, indexed)
+        if status != 0 { return LinearDerivation { steps: active.steps, status: status } }
+        premise = premise + 1
+    }
+    if linear_seed_goal(&mutable rows, LINEAR_SCRATCH_ROW, goal, symbols) == false { return failure }
+    let seeded = linear_add_candidate(&mutable rows, &mutable active, certificate, LINEAR_NEGATED_GOAL, false)
+    if seeded != 0 { return LinearDerivation { steps: active.steps, status: seeded } }
+
+    let mutable budget = LINEAR_PAIR_BUDGET
+    let mutable eliminated: [UInt8; LINEAR_SYMBOLS] = [0; LINEAR_SYMBOLS]
+    let mutable pivot = linear_choose_pivot(&rows, symbols, &eliminated)
+    while pivot.column != 0 {
+        if pivot.pairs > budget { return LinearDerivation { steps: active.steps, status: LINEAR_DERIVATION_BUDGET } }
+        budget = budget - pivot.pairs
+        let mutable next = LinearRows {
+            start: LINEAR_ROWS - active.start, count: 0, symbols: symbols, steps: active.steps,
+        }
+        let status = linear_eliminate(&mutable rows, &active, &mutable next, pivot.column, certificate)
+        if status != 0 { return LinearDerivation { steps: next.steps, status: status } }
+        active = next
+        // Carried rows have a zero in this column, and paired rows cancel it.
+        eliminated[pivot.column - 1] = 1
+        pivot = linear_choose_pivot(&rows, symbols, &eliminated)
+    }
+    LinearDerivation { steps: 0, status: 0 }
+}
+
+function linear_replay_count(
+    certificate: &Slice<UnsignedWord>, steps: UnsignedWord, premises: UnsignedWord, symbols: UnsignedWord,
+    references: &mutable Slice<UInt32>,
+) -> Bool effects { read(certificate), read(references), write(references) } {
+    if steps == 0 or steps >= certificate.len or steps > LINEAR_MAX_STEPS or steps > references.len {
+        return false
+    }
+    let mutable index: UnsignedWord = 0
+    while index < steps {
+        let step = certificate[index + 1]
+        if step < LINEAR_NEGATED_GOAL {
+            if step >= premises { return false }
+        } else if step >= LINEAR_COMBINATION {
+            let combination = step - LINEAR_COMBINATION
+            let left = combination modulo LINEAR_STEP_INDEX_RADIX
+            let right = combination / LINEAR_STEP_INDEX_RADIX modulo LINEAR_STEP_INDEX_RADIX
+            if left >= index or right >= index or combination / LINEAR_STEP_PAIR_RADIX >= symbols {
+                return false
+            }
+            references[left] = references[left] + 1
+            references[right] = references[right] + 1
+        };
+        index = index + 1
+    }
+    true
+}
+
+function linear_release_reference(
+    occupied: &mutable Slice<UInt8>, references: &mutable Slice<UInt32>, step: UnsignedWord,
+) -> () effects { write(occupied), read(references), write(references) } {
+    references[step] = references[step] - 1
+    if UnsignedWord(references[step]) modulo LINEAR_REPLAY_REF_RADIX == 0 {
+        let row = linear_replay_row(&references, step)
+        occupied[row] = 0
+    }
+}
+
+function linear_replay_row(references: &Slice<UInt32>, step: UnsignedWord)
+    -> UnsignedWord effects { read(references) }
+{
+    UnsignedWord(references[step]) / LINEAR_REPLAY_REF_RADIX - 1
+}
+
+function linear_open_replay_row(occupied: &Slice<UInt8>) -> UnsignedWord effects { read(occupied) } {
+    let mutable row: UnsignedWord = 0
+    while row < occupied.len and occupied[row] != 0 { row = row + 1 }
+    row
+}
+
+function linear_save_replay_row(
+    occupied: &mutable Slice<UInt8>, references: &mutable Slice<UInt32>,
+    index: UnsignedWord, row: UnsignedWord,
+) -> () effects { write(occupied), read(references), write(references) } {
+    if references[index] != 0 {
+        references[index] = UInt32(UnsignedWord(references[index]) + LINEAR_REPLAY_REF_RADIX * (row + 1))
+        occupied[row] = 1
+    }
+}
+
+// Validate the certificate separately from elimination. Only live parent
+// rows occupy slots. A count and the slot plus one share each step word.
+function linear_replay(
+    premises: &Slice<UnsignedWord>, count: UnsignedWord, goal: &Slice<UnsignedWord>,
+    symbols: UnsignedWord, certificate: &Slice<UnsignedWord>,
+) -> Bool effects { read(premises), read(goal), read(certificate) } {
+    if certificate.len == 0 { return false }
+    let steps = certificate[0]
+    if steps == 0 or steps >= certificate.len or steps > LINEAR_MAX_STEPS
+        or linear_valid_input(premises, count, goal, symbols) == false
+    { return false }
+    let mutable references: [UInt32; LINEAR_MAX_STEPS] = [0; LINEAR_MAX_STEPS]
+    if linear_replay_count(certificate, steps, count, symbols, &mutable references) == false { return false }
+    let mutable rows: [UnsignedWord; LINEAR_ROW_IDS] = [0; LINEAR_ROW_IDS]
+    let mutable occupied: [UInt8; LINEAR_ARENA_ROWS] = [0; LINEAR_ARENA_ROWS]
+    let mutable index: UnsignedWord = 0
+    while index < steps {
+        let row = linear_open_replay_row(&occupied)
+        if row == LINEAR_ARENA_ROWS { return false }
+
+        let step = certificate[index + 1]
+        if step < LINEAR_NEGATED_GOAL {
+            linear_copy_row(&mutable rows, row, premises, step, symbols)
+            if linear_normalize(&mutable rows, row, symbols) == false { return false }
+        } else if step == LINEAR_NEGATED_GOAL {
+            if linear_seed_goal(&mutable rows, row, goal, symbols) == false { return false }
+        } else {
+            let combination = step - LINEAR_COMBINATION
+            let left = combination modulo LINEAR_STEP_INDEX_RADIX
+            let right = combination / LINEAR_STEP_INDEX_RADIX modulo LINEAR_STEP_INDEX_RADIX
+            let pivot = combination / LINEAR_STEP_PAIR_RADIX + 1
+            let left_row = linear_replay_row(&references, left)
+            let right_row = linear_replay_row(&references, right)
+            if linear_combine(&mutable rows, row, left_row, right_row, pivot, symbols) == false { return false }
+            linear_release_reference(&mutable occupied, &mutable references, left)
+            linear_release_reference(&mutable occupied, &mutable references, right)
+        };
+        if index + 1 == steps {
+            return linear_constant_row(&rows, row, symbols)
+                and proof_integer_negative(linear_coefficient(&rows, row, 0))
+        }
+        linear_save_replay_row(&mutable occupied, &mutable references, index, row)
+        index = index + 1
+    }
+    false
+}
+
+// 0 means inconclusive, 1 is a replayed proof, 2 is invalid input/arithmetic,
+// and 3 is an explicit derivation work/storage budget.
+function linear_implies(
+    premises: &Slice<UnsignedWord>, count: UnsignedWord, goal: &Slice<UnsignedWord>, symbols: UnsignedWord,
+) -> UInt8 effects { read(premises), read(goal) } {
+    let mutable certificate: [UnsignedWord; LINEAR_CERTIFICATE_WORDS] = [0; LINEAR_CERTIFICATE_WORDS]
+    let derivation = linear_derive(premises, count, goal, symbols, &mutable certificate)
+    if derivation.status != 1 { return derivation.status }
+    if linear_replay(premises, count, goal, symbols, &certificate) { 1 } else { 2 }
+}

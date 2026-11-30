@@ -1,0 +1,870 @@
+// Copyright Bret Taylor
+
+// Independently read the checked typed instruction stream for the portable
+// store fragment. The subject fixes the access order and any branch premise.
+const PORTABLE_STORE_BAD_BODY: UnsignedWord = 201
+const PORTABLE_STORE_BAD_RESULT: UnsignedWord = 202
+const PORTABLE_STORE_BAD_FRAME: UnsignedWord = 203
+const PORTABLE_STORE_PARAMETER: UnsignedWord = 1
+const PORTABLE_STORE_LITERAL: UnsignedWord = 2
+const PORTABLE_STORE_ENTRY_PARAMETER: UnsignedWord = 3
+const PORTABLE_STORE_ENTRY_LITERAL: UnsignedWord = 4
+const PORTABLE_STORE_VIEW: UnsignedWord = 5
+const PORTABLE_STORE_LENGTH: UnsignedWord = 6
+const PORTABLE_STORE_WINDOW_VIEW: UnsignedWord = 7
+const PORTABLE_STORE_VALUE_WORDS: UnsignedWord = 3
+const PORTABLE_STORE_STACK_VALUES: UnsignedWord = PORTABLE_PARAMETERS + 1
+const PORTABLE_STORE_SEAL_BYTES: UnsignedWord = 2 * PATH_CAPACITY + 128
+const PORTABLE_STORE_ACCESS_BASE: UnsignedWord = 0
+const PORTABLE_STORE_WRITE_BASE: UnsignedWord = PORTABLE_ROOTS * PORTABLE_STORE_VALUE_WORDS
+const PORTABLE_STORE_WINDOW_BASE: UnsignedWord = PORTABLE_STORE_WRITE_BASE + 2 * PORTABLE_ROOTS * PORTABLE_STORE_VALUE_WORDS
+const PORTABLE_STORE_STACK_BASE: UnsignedWord = PORTABLE_STORE_WINDOW_BASE + 2 * PORTABLE_STORE_VALUE_WORDS
+const PORTABLE_STORE_LOCAL_BASE: UnsignedWord = PORTABLE_STORE_STACK_BASE + PORTABLE_STORE_STACK_VALUES * PORTABLE_STORE_VALUE_WORDS
+
+record PortableStoreValue {
+    kind: UnsignedWord,
+    operand: UnsignedWord,
+    bits: UnsignedWord,
+    direct_read: Bool,
+}
+
+record PortableStoreGuard {
+    operation: UnsignedWord,
+    left_kind: UnsignedWord,
+    left_operand: UnsignedWord,
+    right_kind: UnsignedWord,
+    right_operand: UnsignedWord,
+}
+
+record PortableStoreTrace {
+    accesses: UnsignedWord,
+    stores: UnsignedWord,
+    result: PortableStoreValue,
+    valid: Bool,
+    branch: UnsignedWord,
+    call: UnsignedWord,
+    guard: PortableStoreGuard,
+}
+
+record PortableStoreBody {
+    first: UnsignedWord,
+    end: UnsignedWord,
+    parameters: UnsignedWord,
+    locals: UnsignedWord,
+    element: UnsignedWord,
+    result_bits: UnsignedWord,
+    arm: Bool,
+}
+
+record PortableStoreSites {
+    shared: UnsignedWord,
+    then_end: UnsignedWord,
+    else_end: UnsignedWord,
+    guard: PortableStoreGuard,
+}
+
+function portable_store_value(kind: UnsignedWord, operand: UnsignedWord, bits: UnsignedWord) -> PortableStoreValue {
+    PortableStoreValue { kind: kind, operand: operand, bits: bits, direct_read: false }
+}
+
+function portable_store_same(left: PortableStoreValue, right: PortableStoreValue) -> Bool {
+    left.kind != 0 and left.kind == right.kind and left.operand == right.operand
+}
+
+function portable_store_entry_cell(index: PortableStoreValue, element: UnsignedWord) -> PortableStoreValue {
+    let kind = if index.kind == PORTABLE_STORE_PARAMETER { PORTABLE_STORE_ENTRY_PARAMETER } else { PORTABLE_STORE_ENTRY_LITERAL }
+    portable_store_value(kind, index.operand, element)
+}
+
+function portable_store_word(bits: UnsignedWord) -> Bool {
+    bits == 8 or bits == 16 or bits == 32 or bits == 64
+}
+
+function portable_store_fits(value: PortableStoreValue, bits: UnsignedWord) -> Bool {
+    value.kind > 0 and value.kind <= PORTABLE_STORE_ENTRY_LITERAL
+        and (value.bits == bits or value.kind == PORTABLE_STORE_LITERAL and value.bits == 0 and literal_fits(value.operand, bits))
+}
+
+function portable_store_address(value: PortableStoreValue) -> Bool {
+    value.direct_read == false and value.kind <= PORTABLE_STORE_LITERAL and portable_store_fits(value, 64)
+}
+
+function portable_store_guard_operand(value: PortableStoreValue, bits: UnsignedWord) -> Bool {
+    value.direct_read == false and value.kind <= PORTABLE_STORE_LITERAL and portable_store_fits(value, bits)
+}
+
+function portable_store_get(memory: &Slice<UnsignedWord>, base: UnsignedWord, slot: UnsignedWord)
+    -> PortableStoreValue effects { read(memory) } {
+    let at = base + slot * PORTABLE_STORE_VALUE_WORDS
+    PortableStoreValue { kind: memory[at] modulo 8, operand: memory[at + 1], bits: memory[at + 2],
+        direct_read: memory[at] >= 8 }
+}
+
+function portable_store_set(memory: &mutable Slice<UnsignedWord>, base: UnsignedWord, slot: UnsignedWord,
+    value: PortableStoreValue) -> () effects { write(memory) } {
+    let at = base + slot * PORTABLE_STORE_VALUE_WORDS
+    memory[at] = value.kind + (if value.direct_read { 8 } else { 0 })
+    memory[at + 1] = value.operand
+    memory[at + 2] = value.bits
+}
+
+function portable_store_view_at(memory: &Slice<UnsignedWord>, slot: UnsignedWord) -> Bool effects { read(memory) } {
+    portable_store_get(memory, PORTABLE_STORE_STACK_BASE, slot).kind == PORTABLE_STORE_VIEW
+        and portable_store_get(memory, PORTABLE_STORE_STACK_BASE, slot + 1).kind == PORTABLE_STORE_LENGTH
+}
+
+function portable_store_window(memory: &Slice<UnsignedWord>) -> Bool effects { read(memory) } {
+    portable_store_get(memory, PORTABLE_STORE_STACK_BASE, 0).kind == PORTABLE_STORE_WINDOW_VIEW
+        and portable_store_get(memory, PORTABLE_STORE_STACK_BASE, 1).kind == PORTABLE_STORE_LENGTH
+}
+
+function portable_store_walk(
+    state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, signature: UnsignedWord,
+    body: &PortableStoreBody, memory: &mutable Slice<UnsignedWord>,
+) -> PortableStoreTrace effects { read(state), read(words), read(body), read(memory), write(memory) } {
+    let empty = portable_store_value(0, 0, 0)
+    let guard = PortableStoreGuard { operation: 0, left_kind: 0, left_operand: 0, right_kind: 0, right_operand: 0 }
+    let trace = PortableStoreTrace { accesses: 0, stores: 0, valid: false, result: empty, branch: 0, call: 0, guard: guard }
+    portable_store_set(memory, PORTABLE_STORE_LOCAL_BASE, 0, portable_store_value(PORTABLE_STORE_VIEW, 0, 64))
+    portable_store_set(memory, PORTABLE_STORE_LOCAL_BASE, 1, portable_store_value(PORTABLE_STORE_LENGTH, 0, 64))
+    let mutable parameter: UnsignedWord = 1
+    while parameter < body.parameters {
+        let bits = state[signature + 8 + parameter]
+        portable_store_set(memory, PORTABLE_STORE_LOCAL_BASE, parameter + 1,
+            portable_store_value(PORTABLE_STORE_PARAMETER, parameter, bits))
+        parameter = parameter + 1
+    }
+    portable_store_execute(words, body, trace, memory)
+}
+
+function portable_store_finish(incoming: PortableStoreTrace, height: UnsignedWord, result_bits: UnsignedWord,
+    memory: &Slice<UnsignedWord>) -> PortableStoreTrace effects { read(memory) } {
+    let mutable trace = incoming
+    if result_bits == 1 {
+        if height != 0 { return trace }
+    } else {
+        if height != 1 { return trace }
+        let value = portable_store_get(memory, PORTABLE_STORE_STACK_BASE, 0)
+        if portable_store_fits(value, result_bits) == false { return trace }
+        trace.result = value
+    }
+    trace.valid = true
+    trace
+}
+
+function portable_store_execute(words: &Slice<UnsignedWord>, body: &PortableStoreBody, incoming: PortableStoreTrace,
+    memory: &mutable Slice<UnsignedWord>) -> PortableStoreTrace effects { read(words), read(body), read(memory), write(memory) } {
+    let mutable trace = incoming
+    trace.valid = false
+    trace.branch = 0
+    trace.call = 0
+    let mutable pc = body.first
+    let end = body.end
+    let element = body.element
+    let mutable height: UnsignedWord = 0
+    let mutable reserved = false
+    while pc < end {
+        if words[pc] == PROOF_CALL_SITE_INSTRUCTION {
+            if body.arm or pc + 4 >= end or words[pc + 4] != 10 { return trace }
+            pc = pc + 4
+        }
+        let operation = words[pc]
+        let first = words[pc + 1]
+        let second = words[pc + 2]
+        if operation == 2 {
+            if body.arm or pc + 4 != end or reserved or first != height { return trace }
+            return portable_store_finish(trace, height, body.result_bits, &memory)
+        }
+        if operation == 10 {
+            let returns = value_words(body.result_bits)
+            if body.arm or reserved or trace.accesses != 0 or trace.stores != 0 or height != second
+                or first == 0 or pc + 8 != end or words[pc + 4] != 2
+                or words[pc + 3] != returns or words[pc + 5] != returns { return trace }
+            trace.call = pc
+            trace.valid = true
+            return trace
+        }
+        if operation == 30 or operation == 31 {
+            if body.arm or reserved or height != 2 or pc + 4 >= end or words[pc + 4] != 9
+                or portable_store_word(first) == false { return trace }
+            let left = portable_store_get(&memory, PORTABLE_STORE_STACK_BASE, 0)
+            let right = portable_store_get(&memory, PORTABLE_STORE_STACK_BASE, 1)
+            if portable_store_guard_operand(left, first) == false or portable_store_guard_operand(right, first) == false {
+                return trace
+            }
+            trace.guard = PortableStoreGuard { operation: operation, left_kind: left.kind, left_operand: left.operand,
+                right_kind: right.kind, right_operand: right.operand }
+            trace.branch = pc + 4
+            trace.valid = true
+            return trace
+        }
+        if operation == 3 or operation == 4 {
+            if height == PORTABLE_STORE_STACK_VALUES { return trace }
+            let value = if operation == 3 {
+                if second != 0 or words[pc + 3] != 0 { return trace }
+                portable_store_value(PORTABLE_STORE_LITERAL, first, 0)
+            } else {
+                if first >= body.locals { return trace }
+                portable_store_get(&memory, PORTABLE_STORE_LOCAL_BASE, first)
+            }
+            if value.kind == 0 { return trace }
+            portable_store_set(memory, PORTABLE_STORE_STACK_BASE, height, value)
+            height = height + 1
+        } else if operation == 5 {
+            if reserved or height != 1 or first <= body.parameters or first >= body.locals
+                or portable_store_word(second) == false { return trace }
+            let mutable value = portable_store_get(&memory, PORTABLE_STORE_STACK_BASE, 0)
+            if portable_store_fits(value, second) == false { return trace }
+            value.bits = second
+            value.direct_read = false
+            portable_store_set(memory, PORTABLE_STORE_LOCAL_BASE, first, value)
+            height = 0
+        } else if operation == 38 {
+            // A constructed window may only be the first actual of the
+            // terminal call. Its separately stored endpoints stay scalars.
+            if body.arm or reserved or height != 4 or first != element or second != 0 or words[pc + 3] != 0
+                or trace.accesses != 0 or trace.stores != 0 or portable_store_view_at(&memory, 0) == false { return trace }
+            let begin = portable_store_get(&memory, PORTABLE_STORE_STACK_BASE, 2)
+            let finish = portable_store_get(&memory, PORTABLE_STORE_STACK_BASE, 3)
+            if portable_store_address(begin) == false or portable_store_address(finish) == false { return trace }
+            portable_store_set(memory, PORTABLE_STORE_WINDOW_BASE, 0, begin)
+            portable_store_set(memory, PORTABLE_STORE_WINDOW_BASE, 1, finish)
+            portable_store_set(memory, PORTABLE_STORE_STACK_BASE, 0, portable_store_value(PORTABLE_STORE_WINDOW_VIEW, 0, 64))
+            height = 2
+        } else if operation == INDEXED_STORE_GUARD {
+            // Reserve the target before evaluating the value. The store
+            // site follows any access in that value in the wire order.
+            if reserved or height != 3 or portable_store_view_at(&memory, 0) == false
+                or portable_store_address(portable_store_get(&memory, PORTABLE_STORE_STACK_BASE, 2)) == false {
+                return trace
+            }
+            reserved = true
+        } else if operation == 17 {
+            let base: UnsignedWord = if reserved { 3 } else { 0 }
+            if height != base + 3 or first != element or portable_store_view_at(&memory, base) == false
+                or trace.accesses >= PORTABLE_ROOTS { return trace }
+            let index = portable_store_get(&memory, PORTABLE_STORE_STACK_BASE, base + 2)
+            if portable_store_address(index) == false { return trace }
+            let mutable value = portable_store_entry_cell(index, element)
+            if trace.stores != 0 {
+                let write = 2 * (trace.stores - 1)
+                let prior = portable_store_get(&memory, PORTABLE_STORE_WRITE_BASE, write)
+                if portable_store_same(prior, index) == false { return trace }
+                value = portable_store_get(&memory, PORTABLE_STORE_WRITE_BASE, write + 1)
+            }
+            portable_store_set(memory, PORTABLE_STORE_ACCESS_BASE, trace.accesses, index)
+            trace.accesses = trace.accesses + 1
+            value.direct_read = true
+            portable_store_set(memory, PORTABLE_STORE_STACK_BASE, base, value)
+            height = base + 1
+        } else if operation == 18 {
+            if reserved == false or height != 4 or first != element or portable_store_view_at(&memory, 0) == false
+                or trace.accesses >= PORTABLE_ROOTS or trace.stores >= PORTABLE_ROOTS { return trace }
+            let index = portable_store_get(&memory, PORTABLE_STORE_STACK_BASE, 2)
+            let mutable value = portable_store_get(&memory, PORTABLE_STORE_STACK_BASE, 3)
+            if portable_store_address(index) == false or portable_store_fits(value, element) == false { return trace }
+            value.bits = element
+            value.direct_read = false
+            portable_store_set(memory, PORTABLE_STORE_ACCESS_BASE, trace.accesses, index)
+            portable_store_set(memory, PORTABLE_STORE_WRITE_BASE, 2 * trace.stores, index)
+            portable_store_set(memory, PORTABLE_STORE_WRITE_BASE, 2 * trace.stores + 1, value)
+            trace.accesses = trace.accesses + 1
+            trace.stores = trace.stores + 1
+            reserved = false
+            height = 0
+        } else { return trace };
+        pc = pc + 4
+    }
+    if body.arm and reserved == false { portable_store_finish(trace, height, body.result_bits, &memory) }
+    else { trace }
+}
+
+// Resolve proof observations using only stable parameters and entry reads.
+// The selected view occupies frame words zero (base) and one (length).
+function portable_store_observation(state: &Slice<UnsignedWord>, signature: UnsignedWord, node: UnsignedWord,
+    old: Bool, element: UnsignedWord, depth: UnsignedWord) -> PortableStoreValue effects { read(state) } {
+    let invalid = portable_store_value(0, 0, 0)
+    if node == 0 or depth >= PORTABLE_DEPTH { return invalid }
+    let row = proof_node_row(state, node)
+    let kind = state[row]
+    let first = state[row + 1]
+    if kind == PROOF_LOCAL and first >= 2 and first <= state[signature + 1] {
+        return portable_store_value(PORTABLE_STORE_PARAMETER, first - 1, state[signature + 7 + first])
+    }
+    if kind == PROOF_LITERAL and signed_integer_type(state[row + 2]) == false {
+        return portable_store_value(PORTABLE_STORE_LITERAL, first, 0)
+    }
+    if kind == PROOF_OLD and old == false {
+        return portable_store_observation(state, signature, first, true, element, depth + 1)
+    }
+    if (kind == PROOF_INDEX and old or kind == PROOF_ENTRY_INDEX) and first == 0 and state[row + 3] == element {
+        let index = portable_store_observation(state, signature, state[row + 2], true, element, depth + 1)
+        if portable_store_address(index) { return portable_store_entry_cell(index, element) }
+    }
+    invalid
+}
+
+function portable_store_rebased_index(state: &Slice<UnsignedWord>, signature: UnsignedWord, node: UnsignedWord,
+    index: PortableStoreValue, offset: PortableStoreValue, element: UnsignedWord) -> Bool effects { read(state) } {
+    if offset.kind == 0 {
+        return portable_store_same(index, portable_store_observation(state, signature, node, false, element, 0))
+    }
+    if node == 0 { return false }
+    let row = proof_node_row(state, node)
+    state[row] == 20
+        and portable_store_same(offset, portable_store_observation(state, signature, state[row + 1], false, element, 0))
+        and portable_store_same(index, portable_store_observation(state, signature, state[row + 2], false, element, 0))
+}
+
+function portable_store_result_matches(state: &Slice<UnsignedWord>, signature: UnsignedWord, node: UnsignedWord,
+    result: PortableStoreValue, element: UnsignedWord, offset: PortableStoreValue) -> Bool effects { read(state) } {
+    if node == 0 { return false }
+    let row = proof_node_row(state, node)
+    if state[row] != 30 or state[row + 1] == 0 { return false }
+    let left = proof_node_row(state, state[row + 1])
+    if state[left] != PROOF_RESULT or state[left + 1] != 0 { return false }
+    let declared = state[row + 2]
+    if offset.kind == 0 or result.kind < PORTABLE_STORE_ENTRY_PARAMETER or result.kind > PORTABLE_STORE_ENTRY_LITERAL {
+        return portable_store_same(result, portable_store_observation(state, signature, declared, false, element, 0))
+    }
+    if declared == 0 { return false }
+    let right = proof_node_row(state, declared)
+    let old = state[right] == PROOF_OLD
+    let read = if old { state[right + 1] } else { declared }
+    if read == 0 { return false }
+    let cell = proof_node_row(state, read)
+    if (state[cell] != PROOF_INDEX or old == false) and state[cell] != PROOF_ENTRY_INDEX { return false }
+    let kind = if result.kind == PORTABLE_STORE_ENTRY_PARAMETER { PORTABLE_STORE_PARAMETER } else { PORTABLE_STORE_LITERAL }
+    state[cell + 1] == 0 and state[cell + 3] == element
+        and portable_store_rebased_index(state, signature, state[cell + 2],
+            portable_store_value(kind, result.operand, 64), offset, element)
+}
+
+function portable_store_view(state: &Slice<UnsignedWord>, node: UnsignedWord, element: UnsignedWord)
+    -> Bool effects { read(state) } {
+    if node == 0 { return false }
+    let row = proof_node_row(state, node)
+    state[row] == PROOF_LOGIC_SEQUENCE_VIEW and state[row + 1] == 0 and state[row + 2] == 0 and state[row + 3] == element
+}
+
+function portable_store_image_matches(state: &Slice<UnsignedWord>, signature: UnsignedWord, image: UnsignedWord,
+    element: UnsignedWord, stores: UnsignedWord, memory: &Slice<UnsignedWord>, offset: PortableStoreValue)
+    -> Bool effects { read(state), read(memory) } {
+    let mutable node = image
+    let mutable left = stores
+    while left != 0 {
+        if node == 0 { return false }
+        let row = proof_node_row(state, node)
+        if state[row] != PROOF_LOGIC_SEQUENCE_UPDATE { return false }
+        left = left - 1
+        let index = portable_store_get(memory, PORTABLE_STORE_WRITE_BASE, 2 * left)
+        let value = portable_store_observation(state, signature, state[row + 3], false, element, 0)
+        // The portable frame admits free scalar update operands. A read
+        // from an entry image is a dependent sequence term in that frame.
+        if value.kind > PORTABLE_STORE_LITERAL
+            or portable_store_rebased_index(state, signature, state[row + 2], index, offset, element) == false
+            or portable_store_same(value, portable_store_get(memory, PORTABLE_STORE_WRITE_BASE, 2 * left + 1)) == false {
+            return false
+        }
+        node = state[row + 1]
+    }
+    if node == 0 { return false }
+    let row = proof_node_row(state, node)
+    (state[row] == PROOF_OLD or state[row] == PROOF_LOGIC_OLD) and portable_store_view(state, state[row + 1], element)
+}
+
+function portable_store_frame_matches(state: &Slice<UnsignedWord>, signature: UnsignedWord, node: UnsignedWord,
+    element: UnsignedWord, stores: UnsignedWord, memory: &Slice<UnsignedWord>, offset: PortableStoreValue)
+    -> Bool effects { read(state), read(memory) } {
+    if node == 0 { return false }
+    let row = proof_node_row(state, node)
+    state[row] == PROOF_LOGIC_SEQUENCE_EQUAL and portable_store_view(state, state[row + 1], element)
+        and portable_store_image_matches(state, signature, state[row + 2], element, stores, memory, offset)
+}
+
+function portable_store_contract(state: &Slice<UnsignedWord>, signature: UnsignedWord, node: UnsignedWord,
+    trace: &PortableStoreTrace, element: UnsignedWord, memory: &Slice<UnsignedWord>, offset: PortableStoreValue)
+    -> UnsignedWord effects { read(state), read(trace), read(memory) } {
+    if trace.valid == false or node == 0 { return PORTABLE_STORE_BAD_BODY }
+    let mutable frame = node
+    if state[signature + 2] != 1 {
+        let row = proof_node_row(state, node)
+        if state[row] != PROOF_BYTES_AND and state[row] != 40 { return PORTABLE_STORE_BAD_RESULT }
+        if portable_store_result_matches(state, signature, state[row + 1], trace.result, element, offset) { frame = state[row + 2] }
+        else if portable_store_result_matches(state, signature, state[row + 2], trace.result, element, offset) { frame = state[row + 1] }
+        else { return PORTABLE_STORE_BAD_RESULT };
+    }
+    if portable_store_frame_matches(state, signature, frame, element, trace.stores, memory, offset) { 0 }
+    else { PORTABLE_STORE_BAD_FRAME }
+}
+
+function portable_store_guard_matches(state: &Slice<UnsignedWord>, signature: UnsignedWord, node: UnsignedWord,
+    guard: &PortableStoreGuard, element: UnsignedWord) -> Bool effects { read(state), read(guard) } {
+    if node == 0 { return false }
+    let row = proof_node_row(state, node)
+    let left = portable_store_value(guard.left_kind, guard.left_operand, 0)
+    let right = portable_store_value(guard.right_kind, guard.right_operand, 0)
+    state[row] == guard.operation
+        and portable_store_same(left, portable_store_observation(state, signature, state[row + 1], false, element, 0))
+        and portable_store_same(right, portable_store_observation(state, signature, state[row + 2], false, element, 0))
+}
+
+function portable_store_natural(nodes: &mutable Slice<UnsignedWord>, value: PortableStoreValue)
+    -> UnsignedWord effects { read(nodes), write(nodes) } {
+    if value.kind == PORTABLE_STORE_PARAMETER {
+        return portable_intern(nodes, PortableRow { rule: PORTABLE_PARAMETER_TERM, a: value.operand, b: 0, c: 0 })
+    }
+    if value.kind == PORTABLE_STORE_LITERAL and value.operand < PORTABLE_INVALID {
+        return portable_intern(nodes, PortableRow { rule: PORTABLE_LITERAL, a: value.operand, b: 0, c: 0 })
+    }
+    PORTABLE_INVALID
+}
+
+function portable_store_actual(value: PortableStoreValue, actuals: &Slice<UnsignedWord>)
+    -> PortableStoreValue effects { read(actuals) } {
+    if value.kind == PORTABLE_STORE_PARAMETER {
+        return portable_store_get(actuals, PORTABLE_STORE_STACK_BASE, value.operand + 1)
+    }
+    if value.kind == PORTABLE_STORE_ENTRY_PARAMETER {
+        let index = portable_store_get(actuals, PORTABLE_STORE_STACK_BASE, value.operand + 1)
+        return portable_store_entry_cell(index, value.bits)
+    }
+    value
+}
+
+function portable_store_operand(state: &Slice<UnsignedWord>, signature: UnsignedWord, node: UnsignedWord,
+    nodes: &mutable Slice<UnsignedWord>, element: UnsignedWord, actuals: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(state), read(nodes), write(nodes), read(actuals) } {
+    portable_store_math_term(state, signature, node, nodes, element, actuals, 0)
+}
+
+function portable_store_math_term(state: &Slice<UnsignedWord>, signature: UnsignedWord, node: UnsignedWord,
+    nodes: &mutable Slice<UnsignedWord>, element: UnsignedWord, actuals: &Slice<UnsignedWord>, depth: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(nodes), write(nodes), read(actuals) } {
+    if node == 0 or depth >= PORTABLE_DEPTH { return PORTABLE_INVALID }
+    let row = proof_node_row(state, node)
+    let rule = state[row]
+    if rule == PROOF_LOCAL and state[row + 1] == 1 {
+        if actuals.len != 0 and portable_store_window(actuals) {
+            let last = portable_store_natural(nodes, portable_store_get(actuals, PORTABLE_STORE_WINDOW_BASE, 1))
+            let first = portable_store_natural(nodes, portable_store_get(actuals, PORTABLE_STORE_WINDOW_BASE, 0))
+            return portable_intern(nodes, PortableRow { rule: PORTABLE_SUBTRACT, a: last, b: first, c: 0 })
+        }
+        return portable_intern(nodes, PortableRow { rule: PORTABLE_LENGTH, a: 0, b: 0, c: 0 })
+    }
+    if rule == 20 or rule == 21 {
+        let first = portable_store_math_term(state, signature, state[row + 1], nodes, element, actuals, depth + 1)
+        let second = portable_store_math_term(state, signature, state[row + 2], nodes, element, actuals, depth + 1)
+        let operation = if rule == 20 { PORTABLE_ADD } else { PORTABLE_SUBTRACT }
+        return portable_intern(nodes, PortableRow { rule: operation, a: first, b: second, c: 0 })
+    }
+    let value = portable_store_observation(state, signature, node, false, element, 0)
+    portable_store_natural(nodes, if actuals.len == 0 { value } else { portable_store_actual(value, actuals) })
+}
+
+function portable_store_premise(state: &Slice<UnsignedWord>, signature: UnsignedWord, node: UnsignedWord,
+    nodes: &mutable Slice<UnsignedWord>, element: UnsignedWord, depth: UnsignedWord, actuals: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(state), read(nodes), write(nodes), read(actuals) } {
+    if node == 0 or depth >= PORTABLE_DEPTH { return PORTABLE_INVALID }
+    let row = proof_node_row(state, node)
+    let operation = state[row]
+    let left = state[row + 1]
+    let right = state[row + 2]
+    if operation == 40 {
+        let a = portable_store_premise(state, signature, left, nodes, element, depth + 1, actuals)
+        let b = portable_store_premise(state, signature, right, nodes, element, depth + 1, actuals)
+        return portable_intern(nodes, PortableRow { rule: PORTABLE_AND, a: a, b: b, c: 0 })
+    }
+    let rule = if operation == 32 or operation == 34 { PORTABLE_LESS }
+        else if operation == 33 or operation == 35 { PORTABLE_LESS_EQUAL }
+        else if operation == 31 { 11 } else if operation == 30 { 12 } else { 0 }
+    if rule == 0 { return PORTABLE_INVALID }
+    let reversed = operation == 34 or operation == 35
+    let first = portable_store_operand(state, signature, if reversed { right } else { left }, nodes, element, actuals)
+    let second = portable_store_operand(state, signature, if reversed { left } else { right }, nodes, element, actuals)
+    portable_intern(nodes, PortableRow { rule: rule, a: first, b: second, c: 0 })
+}
+
+function portable_store_requirements(state: &Slice<UnsignedWord>, id: UnsignedWord, nodes: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(state), read(nodes), write(nodes) } {
+    let signature = function_record(id)
+    let proof_row = proof_function_row(state, id)
+    let element = slice_element(state[signature + 8])
+    let parameters = state[signature + 1]
+    nodes[PORTABLE_PARAMETER_COUNT] = parameters
+    nodes[PORTABLE_PARAMETER_BASE] = if element == 8 { 2 } else { 3 }
+    let mutable parameter: UnsignedWord = 1
+    while parameter < parameters {
+        nodes[PORTABLE_PARAMETER_BASE + parameter] = state[signature + 8 + parameter]
+        parameter = parameter + 1
+    }
+    let mutable clause = state[proof_row + PROOF_FIRST_REQUIREMENT]
+    let mutable premises: UnsignedWord = 0
+    let no_actuals: [UnsignedWord; 1] = [0]
+    while clause != 0 {
+        if premises >= PORTABLE_NODES { return PORTABLE_INVALID }
+        let req = proof_node_row(state, clause)
+        let projected = portable_store_premise(state, signature, state[req + 1], nodes, element, 0, &no_actuals[0..0])
+        if portable_closed(&nodes, projected) == false { return PORTABLE_INVALID }
+        nodes[PORTABLE_PREMISE_BASE + premises] = projected
+        premises = premises + 1
+        clause = state[req]
+    }
+    premises
+}
+
+function portable_store_header(identities: &Slice<UInt8>, selection: &Slice<UInt8>, target: &Slice<UInt8>,
+    shifted: Bool, accesses: UnsignedWord, output: &mutable Slice<UInt8>)
+    -> Bool effects { read(identities), read(selection), read(target), write(output) } {
+    if identities.len != 64 or selection.len >= PATH_CAPACITY or target.len >= PATH_CAPACITY
+        or accesses == 0 or accesses > PORTABLE_ROOTS or output.len < PORTABLE_BUNDLE_HEADER { return false }
+    let mutable seal: [UInt8; PORTABLE_STORE_SEAL_BYTES] = [0; PORTABLE_STORE_SEAL_BYTES]
+    let domain_length = if target.len == 0 {
+        let domain = "truss-portable-store-v1\0"
+        proof_cache_copy_bytes(&mutable seal, 0, &domain, domain.len)
+        domain.len
+    } else if shifted {
+        let domain = "truss-portable-subview-call-v1\0"
+        proof_cache_copy_bytes(&mutable seal, 0, &domain, domain.len)
+        domain.len
+    } else {
+        let domain = "truss-portable-store-call-v1\0"
+        proof_cache_copy_bytes(&mutable seal, 0, &domain, domain.len)
+        domain.len
+    }
+    proof_cache_copy_bytes(&mutable seal, domain_length, &identities[32..64], 32)
+    proof_cache_copy_bytes(&mutable seal, domain_length + 32, &identities[0..32], 32)
+    let first = domain_length + 64
+    let used = if target.len == 0 {
+        proof_cache_copy_bytes(&mutable seal, first, selection, selection.len)
+        first + selection.len
+    } else {
+        proof_cache_write_word(&mutable seal, first, 2, selection.len)
+        proof_cache_copy_bytes(&mutable seal, first + 2, selection, selection.len)
+        let next = first + 2 + selection.len
+        proof_cache_write_word(&mutable seal, next, 2, target.len)
+        proof_cache_copy_bytes(&mutable seal, next + 2, target, target.len)
+        next + 2 + target.len
+    }
+    let magic: [UInt8; 8] = [84, 82, 74, 68, 83, 1, 0, 0]
+    proof_cache_copy_bytes(output, 0, &magic, 8)
+    if sha256(&seal, 0, used, output, 8) == false { return false }
+    proof_cache_write_word(output, 40, 2, accesses)
+    true
+}
+
+function portable_store_write_root(nodes: &Slice<UnsignedWord>, premises: UnsignedWord, goal: UnsignedWord,
+    output: &mutable Slice<UInt8>, cursor: UnsignedWord)
+    -> UnsignedWord effects { read(nodes), write(output) } {
+    let first = cursor + 2
+    if first > output.len or PORTABLE_JUDGMENT_MAX > output.len - first { return 0 }
+    let used = portable_encode_subject(nodes, premises, goal, &mutable output[first..first + PORTABLE_JUDGMENT_MAX])
+    if used == 0 { return 0 }
+    proof_cache_write_word(output, cursor, 2, used)
+    first + used
+}
+
+function portable_store_encode_roots(state: &Slice<UnsignedWord>, id: UnsignedWord, memory: &Slice<UnsignedWord>,
+    alternate: &Slice<UnsignedWord>, sites: &PortableStoreSites, output: &mutable Slice<UInt8>, start: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(memory), read(alternate), read(sites), write(output) } {
+    let accesses = sites.then_end + sites.else_end - sites.shared
+    let mutable nodes: [UnsignedWord; PORTABLE_WORKSPACE] = [0; PORTABLE_WORKSPACE]
+    let premises = portable_store_requirements(state, id, &mutable nodes)
+    if premises == PORTABLE_INVALID { return 0 }
+    let premise_nodes = nodes[PORTABLE_NODE_COUNT]
+    let mutable root: UnsignedWord = 0
+    let mutable cursor = start
+    while root < accesses {
+        nodes[PORTABLE_NODE_COUNT] = premise_nodes
+        let first_arm = root < sites.then_end
+        let mutable root_premises = premises
+        if root >= sites.shared {
+            if root_premises >= PORTABLE_NODES { return 0 }
+            let left = portable_store_natural(&mutable nodes, portable_store_value(sites.guard.left_kind, sites.guard.left_operand, 0))
+            let right = portable_store_natural(&mutable nodes, portable_store_value(sites.guard.right_kind, sites.guard.right_operand, 0))
+            let rule: UnsignedWord = if (sites.guard.operation == 30) == first_arm { PORTABLE_EQUAL } else { 11 }
+            let condition = portable_intern(&mutable nodes, PortableRow { rule: rule, a: left, b: right, c: 0 })
+            if portable_closed(&nodes, condition) == false { return 0 }
+            nodes[PORTABLE_PREMISE_BASE + root_premises] = condition
+            root_premises = root_premises + 1
+        }
+        let value = if first_arm { portable_store_get(memory, PORTABLE_STORE_ACCESS_BASE, root) }
+            else { portable_store_get(alternate, PORTABLE_STORE_ACCESS_BASE, sites.shared + root - sites.then_end) }
+        let index = portable_store_natural(&mutable nodes, value)
+        let length = portable_intern(&mutable nodes, PortableRow { rule: PORTABLE_LENGTH, a: 0, b: 0, c: 0 })
+        let goal = portable_intern(&mutable nodes, PortableRow { rule: PORTABLE_LESS, a: index, b: length, c: 0 })
+        cursor = portable_store_write_root(&nodes, root_premises, goal, output, cursor)
+        if cursor == 0 { return 0 }
+        root = root + 1
+    }
+    cursor
+}
+
+function portable_store_encode(
+    state: &Slice<UnsignedWord>, id: UnsignedWord,
+    memory: &Slice<UnsignedWord>, alternate: &Slice<UnsignedWord>, sites: &PortableStoreSites,
+    identities: &Slice<UInt8>, selection: &Slice<UInt8>,
+) -> Bool effects { host_io, read(state), read(memory), read(alternate), read(sites), read(identities), read(selection) } {
+    let mutable output: [UInt8; PORTABLE_BUNDLE_SUBJECT_MAX] = [0; PORTABLE_BUNDLE_SUBJECT_MAX]
+    let used = portable_store_subject(state, id, memory, alternate, sites, identities, selection, &mutable output)
+    used != 0 and filesystem_write_descriptor(1, &output, used)
+}
+
+function portable_store_subject(
+    state: &Slice<UnsignedWord>, id: UnsignedWord, memory: &Slice<UnsignedWord>,
+    alternate: &Slice<UnsignedWord>, sites: &PortableStoreSites, identities: &Slice<UInt8>,
+    selection: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+) -> UnsignedWord effects { read(state), read(memory), read(alternate), read(sites), read(identities), read(selection), write(output) } {
+    let accesses = sites.then_end + sites.else_end - sites.shared
+    if portable_store_header(identities, selection, &"", false, accesses, output) == false { return 0 }
+    portable_store_encode_roots(state, id, memory, alternate, sites, output, PORTABLE_BUNDLE_HEADER)
+}
+
+function portable_store_label(words: &Slice<UnsignedWord>, first: UnsignedWord, end: UnsignedWord, label: UnsignedWord)
+    -> UnsignedWord effects { read(words) } {
+    let mutable at = first
+    while at < end {
+        if words[at] == 7 and words[at + 1] == label { return at }
+        at = at + 4
+    }
+    0
+}
+
+// The checked core represents this terminal conditional by an else jump,
+// two straight-line ranges, and one joint return. Interpret each arm from
+// a copy of the same state instead of merging their writes or locals.
+function portable_store_branch(
+    state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, id: UnsignedWord,
+    body: &PortableStoreBody, prefix: PortableStoreTrace, memory: &mutable Slice<UnsignedWord>,
+    identities: &Slice<UInt8>, selection: &Slice<UInt8>,
+) -> UnsignedWord effects { host_io, read(state), read(words), read(body), read(memory), write(memory),
+    read(identities), read(selection) } {
+    let signature = function_record(id)
+    let proof_row = proof_function_row(state, id)
+    let postcondition = state[proof_row + 1]
+    if postcondition == 0 { return PORTABLE_STORE_BAD_BODY }
+    let conditional_row = proof_node_row(state, postcondition)
+    if state[conditional_row] != PROOF_BYTES_IF
+        or portable_store_guard_matches(state, signature, state[conditional_row + 1], &prefix.guard, body.element) == false {
+        return PORTABLE_STORE_BAD_FRAME
+    }
+    let first = prefix.branch + 4
+    let otherwise = portable_store_label(words, first, body.end, words[prefix.branch + 1])
+    if otherwise <= first or words[otherwise - 4] != 8 { return PORTABLE_STORE_BAD_BODY }
+    let join = portable_store_label(words, otherwise + 4, body.end, words[otherwise - 3])
+    if join == 0 or join + 8 != body.end or words[join + 4] != 2
+        or words[join + 5] != value_words(body.result_bits) { return PORTABLE_STORE_BAD_BODY }
+    let mutable alternate = match workspace_words(memory.len) {
+        Success(values) => values,
+        Error(_) => { return PORTABLE_STORE_BAD_BODY },
+    }
+    defer release_storage(alternate)
+    proof_copy_flow(&mutable alternate, &memory)
+    let mutable arm = PortableStoreBody { first: first, end: otherwise - 4, parameters: body.parameters,
+        locals: body.locals, element: body.element, result_bits: body.result_bits, arm: true }
+    let taken = portable_store_execute(words, &arm, prefix, memory)
+    let no_offset = portable_store_value(0, 0, 0)
+    let checked = portable_store_contract(state, signature, state[conditional_row + 2], &taken, body.element, &memory, no_offset)
+    if checked != 0 { return checked }
+    arm.first = otherwise + 4
+    arm.end = join
+    let not_taken = portable_store_execute(words, &arm, prefix, &mutable alternate)
+    let checked_other = portable_store_contract(state, signature, state[conditional_row + 3], &not_taken, body.element, &alternate, no_offset)
+    if checked_other != 0 { return checked_other }
+    if taken.stores == 0 and not_taken.stores == 0 { return PORTABLE_STORE_BAD_FRAME }
+    let sites = PortableStoreSites { shared: prefix.accesses, then_end: taken.accesses,
+        else_end: not_taken.accesses, guard: prefix.guard }
+    if portable_store_encode(state, id, &memory, &alternate, &sites, identities, selection) { 0 }
+    else { PORTABLE_STORE_BAD_BODY }
+}
+
+function portable_store_body(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, id: UnsignedWord)
+    -> PortableStoreBody effects { read(state), read(words) } {
+    let invalid = PortableStoreBody { first: 0, end: 0, parameters: 0, locals: 0, element: 0, result_bits: 0, arm: false }
+    let signature = function_record(id)
+    let proof_row = proof_function_row(state, id)
+    let parameters = state[signature + 1]
+    let result_bits = state[signature + 2]
+    let view = state[signature + 8]
+    if state[signature + 7] modulo 2 != 0 or state[signature + 6] != 0
+        or state[generic_instance_row(state, id)] != 0
+        or state[proof_row + PROOF_ERASED_ARGUMENT] != 0 or state[proof_row + PROOF_ERASED_RESULT] != 0
+        or parameters == 0 or parameters > PORTABLE_PARAMETERS or slice_type(view) == false or mutable_borrow(view) == false
+        or state[signature + 5] / 8 modulo 2 != 0 or state[signature + FUNCTION_BORROW_PARAMETER] != 0
+        or state[signature + 24] / 2 modulo 2 == 0 or state[proof_row + 2] == 0 or state[proof_row + 5] == 0
+        or result_bits != 1 and portable_store_word(result_bits) == false { return invalid }
+    let element = slice_element(view)
+    if element != 8 and element != 64 { return invalid }
+    let mutable parameter: UnsignedWord = 1
+    while parameter < parameters {
+        if portable_store_word(state[signature + 8 + parameter]) == false
+            or state[signature + 24 + parameter] != 0 { return invalid }
+        parameter = parameter + 1
+    }
+    let header = state[proof_row + 4]
+    let end = state[proof_row + 7]
+    if end < header + 8 or end > words.len or words[header] != 1 { return invalid }
+    let locals = words[header + 2]
+    if locals <= parameters or locals > (WORKSPACE_MAX_WORDS - PORTABLE_STORE_LOCAL_BASE) / PORTABLE_STORE_VALUE_WORDS {
+        return invalid
+    }
+    PortableStoreBody { first: header + 4, end: end, parameters: parameters, locals: locals,
+        element: element, result_bits: result_bits, arm: false }
+}
+
+record PortableStoreCall {
+    caller: UnsignedWord,
+    callee: UnsignedWord,
+    sites: PortableStoreSites,
+}
+
+function portable_store_window_roots(nodes: &mutable Slice<UnsignedWord>, premises: UnsignedWord,
+    actuals: &Slice<UnsignedWord>, output: &mutable Slice<UInt8>, cursor: UnsignedWord)
+    -> UnsignedWord effects { read(nodes), write(nodes), read(actuals), write(output) } {
+    let premise_nodes = nodes[PORTABLE_NODE_COUNT]
+    let left = portable_store_get(actuals, PORTABLE_STORE_WINDOW_BASE, 0)
+    let right = portable_store_get(actuals, PORTABLE_STORE_WINDOW_BASE, 1)
+    let first = portable_store_natural(nodes, left)
+    let last = portable_store_natural(nodes, right)
+    let ordered = portable_intern(nodes, PortableRow { rule: PORTABLE_LESS_EQUAL, a: first, b: last, c: 0 })
+    let next = portable_store_write_root(&nodes, premises, ordered, output, cursor)
+    if next == 0 { return 0 }
+    nodes[PORTABLE_NODE_COUNT] = premise_nodes
+    let end = portable_store_natural(nodes, right)
+    let length = portable_intern(nodes, PortableRow { rule: PORTABLE_LENGTH, a: 0, b: 0, c: 0 })
+    let bounded = portable_intern(nodes, PortableRow { rule: PORTABLE_LESS_EQUAL, a: end, b: length, c: 0 })
+    portable_store_write_root(&nodes, premises, bounded, output, next)
+}
+
+function portable_store_encode_call(state: &Slice<UnsignedWord>, call: &PortableStoreCall,
+    helper: &Slice<UnsignedWord>, actuals: &Slice<UnsignedWord>, identities: &Slice<UInt8>,
+    selection: &Slice<UInt8>, target: &Slice<UInt8>)
+    -> Bool effects { host_io, read(state), read(call), read(helper), read(actuals), read(identities), read(selection), read(target) } {
+    let signature = function_record(call.callee)
+    let proof_row = proof_function_row(state, call.callee)
+    let element = slice_element(state[signature + 8])
+    let first_requirement = state[proof_row + PROOF_FIRST_REQUIREMENT]
+    let mutable clause = first_requirement
+    let shifted = portable_store_window(actuals)
+    let mutable count = call.sites.then_end + (if shifted { 2 } else { 0 })
+    while clause != 0 {
+        if count >= PORTABLE_ROOTS { return false }
+        count = count + 1
+        clause = state[proof_node_row(state, clause)]
+    }
+    let mutable output: [UInt8; PORTABLE_BUNDLE_SUBJECT_MAX] = [0; PORTABLE_BUNDLE_SUBJECT_MAX]
+    if portable_store_header(identities, selection, target, shifted, count, &mutable output) == false { return false }
+    let mutable cursor = portable_store_encode_roots(state, call.callee, helper, &helper[0..0],
+        &call.sites, &mutable output, PORTABLE_BUNDLE_HEADER)
+    if cursor == 0 { return false }
+    let mutable nodes: [UnsignedWord; PORTABLE_WORKSPACE] = [0; PORTABLE_WORKSPACE]
+    let premises = portable_store_requirements(state, call.caller, &mutable nodes)
+    if premises == PORTABLE_INVALID { return false }
+    let premise_nodes = nodes[PORTABLE_NODE_COUNT]
+    if shifted {
+        cursor = portable_store_window_roots(&mutable nodes, premises, actuals, &mutable output, cursor)
+        if cursor == 0 { return false }
+    }
+    clause = first_requirement
+    while clause != 0 {
+        nodes[PORTABLE_NODE_COUNT] = premise_nodes
+        let req = proof_node_row(state, clause)
+        let goal = portable_store_premise(state, signature, state[req + 1], &mutable nodes, element, 0, actuals)
+        cursor = portable_store_write_root(&nodes, premises, goal, &mutable output, cursor)
+        if cursor == 0 { return false }
+        clause = state[req]
+    }
+    filesystem_write_descriptor(1, &output, cursor)
+}
+
+// The exact helper is independently reconstructed. Its checked body roots
+// precede the obligations for every actual call-side precondition.
+function portable_store_tail_call(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, id: UnsignedWord,
+    call_at: UnsignedWord, memory: &mutable Slice<UnsignedWord>, identities: &Slice<UInt8>, selection: &Slice<UInt8>,
+    target: &Slice<UInt8>) -> UnsignedWord effects { host_io, read(state), read(words), read(memory), write(memory),
+        read(identities), read(selection), read(target) } {
+    let callee = words[call_at + 1] - 1
+    let signature = function_record(id)
+    let helper_signature = function_record(callee)
+    let body = portable_store_body(state, words, callee)
+    let shifted = portable_store_window(&memory)
+    if body.first == 0 or body.result_bits != state[signature + 2]
+        or state[helper_signature + 8] != state[signature + 8] or words[call_at + 2] != body.parameters + 1
+        or shifted == false and portable_store_view_at(&memory, 0) == false { return PORTABLE_STORE_BAD_BODY }
+    let mutable parameter: UnsignedWord = 1
+    while parameter < body.parameters {
+        let actual = portable_store_get(&memory, PORTABLE_STORE_STACK_BASE, parameter + 1)
+        if portable_store_guard_operand(actual, state[helper_signature + 8 + parameter]) == false {
+            return PORTABLE_STORE_BAD_BODY
+        }
+        parameter = parameter + 1
+    }
+    let mutable helper = match workspace_words(PORTABLE_STORE_LOCAL_BASE + body.locals * PORTABLE_STORE_VALUE_WORDS) {
+        Success(values) => values,
+        Error(_) => { return PORTABLE_STORE_BAD_BODY },
+    }
+    defer release_storage(helper)
+    let trace = portable_store_walk(state, words, helper_signature, &body, &mutable helper)
+    if trace.valid == false or trace.branch != 0 or trace.call != 0 { return PORTABLE_STORE_BAD_BODY }
+    if trace.stores == 0 { return PORTABLE_STORE_BAD_FRAME }
+    let helper_proof = proof_function_row(state, callee)
+    let no_offset = portable_store_value(0, 0, 0)
+    let checked = portable_store_contract(state, helper_signature, state[helper_proof + 1], &trace, body.element, &helper, no_offset)
+    if checked != 0 { return checked }
+    let mutable at: UnsignedWord = 0
+    while at < 2 * trace.stores {
+        let value = portable_store_get(&helper, PORTABLE_STORE_WRITE_BASE, at)
+        let actual = portable_store_actual(value, &memory)
+        portable_store_set(memory, PORTABLE_STORE_WRITE_BASE, at, actual)
+        at = at + 1
+    }
+    let mutable applied = trace
+    applied.result = portable_store_actual(trace.result, &memory)
+    let proof_row = proof_function_row(state, id)
+    let offset = if shifted { portable_store_get(&memory, PORTABLE_STORE_WINDOW_BASE, 0) } else { no_offset }
+    let result = portable_store_contract(state, signature, state[proof_row + 1], &applied, body.element, &memory, offset)
+    if result != 0 { return result }
+    let sites = PortableStoreSites { shared: trace.accesses, then_end: trace.accesses, else_end: trace.accesses, guard: trace.guard }
+    let call = PortableStoreCall { caller: id, callee: callee, sites: sites }
+    if portable_store_encode_call(state, &call, &helper, &memory, identities, selection, target) { 0 }
+    else { PORTABLE_STORE_BAD_BODY }
+}
+
+function portable_export_program(
+    state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    selection: &Slice<UInt8>, identities: &Slice<UInt8>,
+) -> UnsignedWord effects { host_io, read(state), read(words), read(input), read(tokens), read(selection), read(identities) } {
+    let selected = portable_selected_function(state, input, tokens, selection)
+    if selected == 0 { return PORTABLE_STORE_BAD_BODY }
+    let id = selected - 1
+    let signature = function_record(id)
+    let proof_row = proof_function_row(state, id)
+    let body = portable_store_body(state, words, id)
+    if body.first == 0 { return PORTABLE_STORE_BAD_BODY }
+    if portable_loop_candidate(words, &body) { return portable_export_loop(state, words, id, &body, identities, selection) }
+    let element = body.element
+    let mutable memory = match workspace_words(PORTABLE_STORE_LOCAL_BASE + body.locals * PORTABLE_STORE_VALUE_WORDS) {
+        Success(values) => values,
+        Error(_) => { return PORTABLE_STORE_BAD_BODY },
+    }
+    defer release_storage(memory)
+    let trace = portable_store_walk(state, words, signature, &body, &mutable memory)
+    let postcondition = state[proof_row + 1]
+    if trace.valid == false or postcondition == 0 { return PORTABLE_STORE_BAD_BODY }
+    if trace.branch != 0 {
+        return portable_store_branch(state, words, id, &body, trace, &mutable memory, identities, selection)
+    }
+    if trace.call != 0 {
+        let wire = words[trace.call + 1]
+        if wire == 0 or wire > id { return PORTABLE_STORE_BAD_BODY }
+        let name = state[function_record(wire - 1)] * 3
+        return portable_store_tail_call(state, words, id, trace.call, &mutable memory, identities,
+            selection, &input[tokens[name + 1]..tokens[name + 2]])
+    }
+    if trace.stores == 0 { return PORTABLE_STORE_BAD_FRAME }
+    let checked = portable_store_contract(state, signature, postcondition, &trace, element, &memory, portable_store_value(0, 0, 0))
+    if checked != 0 { return checked }
+    let sites = PortableStoreSites { shared: trace.accesses, then_end: trace.accesses, else_end: trace.accesses, guard: trace.guard }
+    if portable_store_encode(state, id, &memory, &memory[0..0], &sites, identities, selection) { 0 }
+    else { PORTABLE_STORE_BAD_BODY }
+}

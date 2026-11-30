@@ -1,0 +1,236 @@
+implementation InlineResolverConfig of ResolverConfigFile {
+    const UNKNOWN: UInt8 = 0
+    const MALFORMED: UInt8 = 1
+    const ROTATE: UInt8 = 2
+    const NDOTS: UInt8 = 3
+    const TIMEOUT: UInt8 = 4
+    const ATTEMPTS: UInt8 = 5
+
+    private record OptionView { kind: UInt8, start: UnsignedWord }
+    private record LineSpan { complete: Bool, end: UnsignedWord, next: UnsignedWord }
+    private record Words { valid: Bool, start: UnsignedWord, end: UnsignedWord, count: UnsignedWord }
+
+    private function line_span(input: &Slice<UInt8>, cursor: UnsignedWord, maximum: UnsignedWord) -> LineSpan
+        effects { read(input) }
+        requires cursor < input.len
+        ensures if result.complete {
+            cursor <= result.end and result.end <= result.next and cursor < result.next and result.next <= input.len
+                and result.end - cursor <= maximum
+        } else { true }
+        terminates {
+        let mutable at = cursor
+        while at < input.len
+            invariant cursor <= at and at <= input.len and at - cursor <= maximum
+            decreases input.len - at
+        {
+            if input[at] == '\n' { return LineSpan { complete: true, end: at, next: at + 1 } }
+            if at - cursor >= maximum { return LineSpan { complete: false, end: cursor, next: cursor } }
+            at = at + 1
+        }
+        LineSpan { complete: true, end: at, next: at }
+    }
+
+    private function contents(input: &Slice<UInt8>, cursor: UnsignedWord, end: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires cursor <= end and end <= input.len
+        ensures cursor <= result and result <= end
+        terminates {
+        let stop = if cursor < end and input[end - 1] == '\r' { end - 1 } else { end }
+        let mutable at = cursor
+        while at < stop invariant cursor <= at and at <= stop decreases stop - at {
+            if (input[at] == '#' or input[at] == ';') and (at == cursor or blank(input[at - 1])) { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function blank(byte: UInt8) -> Bool effects {} terminates { byte == ' ' or byte == '\t' }
+
+    function token(input: &Slice<UInt8>, cursor: UnsignedWord, end: UnsignedWord) -> Option<ResolverToken> {
+        if cursor > end or end > input.len { return None }
+        let mutable start = cursor
+        while start < end and blank(input[start]) invariant cursor <= start and start <= end decreases end - start {
+            start = start + 1
+        }
+        if start == end { return None }
+        let mutable at = start + 1
+        while at < end and blank(input[at]) == false
+            invariant cursor <= start and start < at and at <= end and end <= input.len
+            decreases end - at
+        {
+            at = at + 1
+        }
+        Some(ResolverToken { start: start, end: at })
+    }
+
+    private function exact(input: &Slice<UInt8>, literal: &Slice<UInt8>) -> Bool
+        effects { read(input), read(literal) } terminates {
+        if input.len != literal.len { return false }
+        let mutable at: UnsignedWord = 0
+        while at < input.len invariant at <= input.len and input.len == literal.len decreases input.len - at {
+            if input[at] != literal[at] { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function valid_name(input: &Slice<UInt8>) -> Bool imports W = DnsWire effects { read(input) } terminates {
+        let mutable scratch: [UInt8; 271] = [0; 271]
+        match W.query(input, 0, false, 1, &mutable scratch) {
+            DnsQueryWritten(_) => true, DnsInvalidHost => false, DnsQueryNoSpace(_) => false,
+        }
+    }
+
+    private function words(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord, domain_names: Bool)
+        -> Words effects { read(input) }
+        requires start <= end and end <= input.len
+        ensures start <= result.start and result.start <= result.end and result.end <= end
+            and (if result.count > 0 { result.start < result.end } else { true })
+        terminates {
+        let mutable at = start
+        let mutable first = start
+        let mutable last = start
+        let mutable count: UnsignedWord = 0
+        while at < end
+            invariant start <= first and first <= last and last <= at and at <= end
+            invariant count <= at - start and (if count > 0 { first < last } else { true })
+            decreases end - at
+        {
+            match token(input, at, end) {
+                Some(value) => {
+                    if domain_names and valid_name(&input[value.start..value.end]) == false {
+                        return Words { valid: false, start: start, end: start, count: 0 }
+                    }
+                    if count == 0 { first = value.start }
+                    last = value.end
+                    at = value.end
+                    count = count + 1
+                },
+                None => { at = end },
+            };
+        }
+        Words { valid: true, start: first, end: last, count: count }
+    }
+
+    private function entry(kind: ResolverDirectiveKind, next: UnsignedWord, start: UnsignedWord,
+        end: UnsignedWord, count: UnsignedWord) -> ResolverConfigEntry effects {}
+        ensures result.next == next and result.value_start == start and result.value_end == end
+            and result.count == count and result.family == 0
+        terminates {
+        ResolverConfigEntry { kind: kind, next: next, value_start: start, value_end: end, count: count,
+            family: 0, high: 0, low: 0, scope: 0 }
+    }
+
+    private function numeric(input: &Slice<UInt8>, value: &ResolverToken, next: UnsignedWord) -> ResolverConfigEntry
+        imports I = IpAddress effects { read(input), read(value) }
+        requires value.start < value.end and value.end <= input.len
+        ensures result.next == next and result.value_start == value.start and result.value_end == value.end
+            and (if result.family != 0 {
+                result.count == 1 and (result.family == 4 or result.family == 6)
+                    and (if result.family == 4 { result.high == 0 and result.low <= 4294967295 and result.scope == 0 }
+                        else { true })
+            } else { result.family == 0 })
+    {
+        let address = I.parse(&input[value.start..value.end])
+        let bad = entry(ResolverMalformed, next, value.start, value.end, 0)
+        match address.kind {
+            InvalidIp => bad,
+            Ipv4Literal => {
+                if address.low > 4294967295 { return bad }
+                ResolverConfigEntry { kind: ResolverNameserver, next: next, value_start: value.start,
+                    value_end: value.end, count: 1, family: 4, high: 0, low: address.low, scope: 0 }
+            },
+            Ipv6Literal => ResolverConfigEntry { kind: ResolverNameserver, next: next, value_start: value.start,
+                value_end: value.end, count: 1, family: 6, high: address.high, low: address.low, scope: address.scope },
+        }
+    }
+
+    private function parse_line(input: &Slice<UInt8>, cursor: UnsignedWord, end: UnsignedWord,
+        next: UnsignedWord) -> ResolverConfigEntry effects { read(input) }
+        requires cursor <= end and end <= next and next <= input.len
+        ensures result.next == next and cursor <= result.value_start and result.value_start <= result.value_end
+            and result.value_end <= next
+            and (if result.family != 0 {
+                result.count == 1 and result.value_start < result.value_end and (result.family == 4 or result.family == 6)
+                    and (if result.family == 4 { result.high == 0 and result.low <= 4294967295 and result.scope == 0 }
+                        else { true })
+            } else { result.family == 0 })
+    {
+        let stop = contents(input, cursor, end)
+        let tag = match token(input, cursor, stop) {
+            Some(value) => value, None => { return entry(ResolverBlank, next, stop, stop, 0) },
+        }
+        let bad = entry(ResolverMalformed, next, tag.start, tag.end, 0)
+        if exact(&input[tag.start..tag.end], &"nameserver") {
+            let value = match token(input, tag.end, stop) { Some(value) => value, None => { return bad } }
+            match token(input, value.end, stop) { Some(_) => { return bad }, None => {} };
+            return numeric(input, &value, next)
+        }
+        let kind = if exact(&input[tag.start..tag.end], &"search") { ResolverSearch } else {
+            if exact(&input[tag.start..tag.end], &"domain") { ResolverDomain } else {
+                if exact(&input[tag.start..tag.end], &"options") { ResolverOptions } else {
+                    return entry(ResolverUnknown, next, tag.start, tag.end, 0)
+                }
+            }
+        }
+        let values = words(input, tag.end, stop, kind != ResolverOptions)
+        if values.valid == false or values.count == 0 or (kind == ResolverDomain and values.count != 1) { return bad }
+        entry(kind, next, values.start, values.end, values.count)
+    }
+
+    function next_line(input: &Slice<UInt8>, cursor: UnsignedWord, maximum: UnsignedWord) -> ResolverConfigStep {
+        if cursor >= input.len { return ResolverConfigEnd }
+        let span = line_span(input, cursor, maximum)
+        if span.complete == false { return ResolverLineLimit }
+        ResolverEntry(parse_line(input, cursor, span.end, span.next))
+    }
+
+    private function colon(input: &Slice<UInt8>) -> UnsignedWord
+        effects { read(input) }
+        ensures result <= input.len
+        terminates {
+        let mutable at: UnsignedWord = 0
+        while at < input.len invariant at <= input.len decreases input.len - at {
+            if input[at] == ':' { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function option_name(input: &Slice<UInt8>) -> UInt8 effects { read(input) } terminates {
+        if exact(input, &"ndots") { return NDOTS }
+        if exact(input, &"timeout") { return TIMEOUT }
+        if exact(input, &"attempts") { return ATTEMPTS }
+        if exact(input, &"rotate") { return ROTATE }
+        UNKNOWN
+    }
+
+    private function option_view(input: &Slice<UInt8>) -> OptionView
+        effects { read(input) }
+        ensures result.start <= input.len
+        terminates {
+        let separator = colon(input)
+        let kind = option_name(&input[0..separator])
+        if kind == UNKNOWN { return OptionView { kind: UNKNOWN, start: 0 } }
+        if separator == input.len {
+            return OptionView { kind: if kind == ROTATE { ROTATE } else { MALFORMED }, start: 0 }
+        }
+        if kind == ROTATE { return OptionView { kind: MALFORMED, start: 0 } }
+        OptionView { kind: kind, start: separator + 1 }
+    }
+
+    function option(input: &Slice<UInt8>) -> ResolverConfigOption imports N = Numbers {
+        let view = option_view(input)
+        if view.kind == UNKNOWN { return ResolverUnknownOption }
+        if view.kind == MALFORMED { return ResolverMalformedOption }
+        if view.kind == ROTATE { return ResolverRotate }
+        let value = match N.parse_decimal(&input[view.start..input.len]) {
+            NumberParsed(value) => value, NumberEmpty => { return ResolverMalformedOption },
+            NumberInvalidByte(_) => { return ResolverMalformedOption }, NumberOverflow(_) => { return ResolverMalformedOption },
+        }
+        if view.kind == NDOTS and value <= 15 { return ResolverNdots(value) }
+        if view.kind == TIMEOUT and 0 < value and value <= 30 { return ResolverTimeoutSeconds(value) }
+        if view.kind == ATTEMPTS and 0 < value and value <= 5 { return ResolverAttempts(value) }
+        ResolverMalformedOption
+    }
+}

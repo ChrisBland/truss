@@ -1,0 +1,364 @@
+function after(delay: UnsignedWord) -> UnsignedWord imports C = Clock effects { host_io } {
+    match C.monotonic_nanoseconds() {
+        Reading(now) => if delay <= 18446744073709551615 - now { now + delay } else { 0 },
+        ClockUnavailable => 0,
+    }
+}
+
+function connect(port: UInt16) -> T.Stream imports T = Tcp effects { host_io } {
+    T.connect_ipv4(T.ipv4(127, 0, 0, 1), port, after(1000000000))
+}
+
+function transmit(stream: &mutable T.Stream, bytes: &Slice<UInt8>) -> Bool
+    imports T = Tcp effects { host_io, read(stream), write(stream), read(bytes) } {
+    let deadline = after(1000000000)
+    let mutable sent: UnsignedWord = 0
+    while sent < bytes.len {
+        match T.send_until(stream, &bytes[sent..bytes.len], deadline) {
+            Transferred(count) => {
+                if count == 0 or count > bytes.len - sent { return false }
+                sent = sent + count
+            },
+            PeerClosed => { return false }, TransferTimedOut => { return false }, TransferFailed(_) => { return false },
+        };
+    }
+    true
+}
+
+function expect(stream: &mutable T.Stream, wire: &Slice<UInt8>) -> Bool
+    imports T = Tcp, B = Bytes effects { host_io, read(stream), write(stream), read(wire) } {
+    let mutable captured: [UInt8; 256] = [0; 256]
+    if wire.len > captured.len { return false }
+    let deadline = after(1000000000)
+    let mutable seen: UnsignedWord = 0
+    while seen < wire.len {
+        match T.receive_until(stream, &mutable captured[seen..wire.len], deadline) {
+            Transferred(count) => {
+                if count == 0 or count > wire.len - seen { return false }
+                seen = seen + count
+            },
+            PeerClosed => { return false }, TransferTimedOut => { return false }, TransferFailed(_) => { return false },
+        };
+    }
+    B.starts_with(&captured[0..seen], 0, wire)
+}
+
+function sees_end(stream: &mutable T.Stream) -> Bool imports T = Tcp effects { host_io, read(stream), write(stream) } {
+    let mutable byte: [UInt8; 1] = [0; 1]
+    match T.receive_until(stream, &mutable byte, after(1000000000)) {
+        PeerClosed => true, Transferred(_) => false, TransferTimedOut => false, TransferFailed(_) => false,
+    }
+}
+
+function fragmented_waits(stream: &mutable T.Stream) -> Bool
+    imports T = Tcp effects { host_io, read(stream), write(stream) } {
+    let mutable byte: [UInt8; 1] = [0; 1]
+    match T.receive_until(stream, &mutable byte, after(20000000)) {
+        TransferTimedOut => true, PeerClosed => false, Transferred(_) => false, TransferFailed(_) => false,
+    }
+}
+
+function exchanges(first: &mutable T.Stream, second: &mutable T.Stream) -> UInt8
+    imports T = Tcp effects { host_io, read(first), write(first), read(second), write(second) } {
+    if transmit(first, &"GET /fragment HTTP/1.1\r\nHost: local\r") == false { return 20 }
+    if transmit(second, &"GET /alpha HTTP/1.1\r\nHost: local\r\n\r\nGET /beta HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n") == false { return 21 }
+    if expect(second, &"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nAHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nB") == false
+        or sees_end(second) == false { return 22 }
+    if fragmented_waits(first) == false or transmit(first, &"\n\r\n") == false { return 23 }
+    if expect(first, &"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nF") == false { return 24 }
+    if transmit(first, &"HEAD /alpha HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n") == false
+        or expect(first, &"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\n") == false
+        or sees_end(first) == false { return 25 }
+    0
+}
+
+function body_exchanges(first: &mutable T.Stream, second: &mutable T.Stream) -> UInt8
+    imports T = Tcp effects { host_io, read(first), write(first), read(second), write(second) } {
+    if transmit(first, &"POST /echo HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\nx\0") == false
+        or fragmented_waits(first) == false { return 28 }
+    if transmit(second, &"GET /alpha HTTP/1.1\r\nHost: local\r\n\r\nPOST /echo HTTP/1.1\r\nHost: local\r\nContent-Length: 3\r\nConnection: close\r\n\r\nA\0B") == false {
+        return 29
+    }
+    if expect(second, &"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nAHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nA\0B") == false
+        or sees_end(second) == false { return 30 }
+    if fragmented_waits(first) == false
+        or transmit(first, &"yzHEAD /alpha HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n") == false { return 31 }
+    if expect(first, &"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nx\0yzHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\n") == false
+        or sees_end(first) == false { return 32 }
+    0
+}
+
+function client_bodies(port: UInt16) -> UInt8 imports T = Tcp effects { host_io } {
+    let mutable first = connect(port)
+    let mutable second = connect(port)
+    let status: UInt8 = if T.stream_open(&first) and T.stream_open(&second) {
+        body_exchanges(&mutable first, &mutable second)
+    } else { 33 }
+    let first_closed = T.close_stream(first)
+    let second_closed = T.close_stream(second)
+    if status != 0 { return status }
+    if first_closed and second_closed { 0 } else { 34 }
+}
+
+function chunk_exchanges(first: &mutable T.Stream, second: &mutable T.Stream) -> UInt8
+    imports T = Tcp effects { host_io, read(first), write(first), read(second), write(second) } {
+    if transmit(first, &"POST /echo HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n3\r") == false
+        or fragmented_waits(first) == false { return 41 }
+    if transmit(first, &"\na\0") == false or fragmented_waits(first) == false { return 42 }
+    if transmit(second, &"GET /beta HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n") == false
+        or expect(second, &"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nB") == false
+        or sees_end(second) == false { return 43 }
+    if transmit(first, &"b\r\n2;note=ok\r\ncD\r\n0\r\nX-Note: keep\r") == false
+        or fragmented_waits(first) == false { return 44 }
+    if transmit(first, &"\n\r\nGET /alpha HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n") == false
+        or expect(first, &"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\na\0bcDHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nA") == false
+        or sees_end(first) == false { return 45 }
+    0
+}
+
+function client_chunked(port: UInt16) -> UInt8 imports T = Tcp effects { host_io } {
+    let mutable first = connect(port)
+    let mutable second = connect(port)
+    let status: UInt8 = if T.stream_open(&first) and T.stream_open(&second) {
+        chunk_exchanges(&mutable first, &mutable second)
+    } else { 46 }
+    let first_closed = T.close_stream(first)
+    let second_closed = T.close_stream(second)
+    if status != 0 { return status }
+    if first_closed == false or second_closed == false { return 47 }
+    if static_exchange(port,
+        &"POST /echo HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab!\r\n",
+        &"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") == false { return 48 }
+    if static_exchange(port,
+        &"POST /echo HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n41\r\n",
+        &"HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") == false { return 49 }
+    if static_exchange(port,
+        &"POST /echo HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 0\r\n\r\n",
+        &"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") == false { return 50 }
+    if static_exchange(port,
+        &"POST /echo HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+        &"HTTP/1.1 501 Not Implemented\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") == false { return 51 }
+    0
+}
+
+function static_exchange(port: UInt16, request: &Slice<UInt8>, wire: &Slice<UInt8>) -> Bool
+    imports T = Tcp effects { host_io, read(request), read(wire) } {
+    let mutable stream = connect(port)
+    let matched = T.stream_open(&stream) and transmit(&mutable stream, request)
+        and expect(&mutable stream, wire) and sees_end(&mutable stream)
+    let closed = T.close_stream(stream)
+    matched and closed
+}
+
+function client_static(port: UInt16) -> UInt8 effects { host_io } {
+    if static_exchange(port,
+        &"GET /static HTTP/1.1\r\nHost: local\r\nRange: bytes=1-2\r\nIf-Range: \"fixture-v1\"\r\n\r\n",
+        &"HTTP/1.1 206 \r\nConnection: close\r\nContent-Length: 2\r\nContent-Type: application/octet-stream\r\nETag: \"fixture-v1\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 1-2/5\r\n\r\n\0B") == false { return 35 }
+    if static_exchange(port,
+        &"GET /static HTTP/1.1\r\nHost: local\r\nIf-None-Match: W/\"fixture-v1\"\r\n\r\n",
+        &"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: \"fixture-v1\"\r\n\r\n") == false { return 36 }
+    if static_exchange(port,
+        &"GET /static HTTP/1.1\r\nHost: local\r\nRange: bytes=8-\r\n\r\n",
+        &"HTTP/1.1 416 \r\nConnection: close\r\nContent-Length: 0\r\nETag: \"fixture-v1\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes */5\r\n\r\n") == false { return 37 }
+    if static_exchange(port,
+        &"GET /static HTTP/1.1\r\nHost: local\r\nRange: bytes=1-2\r\nIf-Range: \"stale\"\r\n\r\n",
+        &"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\nContent-Type: application/octet-stream\r\nETag: \"fixture-v1\"\r\nAccept-Ranges: bytes\r\n\r\nA\0B\nC") == false { return 38 }
+    if static_exchange(port,
+        &"HEAD /static HTTP/1.1\r\nHost: local\r\nRange: bytes=1-2\r\n\r\n",
+        &"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\nContent-Type: application/octet-stream\r\nETag: \"fixture-v1\"\r\nAccept-Ranges: bytes\r\n\r\n") == false { return 39 }
+    0
+}
+
+function binary_matches(input: &Slice<UInt8>, start: UnsignedWord) -> Bool effects { read(input) } {
+    if start > BINARY_LENGTH or input.len > BINARY_LENGTH - start { return false }
+    let prefix = "A\0B\nC"
+    let mutable index: UnsignedWord = 0
+    while index < input.len invariant index <= input.len {
+        let absolute = start + index
+        let expected = if absolute < prefix.len { prefix[absolute] }
+            else { UInt8((absolute - prefix.len) modulo BINARY_PERIOD) }
+        if input[index] != expected { return false }
+        index = index + 1
+    }
+    true
+}
+
+function expect_binary(stream: &mutable T.Stream, start: UnsignedWord, end: UnsignedWord) -> Bool
+    imports T = Tcp effects { host_io, read(stream), write(stream) }
+{
+    if start > end or end > BINARY_LENGTH { return false }
+    let deadline = after(4000000000)
+    let mutable output: [UInt8; 256] = [0; 256]
+    let mutable cursor = start
+    while cursor < end invariant cursor <= end {
+        let left = end - cursor
+        let offered = if left < output.len { left } else { output.len }
+        let count = match T.receive_until(stream, &mutable output[0..offered], deadline) {
+            Transferred(amount) => amount,
+            PeerClosed => { return false }, TransferTimedOut => { return false }, TransferFailed(_) => { return false },
+        }
+        if count == 0 or count > offered or count > end - cursor { return false }
+        if binary_matches(&output[0..count], cursor) == false { return false }
+        cursor = cursor + count
+    }
+    true
+}
+
+function binary_exchanges(first: &mutable T.Stream, second: &mutable T.Stream) -> UInt8
+    imports T = Tcp effects { host_io, read(first), write(first), read(second), write(second) }
+{
+    if transmit(first, &"GET /static/large HTTP/1.1\r\nHost: local\r\n\r\n") == false
+        or expect(first, &"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 65539\r\nContent-Type: application/octet-stream\r\nETag: \"fixture-binary-v1\"\r\nAccept-Ranges: bytes\r\n\r\n") == false {
+        return 52
+    }
+    if transmit(second, &"GET /alpha HTTP/1.1\r\nHost: local\r\n\r\nGET /static/large HTTP/1.1\r\nHost: local\r\nRange: bytes=195-960\r\nIf-Range: \"fixture-binary-v1\"\r\n\r\n") == false
+        or expect(second, &"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nAHTTP/1.1 206 \r\nConnection: close\r\nContent-Length: 766\r\nContent-Type: application/octet-stream\r\nETag: \"fixture-binary-v1\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 195-960/65539\r\n\r\n") == false
+        or expect_binary(second, 195, 961) == false or sees_end(second) == false { return 53 }
+    if expect_binary(first, 0, BINARY_LENGTH) == false or sees_end(first) == false { return 54 }
+    0
+}
+
+function client_binary(port: UInt16) -> UInt8 imports T = Tcp effects { host_io } {
+    let mutable first = connect(port)
+    let mutable second = connect(port)
+    let status: UInt8 = if T.stream_open(&first) and T.stream_open(&second) {
+        binary_exchanges(&mutable first, &mutable second)
+    } else { 55 }
+    let first_closed = T.close_stream(first)
+    let second_closed = T.close_stream(second)
+    if status != 0 { return status }
+    if first_closed == false or second_closed == false { return 56 }
+    if static_exchange(port,
+        &"HEAD /static/large HTTP/1.1\r\nHost: local\r\nRange: bytes=195-960\r\n\r\n",
+        &"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 65539\r\nContent-Type: application/octet-stream\r\nETag: \"fixture-binary-v1\"\r\nAccept-Ranges: bytes\r\n\r\n") == false { return 57 }
+    0
+}
+
+function upload_span(stream: &mutable T.Stream, first: UnsignedWord, last: UnsignedWord) -> Bool
+    imports T = Tcp effects { host_io, read(stream), write(stream) }
+{
+    if first > last or last > 131099 { return false }
+    let mutable bytes: [UInt8; 1024] = [0; 1024]
+    let mutable offset = first
+    while offset < last {
+        let count = if last - offset < bytes.len { last - offset } else { bytes.len }
+        let mutable index: UnsignedWord = 0
+        while index < count invariant index <= count {
+            bytes[index] = UInt8((offset + index) modulo 251)
+            index = index + 1
+        }
+        if transmit(stream, &bytes[0..count]) == false { return false }
+        offset = offset + count
+    }
+    true
+}
+
+function upload_sibling(stream: &mutable T.Stream) -> Bool
+    imports T = Tcp effects { host_io, read(stream), write(stream) }
+{
+    transmit(stream, &"GET /beta HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+        and expect(stream, &"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nB")
+        and sees_end(stream)
+}
+
+function upload_receipt(stream: &mutable T.Stream) -> Bool
+    imports T = Tcp effects { host_io, read(stream), write(stream) }
+{
+    transmit(stream, &"GET /alpha HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+        and expect(stream, &"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nstreamed\nHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nA")
+        and sees_end(stream)
+}
+
+function fixed_upload(first: &mutable T.Stream, second: &mutable T.Stream) -> UInt8
+    imports T = Tcp effects { host_io, read(first), write(first), read(second), write(second) }
+{
+    if transmit(first, &"POST /ingest HTTP/1.1\r\nHost: local\r\nContent-Length: 131099\r") == false
+        or fragmented_waits(first) == false or transmit(first, &"\n\r\n") == false { return 58 }
+    if upload_span(first, 0, 73728) == false or fragmented_waits(first) == false { return 59 }
+    if upload_sibling(second) == false { return 60 }
+    if upload_span(first, 73728, 131099) == false or upload_receipt(first) == false { return 61 }
+    0
+}
+
+function chunk_upload(first: &mutable T.Stream, second: &mutable T.Stream) -> UInt8
+    imports T = Tcp effects { host_io, read(first), write(first), read(second), write(second) }
+{
+    if transmit(first, &"POST /ingest HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n1000\r") == false
+        or fragmented_waits(first) == false or transmit(first, &"\n") == false { return 62 }
+    if upload_span(first, 0, 9) == false or fragmented_waits(first) == false
+        or upload_span(first, 9, 4096) == false or transmit(first, &"\r\n") == false { return 63 }
+    let mutable offset: UnsignedWord = 4096
+    while offset < 131072 invariant offset <= 131072 {
+        if offset > 126976 { return 64 }
+        if transmit(first, &"1000\r\n") == false or upload_span(first, offset, offset + 4096) == false
+            or transmit(first, &"\r\n") == false { return 64 }
+        if offset == 65536 and upload_sibling(second) == false { return 65 }
+        offset = offset + 4096
+    }
+    if transmit(first, &"1b\r\n") == false or upload_span(first, 131072, 131099) == false
+        or transmit(first, &"\r\n0\r\nX-Note: kept\r") == false or fragmented_waits(first) == false { return 66 }
+    if transmit(first, &"\n\r\n") == false or upload_receipt(first) == false { return 67 }
+    0
+}
+
+function client_upload(port: UInt16, chunked: Bool) -> UInt8 imports T = Tcp effects { host_io } {
+    let mutable first = connect(port)
+    let mutable second = connect(port)
+    let status: UInt8 = if T.stream_open(&first) and T.stream_open(&second) {
+        if chunked { chunk_upload(&mutable first, &mutable second) }
+        else { fixed_upload(&mutable first, &mutable second) }
+    } else { 68 }
+    let first_closed = T.close_stream(first)
+    let second_closed = T.close_stream(second)
+    if status != 0 { return status }
+    if first_closed and second_closed { 0 } else { 69 }
+}
+
+function ask_shutdown(wake: &R.Wake) -> Bool
+    imports R = TcpReactor, W = ProcessWorkers effects { host_io, read(wake) } {
+    // The idle server can enter its readiness wait before the child sends.
+    if W.pause(8) == false { return false }
+    let mutable attempt: UnsignedWord = 0
+    while attempt < 4 invariant attempt <= 4 {
+        match R.request_wake(wake) {
+            WakeRequested => { return true },
+            WakeInterrupted => { attempt = attempt + 1 },
+            WakeFailed(_) => { return false },
+        };
+    }
+    false
+}
+
+function client(port: UInt16, wake: &R.Wake) -> UInt8
+    imports R = TcpReactor, T = Tcp effects { host_io, read(wake) } {
+    let mutable first = connect(port)
+    let mutable second = connect(port)
+    let status: UInt8 = if T.stream_open(&first) and T.stream_open(&second) {
+        exchanges(&mutable first, &mutable second)
+    } else { 19 }
+    let first_closed = T.close_stream(first)
+    let second_closed = T.close_stream(second)
+    if status != 0 { return status }
+    if first_closed == false or second_closed == false { return 26 }
+    let body_status = client_bodies(port)
+    if body_status != 0 { return body_status }
+    let chunk_status = client_chunked(port)
+    if chunk_status != 0 { return chunk_status }
+    let static_status = client_static(port)
+    if static_status != 0 { return static_status }
+    let binary_status = client_binary(port)
+    if binary_status != 0 { return binary_status }
+    let fixed_upload_status = client_upload(port, false)
+    if fixed_upload_status != 0 { return fixed_upload_status }
+    let chunk_upload_status = client_upload(port, true)
+    if chunk_upload_status != 0 { return chunk_upload_status }
+    let mutable idle = connect(port)
+    let closed_by_reactor = T.stream_open(&idle)
+        and transmit(&mutable idle, &"GET /alpha HTTP/1.1\r\nHost: local\r\n\r\n")
+        and expect(&mutable idle, &"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA")
+        and transmit(&mutable idle, &"POST /echo HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\nx")
+        and fragmented_waits(&mutable idle)
+        and ask_shutdown(wake) and sees_end(&mutable idle)
+    let idle_closed = T.close_stream(idle)
+    if closed_by_reactor and idle_closed { 0 } else { 27 }
+}

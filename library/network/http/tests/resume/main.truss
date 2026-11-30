@@ -1,0 +1,281 @@
+record PairedState { whole: UnsignedWord, split: UnsignedWord }
+
+function move_together(whole: UnsignedWord, split: UnsignedWord, whole_byte: UInt8, split_byte: UInt8,
+    whole_expected: UInt8, split_expected: UInt8, start: UInt8) -> PairedState
+    requires whole < 4 and split == whole and whole_byte == split_byte and whole_expected == split_expected
+    ensures result.whole <= 4 and result.whole == result.split
+    terminates
+{
+    if whole_byte == whole_expected {
+        proof { assert split_byte == split_expected }
+        return PairedState { whole: whole + 1, split: split + 1 }
+    }
+    proof { assert split_byte != split_expected }
+    if whole_byte == start {
+        proof { assert split_byte == start }
+        return PairedState { whole: 1, split: 1 }
+    }
+    proof { assert split_byte != start }
+    PairedState { whole: 0, split: 0 }
+}
+
+function byte_at(input: &Slice<UInt8>, at: UnsignedWord) -> UInt8
+    effects { read(input) }
+    requires at < input.len
+    ensures result == input[at]
+    terminates
+{
+    input[at]
+}
+
+function offer_byte(input: &Slice<UInt8>, cut: UnsignedWord, at: UnsignedWord) -> UInt8
+    effects { read(input) }
+    requires cut <= input.len and at < input.len
+    ensures result == input[at]
+    terminates
+{
+    if at < cut { return byte_at(&input[0..cut], at) }
+    byte_at(&input[cut..input.len], at - cut)
+}
+
+record PairedScan {
+    consumed: UnsignedWord,
+    whole: UnsignedWord,
+    split: UnsignedWord,
+    whole_at_cut: UnsignedWord,
+    split_at_cut: UnsignedWord,
+}
+
+function scan_partition(input: &Slice<UInt8>, delimiter: &Slice<UInt8>, cut: UnsignedWord)
+    -> PairedScan effects { read(input), read(delimiter) }
+    requires delimiter.len == 4 and cut <= input.len
+    ensures result.consumed <= input.len and result.whole <= 4 and result.whole == result.split
+        and result.whole_at_cut <= 4 and result.whole_at_cut == result.split_at_cut
+        and (if result.whole < 4 { result.consumed == input.len } else { true })
+    terminates
+{
+    let mutable consumed: UnsignedWord = 0
+    let mutable whole: UnsignedWord = 0
+    let mutable split: UnsignedWord = 0
+    let mutable whole_at_cut: UnsignedWord = 0
+    let mutable split_at_cut: UnsignedWord = 0
+    let start = delimiter[0]
+    while consumed < input.len
+        invariant consumed <= input.len and whole < 4 and split == whole
+        invariant whole_at_cut < 4 and whole_at_cut == split_at_cut
+        decreases to_natural(input.len) - to_natural(consumed)
+    {
+        let whole_byte = input[consumed]
+        let split_byte = offer_byte(input, cut, consumed)
+        let whole_expected = delimiter[whole]
+        let split_expected = delimiter[split]
+        proof { assert same_bytes(delimiter, whole, delimiter, split, 1) }
+        proof { assert delimiter[whole] == delimiter[split] }
+        let state = move_together(whole, split, whole_byte, split_byte, whole_expected, split_expected, start)
+        consumed = consumed + 1
+        if state.whole == 4 {
+            if consumed <= cut {
+                return PairedScan { consumed: consumed, whole: state.whole, split: state.split,
+                    whole_at_cut: state.whole, split_at_cut: state.split }
+            }
+            return PairedScan { consumed: consumed, whole: state.whole, split: state.split,
+                whole_at_cut: whole_at_cut, split_at_cut: split_at_cut }
+        }
+        if consumed == cut {
+            whole_at_cut = state.whole
+            split_at_cut = state.split
+        }
+        whole = state.whole
+        split = state.split
+    }
+    PairedScan { consumed: consumed, whole: whole, split: split,
+        whole_at_cut: whole_at_cut, split_at_cut: split_at_cut }
+}
+
+record SplitWindow { consumed: UnsignedWord, first: UnsignedWord, second: UnsignedWord }
+
+function split_window(input: &Slice<UInt8>, cut: UnsignedWord, amount: UnsignedWord)
+    -> SplitWindow effects { read(input) }
+    requires cut <= input.len and amount <= input.len
+    ensures result.consumed == amount and result.first <= cut and result.second <= input.len - cut
+        and result.first + result.second == amount
+        and (if amount < cut { result.first == amount and result.second == 0 }
+            else { result.first == cut and result.second == amount - cut })
+    and same_bytes(input, 0, old(input), 0, amount)
+    and same_bytes(input, amount, old(input), result.first + result.second, input.len - amount)
+    terminates
+{
+    if amount < cut { return SplitWindow { consumed: amount, first: amount, second: 0 } }
+    SplitWindow { consumed: amount, first: cut, second: amount - cut }
+}
+
+record Observed { consumed: UnsignedWord, state: UnsignedWord }
+
+function outgoing(scan: H.HttpDelimiterScan, base: UnsignedWord) -> Observed imports H = Http {
+    Observed { consumed: base + scan.consumed, state: if scan.complete { 4 } else { UnsignedWord(scan.matched) } }
+}
+
+record ObservedOffers {
+    consumed: UnsignedWord,
+    state: UnsignedWord,
+    first: UnsignedWord,
+    second: UnsignedWord,
+    first_state: UnsignedWord,
+}
+
+// Each offer needs only the consumed extent and carried delimiter state.
+function scan_offer(input: &Slice<UInt8>, prefix: UInt8) -> H.HttpDelimiterScan
+    imports H = Http effects { read(input) }
+    ensures result.consumed <= input.len and result.matched < 4
+        and (if result.complete { true } else { result.consumed == input.len })
+    terminates
+{
+    H.scan_head_delimiter(input, prefix)
+}
+
+function actual_partition(input: &Slice<UInt8>, cut: UnsignedWord) -> ObservedOffers
+    effects { read(input) }
+    requires cut <= input.len
+    ensures result.first <= cut and result.second <= input.len - cut
+        and result.consumed <= input.len and result.state <= 4 and result.first_state <= 4
+        and to_natural(result.consumed) == to_natural(result.first) + to_natural(result.second)
+        and (if result.first < cut { result.second == 0 } else { true })
+        and same_bytes(input, 0, old(input), 0, result.consumed)
+        and same_bytes(input, result.consumed, old(input), result.first + result.second,
+            input.len - result.consumed)
+    terminates
+{
+    let first = scan_offer(&input[0..cut], 0)
+    if first.complete {
+        return ObservedOffers { consumed: first.consumed, state: 4, first: first.consumed, second: 0, first_state: 4 }
+    }
+    let second = scan_offer(&input[cut..input.len], first.matched)
+    ObservedOffers {
+        consumed: cut + second.consumed,
+        state: if second.complete { 4 } else { UnsignedWord(second.matched) },
+        first: cut,
+        second: second.consumed,
+        first_state: UnsignedWord(first.matched),
+    }
+}
+
+function actual_whole(input: &Slice<UInt8>) -> Observed imports H = Http effects { read(input) } {
+    outgoing(H.scan_head_delimiter(input, 0), 0)
+}
+
+function actual_arrival(input: &Slice<UInt8>) -> UnsignedWord imports H = Http effects { read(input) } {
+    H.framing_head_end(input)
+}
+
+function check_cut(input: &Slice<UInt8>, cut: UnsignedWord) -> Bool effects { read(input) }
+    requires cut <= input.len
+{
+    let checked = scan_partition(input, &"\r\n\r\n", cut)
+    let window = split_window(input, cut, checked.consumed)
+    let whole = actual_whole(input)
+    let resumed = actual_partition(input, cut)
+    let arrival = actual_arrival(input)
+    if whole.consumed != window.consumed or resumed.consumed != window.first + window.second { return false }
+    if resumed.first != window.first or resumed.second != window.second { return false }
+    if resumed.first_state != checked.whole_at_cut or resumed.first_state != checked.split_at_cut { return false }
+    if whole.state != checked.whole or resumed.state != checked.split { return false }
+    if checked.whole == 4 { return arrival == window.consumed }
+    arrival == 0
+}
+
+function check_splits(input: &Slice<UInt8>) -> Bool effects { read(input) }
+    requires input.len < 256
+{
+    let mutable cut: UnsignedWord = 0
+    while cut <= input.len invariant cut <= input.len + 1 {
+        if check_cut(input, cut) == false { return false }
+        cut = cut + 1
+    }
+    true
+}
+
+function check_code(code: UnsignedWord) -> Bool {
+    let mutable remaining = code
+    let mutable offer: [UInt8; 8] = [0; 8]
+    let mutable at: UnsignedWord = 0
+    while at < 8 invariant at <= 8 {
+        let digit = remaining modulo 3
+        offer[at] = if digit == 0 { '\r' } else { if digit == 1 { '\n' } else { 'x' } }
+        remaining = remaining / 3
+        at = at + 1
+    }
+    let mutable size: UnsignedWord = 0
+    while size <= 8 invariant size <= 9 {
+        if check_splits(&offer[0..size]) == false { return false }
+        size = size + 1
+    }
+    true
+}
+
+function published_transition(matched: UInt8, byte: UInt8) -> UInt8
+    ensures result <= 4 and to_natural(result) <= to_natural(matched) + 1 and (if byte == '\r' {
+        if matched == 2 { result == 3 } else { result == 1 }
+    } else {
+        if byte == '\n' and matched == 1 { result == 2 } else {
+            if byte == '\n' and matched == 3 { result == 4 } else { result == 0 }
+        }
+    })
+    terminates
+{
+    if byte == '\r' {
+        let next: UInt8 = if matched == 2 { 3 } else { 1 }
+        proof { assert if matched == 2 { next == 3 } else { next == 1 } }
+        return next
+    }
+    if byte == '\n' {
+        if matched == 1 { return 2 }
+        if matched == 3 { return 4 }
+    }
+    0
+}
+
+function equivalent_at_0(byte: UInt8) -> Bool
+    ensures result
+    terminates
+{
+    let given = published_transition(0, byte)
+    let from_pattern: UInt8 = if byte == '\r' { 1 } else { if byte == '\r' { 1 } else { 0 } }
+    given == from_pattern
+}
+
+function equivalent_at_1(byte: UInt8) -> Bool
+    ensures result
+    terminates
+{
+    let given = published_transition(1, byte)
+    let from_pattern: UInt8 = if byte == '\n' { 2 } else { if byte == '\r' { 1 } else { 0 } }
+    given == from_pattern
+}
+
+function equivalent_at_2(byte: UInt8) -> Bool
+    ensures result
+    terminates
+{
+    let given = published_transition(2, byte)
+    let from_pattern: UInt8 = if byte == '\r' { 3 } else { if byte == '\r' { 1 } else { 0 } }
+    given == from_pattern
+}
+
+function equivalent_at_3(byte: UInt8) -> Bool
+    ensures result
+    terminates
+{
+    let given = published_transition(3, byte)
+    let from_pattern: UInt8 = if byte == '\n' { 4 } else { if byte == '\r' { 1 } else { 0 } }
+    given == from_pattern
+}
+
+function main() -> UInt8 {
+    if check_splits(&"HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nend") == false { return 2 }
+    let mutable code: UnsignedWord = 0
+    while code < 6561 invariant code <= 6561 {
+        if check_code(code) == false { return 1 }
+        code = code + 1
+    }
+    0
+}

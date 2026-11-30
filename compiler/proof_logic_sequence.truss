@@ -1,0 +1,636 @@
+// Copyright Bret Taylor
+
+// Erased sequence constructors. Their types are carried by the observed
+// view and validated independently of executable layouts.
+const PROOF_LOGIC_SEQUENCE_SORT: UnsignedWord = 5
+const PROOF_LOGIC_SEQUENCE_VIEW: UnsignedWord = 262
+const PROOF_LOGIC_SEQUENCE_UPDATE: UnsignedWord = 263
+const PROOF_LOGIC_SEQUENCE_SLICE: UnsignedWord = 264
+const PROOF_LOGIC_SEQUENCE_CONCAT: UnsignedWord = 265
+const PROOF_LOGIC_SEQUENCE_READ: UnsignedWord = 266
+const PROOF_LOGIC_SEQUENCE_LENGTH: UnsignedWord = 267
+const PROOF_LOGIC_SEQUENCE_EQUAL: UnsignedWord = 268
+const PROOF_LOGIC_TERM_CLAIM: UnsignedWord = 269
+const PROOF_LOGIC_SEQUENCE_EMPTY: UnsignedWord = 270
+const PROOF_LOGIC_SEQUENCE_SINGLETON: UnsignedWord = 271
+const PROOF_LOGIC_SEQUENCE_LANE: UnsignedWord = 272
+const PROOF_MODEL_SEQUENCE_TYPE: UnsignedWord = 18446744073709551000
+
+function proof_model_sequence_type(ty: UnsignedWord) -> Bool {
+    ty == PROOF_MODEL_SEQUENCE_TYPE
+}
+
+function proof_logic_sequence_element_type(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) } {
+    if integer_type(ty) { return true }
+    if record_sequence_element(state, ty) == false { return false }
+    let descriptor = aggregate_layout(state, aggregate_id(ty))
+    let mutable i: UnsignedWord = 0
+    while i < state[descriptor + 5] {
+        if integer_type(state[descriptor + LAYOUT_HEADER_WORDS + 3 * i + 1]) == false { return false }
+        i = i + 1
+    }
+    true
+}
+
+function proof_logic_sequence_lanes(
+    element: UnsignedWord, parser: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(parser), read(engine), write(engine) } {
+    if aggregate_type(element) == false { return 0 }
+    let descriptor = aggregate_layout(parser, aggregate_id(element))
+    let mutable field = parser[descriptor + 5]
+    let mutable list: UnsignedWord = 0
+    while field != 0 {
+        field = field - 1
+        let row = descriptor + LAYOUT_HEADER_WORDS + 3 * field
+        let lane = PROOF_RECORD_FIELD_STRIDE + parser[row + 2] * PROOF_RECORD_FIELD_STRIDE + parser[row + 1]
+        list = proof_logic_intern(PROOF_LOGIC_SEQUENCE_LANE, lane, list, 0, engine)
+        if list == 0 { return 0 }
+    }
+    list
+}
+
+function proof_logic_sequence_constructor(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, name: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens) } {
+    if token_is(input, tokens, name, &"snapshot") { return PROOF_LOGIC_SEQUENCE_VIEW }
+    if token_is(input, tokens, name, &"update") { return PROOF_LOGIC_SEQUENCE_UPDATE }
+    if token_is(input, tokens, name, &"slice") { return PROOF_LOGIC_SEQUENCE_SLICE }
+    if token_is(input, tokens, name, &"concat") { return PROOF_LOGIC_SEQUENCE_CONCAT }
+    0
+}
+
+function proof_logic_sequence_type(state: &Slice<UnsignedWord>, node: UnsignedWord) -> UnsignedWord
+    effects { read(state) } {
+    let mutable current = node
+    while current != 0 {
+        let row = proof_node_row(state, current)
+        let kind = state[row]
+        if kind == PROOF_LOGIC_SEQUENCE_VIEW { return state[row + 3] }
+        if kind == PROOF_LOGIC_SEQUENCE_EMPTY or kind == PROOF_LOGIC_SEQUENCE_SINGLETON { return state[row + 2] }
+        if kind != PROOF_LOGIC_SEQUENCE_UPDATE and kind != PROOF_LOGIC_SEQUENCE_SLICE
+            and kind != PROOF_LOGIC_SEQUENCE_CONCAT and kind != PROOF_OLD { return 0 }
+        current = state[row + 1]
+    }
+    0
+}
+
+function parse_typed_proof_logic_sequence(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    singleton: Bool,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '<') == false { return proof_invalid(state) }
+    let element = parse_type(input, tokens, state)
+    if (if singleton { integer_type(element) } else { proof_logic_sequence_element_type(&state, element) }) == false
+        or accept(tokens, state, '>') == false
+        or accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let value = if singleton { parse_proof_expression(input, tokens, state, 0) }
+        else { ParsedProof { node: 0, sort: 0 } }
+    if singleton and (value.node == 0 or value.sort != 1)
+        or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    let kind = if singleton { PROOF_LOGIC_SEQUENCE_SINGLETON } else { PROOF_LOGIC_SEQUENCE_EMPTY }
+    let node = add_proof_node(state, kind, value.node, element, 0)
+    proof_logic_sequence_postfix(input, tokens, state, ParsedProof { node: node, sort: PROOF_LOGIC_SEQUENCE_SORT })
+}
+
+function proof_logic_sequence_postfix(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, expression: ParsedProof,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if expression.node == 0 or expression.sort != PROOF_LOGIC_SEQUENCE_SORT { return expression }
+    if accept(tokens, state, '.') {
+        if token_is(input, tokens, state[0], &"len") == false { return proof_invalid(state) }
+        state[0] = state[0] + 1
+        return ParsedProof { node: add_proof_node(state, PROOF_LOGIC_SEQUENCE_LENGTH, expression.node, 0, 0), sort: 1 }
+    }
+    if accept(tokens, state, '[') {
+        let index = parse_proof_expression(input, tokens, state, 0)
+        let element = proof_logic_sequence_type(&state, expression.node)
+        if index.node == 0 or index.sort != 1 or element == 0 or accept(tokens, state, ']') == false {
+            return proof_invalid(state)
+        }
+        let selection = if aggregate_type(element) {
+            if accept(tokens, state, '.') == false { return proof_invalid(state) }
+            let field = find_record_field(input, tokens, &state, element, state[0])
+            if field == 0 or accept(tokens, state, 1) == false or integer_type(state[field + 1]) == false {
+                return proof_invalid(state)
+            }
+            PROOF_RECORD_FIELD_STRIDE + state[field + 2] * PROOF_RECORD_FIELD_STRIDE + state[field + 1]
+        } else { element }
+        return ParsedProof {
+            node: add_proof_node(state, PROOF_LOGIC_SEQUENCE_READ, expression.node, index.node, selection), sort: 1,
+        }
+    }
+    expression
+}
+
+function parse_proof_logic_snapshot(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    let name = state[0]
+    if identifier_token(input, tokens, name) == false or accept(tokens, state, 1) == false { return 0 }
+    let root = proof_place(input, tokens, &state, name)
+    let view = parse_proof_window_place(input, tokens, state, &root)
+    let element = if storage_type(view.ty) { storage_element(view.ty) }
+        else if slice_type(view.ty) { sequence_element(&state, view.ty) } else { 0 }
+    if proof_logic_sequence_element_type(&state, element) == false { return 0 }
+    if state[PARSER_PROOF_MODEL_VALIDATING] == 0 {
+        mark_proof_logic_observation(state, element);
+        let signature = state[PROOF_SIGNATURE_MODE] != 0
+        let owner = if signature { state[SCOPE_SIGNATURE_OWNER] - 1 } else { state[4] }
+        let row = proof_function_row(&state, owner)
+        if view.result_value and signature {
+            if view.slot >= MAX_AGGREGATE_WORDS { return 0 }
+            state[row + PROOF_RESULT_STORAGE_SLOTS] =
+            bitwise_or(state[row + PROOF_RESULT_STORAGE_SLOTS], shift_left(1, view.slot))
+        }
+    }
+    add_proof_node(state, PROOF_LOGIC_SEQUENCE_VIEW, view.slot, if view.result_value { 1 } else { 0 }, element)
+}
+
+function mark_proof_logic_observation(state: &mutable Slice<UnsignedWord>, element: UnsignedWord) -> ()
+    effects { read(state), write(state) } {
+    if state[PARSER_PROOF_MODEL_VALIDATING] != 0 { return }
+    let signature = state[PROOF_SIGNATURE_MODE] != 0
+    let owner = if signature { state[SCOPE_SIGNATURE_OWNER] - 1 } else { state[4] }
+    let row = proof_function_row(&state, owner)
+    let reads = if aggregate_type(element) { PROOF_RECORD_READS } else { PROOF_INDEXED_READS }
+    if signature { state[row + reads] = 2 }
+    else if state[row + reads] == 0 { state[row + reads] = 1 };
+}
+
+function parse_proof_logic_sequence(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, operation: UnsignedWord,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let node = if operation == PROOF_LOGIC_SEQUENCE_VIEW {
+        parse_proof_logic_snapshot(input, tokens, state)
+    } else {
+        let first = parse_proof_expression(input, tokens, state, 0)
+        if first.node == 0 or first.sort != PROOF_LOGIC_SEQUENCE_SORT or accept(tokens, state, ',') == false {
+            return proof_invalid(state)
+        }
+        let second = parse_proof_expression(input, tokens, state, 0)
+        if second.node == 0 { return proof_invalid(state) }
+        if operation == PROOF_LOGIC_SEQUENCE_CONCAT {
+            if second.sort != PROOF_LOGIC_SEQUENCE_SORT
+                or proof_logic_sequence_type(&state, first.node) != proof_logic_sequence_type(&state, second.node) {
+                return proof_invalid(state)
+            }
+            add_proof_node(state, operation, first.node, second.node, 0)
+        } else {
+            if second.sort != 1 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+            if operation == PROOF_LOGIC_SEQUENCE_UPDATE and integer_type(proof_logic_sequence_type(&state, first.node)) == false {
+                return proof_invalid(state)
+            }
+            let third = parse_proof_expression(input, tokens, state, 0)
+            if third.node == 0 or third.sort != 1 { return proof_invalid(state) }
+            add_proof_node(state, operation, first.node, second.node, third.node)
+        }
+    }
+    if node == 0 or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    proof_logic_sequence_postfix(input, tokens, state, ParsedProof { node: node, sort: PROOF_LOGIC_SEQUENCE_SORT })
+}
+
+function proof_contains_logical_term(
+    state: &Slice<UnsignedWord>, node: UnsignedWord, depth: UnsignedWord,
+) -> Bool effects { read(state) } {
+    if node == 0 or depth >= 96 { return false }
+    let row = proof_node_row(state, node)
+    let op = state[row]
+    if op >= PROOF_LOGIC_SEQUENCE_VIEW and op <= PROOF_LOGIC_SEQUENCE_SINGLETON
+        or proof_logic_word_operator(op) or op == PROOF_RANKED_APPLICATION or op == PROOF_LOGIC_TYPED_TERM { return true }
+    if op == PROOF_OLD or op == PROOF_LOGIC_OLD {
+        return proof_contains_logical_term(state, state[row + 1], depth + 1)
+    }
+    if op == PROOF_IF or op == PROOF_BYTES_IF or op == PROOF_IF_INTEGER {
+        return proof_contains_logical_term(state, state[row + 1], depth + 1)
+            or proof_contains_logical_term(state, state[row + 2], depth + 1)
+            or proof_contains_logical_term(state, state[row + 3], depth + 1)
+    }
+    if op >= 20 and op <= 22 or op >= 30 and op <= 35 or op == 40 or op == 41 {
+        return proof_contains_logical_term(state, state[row + 1], depth + 1)
+            or proof_contains_logical_term(state, state[row + 2], depth + 1)
+    }
+    if op == PROOF_INDEX or op == PROOF_RECORD_INDEX or op == PROOF_RESULT_INDEX or op == PROOF_RESULT_RECORD_INDEX {
+        return proof_contains_logical_term(state, state[row + 2], depth + 1)
+    }
+    false
+}
+
+function proof_logic_term_proposition(state: &mutable Slice<UnsignedWord>, value: ParsedProof) -> ParsedProof
+    effects { read(state), write(state) } {
+    if value.sort != 2 or proof_contains_logical_term(&state, value.node, 0) == false { return value }
+    ParsedProof {
+        node: add_proof_node(state, PROOF_LOGIC_TERM_CLAIM, value.node, 0, 0), sort: PROOF_BYTES_SORT,
+    }
+}
+
+function proof_logic_sequence_element(node: UnsignedWord, engine: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(engine) } {
+    let mutable current = node
+    while current != 0 {
+        let row = proof_logic_row(current)
+        let kind = engine[row]
+        if kind == PROOF_LOGIC_SEQUENCE_VIEW { return engine[row + 2] }
+        if kind == PROOF_LOGIC_SEQUENCE_EMPTY or kind == PROOF_LOGIC_SEQUENCE_SINGLETON { return engine[row + 2] }
+        if kind != PROOF_LOGIC_SEQUENCE_UPDATE and kind != PROOF_LOGIC_SEQUENCE_SLICE
+            and kind != PROOF_LOGIC_SEQUENCE_CONCAT { return 0 }
+        current = engine[row + 1]
+    }
+    0
+}
+
+function proof_logic_sequence_field_list(node: UnsignedWord, engine: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(engine) } {
+    let mutable current = node
+    while current != 0 {
+        let row = proof_logic_row(current)
+        let kind = engine[row]
+        if kind == PROOF_LOGIC_SEQUENCE_VIEW or kind == PROOF_LOGIC_SEQUENCE_EMPTY { return engine[row + 3] }
+        if kind != PROOF_LOGIC_SEQUENCE_SLICE and kind != PROOF_LOGIC_SEQUENCE_CONCAT { return 0 }
+        current = engine[row + 1]
+    }
+    0
+}
+
+function proof_logic_sequence_length(
+    node: UnsignedWord, binders: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, depth: UnsignedWord,
+) -> UnsignedWord effects { read(binders), read(flow), read(engine), write(engine) } {
+    if node == 0 or depth >= 96 { return 0 }
+    let row = proof_logic_row(node)
+    let kind = engine[row]
+    let a = engine[row + 1]
+    let b = engine[row + 2]
+    let c = engine[row + 3]
+    if kind == PROOF_LOGIC_SEQUENCE_VIEW { return engine[proof_logic_row(a) + 3] }
+    if kind == PROOF_LOGIC_SEQUENCE_EMPTY { return proof_term_constant(0, engine) }
+    if kind == PROOF_LOGIC_SEQUENCE_SINGLETON {
+        let value = proof_logic_term(a, binders, flow, engine, depth + 1)
+        return if proof_logic_fits_width(value, b, flow, engine) { proof_term_constant(1, engine) } else { 0 }
+    }
+    if kind != PROOF_LOGIC_SEQUENCE_UPDATE and kind != PROOF_LOGIC_SEQUENCE_SLICE
+        and kind != PROOF_LOGIC_SEQUENCE_CONCAT { return 0 }
+    let length = proof_logic_sequence_length(a, binders, flow, engine, depth + 1)
+    if length == 0 { return 0 }
+    if kind == PROOF_LOGIC_SEQUENCE_CONCAT {
+        let second = proof_logic_sequence_length(b, binders, flow, engine, depth + 1)
+        return proof_term_arithmetic(20, length, second, engine)
+    }
+    let first = proof_logic_term(b, binders, flow, engine, depth + 1)
+    let last = proof_logic_term(c, binders, flow, engine, depth + 1)
+    if first == 0 or last == 0 { return 0 }
+    if kind == PROOF_LOGIC_SEQUENCE_UPDATE {
+        if proof_logic_in_bounds(first, length, flow, engine) == false { return 0 }
+        let element = proof_logic_sequence_element(a, &engine)
+        return if proof_logic_fits_width(last, element, flow, engine) { length } else { 0 }
+    }
+    let zero = proof_term_constant(0, engine)
+    if (proof_term_nonnegative(first, &engine) or proof_bytes_compare(35, first, zero, flow, engine))
+        and proof_bytes_compare(33, first, last, flow, engine)
+        and proof_bytes_compare(33, last, length, flow, engine) {
+        return proof_term_arithmetic(21, last, first, engine)
+    }
+    0
+}
+
+function proof_logic_select(
+    node: UnsignedWord, index: UnsignedWord, element: UnsignedWord,
+    binders: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> UnsignedWord effects { read(binders), read(flow), read(engine), write(engine) } {
+    let extent = proof_logic_sequence_length(node, binders, flow, engine, depth)
+    if proof_logic_in_bounds(index, extent, flow, engine) == false { return 0 }
+    proof_logic_select_at(node, index, element, binders, flow, engine, depth)
+}
+
+// The outer function proves bounds and constructor well-formedness. Each
+// reduction below preserves the selected index within its chosen child.
+function proof_logic_select_at(
+    node: UnsignedWord, index: UnsignedWord, element: UnsignedWord,
+    binders: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> UnsignedWord effects { read(binders), read(flow), read(engine), write(engine) } {
+    if node == 0 or depth >= 96 { return 0 }
+    let row = proof_logic_row(node)
+    let kind = engine[row]
+    let a = engine[row + 1]
+    let b = engine[row + 2]
+    let c = engine[row + 3]
+    if kind == PROOF_LOGIC_SEQUENCE_SINGLETON {
+        return if b == element { proof_logic_term(a, binders, flow, engine, depth + 1) } else { 0 }
+    }
+    if kind == PROOF_LOGIC_SEQUENCE_VIEW {
+        let fields = aggregate_type(b)
+        if (fields and element < PROOF_RECORD_FIELD_STRIDE) or (fields == false and b != element) { return 0 }
+        let window = proof_logic_row(a)
+        let absolute = proof_term_arithmetic(20, engine[window + 2], index, engine)
+        if absolute == 0 { return 0 }
+        let address = SequenceAddress { root: engine[window + 1], index: absolute }
+        if fields { return proof_logic_read(address, PROOF_RECORD_INDEX, element - PROOF_RECORD_FIELD_STRIDE, flow, engine) }
+        return proof_logic_read(address, PROOF_INDEX, element, flow, engine)
+    }
+    if kind == PROOF_LOGIC_SEQUENCE_UPDATE {
+        let written = proof_logic_term(b, binders, flow, engine, depth + 1)
+        if proof_bytes_compare(30, index, written, flow, engine) {
+            return proof_logic_term(c, binders, flow, engine, depth + 1)
+        }
+        if proof_bytes_compare(31, index, written, flow, engine) {
+            return proof_logic_select_at(a, index, element, binders, flow, engine, depth + 1)
+        }
+        if written != 0 {
+            engine[PROOF_LOGIC_SPLIT] = proof_compare(30, index, written, engine)
+        }
+        return 0
+    }
+    if kind == PROOF_LOGIC_SEQUENCE_SLICE {
+        let offset = proof_logic_term(b, binders, flow, engine, depth + 1)
+        let absolute = proof_term_arithmetic(20, offset, index, engine)
+        if absolute == 0 { return 0 }
+        return proof_logic_select_at(a, absolute, element, binders, flow, engine, depth + 1)
+    }
+    if kind == PROOF_LOGIC_SEQUENCE_CONCAT {
+        let extent = proof_logic_sequence_length(a, binders, flow, engine, depth + 1)
+        if proof_bytes_compare(32, index, extent, flow, engine) {
+            return proof_logic_select_at(a, index, element, binders, flow, engine, depth + 1)
+        }
+        if proof_bytes_compare(35, index, extent, flow, engine) {
+            let relative = proof_term_arithmetic(21, index, extent, engine)
+            if relative == 0 { return 0 }
+            return proof_logic_select_at(b, relative, element, binders, flow, engine, depth + 1)
+        }
+        if extent != 0 { engine[PROOF_LOGIC_SPLIT] = proof_compare(32, index, extent, engine) }
+    }
+    0
+}
+
+function proof_logic_sequence_equal(
+    left: UnsignedWord, right: UnsignedWord, binders: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, prove: Bool,
+) -> Bool effects { read(binders), read(flow), write(flow), read(engine), write(engine) } {
+    let first = proof_logic_sequence_length(left, binders, &flow, engine, 0)
+    let second = proof_logic_sequence_length(right, binders, &flow, engine, 0)
+    if first == 0 or second == 0 { return false }
+    if prove == false or left == right { return true }
+    if proof_bytes_compare(30, first, second, &flow, engine) == false { return false }
+    if proof_logic_byte_windows_equal(left, right, first, second, binders, &flow, engine) { return true }
+    let zero = proof_term_constant(0, engine)
+    if proof_bytes_compare(30, first, zero, &flow, engine) { return true }
+    let element = proof_logic_sequence_element(left, &engine)
+    if element == 0 or element != proof_logic_sequence_element(right, &engine) { return false }
+    if integer_type(element) and proof_logic_sequence_pointwise_known(left, right, first, element, binders, flow, engine) {
+        return true
+    }
+    let index = proof_term_natural_symbol(engine)
+    if index == 0 { return false }
+    let saved = flow[3]
+    let upper = proof_compare(32, index, first, engine)
+    if proof_logic_fact(flow, upper, true) == false { return false }
+    let equal = if aggregate_type(element) {
+        proof_logic_compare_record_selected(left, right, index, binders, flow, engine)
+    } else { proof_logic_compare_selected(left, right, index, element, binders, flow, engine, 0) }
+    flow[3] = saved
+    equal
+}
+
+function proof_logic_sequence_pointwise_known(
+    left: UnsignedWord, right: UnsignedWord, length: UnsignedWord, element: UnsignedWord,
+    binders: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(binders), read(flow), write(flow), read(engine), write(engine) } {
+    let a = proof_logic_substitute_bindings(left, binders, engine)
+    let b = proof_logic_substitute_bindings(right, binders, engine)
+    let index = proof_logic_intern(PROOF_QUANTIFIED_INDEX, 1, 0, 0, engine)
+    let extent = proof_logic_intern(PROOF_LOGIC_AFFINE, length, 0, 0, engine)
+    if a == 0 or b == 0 or index == 0 or extent == 0 { return false }
+    let first = proof_logic_sequence_read_node(a, index, element, engine)
+    let second = proof_logic_sequence_read_node(b, index, element, engine)
+    if first == 0 or second == 0 { return false }
+    let body = proof_logic_intern(30, first, second, 0, engine)
+    if body == 0 { return false }
+    let claim = proof_logic_intern(PROOF_LOGIC_FORALL, extent, body, 1, engine)
+    claim != 0 and (proof_logic_known(claim, &flow, engine, 0) or proof_logic_transport_known(claim, flow, engine))
+}
+
+function proof_logic_sequence_read_node(
+    sequence: UnsignedWord, index: UnsignedWord, element: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(engine), write(engine) } {
+    let row = proof_logic_row(sequence)
+    if engine[row] == PROOF_LOGIC_SEQUENCE_VIEW {
+        return proof_logic_intern(PROOF_INDEX, engine[row + 1], index, element, engine)
+    }
+    proof_logic_intern(PROOF_LOGIC_SEQUENCE_READ, sequence, index, element, engine)
+}
+
+function proof_logic_compare_record_selected(
+    left: UnsignedWord, right: UnsignedWord, index: UnsignedWord, binders: &Slice<UnsignedWord>,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(binders), read(flow), write(flow), read(engine), write(engine) } {
+    let mutable field = proof_logic_sequence_field_list(left, &engine)
+    if field == 0 or field != proof_logic_sequence_field_list(right, &engine) { return false }
+    while field != 0 {
+        let at = proof_logic_row(field)
+        if proof_logic_compare_selected(left, right, index, engine[at + 1], binders, flow, engine, 0) == false {
+            return false
+        }
+        field = engine[at + 2]
+    }
+    true
+}
+
+function proof_logic_compare_selected(
+    left: UnsignedWord, right: UnsignedWord, index: UnsignedWord, element: UnsignedWord,
+    binders: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> Bool effects { read(binders), read(flow), write(flow), read(engine), write(engine) } {
+    if depth >= 96 { return false }
+    let previous = engine[PROOF_LOGIC_SPLIT]
+    engine[PROOF_LOGIC_SPLIT] = 0
+    let a = proof_logic_select_at(left, index, element, binders, &flow, engine, 0)
+    let b = if a != 0 { proof_logic_select_at(right, index, element, binders, &flow, engine, 0) } else { 0 }
+    let guard = engine[PROOF_LOGIC_SPLIT]
+    engine[PROOF_LOGIC_SPLIT] = previous
+    if a != 0 and b != 0 { return proof_bytes_compare(30, a, b, &flow, engine) }
+    if guard == 0 { return false }
+    let saved = flow[3]
+    let first = proof_logic_fact(flow, guard, true)
+        and proof_logic_compare_selected(left, right, index, element, binders, flow, engine, depth + 1)
+    flow[3] = saved
+    if first == false { return false }
+    let second = proof_logic_fact(flow, guard, false)
+        and proof_logic_compare_selected(left, right, index, element, binders, flow, engine, depth + 1)
+    flow[3] = saved
+    second
+}
+
+const PROOF_LOGIC_SEQUENCE_PREDICATE_LIMIT: UnsignedWord = 64
+
+function proof_logic_sequence_window(
+    node: UnsignedWord, binders: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, depth: UnsignedWord,
+) -> SequenceAddress effects { read(binders), read(flow), read(engine), write(engine) } {
+    let invalid = SequenceAddress { root: 0, index: 0 }
+    if node == 0 or depth >= 96 { return invalid }
+    let row = proof_logic_row(node)
+    let kind = engine[row]
+    if kind == PROOF_LOGIC_SEQUENCE_VIEW {
+        let view = proof_logic_row(engine[row + 1])
+        return SequenceAddress { root: engine[view + 1], index: engine[view + 2] }
+    }
+    if kind == PROOF_LOGIC_SEQUENCE_SLICE {
+        let base = proof_logic_sequence_window(engine[row + 1], binders, flow, engine, depth + 1)
+        let first = proof_logic_term(engine[row + 2], binders, flow, engine, depth + 1)
+        let offset = proof_term_arithmetic(20, base.index, first, engine)
+        if base.root != 0 and offset != 0 { return SequenceAddress { root: base.root, index: offset } }
+    }
+    invalid
+}
+
+function proof_logic_sequence_known(
+    left: UnsignedWord, right: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    if left == 0 or right == 0 { return false }
+    if left == right { return true }
+    let first = proof_logic_intern(PROOF_LOGIC_SEQUENCE_EQUAL, left, right, 0, engine)
+    if first != 0 and proof_logic_known(first, flow, engine, 0) { return true }
+    let second = proof_logic_intern(PROOF_LOGIC_SEQUENCE_EQUAL, right, left, 0, engine)
+    if second != 0 and proof_logic_known(second, flow, engine, 0) { return true }
+    let atom = proof_logic_existing_sequence_atom(left, right, &engine)
+    if atom != 0 and proof_establish(flow, atom, true, engine) { return true }
+    if proof_logic_sequence_element(left, &engine) != 8 or proof_logic_sequence_element(right, &engine) != 8 {
+        return false
+    }
+    // Closed byte slices may use existing range evidence while their
+    // recipes retain distinct addresses and snapshot identities.
+    let empty: [UnsignedWord; 1] = [0]
+    let first_length = proof_logic_sequence_length(left, &empty[0..0], flow, engine, 0)
+    let second_length = proof_logic_sequence_length(right, &empty[0..0], flow, engine, 0)
+    first_length != 0 and second_length != 0
+        and proof_logic_byte_windows_equal(left, right, first_length, second_length, &empty[0..0], flow, engine)
+}
+
+function proof_logic_existing_sequence_atom(left: UnsignedWord, right: UnsignedWord, engine: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(engine) } {
+    let first = if left < right { left } else { right }
+    let second = if left < right { right } else { left }
+    let count = engine[PROOF_LOGIC_SEQUENCE_PREDICATES]
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let row = PROOF_LOGIC_SEQUENCE_PREDICATES + 1 + 3 * i
+        if engine[row] == first and engine[row + 1] == second { return engine[row + 2] }
+        i = i + 1
+    }
+    0
+}
+
+function proof_logic_sequence_atom(left: UnsignedWord, right: UnsignedWord, engine: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(engine), write(engine) } {
+    // Guards share one proposition for each closed pair of snapshots.
+    // A new symbol carries no assumption about the equality's truth.
+    let existing = proof_logic_existing_sequence_atom(left, right, &engine)
+    if existing != 0 { return existing }
+    let count = engine[PROOF_LOGIC_SEQUENCE_PREDICATES]
+    if count >= PROOF_LOGIC_SEQUENCE_PREDICATE_LIMIT { return proof_budget_exhausted(engine) }
+    let symbol = proof_term_symbol(1, engine)
+    let one = proof_term_constant(1, engine)
+    let predicate = proof_compare(30, symbol, one, engine)
+    if predicate == 0 { return 0 }
+    let row = PROOF_LOGIC_SEQUENCE_PREDICATES + 1 + 3 * count
+    engine[row] = if left < right { left } else { right }
+    engine[row + 1] = if left < right { right } else { left }
+    engine[row + 2] = predicate
+    engine[PROOF_LOGIC_SEQUENCE_PREDICATES] = count + 1
+    predicate
+}
+
+function proof_logic_sequence_predicate(
+    left: UnsignedWord, right: UnsignedWord, binders: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, depth: UnsignedWord,
+) -> UnsignedWord effects { read(binders), read(flow), write(flow), read(engine), write(engine) } {
+    let a = proof_logic_substitute_bindings(left, binders, engine)
+    let b = proof_logic_substitute_bindings(right, binders, engine)
+    if a == 0 or b == 0 { return 0 }
+    let first = proof_logic_sequence_length(a, &binders[0..0], &flow, engine, depth)
+    let second = proof_logic_sequence_length(b, &binders[0..0], &flow, engine, depth)
+    if first == 0 or second == 0 { return 0 }
+    if proof_logic_sequence_known(a, b, &flow, engine) {
+        if a != b and proof_logic_fact(flow, proof_compare(30, first, second, engine), true) == false { return 0 }
+        return proof_predicate_constant(true, engine)
+    }
+    if proof_bytes_compare(31, first, second, &flow, engine) { return proof_predicate_constant(false, engine) }
+    if proof_logic_byte_windows_equal(a, b, first, second, &binders[0..0], &flow, engine) {
+        return proof_predicate_constant(true, engine)
+    }
+    proof_logic_sequence_atom(a, b, engine)
+}
+
+function proof_logic_publish_sequence_equal(
+    node: UnsignedWord, flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    let row = proof_logic_row(node)
+    let binders: [UnsignedWord; 1] = [0]
+    let saved = flow[3]
+    if guard != 0 and proof_logic_fact(flow, guard, true) == false { return false }
+    let first = proof_logic_sequence_length(engine[row + 1], &binders[0..0], &flow, engine, 0)
+    let second = proof_logic_sequence_length(engine[row + 2], &binders[0..0], &flow, engine, 0)
+    flow[3] = saved
+    let lengths = proof_compare(30, first, second, engine)
+    let same_length = if guard == 0 { lengths }
+        else { proof_predicate_combine(41, proof_predicate_negate(guard, engine), lengths, engine) }
+    let predicate = proof_logic_sequence_atom(engine[row + 1], engine[row + 2], engine)
+    let implied = if guard == 0 { predicate }
+        else { proof_predicate_combine(41, proof_predicate_negate(guard, engine), predicate, engine) }
+    lengths != 0 and proof_logic_fact(flow, same_length, true)
+        and implied != 0 and proof_logic_fact(flow, implied, true) and proof_logic_record(node, flow, engine, guard)
+}
+
+function proof_logic_byte_windows_equal(
+    left: UnsignedWord, right: UnsignedWord, first: UnsignedWord, second: UnsignedWord, binders: &Slice<UnsignedWord>,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(binders), read(flow), read(engine), write(engine) } {
+    if proof_logic_sequence_element(left, &engine) != 8 or proof_logic_sequence_element(right, &engine) != 8
+        or proof_bytes_compare(30, first, second, flow, engine) == false { return false }
+    let a = proof_logic_sequence_window(left, binders, flow, engine, 0)
+    let b = proof_logic_sequence_window(right, binders, flow, engine, 0)
+    if a.root == 0 or b.root == 0 { return false }
+    let range = ProofByteRange {
+        destination: a.root, start: a.index, source: b.root, offset: b.index,
+        length: first, kind: PROOF_RANGE_BYTES, guard: 0,
+    }
+    proof_bytes_known(&range, flow, engine)
+}
+
+// A checked equality gives the pointwise equality of the two selected
+// scalar sequences. Retain the length equality while checking subscripts.
+function proof_logic_sequence_hypothesis(
+    claim: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    let root = proof_logic_row(claim)
+    if engine[root] != PROOF_LOGIC_FORALL { return 0 }
+    let body = proof_logic_row(engine[root + 2])
+    if engine[body] != 30 { return 0 }
+    let ordinal = engine[root + 3]
+    let left = proof_logic_sequence_quantified_read(engine[body + 1], ordinal, engine)
+    let right = proof_logic_sequence_quantified_read(engine[body + 2], ordinal, engine)
+    if left == 0 or right == 0 or proof_logic_sequence_element(left, &engine) != proof_logic_sequence_element(right, &engine)
+        or proof_logic_sequence_known(left, right, flow, engine) == false { return 0 }
+    let binders: [UnsignedWord; 1] = [0]
+    let extent = proof_logic_term(engine[root + 1], &binders[0..0], flow, engine, 0)
+    let first = proof_logic_sequence_length(left, &binders[0..0], flow, engine, 0)
+    let second = proof_logic_sequence_length(right, &binders[0..0], flow, engine, 0)
+    if first == 0 or second == 0 or proof_bytes_compare(33, extent, first, flow, engine) == false { return 0 }
+    proof_compare(30, first, second, engine)
+}
+
+function proof_logic_sequence_quantified_read(
+    node: UnsignedWord, ordinal: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(engine), write(engine) } {
+    let row = proof_logic_row(node)
+    let kind = engine[row]
+    if kind != PROOF_INDEX and kind != PROOF_LOGIC_SEQUENCE_READ { return 0 }
+    let index = proof_logic_row(engine[row + 2])
+    if engine[index] != PROOF_QUANTIFIED_INDEX or engine[index + 1] != ordinal { return 0 }
+    let element = engine[row + 3]
+    if integer_type(element) == false { return 0 }
+    if kind == PROOF_INDEX { return proof_logic_intern(PROOF_LOGIC_SEQUENCE_VIEW, engine[row + 1], element, 0, engine) }
+    engine[row + 1]
+}

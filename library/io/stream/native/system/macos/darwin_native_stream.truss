@@ -1,0 +1,139 @@
+implementation DarwinNativeStream of NativeStream {
+    const OPEN_READ_FLAGS: UInt32 = 16777476 // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+    const OPEN_CREATE_FLAGS: UInt32 = OPEN_READ_FLAGS + 2562 // O_RDWR | O_CREAT | O_EXCL
+    const INVALID: UInt32 = 4294967295
+    const CHUNK_LIMIT: UInt64 = 4096
+    const NEGATIVE_INT: UInt32 = 2147483648
+    const NEGATIVE_WORD: UInt64 = 9223372036854775808
+    const ALL_ONES: UInt64 = 18446744073709551615
+    const FD_LANE: UInt64 = 4294967296
+    const EINTR: UInt32 = 4
+    const EAGAIN: UInt32 = 35
+
+    representation Port { reader: UInt32, writer: UInt32, error: UInt32 }
+
+    function open_error(port: &Port) -> UInt32 { port.error }
+    function reader_open(port: &Port) -> Bool { port.reader < NEGATIVE_INT }
+    function writer_open(port: &Port) -> Bool { port.writer < NEGATIVE_INT }
+
+    external function host_open(path: &Slice<UInt8>, flags: UInt32, mode: UInt16) -> UInt32
+        effects { host_io, read(path) } = "open_checked";
+    external function host_read(fd: UInt32, output: &mutable Slice<UInt8>) -> UInt64
+        effects { host_io, write(output) } = "read";
+    external function host_write(fd: UInt32, input: &Slice<UInt8>) -> UInt64
+        effects { host_io, read(input) } = "write";
+    external function host_pipe() -> UInt64 effects { host_io } = "pipe_create";
+    external function host_close(fd: UInt32) -> UInt32 effects { host_io } = "close";
+    external function host_error() -> UInt32 effects { host_io } = "host_errno";
+    external function host_cloexec(fd: UInt32) -> UInt32 effects { host_io } = "set_close_on_exec";
+    external function host_nonblocking(fd: UInt32) -> UInt32 effects { host_io } = "set_socket_nonblocking";
+    external function host_no_signal(fd: UInt32) -> UInt32 effects { host_io } = "pipe_no_signal";
+
+    function open_read(path: &Slice<UInt8>) -> Port {
+        if path_valid(path) == false { return Port { reader: INVALID, writer: INVALID, error: INVALID } }
+        let fd = host_open(path, OPEN_READ_FLAGS, 0)
+        if fd >= NEGATIVE_INT { return Port { reader: INVALID, writer: INVALID, error: error_code() } }
+        Port { reader: fd, writer: INVALID, error: 0 }
+    }
+
+    function create(path: &Slice<UInt8>, mode: UInt16) -> Port {
+        if path_valid(path) == false { return Port { reader: INVALID, writer: INVALID, error: INVALID } }
+        let fd = host_open(path, OPEN_CREATE_FLAGS, mode)
+        if fd >= NEGATIVE_INT { return Port { reader: INVALID, writer: INVALID, error: error_code() } }
+        Port { reader: INVALID, writer: fd, error: 0 }
+    }
+
+    private function path_valid(path: &Slice<UInt8>) -> Bool imports B = Bytes
+        effects { read(path) } terminates
+    {
+        if path.len < 2 { return false }
+        match B.find_byte(path, 0) { Some(at) => at == path.len - 1, None => false }
+    }
+
+    function open_pipe() -> Port {
+        let packed = host_pipe()
+        if packed == ALL_ONES { return Port { reader: INVALID, writer: INVALID, error: error_code() } }
+        let reader = UInt32(packed modulo FD_LANE)
+        let writer = UInt32(packed / FD_LANE)
+        if reader == writer { close_descriptor(reader); return Port { reader: INVALID, writer: INVALID, error: INVALID } }
+        if reader >= NEGATIVE_INT or writer >= NEGATIVE_INT {
+            close_descriptor(reader);
+            close_descriptor(writer);
+            return Port { reader: INVALID, writer: INVALID, error: INVALID }
+        }
+        if host_cloexec(reader) != 0 or host_cloexec(writer) != 0
+            or host_nonblocking(reader) != 0 or host_nonblocking(writer) != 0 or host_no_signal(writer) != 0 {
+            let error = error_code()
+            close_descriptor(reader);
+            close_descriptor(writer);
+            return Port { reader: INVALID, writer: INVALID, error: error }
+        }
+        Port { reader: reader, writer: writer, error: 0 }
+    }
+
+    function read(port: &Port, output: &mutable Slice<UInt8>) -> NativeTransfer imports B = Bytes {
+        if port.reader >= NEGATIVE_INT { return NativeFailed(INVALID) }
+        if output.len == 0 { return NativeIdle }
+        let offered = if output.len < CHUNK_LIMIT { output.len } else { CHUNK_LIMIT }
+        let mutable scratch: [UInt8; 4096] = [0; 4096]
+        let count = host_read(port.reader, &mutable scratch[0..offered])
+        if count >= NEGATIVE_WORD { return transfer_error() }
+        if count == 0 { return NativeEnd }
+        if count > offered { return NativeFailed(INVALID) }
+        proof { assert same_bytes(output, count, old(output), count, output.len - count) }
+        B.copy(&mutable output[0..count], 0, &scratch, 0, count);
+        NativeProgress(count)
+    }
+
+    function write(port: &Port, input: &Slice<UInt8>) -> NativeTransfer {
+        if port.writer >= NEGATIVE_INT { return NativeFailed(INVALID) }
+        if input.len == 0 { return NativeIdle }
+        let offered = if input.len < CHUNK_LIMIT { input.len } else { CHUNK_LIMIT }
+        let count = host_write(port.writer, &input[0..offered])
+        if count >= NEGATIVE_WORD { return transfer_error() }
+        if count == 0 or count > offered { return NativeFailed(INVALID) }
+        NativeProgress(count)
+    }
+
+    function close_reader(port: &mutable Port) -> UInt32 {
+        let fd = port.reader
+        port.reader = INVALID
+        close_descriptor(fd)
+    }
+
+    function close_writer(port: &mutable Port) -> UInt32 {
+        let fd = port.writer
+        port.writer = INVALID
+        close_descriptor(fd)
+    }
+
+    function close(port: Port) -> UInt32 {
+        let read_error = close_descriptor(port.reader)
+        let write_error = close_descriptor(port.writer)
+        consume(port)
+        if read_error != 0 { read_error } else { write_error }
+    }
+
+    private function close_descriptor(fd: UInt32) -> UInt32 effects { host_io } {
+        if fd >= NEGATIVE_INT { return 0 }
+        let status = host_close(fd)
+        if status == 0 { 0 } else { error_code() }
+    }
+
+    private function error_code() -> UInt32 effects { host_io } {
+        let error = host_error()
+        if error == 0 { INVALID } else { error }
+    }
+
+    private function transfer_error() -> NativeTransfer effects { host_io }
+        ensures match result {
+            NativeProgress(_) => false, NativeEnd => false, NativeIdle => false,
+            NativeInterrupted => true, NativeWouldBlock => true, NativeFailed(_) => true,
+        }
+    {
+        let error = error_code()
+        if error == EINTR { return NativeInterrupted }
+        if error == EAGAIN { return NativeWouldBlock }
+        NativeFailed(error)
+    }
+}

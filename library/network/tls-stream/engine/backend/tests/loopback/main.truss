@@ -1,0 +1,242 @@
+function open(role: C.TlsEngineProfile, alpn: C.TlsEngineAlpn, first: &Slice<UInt8>, second: &Slice<UInt8>) -> T.Session
+    imports T = TlsBackend, C = TlsEngineConfiguration effects { host_io, read(first), read(second) }
+{
+    let mutable configuration: [UInt8; 2060] = [0; 2060]
+    let length = C.encode(role, alpn, first, second, &mutable configuration)
+    T.open(&configuration[0..length])
+}
+
+// Ciphertext is fragmented into 97-byte offers in both directions.
+function forward(sender: &mutable T.Session, receiver: &mutable T.Session) -> UInt32
+    imports T = TlsBackend effects { host_io, read(sender), write(sender), read(receiver), write(receiver) }
+{
+    let mutable wire: [UInt8; 97] = [0; 97]
+    let mutable steps: UnsignedWord = 0
+    while steps < 256 invariant steps <= 256 decreases 256 - steps {
+        let emitted = T.call(sender, 8, &mutable wire)
+        if emitted.status == 1 { return 0 }
+        if emitted.status != 0 { return emitted.status }
+        let offered = UnsignedWord(emitted.value)
+        if offered == 0 or offered > wire.len { return 20 }
+        let count = if offered > 47 { 47 } else { offered }
+        let sent = T.call(sender, 9, &mutable wire[0..count])
+        if sent.status != 0 or sent.value != 0 { return 25 }
+        let received = T.call(receiver, 1, &mutable wire[0..count])
+        if received.status != 0 {
+            // A peer can report a generic alert after the sender's final alert byte.
+            // Draining that byte exposes the sender's original failure.
+            let sender_state = T.call(sender, 5, &mutable wire[0..0])
+            if sender_state.status != 0 { return sender_state.status }
+            return received.status
+        }
+        if UnsignedWord(received.value) != count { return 21 }
+        let receiver_state = T.call(receiver, 5, &mutable wire[0..0])
+        if receiver_state.status != 0 { return receiver_state.status }
+        // Switch directions when the receiver has only output pending.
+        if receiver_state.value == 2 { return 0 }
+        steps = steps + 1
+    }
+    22
+}
+
+function handshake(client: &mutable T.Session, server: &mutable T.Session) -> UInt32
+    imports T = TlsBackend effects { host_io, read(client), write(client), read(server), write(server) }
+{
+    let mutable empty: [UInt8; 1] = [0; 1]
+    let mutable turns: UnsignedWord = 0
+    while turns < 8 invariant turns <= 8 decreases 8 - turns {
+        let upload = forward(client, server)
+        if upload != 0 { return upload }
+        let download = forward(server, client)
+        if download != 0 { return download }
+        let client_state = T.call(client, 5, &mutable empty[0..0])
+        let server_state = T.call(server, 5, &mutable empty[0..0])
+        if client_state.status != 0 or server_state.status != 0 { return 23 }
+        if bitwise_and(client_state.value, 6) == 4 and bitwise_and(server_state.value, 6) == 4 { return 0 }
+        turns = turns + 1
+    }
+    24
+}
+
+function transfer(client: &mutable T.Session, server: &mutable T.Session, orderly: Bool) -> UInt8
+    imports T = TlsBackend effects { host_io, read(client), write(client), read(server), write(server) }
+{
+    let mutable payload: [UInt8; 4] = [11, 22, 33, 44]
+    let remembered = T.call(client, 10, &mutable payload)
+    if remembered.status != 0 { return 36 }
+    payload[3] = 45
+    let rejected = T.call(client, 11, &mutable payload)
+    if rejected.status != 2 { return 37 }
+    payload[3] = 44
+    let matched = T.call(client, 11, &mutable payload)
+    if matched.status != 0 { return 38 }
+    let sent = T.call(client, 3, &mutable payload)
+    if sent.status != 0 or sent.value != 4 or payload[3] != 44 { return 30 }
+    if forward(client, server) != 0 { return 31 }
+    let cleared = T.call(client, 12, &mutable payload[0..0])
+    if cleared.status != 0 { return 39 }
+    let mutable plain: [UInt8; 5] = [99; 5]
+    let received = T.call(server, 4, &mutable plain)
+    if received.status != 0 or received.value != 4 or plain[0] != 11 or plain[1] != 22
+        or plain[2] != 33 or plain[3] != 44 or plain[4] != 99 { return 32 }
+    if orderly {
+        let closing = T.call(client, 7, &mutable plain[0..0])
+        if closing.status != 0 or forward(client, server) != 0 { return 33 }
+    } else {
+        let ended = T.call(server, 6, &mutable plain[0..0])
+        if ended.status != 0 { return 34 }
+    }
+    let end = T.call(server, 4, &mutable plain)
+    let expected: UInt32 = if orderly { 8 } else { 9 }
+    if end.status != expected or end.value != 0 or plain[0] != 11 or plain[4] != 99 { return 35 }
+    0
+}
+
+function run(cert: &Slice<UInt8>, key: &Slice<UInt8>, root: &Slice<UInt8>, reference: &Slice<UInt8>,
+    expected: UInt32, server_alpn: C.TlsEngineAlpn, orderly: Bool, compatible: Bool) -> UInt8
+    imports T = TlsBackend, C = TlsEngineConfiguration effects { host_io, read(cert), read(key), read(root), read(reference) }
+{
+    let mode: C.TlsEngineProfile = if compatible { EngineHttpClient } else { EngineClient13 }
+    let client_alpn: C.TlsEngineAlpn = if compatible { EngineHttpOne } else { EnginePostgresql }
+    let mutable client = open(mode, client_alpn, reference, root)
+    let mutable template = open(EngineServer13, server_alpn, cert, key)
+    let mutable server = T.start_server(&mutable template)
+    T.close(template);
+    let mutable result: UInt8 = 40
+    if T.configured(&client) and T.configured(&server) {
+        let mutable early: [UInt8; 1] = [7; 1]
+        let early_report = T.call(&mutable client, 3, &mutable early)
+        if early_report.status == 10 and early_report.value == 0 and early[0] == 7 {
+            let report = handshake(&mutable client, &mutable server)
+            if report == expected {
+                result = if expected == 0 { transfer(&mutable client, &mutable server, orderly) } else { 0 }
+            } else {
+                result = UInt8(report modulo 200) + 50
+            }
+        }
+    }
+    T.abort(&mutable client);
+    T.abort(&mutable client);
+    if T.configured(&client) { result = 41 }
+    T.close(client);
+    T.close(server);
+    result
+}
+
+function check_slots(cert: &Slice<UInt8>, key: &Slice<UInt8>) -> Bool
+    imports T = TlsBackend, C = TlsEngineConfiguration effects { host_io, read(cert), read(key) }
+{
+    let mutable configuration: [UInt8; 2060] = [0; 2060]
+    let length = C.encode(EngineServer13, EnginePostgresql, cert, key, &mutable configuration)
+    let mutable sessions = T.open_server_sessions(&configuration[0..length])
+    let available = T.server_configured(&sessions)
+    let first = T.start_peer(&mutable sessions, 0)
+    let second = T.start_peer(&mutable sessions, 1)
+    let invalid = T.start_peer(&mutable sessions, 2)
+    let occupied = T.start_peer(&mutable sessions, 1)
+    T.abort_peer(&mutable sessions, 0);
+    let mutable empty: [UInt8; 1] = [0; 1]
+    let aborted = T.call_peer(&mutable sessions, 0, 5, &mutable empty[0..0])
+    let remaining = T.call_peer(&mutable sessions, 1, 5, &mutable empty[0..0])
+    let reused = T.start_peer(&mutable sessions, 0)
+    T.close_server_sessions(sessions);
+    available and first and second and invalid == false and occupied == false
+        and aborted.status == 2 and remaining.status == 0 and reused
+}
+
+function main() -> UInt8 imports C = TlsEngineConfiguration, P = Process effects { host_io } {
+    // Offline fixture credentials. The server key is deliberately public.
+    let root: [UInt8; 579] = [
+        45, 45, 45, 45, 45, 66, 69, 71, 73, 78, 32, 67, 69, 82, 84, 73, 70, 73, 67, 65,
+        84, 69, 45, 45, 45, 45, 45, 10, 77, 73, 73, 66, 102, 84, 67, 67, 65, 83, 79, 103,
+        65, 119, 73, 66, 65, 103, 73, 66, 65, 84, 65, 75, 66, 103, 103, 113, 104, 107, 106, 79,
+        80, 81, 81, 68, 65, 106, 65, 108, 77, 83, 77, 119, 73, 81, 89, 68, 86, 81, 81, 68,
+        69, 120, 112, 85, 99, 110, 86, 122, 99, 121, 66, 85, 10, 84, 70, 77, 103, 90, 87, 53,
+        110, 97, 87, 53, 108, 73, 72, 82, 108, 99, 51, 81, 103, 99, 109, 57, 118, 100, 68, 65,
+        103, 70, 119, 48, 121, 78, 68, 65, 120, 77, 68, 69, 119, 77, 68, 65, 119, 77, 68, 66,
+        97, 71, 65, 56, 121, 77, 84, 73, 48, 77, 68, 69, 119, 77, 84, 65, 119, 10, 77, 68,
+        65, 119, 77, 70, 111, 119, 74, 84, 69, 106, 77, 67, 69, 71, 65, 49, 85, 69, 65, 120,
+        77, 97, 86, 72, 74, 49, 99, 51, 77, 103, 86, 69, 120, 84, 73, 71, 86, 117, 90, 50,
+        108, 117, 90, 83, 66, 48, 90, 88, 78, 48, 73, 72, 74, 118, 98, 51, 81, 119, 87, 84,
+        65, 84, 10, 66, 103, 99, 113, 104, 107, 106, 79, 80, 81, 73, 66, 66, 103, 103, 113, 104,
+        107, 106, 79, 80, 81, 77, 66, 66, 119, 78, 67, 65, 65, 81, 57, 76, 70, 108, 98, 69,
+        85, 120, 88, 87, 122, 119, 120, 100, 102, 51, 72, 73, 79, 112, 75, 81, 53, 99, 105, 55,
+        116, 49, 112, 65, 122, 79, 101, 10, 72, 89, 57, 84, 73, 118, 84, 89, 81, 108, 97, 75,
+        49, 111, 118, 116, 99, 53, 82, 120, 114, 67, 103, 52, 105, 47, 121, 81, 76, 98, 43, 76,
+        106, 77, 57, 101, 110, 56, 102, 112, 43, 111, 55, 79, 73, 72, 80, 82, 54, 99, 106, 55,
+        111, 48, 73, 119, 81, 68, 65, 79, 66, 103, 78, 86, 10, 72, 81, 56, 66, 65, 102, 56,
+        69, 66, 65, 77, 67, 65, 103, 81, 119, 68, 119, 89, 68, 86, 82, 48, 84, 65, 81, 72,
+        47, 66, 65, 85, 119, 65, 119, 69, 66, 47, 122, 65, 100, 66, 103, 78, 86, 72, 81, 52,
+        69, 70, 103, 81, 85, 121, 97, 121, 100, 67, 71, 112, 68, 69, 48, 53, 71, 10, 110, 105,
+        79, 100, 109, 85, 120, 50, 66, 98, 81, 72, 56, 113, 89, 119, 67, 103, 89, 73, 75, 111,
+        90, 73, 122, 106, 48, 69, 65, 119, 73, 68, 83, 65, 65, 119, 82, 81, 73, 103, 97, 70,
+        48, 83, 99, 73, 52, 65, 71, 50, 107, 79, 69, 108, 88, 90, 100, 87, 108, 89, 100, 99,
+        120, 66, 10, 73, 52, 73, 80, 110, 118, 72, 114, 104, 43, 51, 57, 102, 80, 115, 102, 67,
+        81, 89, 67, 73, 81, 67, 78, 65, 121, 81, 65, 116, 43, 119, 80, 110, 70, 104, 65, 75,
+        89, 47, 71, 86, 100, 73, 84, 118, 85, 99, 82, 79, 99, 48, 119, 71, 97, 54, 76, 97,
+        47, 115, 43, 113, 57, 76, 54, 10, 43, 119, 61, 61, 10, 45, 45, 45, 45, 45, 69, 78,
+        68, 32, 67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69, 45, 45, 45, 45, 45, 10,
+    ]
+    let cert: [UInt8; 579] = [
+        45, 45, 45, 45, 45, 66, 69, 71, 73, 78, 32, 67, 69, 82, 84, 73, 70, 73, 67, 65,
+        84, 69, 45, 45, 45, 45, 45, 10, 77, 73, 73, 66, 102, 106, 67, 67, 65, 83, 79, 103,
+        65, 119, 73, 66, 65, 103, 73, 66, 65, 106, 65, 75, 66, 103, 103, 113, 104, 107, 106, 79,
+        80, 81, 81, 68, 65, 106, 65, 108, 77, 83, 77, 119, 73, 81, 89, 68, 86, 81, 81, 68,
+        69, 120, 112, 85, 99, 110, 86, 122, 99, 121, 66, 85, 10, 84, 70, 77, 103, 90, 87, 53,
+        110, 97, 87, 53, 108, 73, 72, 82, 108, 99, 51, 81, 103, 99, 109, 57, 118, 100, 68, 65,
+        103, 70, 119, 48, 121, 78, 68, 65, 120, 77, 68, 69, 119, 77, 68, 65, 119, 77, 68, 66,
+        97, 71, 65, 56, 121, 77, 84, 73, 48, 77, 68, 69, 119, 77, 84, 65, 119, 10, 77, 68,
+        65, 119, 77, 70, 111, 119, 71, 68, 69, 87, 77, 66, 81, 71, 65, 49, 85, 69, 65, 120,
+        77, 78, 90, 109, 108, 52, 100, 72, 86, 121, 90, 83, 53, 115, 98, 50, 78, 104, 98, 68,
+        66, 90, 77, 66, 77, 71, 66, 121, 113, 71, 83, 77, 52, 57, 65, 103, 69, 71, 67, 67,
+        113, 71, 10, 83, 77, 52, 57, 65, 119, 69, 72, 65, 48, 73, 65, 66, 75, 52, 69, 117,
+        88, 103, 76, 114, 50, 109, 101, 117, 67, 84, 116, 82, 74, 99, 111, 114, 76, 101, 57, 111,
+        90, 79, 121, 122, 102, 119, 78, 76, 109, 81, 65, 47, 52, 69, 122, 78, 101, 77, 110, 54,
+        56, 113, 50, 43, 103, 118, 71, 10, 121, 113, 103, 77, 72, 106, 49, 74, 90, 74, 87, 85,
+        68, 70, 103, 43, 73, 57, 51, 66, 110, 82, 105, 121, 119, 83, 55, 71, 68, 114, 75, 43,
+        73, 102, 83, 106, 84, 122, 66, 78, 77, 65, 52, 71, 65, 49, 85, 100, 68, 119, 69, 66,
+        47, 119, 81, 69, 65, 119, 73, 72, 103, 68, 65, 84, 10, 66, 103, 78, 86, 72, 83, 85,
+        69, 68, 68, 65, 75, 66, 103, 103, 114, 66, 103, 69, 70, 66, 81, 99, 68, 65, 84, 65,
+        77, 66, 103, 78, 86, 72, 82, 77, 66, 65, 102, 56, 69, 65, 106, 65, 65, 77, 66, 103,
+        71, 65, 49, 85, 100, 69, 81, 81, 82, 77, 65, 43, 67, 68, 87, 90, 112, 10, 101, 72,
+        82, 49, 99, 109, 85, 117, 98, 71, 57, 106, 89, 87, 119, 119, 67, 103, 89, 73, 75, 111,
+        90, 73, 122, 106, 48, 69, 65, 119, 73, 68, 83, 81, 65, 119, 82, 103, 73, 104, 65, 78,
+        100, 70, 120, 53, 51, 109, 55, 53, 74, 48, 86, 67, 80, 105, 73, 99, 70, 72, 43, 83,
+        97, 117, 10, 70, 76, 114, 88, 77, 104, 73, 120, 70, 85, 84, 97, 66, 49, 116, 47, 90,
+        88, 108, 81, 65, 105, 69, 65, 55, 103, 88, 121, 68, 115, 110, 102, 99, 115, 83, 104, 50,
+        75, 47, 122, 52, 43, 102, 54, 49, 47, 54, 72, 105, 102, 73, 98, 65, 106, 49, 76, 82,
+        57, 81, 51, 109, 106, 120, 78, 10, 110, 48, 89, 61, 10, 45, 45, 45, 45, 45, 69, 78,
+        68, 32, 67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69, 45, 45, 45, 45, 45, 10,
+    ]
+    let key: [UInt8; 241] = [
+        45, 45, 45, 45, 45, 66, 69, 71, 73, 78, 32, 80, 82, 73, 86, 65, 84, 69, 32, 75,
+        69, 89, 45, 45, 45, 45, 45, 10, 77, 73, 71, 72, 65, 103, 69, 65, 77, 66, 77, 71,
+        66, 121, 113, 71, 83, 77, 52, 57, 65, 103, 69, 71, 67, 67, 113, 71, 83, 77, 52, 57,
+        65, 119, 69, 72, 66, 71, 48, 119, 97, 119, 73, 66, 65, 81, 81, 103, 72, 104, 43, 121,
+        50, 55, 108, 53, 79, 109, 53, 107, 120, 119, 68, 90, 10, 119, 104, 82, 112, 47, 57, 73,
+        102, 98, 81, 48, 84, 76, 87, 74, 76, 70, 73, 52, 116, 113, 86, 80, 77, 100, 53, 101,
+        104, 82, 65, 78, 67, 65, 65, 83, 117, 66, 76, 108, 52, 67, 54, 57, 112, 110, 114, 103,
+        107, 55, 85, 83, 88, 75, 75, 121, 51, 118, 97, 71, 84, 115, 115, 51, 56, 10, 68, 83,
+        53, 107, 65, 80, 43, 66, 77, 122, 88, 106, 74, 43, 118, 75, 116, 118, 111, 76, 120, 115,
+        113, 111, 68, 66, 52, 57, 83, 87, 83, 86, 108, 65, 120, 89, 80, 105, 80, 100, 119, 90,
+        48, 89, 115, 115, 69, 117, 120, 103, 54, 121, 118, 105, 72, 48, 10, 45, 45, 45, 45, 45,
+        69, 78, 68, 32, 80, 82, 73, 86, 65, 84, 69, 32, 75, 69, 89, 45, 45, 45, 45, 45,
+        10,
+    ]
+    let mutable insufficient: [UInt8; 12] = [91; 12]
+    if C.encode(EngineClient13, EnginePostgresql, &"fixture.local", &root, &mutable insufficient) != 0
+        or insufficient[0] != 91 or insufficient[11] != 91 { return 61 }
+    if check_slots(&cert, &key) == false { return 62 }
+    let orderly = run(&cert, &key, &root, &"fixture.local", 0, EnginePostgresql, true, false)
+    if orderly != 0 { return orderly }
+    let truncated = run(&cert, &key, &root, &"fixture.local", 0, EnginePostgresql, false, false)
+    if truncated != 0 { return truncated }
+    let wrong_name = run(&cert, &key, &root, &"wrong.local", 4, EnginePostgresql, true, false)
+    if wrong_name != 0 { return wrong_name }
+    let absent_alpn = run(&cert, &key, &root, &"fixture.local", 7, EngineNoAlpn, true, false)
+    if absent_alpn != 0 { return absent_alpn }
+    let compatible = run(&cert, &key, &root, &"fixture.local", 0, EngineNoAlpn, true, true)
+    if compatible != 0 { return compatible }
+    if P.argument_count() <= 1 { return 0 }
+    run(&cert, &key, &"", &"fixture.local", 5, EngineNoAlpn, true, true)
+}

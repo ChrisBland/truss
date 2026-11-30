@@ -1,0 +1,454 @@
+record VerifiedReceive<Stream> { connection: Stream, admitted: Bool, count: UnsignedWord }
+
+// Check the premise at the transport boundary. Every progress return has to
+// publish the next exact wire prefix. A terminal result has to occur at the
+// end of that wire and match the caller's expected event.
+function refill_verified_wire(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, wire: &Slice<UInt8>, offset: UnsignedWord, deadline: UInt64,
+    terminal: UInt8) -> VerifiedReceive<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, X = Bytes
+    effects { host_io, read(input), write(input), read(window), write(window), read(wire) }
+    requires window.first == window.last and window.last <= input.len and offset <= wire.len
+    requires terminal <= 2
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            if result.count == 0 {
+                offset == wire.len and window.first == window.last
+            } else {
+                result.count <= wire.len - offset and window.first == 0 and window.last == result.count
+                    and same_bytes(input, 0, wire, offset, result.count)
+            }
+        } else { true })
+{
+    let received = refill(connection, input, window, deadline)
+    match received.state {
+        WireProgress => {
+            let count = UnsignedWord(received.count)
+            let admitted = if count <= wire.len - offset {
+                X.matching_prefix(wire, offset, &input[0..count]) == count
+            } else { false }
+            return VerifiedReceive { connection: received.connection, admitted: admitted, count: count }
+        },
+        WireEnded => {
+            return VerifiedReceive { connection: received.connection, admitted: offset == wire.len and terminal == 0, count: 0 }
+        },
+        WireTimeout => {
+            return VerifiedReceive { connection: received.connection, admitted: offset == wire.len and terminal == 1, count: 0 }
+        },
+        WireFailed => {
+            return VerifiedReceive { connection: received.connection, admitted: offset == wire.len and terminal == 2, count: 0 }
+        },
+    };
+}
+
+record VerifiedHead<Stream> {
+    connection: Stream, admitted: Bool, complete: Bool, consumed: UnsignedWord, published: UnsignedWord,
+}
+
+function read_verified_head(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, head: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    delimiter: &Slice<UInt8>, terminal: UInt8, deadline: UInt64)
+    -> VerifiedHead<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, X = Bytes
+    effects { host_io, read(input), write(input), read(window), write(window), read(head), write(head),
+        read(wire), read(delimiter) }
+    requires window.first <= window.last and window.last <= input.len and input.len <= READ_BYTES
+    requires 0 < head.len and head.len <= HEAD_BYTES
+    requires window.last - window.first <= wire.len and terminal <= 2
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires delimiter.len == 4
+        and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.consumed <= head.len and result.consumed <= result.published and result.published <= wire.len
+                and result.published - result.consumed == window.last - window.first
+                and same_bytes(input, window.first, wire, result.consumed, window.last - window.first)
+                and same_bytes(head, 0, wire, 0, result.consumed)
+                and (if result.complete {
+                    result.consumed >= 4 and same_bytes(wire, result.consumed - 4, delimiter, 0, 4)
+                        and byte_pattern_absent(byte_window(wire, 0, result.consumed - 1), 13, 10, 13, 10)
+                } else {
+                    (result.consumed == wire.len or result.consumed == head.len)
+                        and byte_pattern_absent(byte_window(wire, 0, result.consumed), 13, 10, 13, 10)
+                })
+        } else { true })
+{
+    let mutable read = ReadHead { result: HEAD_INVALID, length: 0, committed: 0, published: 0 }
+    let stream = with_erased(read_head(connection, input, window, head, delimiter, deadline, &mutable read),
+        erased_out(history))
+    let consumed = read.committed
+    let published = read.published
+    let complete = read.length > 0
+    let admitted = if complete or read.result == HEAD_AT_LIMIT { true } else {
+        consumed == wire.len and (if terminal == 0 { read.result == HEAD_EOF } else {
+            if terminal == 1 { read.result == HEAD_TIMED_OUT } else { read.result == HEAD_RECEIVE_FAILED }
+        })
+    }
+    if admitted == false or published > wire.len {
+        return VerifiedHead { connection: stream, admitted: false, complete: false, consumed: consumed, published: published }
+    }
+    if X.matching_prefix(wire, 0, &head[0..consumed]) != consumed {
+        return VerifiedHead { connection: stream, admitted: false, complete: false, consumed: consumed, published: published }
+    }
+    let unread = window.last - window.first
+    if X.matching_prefix(wire, consumed, &input[window.first..window.last]) != unread {
+        return VerifiedHead { connection: stream, admitted: false, complete: false, consumed: consumed, published: published }
+    }
+    proof {
+        assert same_sequence(byte_window(captured_bytes(history), 0, consumed), byte_window(wire, 0, consumed))
+        assert same_sequence(byte_window(captured_bytes(history), consumed, unread), byte_window(wire, consumed, unread))
+        assert same_sequence(byte_window(captured_bytes(history), 0, published), byte_window(wire, 0, published))
+    }
+    if complete {
+        proof {
+            assert same_bytes(wire, consumed - 4, delimiter, 0, 4)
+            assert byte_pattern_absent(byte_window(wire, 0, consumed - 1), 13, 10, 13, 10)
+        }
+    } else {
+        proof { assert byte_pattern_absent(byte_window(wire, 0, consumed), 13, 10, 13, 10) }
+    }
+    VerifiedHead { connection: stream, admitted: true, complete: complete, consumed: consumed, published: published }
+}
+
+
+function append_verified_line_offer(line: &mutable Slice<UInt8>, input: &Slice<UInt8>, wire: &Slice<UInt8>,
+    delimiter: &Slice<UInt8>, consumed: UnsignedWord) -> C.FirstChunkLine imports C = HttpClient
+    effects { read(line), write(line), read(input), read(wire), read(delimiter) }
+    requires consumed < line.len and input.len > 0 and to_natural(consumed) + input.len <= wire.len
+    requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+    requires same_bytes(line, 0, wire, 0, consumed)
+    requires same_bytes(input, 0, wire, consumed, input.len)
+    requires byte_pattern_absent(byte_window(line, 0, consumed), 13, 10)
+    ensures 0 < result.consumed and result.consumed <= input.len and consumed + result.consumed <= line.len
+        and same_bytes(line, 0, wire, 0, consumed + result.consumed)
+        and (if result.complete {
+            consumed + result.consumed >= 2
+                and same_bytes(wire, consumed + result.consumed - 2, delimiter, 0, 2)
+                and byte_pattern_absent(byte_window(wire, 0, consumed + result.consumed - 1), 13, 10)
+        } else { byte_pattern_absent(byte_window(line, 0, consumed + result.consumed), 13, 10) })
+    terminates
+{
+    let published = consumed + input.len
+    proof {
+        assert capture_bytes(history, byte_window(wire, 0, published))
+        assert same_sequence(byte_window(line, 0, consumed), byte_window(captured_bytes(history), 0, consumed))
+        assert same_sequence(byte_window(input, 0, input.len), byte_window(captured_bytes(history), consumed, input.len))
+    }
+    let step = with_erased(append_aligned_chunk_offer(line, input, consumed,
+        line.len - consumed, consumed, delimiter), erased_in(history))
+    let end = consumed + step.consumed
+    proof {
+        assert same_sequence(byte_window(captured_bytes(history), 0, end), byte_window(wire, 0, end))
+        assert same_sequence(byte_window(captured_bytes(history), 0, end), byte_window(line, 0, end))
+        assert same_bytes(line, 0, wire, 0, end)
+    }
+    if step.complete {
+        proof {
+            assert same_sequence(byte_window(captured_bytes(history), end - 2, 2), byte_window(wire, end - 2, 2))
+            assert same_bytes(wire, end - 2, delimiter, 0, 2)
+            assert byte_pattern_absent(byte_window(wire, 0, end - 1), 13, 10)
+        }
+    }
+    step
+}
+
+record VerifiedLine<Stream> {
+    connection: Stream, admitted: Bool, complete: Bool, consumed: UnsignedWord, published: UnsignedWord,
+}
+
+function read_verified_chunk_line(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, line: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    delimiter: &Slice<UInt8>, terminal: UInt8, deadline: UInt64)
+    -> VerifiedLine<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, C = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(line), write(line),
+        read(wire), read(delimiter) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0
+    requires window.last - window.first <= wire.len and terminal <= 2
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.consumed <= line.len and result.consumed <= result.published and result.published <= wire.len
+                and result.published - result.consumed == window.last - window.first
+                and same_bytes(input, window.first, wire, result.consumed, window.last - window.first)
+                and same_bytes(line, 0, wire, 0, result.consumed)
+                and (if result.complete {
+                    result.consumed >= 2 and same_bytes(wire, result.consumed - 2, delimiter, 0, 2)
+                        and byte_pattern_absent(byte_window(wire, 0, result.consumed - 1), 13, 10)
+                } else {
+                    (result.consumed == wire.len or result.consumed == line.len)
+                        and byte_pattern_absent(byte_window(wire, 0, result.consumed), 13, 10)
+                })
+        } else { true })
+{
+    let mutable stream = connection
+    let mutable consumed: UnsignedWord = 0
+    let mutable published = window.last - window.first
+    while true
+        invariant consumed <= line.len and consumed <= published and published <= wire.len
+        invariant window.first <= window.last and window.last <= input.len
+        invariant to_natural(consumed) + to_natural(window.last) == to_natural(published) + window.first
+        invariant same_bytes(input, window.first, wire, consumed, window.last - window.first)
+        invariant same_bytes(line, 0, wire, 0, consumed)
+        invariant byte_pattern_absent(byte_window(line, 0, consumed), 13, 10)
+    {
+        if window.first == window.last {
+            let received = refill_verified_wire(stream, input, window, wire, published, deadline, terminal)
+            stream = received.connection
+            if received.admitted == false {
+                return VerifiedLine { connection: stream, admitted: false, complete: false, consumed: consumed, published: published }
+            }
+            if received.count == 0 {
+                proof { assert byte_pattern_absent(byte_window(wire, 0, consumed), 13, 10) }
+                return VerifiedLine { connection: stream, admitted: true, complete: false, consumed: consumed, published: published }
+            }
+            published = published + received.count
+        }
+        if consumed == line.len {
+            proof { assert byte_pattern_absent(byte_window(wire, 0, consumed), 13, 10) }
+            return VerifiedLine { connection: stream, admitted: true, complete: false, consumed: consumed, published: published }
+        }
+        let first = window.first
+        let step = append_verified_line_offer(line, &input[first..window.last], wire, delimiter, consumed)
+        let end = consumed + step.consumed
+        B.discard(window, step.consumed)
+        proof { assert same_bytes(input, window.first, wire, end, window.last - window.first) }
+        if step.complete {
+            return VerifiedLine { connection: stream, admitted: true, complete: true, consumed: end, published: published }
+        }
+        if end == line.len {
+            proof { assert byte_pattern_absent(byte_window(wire, 0, end), 13, 10) }
+            return VerifiedLine { connection: stream, admitted: true, complete: false, consumed: end, published: published }
+        }
+        consumed = end
+    }
+    VerifiedLine { connection: stream, admitted: false, complete: false, consumed: consumed, published: published }
+}
+
+function discard_verified_prefix(window: &mutable B.BufferWindow, input: &Slice<UInt8>, wire: &Slice<UInt8>,
+    used: UnsignedWord, count: UnsignedWord) -> () imports B = BufferedBytes
+    effects { read(window), write(window), read(input), read(wire) }
+    requires window.first <= window.last and window.last <= input.len
+    requires count <= window.last - window.first and to_natural(used) + (window.last - window.first) <= wire.len
+    requires same_bytes(input, window.first, wire, used, window.last - window.first)
+    ensures window.first == old(window.first) + count and window.last == old(window.last) and window.first <= window.last
+        and same_bytes(input, window.first, wire, used + count, window.last - window.first)
+    terminates
+{
+    let first = window.first
+    let last = window.last
+    proof { assert same_bytes(input, first + count, wire, used + count, last - first - count) }
+    B.discard(window, count)
+}
+
+function capture_verified_payload(output: &mutable Slice<UInt8>, input: &Slice<UInt8>, wire: &Slice<UInt8>,
+    used: UnsignedWord, count: UnsignedWord) -> () imports X = Bytes
+    effects { read(output), write(output), read(input), read(wire) }
+    requires count <= input.len and to_natural(used) + count <= wire.len and wire.len <= output.len
+    requires same_bytes(output, 0, wire, 0, used)
+    requires same_bytes(input, 0, wire, used, count)
+    ensures same_bytes(output, 0, wire, 0, used + count)
+    terminates
+{
+    let end = used + count
+    X.copy(&mutable output[used..end], 0, input, 0, count);
+    proof {
+        assert same_bytes(output, 0, wire, 0, used)
+        assert same_bytes(output, used, wire, used, count)
+        assert same_bytes(output, 0, wire, 0, end)
+    }
+}
+
+record VerifiedTransport { writable: UnsignedWord, terminal: UInt8, deadline: UInt64 }
+
+record VerifiedPayload<Stream> {
+    connection: Stream, admitted: Bool, short: Bool, committed: UnsignedWord,
+    acknowledged: UnsignedWord, published: UnsignedWord,
+}
+
+// Acknowledgment is verified against the common writable prefix before the
+// window advances. The recorded output is copied from the actual offered bytes.
+function read_verified_payload(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, output: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    initial: C.ClientBodyCursor, transport: VerifiedTransport)
+    -> VerifiedPayload<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, C = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(output), write(output), read(wire) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0
+    requires window.last - window.first <= wire.len and transport.terminal <= 2 and wire.len <= output.len
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires 0 < initial.remaining and initial.remaining <= initial.body_left and initial.phase == 4
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.committed <= result.acknowledged and result.acknowledged <= result.published
+                and result.published <= wire.len and result.acknowledged <= initial.remaining
+                and result.acknowledged <= transport.writable
+                and result.published - result.committed == window.last - window.first
+                and same_bytes(input, window.first, wire, result.committed, window.last - window.first)
+                and same_bytes(output, 0, wire, 0, result.acknowledged)
+                and (if result.short {
+                    result.acknowledged == transport.writable and result.acknowledged < result.published
+                        and result.acknowledged < wire.len
+                        and result.acknowledged < initial.remaining
+                } else {
+                    result.committed == result.acknowledged
+                        and (result.acknowledged == initial.remaining or result.acknowledged == wire.len)
+                })
+        } else { true })
+{
+    let mutable stream = connection
+    let mutable used: UnsignedWord = 0
+    while used < initial.remaining
+        invariant used <= transport.writable and used <= initial.remaining and used <= wire.len
+        invariant window.first <= window.last and window.last <= input.len
+        invariant window.last - window.first <= wire.len - used
+        invariant same_bytes(input, window.first, wire, used, window.last - window.first)
+        invariant same_bytes(output, 0, wire, 0, used)
+    {
+        if window.first == window.last {
+            let received = refill_verified_wire(stream, input, window, wire, used, transport.deadline, transport.terminal)
+            stream = received.connection
+            if received.admitted == false {
+                return VerifiedPayload { connection: stream, admitted: false, short: false,
+                    committed: used, acknowledged: used, published: used }
+            }
+            if received.count == 0 {
+                return VerifiedPayload { connection: stream, admitted: true, short: false,
+                    committed: used, acknowledged: used, published: used }
+            }
+        }
+        let first = window.first
+        let offer = window.last - first
+        let published = used + offer
+        let mutable cursor = C.ClientBodyCursor { phase: 4, remaining: initial.remaining - used,
+            body_left: initial.body_left - used, framing_left: initial.framing_left, line_used: 0, line_match: 0 }
+        let step = C.take_chunk_payload(&mutable cursor, offer)
+        let cap = transport.writable - used
+        let expected = if step.payload < cap { step.payload } else { cap }
+        let accepted = emit_body(&input, first, step.payload)
+        if accepted != expected {
+            return VerifiedPayload { connection: stream, admitted: false, short: false,
+                committed: used, acknowledged: used, published: published }
+        }
+        let acknowledge_end = used + accepted
+        proof { assert same_bytes(input, first, wire, used, accepted) }
+        capture_verified_payload(output, &input[first..first + accepted], wire, used, accepted)
+        if accepted < step.payload {
+            return VerifiedPayload { connection: stream, admitted: true, short: true,
+                committed: used, acknowledged: acknowledge_end, published: published }
+        }
+        discard_verified_prefix(window, &input, wire, used, accepted)
+        used = acknowledge_end
+    }
+    VerifiedPayload { connection: stream, admitted: true, short: false,
+        committed: used, acknowledged: used, published: used + (window.last - window.first) }
+}
+
+record VerifiedSeparator<Stream> {
+    connection: Stream, admitted: Bool, status: UInt8, consumed: UnsignedWord, published: UnsignedWord,
+}
+
+function read_verified_separator_byte(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, wire: &Slice<UInt8>, budget: UnsignedWord, phase: UInt8, transport: VerifiedTransport)
+    -> VerifiedSeparator<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, C = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(wire) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0
+    requires window.last - window.first <= wire.len and transport.terminal <= 2
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires phase == 5 or phase == 6
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.consumed <= result.published and result.published <= wire.len
+                and result.published - result.consumed == window.last - window.first
+                and same_bytes(input, window.first, wire, result.consumed, window.last - window.first)
+                and (if result.status == ChunkOfferExhausted {
+                    result.consumed == 1 and budget > 0 and wire.len > 0
+                        and (if phase == 5 { wire[0] == '\r' } else { wire[0] == '\n' })
+                } else {
+                    result.consumed == 0 and (if result.status == ChunkTruncated {
+                        wire.len == 0
+                    } else {
+                        wire.len > 0 and (if result.status == ChunkLimit { budget == 0 }
+                            else { result.status == ChunkMalformed and budget > 0
+                                    and (if phase == 5 { wire[0] != '\r' } else { wire[0] != '\n' }) })
+                    })
+                })
+        } else { true })
+{
+    let mutable stream = connection
+    if window.first == window.last {
+        let received = refill_verified_wire(stream, input, window, wire, 0, transport.deadline, transport.terminal)
+        stream = received.connection
+        if received.admitted == false {
+            return VerifiedSeparator { connection: stream, admitted: false, status: ChunkTruncated, consumed: 0, published: 0 }
+        }
+        if received.count == 0 {
+            return VerifiedSeparator { connection: stream, admitted: true, status: ChunkTruncated, consumed: 0, published: 0 }
+        }
+    }
+    let published = window.last - window.first
+    let byte = input[window.first]
+    if byte != wire[0] {
+        return VerifiedSeparator { connection: stream, admitted: false, status: ChunkMalformed, consumed: 0, published: 0 }
+    }
+    if budget == 0 {
+        return VerifiedSeparator { connection: stream, admitted: true, status: ChunkLimit, consumed: 0, published: published }
+    }
+    let action = C.chunk_separator_action(phase, budget, byte)
+    let expected: UInt8 = if phase == 5 { '\r' } else { '\n' }
+    if byte != expected {
+        proof { assert action == 2 }
+        return VerifiedSeparator { connection: stream, admitted: true, status: ChunkMalformed, consumed: 0, published: published }
+    }
+    proof { assert action == 0 }
+    discard_verified_prefix(window, &input, wire, 0, 1)
+    VerifiedSeparator { connection: stream, admitted: true, status: ChunkOfferExhausted, consumed: 1, published: published }
+}
+
+function read_verified_separator(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, wire: &Slice<UInt8>, budget: UnsignedWord, transport: VerifiedTransport)
+    -> VerifiedSeparator<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, C = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(wire) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0
+    requires window.last - window.first <= wire.len and transport.terminal <= 2
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.consumed <= 2 and result.consumed <= budget and result.consumed <= result.published
+                and result.published <= wire.len
+                and result.published - result.consumed == window.last - window.first
+                and same_bytes(input, window.first, wire, result.consumed, window.last - window.first)
+                and result.status <= ChunkLimit
+                and (if result.status == ChunkLimit or result.status == ChunkMalformed {
+                    result.consumed < wire.len
+                } else { true })
+        } else { true })
+{
+    let first = read_verified_separator_byte(connection, input, window, wire, budget, 5, transport)
+    if first.admitted == false { return first }
+    if first.status == ChunkTruncated { return first }
+    if first.status == ChunkLimit { return first }
+    if first.status == ChunkMalformed { return first }
+    proof { assert first.status == ChunkOfferExhausted }
+    let second = read_verified_separator_byte(first.connection, input, window, &wire[1..wire.len], budget - 1, 6, transport)
+    if second.admitted == false { return second }
+    let used = 1 + second.consumed
+    proof { assert same_bytes(input, window.first, wire, used, window.last - window.first) }
+    if second.status == ChunkTruncated {
+        return VerifiedSeparator { connection: second.connection, admitted: true, status: ChunkTruncated,
+            consumed: used, published: 1 + second.published }
+    }
+    if second.status == ChunkLimit {
+        return VerifiedSeparator { connection: second.connection, admitted: true, status: ChunkLimit,
+            consumed: used, published: 1 + second.published }
+    }
+    if second.status == ChunkMalformed {
+        return VerifiedSeparator { connection: second.connection, admitted: true, status: ChunkMalformed,
+            consumed: used, published: 1 + second.published }
+    }
+    VerifiedSeparator { connection: second.connection, admitted: true, status: second.status,
+        consumed: used, published: 1 + second.published }
+}

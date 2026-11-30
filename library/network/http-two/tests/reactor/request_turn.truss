@@ -1,0 +1,97 @@
+record RequestState<Decoder, FieldBlock, ReceiveState> {
+    decoder: Decoder, block: FieldBlock, receive: ReceiveState,
+}
+
+function new_request() -> RequestState<D.HpackDecoderState, F.ServerFieldBlock, R.ServerReceiveConnection>
+    imports D = HpackBlock, F = HttpTwoServerFieldBlock, R = HttpTwoServerReceive
+{
+    RequestState { decoder: D.init(4096), block: F.begin(), receive: R.begin() }
+}
+
+function finish_fields(peer: &mutable Peer, state: &mutable RequestState<D.HpackDecoderState, F.ServerFieldBlock, R.ServerReceiveConnection>,
+    table: &mutable Slice<UInt8>, fields: &Slice<UInt8>, block: F.ServerFieldBlock, credit: UInt32,
+    slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>, output: &mutable Slice<UInt8>)
+    -> Turn imports D = HpackBlock, F = HttpTwoServerFieldBlock, R = HttpTwoServerReceive, O = HttpTwoServerSend
+    effects { read(peer), write(peer), read(state), write(state), read(table), write(table),
+        read(fields), read(slots), write(slots), write(output) }
+{
+    if state.decoder.table_used > UnsignedWord(state.decoder.table_limit) or UnsignedWord(state.decoder.table_limit) > table.len
+        or state.decoder.size_updates > 2 { return RetirePeer }
+    let fresh = match R.admit_fields(&mutable state.receive, block.stream) {
+        ReceiveFieldFresh => true,
+        ReceiveFieldKnown => false,
+        ReceiveFieldInvalid => { return queue_goaway(peer, output, state.receive.last_stream, 1) },
+    }
+    state.block = F.begin()
+    let selected = find_slot(&slots[0..slots.len], block.stream)
+    let request = decode_request(&mutable state.decoder, table, fields, selected < slots.len)
+    if request.reply == REQUEST_COMPRESSION { return queue_goaway(peer, output, state.receive.last_stream, 9) }
+    if fresh == false and selected == slots.len { return ContinuePeer }
+    if selected < slots.len {
+        let mutable slot = slots[selected]
+        match R.trailers(&slot.receive, block.priority_error == false and request.reply != REQUEST_BAD, block.end_stream) {
+            ReceiveBodyReady(body) => {
+                slot.receive = body
+                slots[selected] = slot
+                return ContinuePeer
+            },
+            ReceiveBodyError(error) => {
+                slots[selected] = empty_slot()
+                return queue_reset(peer, output, block.stream, error)
+            },
+        }
+    }
+    // HPACK was decoded even if this stream has no free application slot.
+    let free = find_slot(&slots[0..slots.len], 0)
+    if free == slots.len { return queue_reset(peer, output, block.stream, 7) }
+    if block.priority_error or request.reply == REQUEST_BAD { return queue_reset(peer, output, block.stream, 1) }
+    match R.open_body(request.body_declared, request.remaining_body, block.end_stream) {
+        ReceiveBodyReady(body) => {
+            if credit > 2147483647 or request.reply >= 128 { return RetirePeer }
+            slots[free] = open_slot(block.stream, credit, body, request.reply, request.head)
+            ContinuePeer
+        },
+        ReceiveBodyError(error) => queue_reset(peer, output, block.stream, error),
+    }
+}
+
+function advertise_receive(peer: &mutable Peer, output: &mutable Slice<UInt8>, stream: UInt32, amount: UInt32) -> Turn
+    imports E = ByteOrder effects { read(peer), write(peer), write(output) }
+{
+    if amount == 0 { return ContinuePeer }
+    let mutable payload: [UInt8; 4] = [0; 4]
+    E.write_big_32(&mutable payload, amount)
+    queue_control(peer, output, 8, 0, stream, &payload)
+}
+
+function body_frame(peer: &mutable Peer, connection: &mutable R.ServerReceiveConnection,
+    slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>, head: H.FrameHeader,
+    payload: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> Turn
+    imports H = HttpTwo, R = HttpTwoServerReceive, O = HttpTwoServerSend
+    effects { read(peer), write(peer), read(connection), write(connection), read(slots), write(slots), read(payload), write(output) }
+{
+    let index = find_slot(&slots[0..slots.len], head.stream_id)
+    let prior: Option<R.ServerReceiveStream> = if index < slots.len { Some(slots[index].receive) } else { None }
+    match R.data(connection, prior, head.stream_id, head.payload_length, head.flags / 8 modulo 2 == 1,
+        head.flags modulo 2 == 1, payload) {
+        ReceiveDataReady(body) => {
+            if index == slots.len or advertise_receive(peer, output, 0, body.connection_update) == RetirePeer {
+                return RetirePeer
+            }
+            let mutable slot = slots[index]
+            slot.receive = body.stream
+            slots[index] = slot
+            advertise_receive(peer, output, head.stream_id, body.stream_update)
+        },
+        ReceiveDataDiscarded(update) => advertise_receive(peer, output, 0, update),
+        ReceiveDataReset(reset) => {
+            if index == slots.len or advertise_receive(peer, output, 0, reset.connection_update) == RetirePeer {
+                return RetirePeer
+            }
+            slots[index] = empty_slot()
+            queue_reset(peer, output, head.stream_id, reset.error)
+        },
+        ReceiveDataError(error) => queue_goaway(peer, output, connection.last_stream, error),
+        ReceiveBadState => RetirePeer,
+    }
+}

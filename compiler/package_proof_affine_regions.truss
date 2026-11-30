@@ -1,0 +1,117 @@
+// Copyright Bret Taylor
+
+const PACKAGE_AFFINE_REGION_LIMIT: UnsignedWord = 16
+const PACKAGE_AFFINE_REGION_POINTER_BASE: UnsignedWord = PACKAGE_AFFINE_POINTER_BASE + 3 * PACKAGE_AFFINE_LOCAL_LIMIT
+const PACKAGE_AFFINE_REGION_MARKER: UnsignedWord = 87
+
+// The typed core has checked moves and loans. The affine state additionally
+// binds each live mapping to its original length and keeps it separate from
+// other owned regions, even on two allocations with identical extents.
+function package_affine_region_create(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, length: UnsignedWord)
+    -> UnsignedWord effects { read(world), write(world) } {
+    let count = world[frame + PACKAGE_AFFINE_REGION_COUNT]
+    if count >= PACKAGE_AFFINE_REGION_LIMIT or length == 0 or length >= PACKAGE_AFFINE_POINTER_BASE { return 0 }
+    world[frame + PACKAGE_AFFINE_REGION_LENGTHS + count] = length
+    world[frame + PACKAGE_AFFINE_REGION_WRITTEN + count] = 0
+    world[frame + PACKAGE_AFFINE_REGION_COUNT] = count + 1
+    world[frame + PACKAGE_AFFINE_REGION_LIVE] = world[frame + PACKAGE_AFFINE_REGION_LIVE] + 1
+    PACKAGE_AFFINE_REGION_POINTER_BASE + count
+}
+
+function package_affine_region_slot(world: &Slice<UnsignedWord>, frame: UnsignedWord, pointer: UnsignedWord, length: UnsignedWord)
+    -> UnsignedWord effects { read(world) } {
+    if pointer < PACKAGE_AFFINE_REGION_POINTER_BASE or pointer - PACKAGE_AFFINE_REGION_POINTER_BASE >= PACKAGE_AFFINE_REGION_LIMIT
+        or length == 0 or length >= PACKAGE_AFFINE_POINTER_BASE { return 0 }
+    let token = pointer - PACKAGE_AFFINE_REGION_POINTER_BASE
+    if token >= world[frame + PACKAGE_AFFINE_REGION_COUNT] { return 0 }
+    let slot = frame + PACKAGE_AFFINE_REGION_LENGTHS + token
+    if world[slot] == length { slot } else { 0 }
+}
+
+function package_affine_region_map(plan: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, rows: &mutable Slice<UnsignedWord>, leaves: &mutable Slice<UInt8>,
+    roots: &mutable Slice<UnsignedWord>, depth: UnsignedWord) -> Bool
+    effects { read(plan), read(world), write(world), read(rows), write(rows), read(leaves), write(leaves), read(roots), write(roots) } {
+    if depth + 1 >= PACKAGE_AFFINE_PATH_DEPTH { return false }
+    let frame = package_affine_frame(depth)
+    let requested = package_affine_pop(world, frame)
+    if requested == 0 or requested >= PACKAGE_AFFINE_POINTER_BASE { return false }
+    let empty = package_affine_literal(rows, symbols, 0)
+    if empty == 0 { return false }
+    let child = package_affine_frame(depth + 1)
+    let mutable branch: UnsignedWord = 0
+    while branch < 2 {
+        if package_affine_copy_path(world, frame, child) == false { return false }
+        let length = if branch == 0 { empty } else { requested }
+        let pointer = package_affine_region_create(world, child, length)
+        if package_affine_push(world, child, pointer) == false or package_affine_push(world, child, length) == false
+            or package_affine_run(plan, symbols, world, rows, leaves, roots, depth + 1) == false { return false }
+        branch = branch + 1
+    }
+    true
+}
+
+function package_affine_region_unmap(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord) -> Bool
+    effects { read(world), write(world) } {
+    let length = package_affine_pop(world, frame)
+    let pointer = package_affine_pop(world, frame)
+    let slot = package_affine_region_slot(&world, frame, pointer, length)
+    if slot == 0 or world[frame + PACKAGE_AFFINE_REGION_LIVE] == 0 { return false }
+    // Empty regions require no OS operation. The returning primitive for a
+    // nonempty region assumes successful unmapping of this exact live extent.
+    world[slot] = 0
+    world[frame + PACKAGE_AFFINE_REGION_LIVE] = world[frame + PACKAGE_AFFINE_REGION_LIVE] - 1
+    true
+}
+
+// Owned byte views share a region's exact allocation identity. Historical
+// proof views use a separate pointer class and never pass the live-loan test.
+const PACKAGE_AFFINE_REGION_WINDOW: UnsignedWord = 109
+const PACKAGE_AFFINE_REGION_ORIGIN: UnsignedWord = PACKAGE_AFFINE_LITERAL_ORIGIN + PACKAGE_AFFINE_VIEW_LIMIT
+const PACKAGE_AFFINE_OLD_REGION_POINTER: UnsignedWord = FILE_FAILURE - 2 * PACKAGE_AFFINE_LOCAL_LIMIT
+
+function package_affine_is_region_origin(origin: UnsignedWord) -> Bool {
+    origin >= PACKAGE_AFFINE_REGION_ORIGIN and origin - PACKAGE_AFFINE_REGION_ORIGIN < PACKAGE_AFFINE_REGION_LIMIT
+}
+
+function package_affine_is_region_pointer(pointer: UnsignedWord) -> Bool {
+    pointer >= PACKAGE_AFFINE_REGION_POINTER_BASE
+        and pointer - PACKAGE_AFFINE_REGION_POINTER_BASE < PACKAGE_AFFINE_REGION_LIMIT
+}
+
+function package_affine_region_write(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, origin: UnsignedWord)
+    -> () effects { write(world) } {
+    if package_affine_is_region_origin(origin) {
+        world[frame + PACKAGE_AFFINE_REGION_WRITTEN + origin - PACKAGE_AFFINE_REGION_ORIGIN] = 1
+    }
+}
+
+function package_affine_old_region_view(world: &Slice<UnsignedWord>, frame: UnsignedWord,
+    pointer: UnsignedWord, length: UnsignedWord) -> PackageAffineView effects { read(world) } {
+    let invalid = PackageAffineView { origin: FILE_FAILURE, offset: 0 }
+    if pointer < PACKAGE_AFFINE_OLD_REGION_POINTER or pointer - PACKAGE_AFFINE_OLD_REGION_POINTER >= PACKAGE_AFFINE_REGION_LIMIT
+        or length == 0 or length >= PACKAGE_AFFINE_POINTER_BASE { return invalid }
+    let token = pointer - PACKAGE_AFFINE_OLD_REGION_POINTER
+    if token >= world[frame + PACKAGE_AFFINE_REGION_COUNT] or world[frame + PACKAGE_AFFINE_REGION_WRITTEN + token] != 0 {
+        return invalid
+    }
+    PackageAffineView { origin: PACKAGE_AFFINE_REGION_ORIGIN + token, offset: 0 }
+}
+
+function package_affine_push_region_window(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, operand: UnsignedWord)
+    -> Bool effects { read(world), write(world) } {
+    if world[frame + PACKAGE_AFFINE_CALL_RETURN] != 0 { return false }
+    if operand == 0 {
+        if world[frame + PACKAGE_AFFINE_RESULT_WIDTH] != 2 { return false }
+        let pointer = world[frame + PACKAGE_AFFINE_RESULT_CELLS]
+        let length = world[frame + PACKAGE_AFFINE_RESULT_CELLS + 1]
+        return package_affine_region_slot(&world, frame, pointer, length) != 0
+            and package_affine_push(world, frame, pointer) and package_affine_push(world, frame, length)
+    }
+    let pointer = package_affine_argument(&world, frame, operand)
+    let length = package_affine_argument(&world, frame, operand + 1)
+    if package_affine_is_region_pointer(pointer) == false { return false }
+    let old = PACKAGE_AFFINE_OLD_REGION_POINTER + (pointer - PACKAGE_AFFINE_REGION_POINTER_BASE)
+    if package_affine_old_region_view(&world, frame, old, length).origin == FILE_FAILURE { return false }
+    package_affine_push(world, frame, old) and package_affine_push(world, frame, length)
+}

@@ -1,0 +1,165 @@
+// Copyright Bret Taylor
+
+// This compiler-local envelope contains candidate witnesses. Decoding it does
+// not authorize a claim. The source checker supplies every subject and root.
+const PACKAGE_PROOF_HEADER: UnsignedWord = 16
+const PACKAGE_PROOF_ENTRY_MINIMUM: UnsignedWord = 54
+const PACKAGE_PROOF_BLOCK_HEADER: UnsignedWord = 42
+const PACKAGE_PROOF_PUBLIC_LEMMA: UInt8 = 1
+const PACKAGE_PROOF_FUNCTION: UInt8 = 5
+const PACKAGE_PROOF_SUPPORT: UInt8 = 3
+const PACKAGE_PROOF_LOGICAL: UnsignedWord = 1
+const PACKAGE_PROOF_AFFINE: UnsignedWord = 2
+
+record PackageProofEntry {
+    kind: UInt8,
+    owner: UnsignedWord,
+    owner_length: UnsignedWord,
+    member: UnsignedWord,
+    member_length: UnsignedWord,
+    site: UnsignedWord,
+    argument: UnsignedWord,
+    subject: UnsignedWord,
+    roots: UnsignedWord,
+    root_count: UnsignedWord,
+    end: UnsignedWord,
+}
+
+function package_proof_name(input: &Slice<UInt8>, start: UnsignedWord, length: UnsignedWord) -> Bool
+    effects { read(input) }
+{
+    if start > input.len or length == 0 or length > input.len - start or identifier_start(input[start]) == false {
+        return false
+    }
+    let mutable at: UnsignedWord = 1
+    while at < length {
+        if identifier_continue(input[start + at]) == false { return false }
+        at = at + 1
+    }
+    true
+}
+
+function package_proof_entry(input: &Slice<UInt8>, at: UnsignedWord) -> Option<PackageProofEntry>
+    effects { read(input) }
+{
+    if at > input.len or input.len - at < PACKAGE_PROOF_ENTRY_MINIMUM { return None }
+    let kind = input[at]
+    if kind == 0 or kind > PACKAGE_PROOF_FUNCTION { return None }
+    let owner = at + 5
+    let owner_length = proof_cache_read_u32(input, at + 1)
+    if owner_length > input.len - owner or input.len - owner - owner_length < 49
+        or owner_length != 0 and package_proof_name(input, owner, owner_length) == false { return None }
+    let member = owner + owner_length + 4
+    let member_length = proof_cache_read_u32(input, member - 4)
+    if member_length > input.len - member or input.len - member - member_length < 44
+        or package_proof_name(input, member, member_length) == false { return None }
+    let tail = member + member_length
+    let site = proof_cache_read_u32(input, tail)
+    let argument = proof_cache_read_u32(input, tail + 4)
+    if kind != PACKAGE_PROOF_LOWERING and (site != 0 or argument != 0) { return None }
+    let root_count = proof_cache_read_u32(input, tail + 40)
+    let roots = tail + 44
+    if root_count > PACKAGE_PROOF_ROOT_LIMIT or root_count > (input.len - roots) / 4
+        or kind == PACKAGE_PROOF_LOWERING and root_count != 0 { return None }
+    Some(PackageProofEntry { kind: kind, owner: owner, owner_length: owner_length, member: member,
+        member_length: member_length, site: site, argument: argument, subject: tail + 8, roots: roots,
+        root_count: root_count, end: roots + 4 * root_count })
+}
+
+function package_proof_byte_order(left: &Slice<UInt8>, right: &Slice<UInt8>) -> UnsignedWord
+    effects { read(left), read(right) }
+{
+    let mutable at: UnsignedWord = 0
+    while at < left.len and at < right.len {
+        if left[at] < right[at] { return 1 }
+        if left[at] > right[at] { return 2 }
+        at = at + 1
+    }
+    if left.len < right.len { 1 } else if left.len > right.len { 2 } else { 0 }
+}
+
+function package_proof_entry_before(input: &Slice<UInt8>, first: &PackageProofEntry, second: &PackageProofEntry)
+    -> Bool effects { read(input), read(first), read(second) }
+{
+    if first.kind != second.kind { return first.kind < second.kind }
+    let owners = package_proof_byte_order(&input[first.owner..first.owner + first.owner_length],
+        &input[second.owner..second.owner + second.owner_length])
+    if owners != 0 { return owners == 1 }
+    let members = package_proof_byte_order(&input[first.member..first.member + first.member_length],
+        &input[second.member..second.member + second.member_length])
+    if members != 0 { return members == 1 }
+    first.site < second.site
+}
+
+record PackageProofCounts { entries: UnsignedWord, blocks: UnsignedWord, valid: Bool }
+
+function package_proof_counts(input: &Slice<UInt8>) -> PackageProofCounts effects { read(input) } {
+    let invalid = PackageProofCounts { entries: 0, blocks: 0, valid: false }
+    if input.len < PACKAGE_PROOF_HEADER or source_path_matches(input, 0, 8, &"TRUSINT1") == false {
+        return invalid
+    }
+    let entries = proof_cache_read_u32(input, 8)
+    let blocks = proof_cache_read_u32(input, 12)
+    let data_length = input.len - PACKAGE_PROOF_HEADER
+    if entries > data_length / PACKAGE_PROOF_ENTRY_MINIMUM
+        or blocks > (data_length - entries * PACKAGE_PROOF_ENTRY_MINIMUM) / (PACKAGE_PROOF_BLOCK_HEADER + 1) {
+        return invalid
+    }
+    PackageProofCounts { entries: entries, blocks: blocks, valid: true }
+}
+
+function package_proof_wire(input: &Slice<UInt8>, entries: &mutable Slice<UnsignedWord>,
+    blocks: &mutable Slice<UnsignedWord>, used: &mutable Slice<UInt8>)
+    -> Bool effects { read(input), read(entries), write(entries), read(blocks), write(blocks), read(used), write(used) }
+{
+    let counts = package_proof_counts(input)
+    if counts.valid == false or counts.entries != entries.len or counts.blocks != blocks.len or counts.blocks != used.len {
+        return false
+    }
+    let mutable at = PACKAGE_PROOF_HEADER
+    let mutable index: UnsignedWord = 0
+    while index < used.len {
+        used[index] = 0
+        index = index + 1
+    }
+    index = 0
+    while index < entries.len {
+        let entry = match package_proof_entry(input, at) { Some(found) => found, None => { return false } }
+        if index != 0 {
+            let previous = match package_proof_entry(input, entries[index - 1]) { Some(found) => found, None => { return false } }
+            if package_proof_entry_before(input, &previous, &entry) == false { return false }
+        }
+        if entry.roots > input.len or entry.root_count > (input.len - entry.roots) / 4 { return false }
+        let mutable root: UnsignedWord = 0
+        while root < entry.root_count {
+            let block = proof_cache_read_u32(input, entry.roots + 4 * root)
+            if block >= used.len { return false }
+            used[block] = 1
+            root = root + 1
+        }
+        entries[index] = at
+        at = entry.end
+        index = index + 1
+    }
+
+    index = 0
+    let mutable digest: [UInt8; 32] = [0; 32]
+    while index < blocks.len {
+        if at > input.len or input.len - at < PACKAGE_PROOF_BLOCK_HEADER or used[index] == 0 { return false }
+        let rule = proof_cache_read_u16(input, at + 32)
+        let payload_length = proof_cache_read_word(input, at + 34, 8)
+        let tail = at + PACKAGE_PROOF_BLOCK_HEADER
+        if (rule != PACKAGE_PROOF_LOGICAL and rule != PACKAGE_PROOF_AFFINE)
+            or payload_length == 0 or payload_length > input.len - tail
+            or rule == PACKAGE_PROOF_LOGICAL and payload_length > PORTABLE_PROOF_MAX
+            or rule == PACKAGE_PROOF_AFFINE and (payload_length < PROOF_CACHE_ENTRY_HEADER + 5
+                    or payload_length > PACKAGE_AFFINE_CERTIFICATE_MAX) { return false }
+        if sha256(input, at + 32, 10 + payload_length, &mutable digest, 0) == false
+            or source_path_matches(input, at, 32, &digest) == false { return false }
+        if index != 0 and proof_cache_key_order(input, blocks[index - 1], input, at) != 1 { return false }
+        blocks[index] = at
+        at = tail + payload_length
+        index = index + 1
+    }
+    at == input.len
+}

@@ -1,0 +1,159 @@
+enum SequenceOrder { Earlier, Same, Later }
+record ManifestLine { begin: UnsignedWord, end: UnsignedWord, digest: UnsignedWord, next: UnsignedWord }
+
+function hexadecimal(byte: UInt8) -> Bool {
+    (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f')
+}
+
+function decode_nibble(byte: UInt8) -> UInt8 {
+    if byte <= '9' { byte - '0' } else { byte - 'a' + 10 }
+}
+
+function valid_path(encoded: &Slice<UInt8>) -> Bool effects { read(encoded) } {
+    if encoded.len == 0 or encoded.len modulo 2 != 0 { return false }
+    let mutable offset: UnsignedWord = 0
+    let mutable part: UnsignedWord = 0
+    let mutable only_dots = true
+    while offset < encoded.len {
+        let hi = encoded[offset]
+        let lo = encoded[offset + 1]
+        if hexadecimal(hi) == false or hexadecimal(lo) == false { return false }
+        let byte = 16 * decode_nibble(hi) + decode_nibble(lo)
+        if byte == 0 { return false }
+        if byte == '/' {
+            if part == 0 or (only_dots and part <= 2) { return false }
+            part = 0
+            only_dots = true
+        } else {
+            part = part + 1
+            only_dots = only_dots and byte == '.'
+        }
+        offset = offset + 2
+    }
+    part > 0 and (only_dots == false or part > 2)
+}
+
+function parse_line(input: &Slice<UInt8>, offset: UnsignedWord) -> ManifestLine effects { read(input) } {
+    let invalid = ManifestLine { begin: 0, end: 0, digest: 0, next: 0 }
+    let mutable tab = offset
+    while tab < input.len and input[tab] != 9 { tab = tab + 1 }
+    if tab >= input.len or input.len - tab < 66 { return invalid }
+    if valid_path(&input[offset..tab]) == false { return invalid }
+    let mutable digest = tab + 1
+    let newline = tab + 65
+    while digest < newline {
+        if hexadecimal(input[digest]) == false { return invalid }
+        digest = digest + 1
+    }
+    if input[newline] != 10 { return invalid }
+    ManifestLine { begin: offset, end: tab, digest: tab + 1, next: newline + 1 }
+}
+
+function compare_views(left: &Slice<UInt8>, right: &Slice<UInt8>) -> SequenceOrder
+    effects { read(left), read(right) }
+{
+    let smaller = if left.len < right.len { left.len } else { right.len }
+    let mutable index: UnsignedWord = 0
+    while index < smaller {
+        if left[index] < right[index] { return Earlier }
+        if left[index] > right[index] { return Later }
+        index = index + 1
+    }
+    if left.len < right.len { Earlier } else if left.len > right.len { Later } else { Same }
+}
+
+function valid_manifest(input: &Slice<UInt8>) -> Bool imports B = Bytes effects { read(input) } {
+    if B.starts_with(input, 0, &"truss-directory-manifest-v1\n") == false { return false }
+    let mutable offset = MANIFEST_HEADER_LENGTH
+    let mutable previous_first: UnsignedWord = 0
+    let mutable previous_last: UnsignedWord = 0
+    while offset < input.len {
+        let next = parse_line(input, offset)
+        if next.next == 0 { return false }
+        if previous_last != 0 and compare_views(
+            &input[previous_first..previous_last], &input[next.begin..next.end]
+        ) != Earlier { return false }
+        previous_first = next.begin
+        previous_last = next.end
+        offset = next.next
+    }
+    true
+}
+
+function load_manifest(path: &Slice<UInt8>) -> Result<ByteRegion, ManifestError>
+    imports F = Files, M = Memory effects { host_io, read(path) }
+{
+    let file = F.open_read(path)
+    if F.open_error(&file) != 0 {
+        F.close(file);
+        return Error(IoFailure)
+    }
+    let length = match F.regular_length(&file) {
+        Regular(size) => size,
+        LengthUnavailable => { F.close(file); return Error(IoFailure) },
+    }
+    let mutable bytes = M.reserve(length)
+    if bytes.len != length {
+        M.release(bytes)
+        F.close(file);
+        return Error(MemoryExhausted)
+    }
+    let complete = match F.read_all(&file, &mutable bytes) {
+        Complete(read) => read == length,
+        Limit => false,
+        ReadFailed(_) => false,
+    }
+    let closed = F.close(file)
+    if complete and closed { return Success(bytes) }
+    M.release(bytes)
+    Error(IoFailure)
+}
+
+function write_change(kind: &Slice<UInt8>, encoded_path: &Slice<UInt8>) -> Bool
+    imports F = Files effects { host_io, read(kind), read(encoded_path) }
+{
+    F.write_all_output(kind) and F.write_all_output(encoded_path) and F.write_all_output(&"\n")
+}
+
+function write_changes(left: &Slice<UInt8>, right: &Slice<UInt8>) -> Bool
+    effects { host_io, read(left), read(right) }
+{
+    let mutable before = MANIFEST_HEADER_LENGTH
+    let mutable after = MANIFEST_HEADER_LENGTH
+    while before < left.len or after < right.len {
+        let old = parse_line(left, before)
+        let next = parse_line(right, after)
+        if before < left.len and old.next == 0 or after < right.len and next.next == 0 { return false }
+        let order = if before == left.len { Later } else if after == right.len { Earlier } else {
+            compare_views(&left[old.begin..old.end], &right[next.begin..next.end])
+        }
+        match order {
+            Earlier => {
+                if write_change(&"removed\t", &left[old.begin..old.end]) == false { return false }
+                before = old.next
+            },
+            Later => {
+                if write_change(&"added\t", &right[next.begin..next.end]) == false { return false }
+                after = next.next
+            },
+            Same => {
+                let digest = compare_views(&left[old.digest..old.digest + 64], &right[next.digest..next.digest + 64])
+                if digest != Same and write_change(&"changed\t", &right[next.begin..next.end]) == false { return false }
+                before = old.next
+                after = next.next
+            },
+        }
+    }
+    true
+}
+
+function diff_manifests(left_path: &Slice<UInt8>, right_path: &Slice<UInt8>) -> Result<(), ManifestError>
+    imports M = Memory effects { host_io, read(left_path), read(right_path) }
+{
+    let left = try load_manifest(left_path)
+    defer M.release(left)
+    let right = try load_manifest(right_path)
+    defer M.release(right)
+    if valid_manifest(&left) == false or valid_manifest(&right) == false { return Error(InvalidInput) }
+    if write_changes(&left, &right) { Success(()) } else { Error(IoFailure) }
+}

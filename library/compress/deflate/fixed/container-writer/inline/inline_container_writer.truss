@@ -1,0 +1,159 @@
+implementation InlineDeflateFixedContainerWriter of DeflateFixedContainerWriter {
+    function begin(container: FixedContainer) -> FixedFrameWindow {
+        let format = match container { GzipFrame => FIXED_GZIP, ZlibFrame => FIXED_ZLIB, }
+        let checksum: UInt32 = if format == FIXED_GZIP { 0 } else { 1 }
+        FixedFrameWindow {
+            first: 0, last: 0, tail_used: 0, tail_byte: 0, format: format, phase: FIXED_FRAME_HEADER,
+            checksum: checksum, size: 0,
+        }
+    }
+
+    private function valid(window: &FixedFrameWindow, capacity: UnsignedWord) -> Bool effects { read(window) }
+        ensures if result {
+            window.first <= window.last and window.last <= capacity and window.phase <= FIXED_FRAME_FINAL
+                and window.format <= FIXED_ZLIB and window.size < FIXED_FRAME_SIZE_MODULUS and window.tail_used < 8
+        } else { true }
+        terminates
+    {
+        window.first <= window.last and window.last <= capacity and window.phase <= FIXED_FRAME_FINAL
+            and window.format <= FIXED_ZLIB and window.size < FIXED_FRAME_SIZE_MODULUS and window.tail_used < 8
+    }
+
+    private function gzip_header(output: &mutable Slice<UInt8>) -> ()
+        effects { write(output) }
+        requires output.len == 10
+        ensures output[0] == 31 and output[1] == 139 and output[2] == 8 and output[3] == 0
+            and output[4] == 0 and output[5] == 0 and output[6] == 0 and output[7] == 0
+            and output[8] == 0 and output[9] == 255
+        terminates
+    {
+        output[0] = 31
+        output[1] = 139
+        output[2] = 8
+        output[3] = 0
+        output[4] = 0
+        output[5] = 0
+        output[6] = 0
+        output[7] = 0
+        output[8] = 0
+        output[9] = 255
+    }
+
+    private function zlib_header(output: &mutable Slice<UInt8>) -> ()
+        effects { write(output) }
+        requires output.len == 2
+        ensures output[0] == 120 and output[1] == 1
+        terminates
+    {
+        output[0] = 120
+        output[1] = 1
+    }
+
+    function stage_header(window: &mutable FixedFrameWindow, pending: &mutable Slice<UInt8>) -> FixedFrameStage {
+        if valid(&window, pending.len) == false { return FixedFrameInvalid }
+        if window.first < window.last { return FixedFramePending }
+        if window.phase != FIXED_FRAME_HEADER { return FixedFrameInvalid }
+        if window.format == FIXED_GZIP {
+            if pending.len < 10 { return FixedFrameNoSpace }
+            gzip_header(&mutable pending[0..10])
+            window.last = 10
+            window.checksum = 0
+        } else {
+            if pending.len < 2 { return FixedFrameNoSpace }
+            zlib_header(&mutable pending[0..2])
+            window.last = 2
+            window.checksum = 1
+        }
+        window.first = 0
+        window.tail_used = 0
+        window.tail_byte = 0
+        window.size = 0
+        window.phase = FIXED_FRAME_BODY
+        FixedFrameStaged(0)
+    }
+
+    function stage_input(input: &Slice<UInt8>, window: &mutable FixedFrameWindow, scratch: &mutable Slice<UInt8>,
+        pending: &mutable Slice<UInt8>) -> FixedFrameStage imports D = DeflateFixedWriter, C = Crc32, A = Adler32
+    {
+        if valid(&window, pending.len) == false { return FixedFrameInvalid }
+        if window.first < window.last { return FixedFramePending }
+        if window.phase != FIXED_FRAME_BODY { return FixedFrameInvalid }
+        if input.len == 0 { return FixedFrameEmptyInput }
+        let mutable raw = D.DeflateWriteWindow { first: 0, last: 0, tail_used: window.tail_used,
+            tail_byte: window.tail_byte, finished: false }
+        match D.stage_input(input, &mutable raw, scratch, pending) {
+            DeflateStaged(count) => {
+                window.checksum = if window.format == FIXED_GZIP {
+                    C.update(window.checksum, &input[0..count], Crc32Ieee)
+                } else {
+                    A.update(window.checksum, &input[0..count])
+                }
+                let size = window.size + count
+                window.size = if size < FIXED_FRAME_SIZE_MODULUS { size } else { size - FIXED_FRAME_SIZE_MODULUS }
+                window.first = raw.first
+                window.last = raw.last
+                window.tail_used = raw.tail_used
+                window.tail_byte = raw.tail_byte
+                FixedFrameStaged(count)
+            },
+            DeflatePending => FixedFrameInvalid,
+            DeflateWriteNoSpace => FixedFrameNoSpace,
+            DeflateEmptyInput => FixedFrameInvalid,
+            DeflateWriteInvalid => FixedFrameInvalid,
+        }
+    }
+
+    function finish(window: &mutable FixedFrameWindow, scratch: &mutable Slice<UInt8>, pending: &mutable Slice<UInt8>)
+        -> FixedFrameStage imports D = DeflateFixedWriter, E = ByteOrder, B = Bytes
+    {
+        if valid(&window, pending.len) == false { return FixedFrameInvalid }
+        if window.first < window.last { return FixedFramePending }
+        if window.phase != FIXED_FRAME_BODY { return FixedFrameInvalid }
+        let trailer: UnsignedWord = if window.format == FIXED_GZIP { 8 } else { 4 }
+        if pending.len < trailer + 2 { return FixedFrameNoSpace }
+        let mutable frame: [UInt8; 11] = [0; 11]
+        let mutable raw = D.DeflateWriteWindow { first: 0, last: 0, tail_used: window.tail_used,
+            tail_byte: window.tail_byte, finished: false }
+        match D.finish(&mutable raw, scratch, &mutable frame[0..3]) {
+            DeflateStaged(_) => {
+                let footer = raw.last
+                let extent = footer + trailer
+                if extent > pending.len { return FixedFrameNoSpace }
+                if window.format == FIXED_GZIP {
+                    E.write_little_32(&mutable frame[footer..footer + 4], window.checksum)
+                    E.write_little_32(&mutable frame[footer + 4..footer + 8], UInt32(window.size))
+                } else {
+                    E.write_big_32(&mutable frame[footer..footer + 4], window.checksum)
+                }
+                B.copy(&mutable pending[0..extent], 0, &frame, 0, extent);
+                window.first = 0
+                window.last = extent
+                window.tail_used = 0
+                window.tail_byte = 0
+                window.phase = FIXED_FRAME_FINAL
+                FixedFrameStaged(0)
+            },
+            DeflatePending => FixedFrameInvalid,
+            DeflateWriteNoSpace => FixedFrameNoSpace,
+            DeflateEmptyInput => FixedFrameInvalid,
+            DeflateWriteInvalid => FixedFrameInvalid,
+        }
+    }
+
+    function commit_output(window: &mutable FixedFrameWindow, capacity: UnsignedWord, offered_end: UnsignedWord,
+        status: UInt8, count: UnsignedWord, error: UInt32) -> Bool imports D = DeflateFixedWriter
+    {
+        if valid(&window, capacity) == false { return false }
+        let mutable raw = D.DeflateWriteWindow {
+            first: window.first, last: window.last, tail_used: window.tail_used, tail_byte: window.tail_byte,
+            finished: window.phase == FIXED_FRAME_FINAL,
+        }
+        if D.commit_output(&mutable raw, capacity, offered_end, status, count, error) == false { return false }
+        window.first = raw.first
+        true
+    }
+
+    function complete(window: &FixedFrameWindow) -> Bool {
+        window.phase == FIXED_FRAME_FINAL and window.first == window.last
+    }
+}

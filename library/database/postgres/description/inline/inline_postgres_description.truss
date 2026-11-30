@@ -1,0 +1,97 @@
+implementation InlinePostgresDescription of PostgresDescription {
+    private record FieldMetadata {
+        table_oid: UInt32,
+        attribute_number: Int16,
+        type_oid: UInt32,
+        type_size: Int16,
+        type_modifier: Int32,
+        format: UInt16,
+    }
+
+    private function read_metadata(payload: &Slice<UInt8>, at: UnsignedWord) -> FieldMetadata
+        imports E = ByteOrder effects { read(payload) }
+        requires to_natural(at) + ROW_DESCRIPTION_TRAILER_BYTES <= to_natural(payload.len)
+        ensures to_natural(result.format) == 256 * to_natural(payload[at + 16]) + to_natural(payload[at + 17])
+            and to_natural(result.type_oid) == 16777216 * to_natural(payload[at + 6])
+                + 65536 * to_natural(payload[at + 7]) + 256 * to_natural(payload[at + 8]) + to_natural(payload[at + 9])
+        terminates
+    {
+        FieldMetadata {
+            table_oid: E.read_big_32(&payload[at..at + 4]),
+            attribute_number: E.read_big_int16(&payload[at + 4..at + 6]),
+            type_oid: E.read_big_32(&payload[at + 6..at + 10]),
+            type_size: E.read_big_int16(&payload[at + 10..at + 12]),
+            type_modifier: E.read_big_int32(&payload[at + 12..at + 16]),
+            format: E.read_big_16(&payload[at + 16..at + ROW_DESCRIPTION_TRAILER_BYTES]),
+        }
+    }
+
+    function row_field(payload: &Slice<UInt8>, at: UnsignedWord, max_name: UnsignedWord) -> RowField
+        imports B = Bytes
+    {
+        if at < 2 or at > payload.len { return MalformedRowField }
+        if payload.len - at < 19 { return MalformedRowField }
+        let end_limit = payload.len - ROW_DESCRIPTION_TRAILER_BYTES
+        let available = end_limit - at
+        let scan_bytes = if available <= max_name { available } else { max_name + 1 }
+        let scan_end = at + scan_bytes
+        let name_length = match B.find_byte(&payload[at..scan_end], 0) {
+            Some(length) => length,
+            None => { if scan_end < end_limit { return RowFieldNameLimit } else { return MalformedRowField } },
+        }
+        let name_end = at + name_length
+        let trailing = name_end + 1
+        let next = trailing + ROW_DESCRIPTION_TRAILER_BYTES
+        let meta = read_metadata(payload, trailing)
+        if meta.format > 1 { return MalformedRowField }
+        RowFieldReady(FieldDescription { name_start: at, name_end: name_end, next: next, table_oid: meta.table_oid,
+            attribute_number: meta.attribute_number, type_oid: meta.type_oid, type_size: meta.type_size,
+            type_modifier: meta.type_modifier, format: meta.format })
+    }
+
+    function inspect_row(payload: &Slice<UInt8>, max_fields: UInt16, max_name: UnsignedWord) -> RowDescription
+        imports E = ByteOrder
+    {
+        if payload.len < 2 { return MalformedRowDescription }
+        let count = E.read_big_16(payload)
+        if 2 + 19 * UnsignedWord(count) > payload.len { return MalformedRowDescription }
+        if count > max_fields { return RowDescriptionFieldLimit }
+
+        let mutable at: UnsignedWord = 2
+        let mutable parsed: UInt16 = 0
+        while parsed < count
+            invariant parsed <= count and at >= 2 and at <= payload.len
+            decreases to_natural(count) - to_natural(parsed)
+        {
+            match row_field(payload, at, max_name) {
+                RowFieldReady(field) => { at = field.next },
+                MalformedRowField => { return MalformedRowDescription },
+                RowFieldNameLimit => { return RowDescriptionNameLimit },
+            }
+            parsed = parsed + 1
+        }
+        if at != payload.len { return MalformedRowDescription }
+        RowDescriptionReady(count)
+    }
+
+    function inspect_parameters(payload: &Slice<UInt8>, max_parameters: UInt16) -> ParameterDescription {
+        if payload.len < 2 { return MalformedParameterDescription }
+        let count = UInt16(payload[0]) * 256 + UInt16(payload[1])
+        let extent = 2 + 4 * UnsignedWord(count)
+        if extent < payload.len { return MalformedParameterDescription }
+        if extent > payload.len { return MalformedParameterDescription }
+        if count > max_parameters { return ParameterDescriptionLimit }
+        ParameterDescriptionReady(count)
+    }
+
+    function parameter_type(payload: &Slice<UInt8>, index: UInt16) -> Option<UInt32> imports E = ByteOrder {
+        let count = match inspect_parameters(payload, 65535) {
+            ParameterDescriptionReady(count) => count,
+            MalformedParameterDescription => { return None },
+            ParameterDescriptionLimit => { return None },
+        }
+        if index >= count { return None }
+        let at = 2 + 4 * UnsignedWord(index)
+        Some(E.read_big_32(&payload[at..at + 4]))
+    }
+}

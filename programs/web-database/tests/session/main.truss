@@ -1,0 +1,118 @@
+function expected_exchange(connection: DB.Connection, input: &Slice<UInt8>, status: UInt16,
+    body: &Slice<UInt8>, failure: UInt8) -> Result<DB.Connection, UInt8>
+    imports DB = Sql, B = Bytes effects { host_io, read(input), read(body) }
+{
+    let mutable output: [UInt8; 512] = [42; 512]
+    let reply = exchange(connection, input, &mutable output)
+    let owner = match reply.connection {
+        Some(owner) => owner,
+        None => { return Error(failure) },
+    }
+    if reply.status != status or reply.consumed != input.len or reply.written >= output.len
+        or reply.head_end > reply.written or reply.written - reply.head_end != body.len
+    {
+        DB.close(owner)
+        return Error(failure)
+    }
+    if B.starts_with(&output, reply.head_end, body) == false or output[reply.written] != 42 {
+        DB.close(owner)
+        return Error(failure)
+    }
+    Success(owner)
+}
+
+function run_session(connection: DB.Connection) -> Result<DB.Connection, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    let home = "GET / HTTP/1.1\r\nHost: fixture\r\n\r\n"
+    let read = "GET /counter HTTP/1.1\r\nHost: fixture\r\n\r\n"
+    let write = "POST /counter HTTP/1.1\r\nHost: fixture\r\nContent-Length: 15\r\n\r\n{ \"value\": 17 }"
+    let invalid = "POST /counter HTTP/1.1\r\nHost: fixture\r\nContent-Length: 21\r\n\r\n{\"value\":8,\"value\":9}"
+    let opened = try expected_exchange(connection, &home, 200,
+        &"<!doctype html><title>Counter</title><p>Counter: 0</p>\n", 1)
+    let before = try expected_exchange(opened, &read, 200, &"{\"value\":0}", 2)
+    let committed = try expected_exchange(before, &write, 200, &"{\"value\":17}", 3)
+    let rejected = try expected_exchange(committed, &invalid, 400, &"invalid counter\n", 4)
+    let preserved = try expected_exchange(rejected, &read, 200, &"{\"value\":17}", 5)
+    check_form_session(preserved)
+}
+
+function check_form_session(connection: DB.Connection) -> Result<DB.Connection, UInt8>
+    imports DB = Sql effects { host_io }
+{
+    let form = "POST /counter HTTP/1.1\r\nHost: fixture\r\ncOnTeNt-TyPe: Multipart/Form-Data; boundary=\"truss-counter-0123456789abcdefghijklm\"\r\nContent-Length: 136\r\n\r\n--truss-counter-0123456789abcdefghijklm\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n61\r\n--truss-counter-0123456789abcdefghijklm--\r\n"
+    let wrong_field = "POST /counter HTTP/1.1\r\nHost: fixture\r\nContent-Type: multipart/form-data; boundary=truss-counter-0123456789abcdefghijklm\r\nContent-Length: 136\r\n\r\n--truss-counter-0123456789abcdefghijklm\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\n72\r\n--truss-counter-0123456789abcdefghijklm--\r\n"
+    let committed = try expected_exchange(connection, &form, 200, &"{\"value\":61}", 20)
+    let rejected = try expected_exchange(committed, &wrong_field, 400, &"invalid counter\n", 21)
+    let home = "GET / HTTP/1.1\r\nHost: fixture\r\n\r\n"
+    expected_exchange(rejected, &home, 200, &"<!doctype html><title>Counter</title><p>Counter: 61</p>\n", 22)
+}
+
+function check_unknown_commit(connection: DB.Connection) -> UInt8 imports DB = Sql, B = Bytes effects { host_io } {
+    let input = "POST /counter HTTP/1.1\r\nHost: fixture\r\nContent-Length: 11\r\n\r\n{\"value\":7}"
+    let mutable output: [UInt8; 512] = [42; 512]
+    let reply = exchange(connection, &input, &mutable output)
+    match reply.connection {
+        Some(owner) => { DB.close(owner); return 7 },
+        None => {},
+    }
+    let expected = "database outcome unknown\n"
+    if reply.status != 503 or reply.consumed != input.len or reply.written >= output.len
+        or reply.head_end > reply.written or reply.written - reply.head_end != expected.len
+    { return 8 }
+    if B.starts_with(&output, reply.head_end, &expected) == false { return 9 }
+    0
+}
+
+function accepted_counter(input: &Slice<UInt8>) -> Bool effects { read(input) } {
+    match decode_counter(input) { Some(_) => true, None => false, }
+}
+
+function check_decode_bounds() -> UInt8 {
+    match decode_counter(&"{\"value\":9223372036854775807}") {
+        Some(value) => if value != 9223372036854775807 { return 12 },
+        None => { return 12 },
+    }
+    if accepted_counter(&"{\"value\":9223372036854775808}") { return 13 }
+    if accepted_counter(&"{\"value\":-1}") { return 14 }
+    if accepted_counter(&"{\"value\":1e2}") { return 15 }
+    if accepted_counter(&"{\"value\":4} trailing") { return 16 }
+    match decode_counter(&"{\"value\":-0}") {
+        Some(value) => if value != 0 { return 23 },
+        None => { return 23 },
+    }
+    0
+}
+
+function check_body_limit(connection: DB.Connection) -> UInt8 imports DB = Sql, B = Bytes effects { host_io } {
+    let input = "POST /counter HTTP/1.1\r\nHost: fixture\r\nContent-Length: 129\r\n\r\n"
+    let mutable output: [UInt8; 512] = [42; 512]
+    let reply = exchange(connection, &input, &mutable output)
+    match reply.connection {
+        Some(owner) => { DB.close(owner); return 17 },
+        None => {},
+    }
+    if reply.status != 413 or reply.consumed != 0 or reply.written == 0 { return 18 }
+    if B.starts_with(&output, 0, &"HTTP/1.1 413 ") == false { return 19 }
+    0
+}
+
+function main() -> UInt8 imports DB = Sql effects { host_io } {
+    let decoded = check_decode_bounds()
+    if decoded != 0 { return decoded }
+    let initial = match DB.open(&":memory:") {
+        Success(owner) => owner,
+        Error(_) => { return 10 },
+    }
+    match run_session(initial) {
+        Success(owner) => {
+            let limited = check_body_limit(owner)
+            if limited != 0 { return limited }
+        },
+        Error(code) => { return code },
+    }
+    match DB.open(&":commit-unknown:") {
+        Success(owner) => check_unknown_commit(owner),
+        Error(_) => 11,
+    }
+}

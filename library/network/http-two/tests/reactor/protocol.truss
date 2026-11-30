@@ -1,0 +1,139 @@
+function settings_frame(peer: &mutable Peer, current: &mutable S.PeerSettings, slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>,
+    last_stream: UInt32, head: H.FrameHeader, payload: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> Turn
+    imports S = HttpTwoSettings, H = HttpTwo, O = HttpTwoServerSend, R = HttpTwoServerReceive
+    effects { read(peer), write(peer), read(current), write(current), read(slots), write(slots), read(payload), write(output) }
+{
+    if current.initial_window_size > 2147483647 or current.max_frame_size < MAX_FRAME
+        or current.max_frame_size > 16777215 { return RetirePeer }
+    let before = current.initial_window_size
+    match S.apply_frame(current, head.kind, head.flags, head.stream_id, head.payload_length, payload, false) {
+        SettingsApplied(_) => {
+            if adjust_streams(slots, before, current.initial_window_size) == false { return queue_goaway(peer, output, last_stream, 3) }
+            queue_control(peer, output, 4, 1, 0, &"")
+        },
+        SettingsAck => ContinuePeer,
+        WrongFrameType => queue_goaway(peer, output, last_stream, 1),
+        InvalidSettingsStream => queue_goaway(peer, output, last_stream, 1),
+        InvalidSettingsSize => queue_goaway(peer, output, last_stream, 6),
+        SettingsProtocolError => queue_goaway(peer, output, last_stream, 1),
+        SettingsFlowControlError => queue_goaway(peer, output, last_stream, 3),
+    }
+}
+
+function first_frame(peer: &mutable Peer, settings: &mutable S.PeerSettings, slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>,
+    input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> Turn imports S = HttpTwoSettings, H = HttpTwo, P = HttpTwoPreface, O = HttpTwoServerSend, R = HttpTwoServerReceive
+    effects { read(peer), write(peer), read(settings), write(settings), read(slots), write(slots), read(input), write(output) }
+{
+    if input.len < 33 { return RetirePeer }
+    match P.read(input, false, MAX_FRAME) {
+        PeerPrefaceReady(span) => {
+            let head = H.read_header(&input[24..33])
+            peer.phase = Framed
+            settings_frame(peer, settings, slots, 0, head, &input[span.start..span.end], output)
+        },
+        PeerPrefacePending => RetirePeer,
+        BadConnectionPreface => RetirePeer,
+        PrefaceFrameSizeError => RetirePeer,
+    }
+}
+
+function reset_live_stream(peer: &mutable Peer, slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>, last_stream: UInt32, stream: UInt32,
+    error: UInt8, output: &mutable Slice<UInt8>) -> Turn imports O = HttpTwoServerSend, R = HttpTwoServerReceive effects { read(peer), write(peer), read(slots), write(slots), write(output) }
+{
+    if stream > last_stream or stream modulo 2 == 0 { return queue_goaway(peer, output, last_stream, 1) }
+    let index = find_slot(&slots[0..slots.len], stream)
+    if index == slots.len { return ContinuePeer }
+    slots[index] = empty_slot()
+    if error == 0 { ContinuePeer } else { queue_reset(peer, output, stream, error) }
+}
+
+function update_window(peer: &mutable Peer, slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>, last_stream: UInt32, head: H.FrameHeader,
+    payload: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> Turn imports H = HttpTwo, F = HttpTwoFlowControl, O = HttpTwoServerSend, R = HttpTwoServerReceive
+    effects { read(peer), write(peer), read(slots), write(slots), read(payload), write(output) }
+{
+    let update = match F.read_update(head.kind, head.payload_length, head.stream_id, payload) {
+        UpdateReady(window) => window,
+        UpdateFrameSizeError => { return queue_goaway(peer, output, last_stream, 6) },
+        UpdateConnectionProtocolError => { return queue_goaway(peer, output, last_stream, 1) },
+        UpdateStreamProtocolError => { return reset_live_stream(peer, slots, last_stream, head.stream_id, 1, output) },
+        UpdateWrongKind => { return queue_goaway(peer, output, last_stream, 1) },
+        UpdateInvalidStream => { return queue_goaway(peer, output, last_stream, 1) },
+    }
+    if update.stream == 0 {
+        return match F.apply_increment(Int64(peer.send_credit), update.increment) {
+            WindowChanged(next) => {
+                if next < 0 or next > 2147483647 { return queue_goaway(peer, output, last_stream, 3) }
+                peer.send_credit = UInt32(next)
+                ContinuePeer
+            },
+            WindowInvalid => queue_goaway(peer, output, last_stream, 3),
+            WindowOverflow => queue_goaway(peer, output, last_stream, 3),
+        }
+    }
+    if update.stream > last_stream or update.stream modulo 2 == 0 { return queue_goaway(peer, output, last_stream, 1) }
+    let index = find_slot(&slots[0..slots.len], update.stream)
+    if index == slots.len { return ContinuePeer }
+    let mutable slot = slots[index]
+    match O.increase(&slot.send, update.increment) {
+        SendWindowChanged(next) => {
+            slot.send = next
+            slots[index] = slot
+            ContinuePeer
+        },
+        SendWindowInvalid => queue_goaway(peer, output, last_stream, 3),
+        SendWindowOverflow => {
+            slots[index] = empty_slot()
+            queue_reset(peer, output, update.stream, 3)
+        },
+    }
+}
+
+function process_control(peer: &mutable Peer, settings: &mutable S.PeerSettings, slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>,
+    last_stream: UInt32, head: H.FrameHeader, payload: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> Turn imports H = HttpTwo, S = HttpTwoSettings, O = HttpTwoServerSend, R = HttpTwoServerReceive
+    effects { read(peer), write(peer), read(settings), write(settings), read(slots), write(slots), read(payload), write(output) }
+{
+    if head.kind == 8 { return update_window(peer, slots, last_stream, head, payload, output) }
+    let shape = H.control_shape(&head)
+    if shape.stream_valid == false { return queue_goaway(peer, output, last_stream, 1) }
+    if shape.length_valid == false { return queue_goaway(peer, output, last_stream, 6) }
+    if head.kind == 4 { return settings_frame(peer, settings, slots, last_stream, head, payload, output) }
+    if head.kind == 6 {
+        if head.flags modulo 2 == 1 { return ContinuePeer }
+        if equal_bytes(payload, &"trussEND") { return CancelFixture }
+        return queue_control(peer, output, 6, 1, 0, payload)
+    }
+    if head.kind == 7 { return RetirePeer }
+    if head.kind == 3 { return reset_live_stream(peer, slots, last_stream, head.stream_id, 0, output) }
+    ContinuePeer
+}
+
+function process_frame(peer: &mutable Peer, settings: &mutable S.PeerSettings,
+    state: &mutable RequestState<D.HpackDecoderState, F.ServerFieldBlock, R.ServerReceiveConnection>, table: &mutable Slice<UInt8>,
+    fields: &mutable Slice<UInt8>, slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>, input: &Slice<UInt8>, output: &mutable Slice<UInt8>)
+    -> Turn imports H = HttpTwo, S = HttpTwoSettings, D = HpackBlock, F = HttpTwoServerFieldBlock, O = HttpTwoServerSend, R = HttpTwoServerReceive
+    effects { read(peer), write(peer), read(settings), write(settings), read(state), write(state),
+        read(table), write(table), read(fields), write(fields), read(slots), write(slots), read(input), write(output) }
+{
+    if peer.phase == Preface { return first_frame(peer, settings, slots, input, output) }
+    if input.len < 9 { return RetirePeer }
+    let head = H.read_header(input)
+    if UnsignedWord(head.payload_length) != input.len - 9 { return RetirePeer }
+    // Check the connection-wide field sequence before dispatching every frame.
+    match F.offer(&state.block, fields, head.kind, head.flags, head.stream_id, head.payload_length, &input[9..input.len]) {
+        ServerFieldOther => {},
+        ServerFieldProtocolError => { return queue_goaway(peer, output, state.receive.last_stream, 1) },
+        ServerFieldSizeError => { return queue_goaway(peer, output, state.receive.last_stream, 6) },
+        ServerFieldLimit => { return queue_goaway(peer, output, state.receive.last_stream, 11) },
+        ServerFieldFragment(step) => {
+            if step.complete {
+                if step.block.count > fields.len { return RetirePeer }
+                return finish_fields(peer, state, table, &fields[0..step.block.count], step.block,
+                    settings.initial_window_size, slots, output)
+            }
+            state.block = step.block
+            return ContinuePeer
+        },
+    }
+    if head.kind == 0 { return body_frame(peer, &mutable state.receive, slots, head, &input[9..input.len], output) }
+    process_control(peer, settings, slots, state.receive.last_stream, head, &input[9..input.len], output)
+}

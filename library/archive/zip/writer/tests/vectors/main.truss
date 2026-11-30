@@ -1,0 +1,202 @@
+const INVALID_SPAN: UInt8 = 1
+const INVALID_NAME: UInt8 = 2
+const CONFLICT: UInt8 = 3
+const CLASSIC_LIMIT: UInt8 = 4
+const SCRATCH_LIMIT: UInt8 = 5
+const OUTPUT_LIMIT: UInt8 = 6
+
+function file(first: UnsignedWord, last: UnsignedWord, body: UnsignedWord, end: UnsignedWord)
+    -> W.ZipFile imports W = ZipWriter
+{
+    W.ZipFile { name_start: first, name_end: last, data_start: body, data_end: end, method: 0 }
+}
+
+function code(result: W.ZipArchiveWrite) -> UInt8 imports W = ZipWriter {
+    match result {
+        ZipArchiveWritten(_) => 0,
+        ZipArchiveRejected(reason) => match reason {
+            ZipArchiveInvalidSpan => INVALID_SPAN,
+            ZipArchiveInvalidName => INVALID_NAME,
+            ZipArchiveNameConflict => CONFLICT,
+            ZipArchiveLimit => CLASSIC_LIMIT,
+            ZipArchiveScratchLimit => SCRATCH_LIMIT,
+            ZipArchiveShortOutput => OUTPUT_LIMIT, ZipArchiveUnsupportedMethod => 7,
+        },
+    }
+}
+
+function unchanged_fill(bytes: &Slice<UInt8>) -> Bool effects { read(bytes) } {
+    let mutable at: UnsignedWord = 0
+    while at < bytes.len invariant at <= bytes.len {
+        if bytes[at] != 165 { return false }
+        at = at + 1
+    }
+    true
+}
+
+function check_member(bytes: &Slice<UInt8>, cursor: Z.ZipCursor, name: &Slice<UInt8>, expected: &Slice<UInt8>)
+    -> Option<Z.ZipCursor> imports Z = Zip, B = Bytes effects { read(bytes), read(name), read(expected) }
+{
+    let item = match Z.next(bytes, cursor) {
+        ZipEntryReady(value) => value,
+        ZipEnd => { return None }, ZipEntryMalformed => { return None }, ZipEntryUnsupported => { return None },
+    }
+    if item.entry.name_end - item.entry.name_start != name.len or item.entry.method != 0
+        or B.starts_with(bytes, item.entry.name_start, name) == false { return None }
+    let mutable decoded: [UInt8; 20] = [165; 20]
+    let amount = match Z.decode(bytes, item.entry, &mutable decoded) {
+        ZipDecoded(value) => value,
+        ZipShortOutput => { return None }, ZipBadEntry => { return None }, ZipBadData => { return None },
+        ZipCrcMismatch => { return None },
+    }
+    if amount != expected.len or B.starts_with(&decoded, 0, expected) == false
+        or unchanged_fill(&decoded[amount..decoded.len]) == false { return None }
+    Some(item.rest)
+}
+
+function verified(bytes: &Slice<UInt8>, values: &Slice<UInt8>) -> Bool imports Z = Zip
+    effects { read(bytes), read(values) } requires values.len == 12
+{
+    let cursor = match Z.open(bytes) {
+        ZipOpened(value) => value,
+        ZipDirectoryMissing => { return false }, ZipDirectoryMalformed => { return false }, ZipDirectoryUnsupported => { return false },
+    }
+    if cursor.remaining != 4 or cursor.start != 185 or cursor.end != 421 { return false }
+    let first = match check_member(bytes, cursor, &"nested/readme.txt", &values[0..5]) {
+        Some(value) => value, None => { return false },
+    }
+    let second = match check_member(bytes, first, &"empty.txt", &"") {
+        Some(value) => value, None => { return false },
+    }
+    let third = match check_member(bytes, second, &"raw.bin", &values[5..12]) {
+        Some(value) => value, None => { return false },
+    }
+    let fourth = match check_member(bytes, third, &"nested/résumé.txt", &values[5..6]) {
+        Some(value) => value, None => { return false },
+    }
+    match Z.next(bytes, fourth) {
+        ZipEnd => true, ZipEntryReady(_) => false, ZipEntryMalformed => false, ZipEntryUnsupported => false,
+    }
+}
+
+function full_archive() -> Bool imports W = ZipWriter, B = Bytes {
+    let entries: [W.ZipFile; 4] = [file(0, 17, 0, 5), file(17, 26, 0, 0), file(26, 33, 5, 12), file(33, 52, 5, 6)]
+    let names = "nested/readme.txtempty.txtraw.binnested/résumé.txt"
+    let body: [UInt8; 12] = ['#', ' ', 'h', 'i', 10, 0, 255, 1, 254, 10, 13, 0]
+    let mutable scratch: [UInt8; 443] = [165; 443]
+    let mutable destination: [UInt8; 512] = [165; 512]
+    match W.write(&entries, &names, &body, &mutable scratch, &mutable destination) {
+        ZipArchiveWritten(value) => {
+            if value.bytes != 443 or value.directory_start != 185 or value.directory_bytes != 236 { return false }
+            B.starts_with(&destination, 0, &scratch) and unchanged_fill(&destination[443..512])
+                and verified(&destination[0..443], &body)
+        },
+        ZipArchiveRejected(_) => false,
+    }
+}
+
+function rejected_name(name: &Slice<UInt8>) -> Bool imports W = ZipWriter effects { read(name) } {
+    let row: [W.ZipFile; 1] = [file(0, name.len, 0, 0)]
+    let mutable scratch: [UInt8; 512] = [165; 512]
+    let mutable destination: [UInt8; 512] = [165; 512]
+    code(W.write(&row, name, &"", &mutable scratch, &mutable destination)) == INVALID_NAME
+        and unchanged_fill(&destination)
+}
+
+function rejected_names() -> Bool {
+    let invalid_utf8: [UInt8; 1] = [255]
+    let too_long: [UInt8; 4097] = ['a'; 4097]
+    rejected_name(&"") and rejected_name(&"/path") and rejected_name(&"a//b")
+        and rejected_name(&"a/../b") and rejected_name(&"a/./b") and rejected_name(&"a/")
+        and rejected_name(&"x\0y") and rejected_name(&"x:y") and rejected_name(&"a\\b")
+        and rejected_name(&invalid_utf8) and rejected_name(&too_long)
+}
+
+function conflict_checks() -> Bool imports W = ZipWriter {
+    let mutable scratch: [UInt8; 512] = [165; 512]
+    let mutable destination: [UInt8; 512] = [165; 512]
+    let first = file(0, 1, 0, 0)
+    let child = file(1, 4, 0, 0)
+    let duplicate: [W.ZipFile; 2] = [first, first]
+    let parent_first: [W.ZipFile; 2] = [first, child]
+    let child_first: [W.ZipFile; 2] = [child, first]
+    if code(W.write(&duplicate, &"aa/b", &"", &mutable scratch, &mutable destination)) != CONFLICT { return false }
+    if code(W.write(&parent_first, &"aa/b", &"", &mutable scratch, &mutable destination)) != CONFLICT { return false }
+    if code(W.write(&child_first, &"aa/b", &"", &mutable scratch, &mutable destination)) != CONFLICT { return false }
+    if unchanged_fill(&destination) == false { return false }
+    code(W.write(&parent_first, &"aabc", &"", &mutable scratch, &mutable destination)) == 0
+}
+
+function capacity_checks() -> Bool imports W = ZipWriter {
+    let mutable scratch: [UInt8; 110] = [165; 110]
+    let mutable destination: [UInt8; 110] = [165; 110]
+    let entries: [W.ZipFile; 1] = [file(0, 1, 0, 1)]
+    let bad: [W.ZipFile; 1] = [file(0, 1, 0, 2)]
+    if code(W.write(&bad, &"a", &"Z", &mutable scratch, &mutable destination)) != INVALID_SPAN { return false }
+    if code(W.write(&entries, &"a", &"Z", &mutable scratch[0..100], &mutable destination)) != SCRATCH_LIMIT {
+        return false
+    }
+    if code(W.write(&entries, &"a", &"Z", &mutable scratch, &mutable destination[0..100])) != OUTPUT_LIMIT {
+        return false
+    }
+    if unchanged_fill(&destination) == false { return false }
+    let many: [W.ZipFile; 257] = [W.ZipFile { name_start: 0, name_end: 1, data_start: 0, data_end: 1, method: 0 }; 257]
+    code(W.write(&many, &"a", &"Z", &mutable scratch, &mutable destination)) == CLASSIC_LIMIT and unchanged_fill(&destination)
+}
+
+function empty_archive() -> Bool imports W = ZipWriter, Z = Zip {
+    let files: [W.ZipFile; 0] = []
+    let mutable scratch: [UInt8; 22] = [0; 22]
+    let mutable destination: [UInt8; 22] = [0; 22]
+    match W.write(&files, &"", &"", &mutable scratch, &mutable destination) {
+        ZipArchiveWritten(value) => {
+            if value.bytes != 22 or value.directory_start != 0 or value.directory_bytes != 0 { return false }
+        },
+        ZipArchiveRejected(_) => { return false },
+    };
+    match Z.open(&destination) {
+        ZipOpened(cursor) => cursor.remaining == 0 and cursor.start == 0 and cursor.end == 0,
+        ZipDirectoryMissing => false, ZipDirectoryMalformed => false, ZipDirectoryUnsupported => false,
+    }
+}
+
+function fixed_boundaries() -> Bool imports W = ZipWriter, Z = Zip, B = Bytes {
+    let source: [UInt8; 32769] = ['A'; 32769]
+    let exact: [W.ZipFile; 1] = [W.ZipFile { name_start: 0, name_end: 5, data_start: 0, data_end: 32768, method: 8 }]
+    let too_large: [W.ZipFile; 1] = [W.ZipFile { name_start: 0, name_end: 5, data_start: 0, data_end: 32769, method: 8 }]
+    let unknown: [W.ZipFile; 1] = [W.ZipFile { name_start: 0, name_end: 5, data_start: 0, data_end: 1, method: 12 }]
+    let mutable scratch: [UInt8; 4096] = [165; 4096]
+    let mutable destination: [UInt8; 4096] = [165; 4096]
+    if code(W.write(&unknown, &"fixed", &source, &mutable scratch, &mutable destination)) != 7 { return false }
+    if code(W.write(&too_large, &"fixed", &source, &mutable scratch, &mutable destination)) != CLASSIC_LIMIT { return false }
+    if unchanged_fill(&destination) == false { return false }
+    let written = match W.write(&exact, &"fixed", &source, &mutable scratch, &mutable destination) {
+        ZipArchiveWritten(value) => value,
+        ZipArchiveRejected(_) => { return false },
+    }
+    if unchanged_fill(&destination[written.bytes..destination.len]) == false { return false }
+    let cursor = match Z.open(&destination[0..written.bytes]) {
+        ZipOpened(value) => value,
+        ZipDirectoryMissing => { return false }, ZipDirectoryMalformed => { return false }, ZipDirectoryUnsupported => { return false },
+    }
+    let entry = match Z.next(&destination[0..written.bytes], cursor) {
+        ZipEntryReady(item) => item.entry,
+        ZipEnd => { return false }, ZipEntryMalformed => { return false }, ZipEntryUnsupported => { return false },
+    }
+    if entry.method != 8 or entry.size != 32768 or entry.data_end - entry.data_start >= 32768 { return false }
+    let mutable decoded: [UInt8; 32769] = [165; 32769]
+    match Z.decode(&destination[0..written.bytes], entry, &mutable decoded) {
+        ZipDecoded(count) => count == 32768 and B.starts_with(&decoded, 0, &source[0..32768]) and decoded[32768] == 165,
+        ZipShortOutput => false, ZipBadEntry => false, ZipBadData => false, ZipCrcMismatch => false,
+    }
+}
+
+function main() -> UInt8 {
+    if full_archive() == false { return 1 }
+    if rejected_names() == false { return 2 }
+    if conflict_checks() == false { return 3 }
+    if capacity_checks() == false { return 4 }
+    if empty_archive() == false { return 5 }
+    if fixed_boundaries() == false { return 6 }
+    0
+}

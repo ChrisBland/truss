@@ -1,0 +1,2016 @@
+// Copyright Bret Taylor
+
+// Byte content is tracked independently from the affine solver. A range fact
+// relates two immutable content versions. Stores and calls create new versions
+// so entry snapshots and sibling proof paths retain their original meanings.
+const PROOF_TRACK_BYTES: UnsignedWord = 15
+const PROOF_CAPTURE_SLOTS: UnsignedWord = 8
+const PROOF_RANGE_CAPTURE: UnsignedWord = 323
+const PROOF_TRACK_INLINE_BYTE_OWNER: UnsignedWord = 2
+const PROOF_BYTES_ROOT_BASE: UnsignedWord = 4611686018427387904
+const PROOF_BYTES_ROOT_CAPACITY: UnsignedWord = 64
+const PROOF_BYTES_FACT_CAPACITY: UnsignedWord = 256
+const PROOF_BYTES_FLOW_CAPACITY: UnsignedWord = 64
+const PROOF_BYTE_JOIN_CUTS: UnsignedWord = 8
+const PROOF_ELEMENTS_VISIT_CAPACITY: UnsignedWord = PROOF_BYTES_FLOW_CAPACITY + 1
+const PROOF_BYTES_ENGINE: UnsignedWord = MODULO_OPTIMIZATION_WORD_CAPACITY
+const PROOF_RANGE_BYTES: UnsignedWord = 0
+const PROOF_RANGE_ELEMENTS: UnsignedWord = 1
+const PROOF_RANGE_UNCHANGED_ELEMENTS: UnsignedWord = 2
+const PROOF_RANGE_UNCHANGED_BYTES: UnsignedWord = 3
+const PROOF_BYTES_FACT_WORDS: UnsignedWord = 7
+const PROOF_STORAGE_ORIGINS: UnsignedWord = PROOF_BYTES_ENGINE + 3 + PROOF_BYTES_FACT_WORDS * PROOF_BYTES_FACT_CAPACITY
+const PROOF_BYTES_ENGINE_END: UnsignedWord = PROOF_STORAGE_ORIGINS + PROOF_BYTES_ROOT_CAPACITY
+
+record ProofByteWindow {
+    content: UnsignedWord,
+    start: UnsignedWord,
+    extent: UnsignedWord,
+}
+
+record ProofByteRange {
+    destination: UnsignedWord,
+    start: UnsignedWord,
+    source: UnsignedWord,
+    offset: UnsignedWord,
+    length: UnsignedWord,
+    kind: UnsignedWord,
+    guard: UnsignedWord,
+}
+
+function proof_bytes_root(pointer: UnsignedWord) -> Bool {
+    pointer >= PROOF_BYTES_ROOT_BASE and pointer < PROOF_BYTES_ROOT_BASE + PROOF_BYTES_ROOT_CAPACITY
+}
+
+function proof_bytes_version(engine: &mutable Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(engine), write(engine) }
+{
+    let content_id = engine[PROOF_BYTES_ENGINE + 1] + 1
+    engine[PROOF_BYTES_ENGINE + 1] = content_id
+    PROOF_BYTES_VERSION_BASE + content_id
+}
+
+function proof_bytes_new(flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(flow), write(flow), read(engine), write(engine) }
+{
+    let root = engine[PROOF_BYTES_ENGINE]
+    if root >= PROOF_BYTES_ROOT_CAPACITY { return proof_budget_exhausted(engine) }
+    engine[PROOF_BYTES_ENGINE] = root + 1
+    flow[proof_bytes_current(&flow) + root] = proof_bytes_version(engine)
+    PROOF_BYTES_ROOT_BASE + root
+}
+
+function proof_find_storage_origin(symbol: UnsignedWord, engine: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(engine) } {
+    if symbol == 0 or symbol >= PROOF_PLACE_BASE { return 0 }
+    let mutable root: UnsignedWord = 0
+    while root < engine[PROOF_BYTES_ENGINE] {
+        if engine[PROOF_STORAGE_ORIGINS + root] == symbol {
+            return PROOF_BYTES_ROOT_BASE + root
+        }
+        root = root + 1
+    }
+    0
+}
+
+// Opaque enum payload words are symbolic at a call. Give the word used as
+// a storage base a content identity that survives copying and unpacking it.
+function proof_storage_origin(
+    symbol: UnsignedWord, flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), write(flow), read(engine), write(engine) } {
+    if symbol == 0 or symbol >= PROOF_PLACE_BASE { return 0 }
+    let known = proof_find_storage_origin(symbol, &engine)
+    if known != 0 {
+        let current = proof_bytes_current(&flow) + known - PROOF_BYTES_ROOT_BASE
+        if flow[current] == 0 { flow[current] = proof_bytes_version(engine) }
+        return known
+    }
+    let root = engine[PROOF_BYTES_ENGINE]
+    let pointer = proof_bytes_new(flow, engine)
+    if pointer == 0 { return 0 }
+    engine[PROOF_STORAGE_ORIGINS + root] = symbol
+    pointer
+}
+
+function proof_bytes_havoc(
+    root: UnsignedWord, flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> () effects { read(flow), write(flow), read(engine), write(engine) } {
+    if proof_bytes_root(root) {
+        flow[proof_bytes_current(&flow) + root - PROOF_BYTES_ROOT_BASE] = proof_bytes_version(engine)
+    }
+}
+
+function proof_bytes_havoc_all(flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>)
+    -> () effects { read(flow), write(flow), read(engine), write(engine) }
+{
+    if flow[PROOF_TRACK_BYTES] == 0 { return }
+    let mutable root: UnsignedWord = 0
+    while root < engine[PROOF_BYTES_ENGINE] {
+        if flow[proof_bytes_current(&flow) + root] != 0 {
+            proof_bytes_havoc(PROOF_BYTES_ROOT_BASE + root, flow, engine)
+        }
+        root = root + 1
+    }
+}
+
+function proof_bytes_transfer(
+    output: &mutable Slice<UnsignedWord>, input: &Slice<UnsignedWord>, entry: Bool,
+) -> () effects { read(output), write(output), read(input) } {
+    let mutable root: UnsignedWord = 0
+    while root < PROOF_BYTES_ROOT_CAPACITY {
+        let content_id = input[proof_bytes_current(&input) + root]
+        output[proof_bytes_current(&output) + root] = content_id
+        if entry { output[proof_bytes_entry(&output) + root] = content_id }
+        root = root + 1
+    }
+    let count = input[proof_bytes_facts(&input)]
+    let mutable fact: UnsignedWord = 0
+    while fact <= count {
+        output[proof_bytes_facts(&output) + fact] = input[proof_bytes_facts(&input) + fact]
+        fact = fact + 1
+    }
+}
+
+function proof_bytes_address(
+    pointer: UnsignedWord, index: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, snapshot: Bool,
+) -> SequenceAddress effects { read(flow), read(engine), write(engine) } {
+    let address = proof_sequence_address(pointer, index, engine)
+    if proof_bytes_root(address.root) {
+        let base = if snapshot { proof_bytes_entry(&flow) } else { proof_bytes_current(&flow) }
+        return SequenceAddress { root: flow[base + address.root - PROOF_BYTES_ROOT_BASE], index: address.index }
+    }
+    if address.root < PROOF_IMMUTABLE_SEQUENCE_BASE { return SequenceAddress { root: 0, index: 0 } }
+    address
+}
+
+function proof_inline_byte_pointer(
+    parser: &Slice<UnsignedWord>, operand: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &Slice<UnsignedWord>, snapshot: Bool,
+) -> UnsignedWord effects { read(parser), read(flow), read(engine) } {
+    let mode = parser[operand + 2]
+    let base = if mode == PROOF_INLINE_RESULT { proof_result_base(flow) }
+        else if snapshot { proof_entry_base(flow) } else { PROOF_LOCAL_BASE }
+    let word = flow[base + parser[operand + 1]]
+    let borrowed = mode == PROOF_INLINE_BORROWED or mode == PROOF_INLINE_BORROWED + 1
+    let term = if borrowed { proof_inline_backing_word(word, flow, snapshot) } else { word }
+    proof_find_storage_origin(term, engine)
+}
+
+function proof_bytes_window(
+    node: UnsignedWord, index: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> ProofByteWindow effects { read(parser), read(flow), read(engine), write(engine) } {
+    let row = proof_node_row(parser, node)
+    let slot = parser[row + 1]
+    let mode = parser[row + 2]
+    if mode == PROOF_CAPTURE_BYTES_MODE {
+        let capture = proof_capture_base(flow) + slot * 2
+        return ProofByteWindow { content: flow[capture], start: index, extent: flow[capture + 1] }
+    }
+    if mode == PROOF_FILE_IMAGE_MODE {
+        if proof_stable_file_place(slot, flow, false) == false {
+            return ProofByteWindow { content: 0, start: 0, extent: 0 }
+        }
+        return ProofByteWindow { content: PROOF_STABLE_FILE_IMAGE, start: index, extent: engine[PROOF_STABLE_FILE_EXTENT] }
+    }
+    if mode == PROOF_INLINE_RESULT or mode >= PROOF_INLINE_OWNED and mode <= PROOF_INLINE_BORROWED + 1 {
+        let snapshot = mode != PROOF_INLINE_RESULT and mode modulo 2 != 0
+        let pointer = proof_inline_byte_pointer(parser, row, flow, &engine, snapshot)
+        let address = proof_bytes_address(pointer, index, flow, engine, snapshot)
+        return ProofByteWindow { content: address.root, start: address.index,
+            extent: proof_term_constant(parser[row + 3], engine) }
+    }
+    let base = if mode == 2 { proof_result_base(&flow) } else if mode == 1 { proof_entry_base(&flow) } else { PROOF_LOCAL_BASE }
+    let frame = if mode == 2 { MAX_AGGREGATE_WORDS } else { proof_frame_words(flow) }
+    let resolved = proof_resolve_slot(slot, base, frame, flow)
+    if resolved >= frame - 1 { return ProofByteWindow { content: 0, start: 0, extent: 0 } }
+    let address = proof_bytes_address(flow[base + resolved], index, flow, engine, mode == 1)
+    ProofByteWindow { content: address.root, start: address.index, extent: flow[base + resolved + 1] }
+}
+
+function proof_capture_span(
+    node: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> ProofByteWindow effects { host_io, read(parser), read(flow), read(engine), write(engine) } {
+    let row = proof_node_row(parser, node)
+    let start = proof_expression(parser[row + 2], parser, flow, engine, false)
+    let length = proof_expression(parser[row + 3], parser, flow, engine, false)
+    let source = proof_bytes_window(parser[row + 1], start, parser, flow, engine)
+    if source.content == 0 or proof_bytes_bounds(start, length, source.extent, flow, engine) == false {
+        return ProofByteWindow { content: 0, start: 0, extent: 0 }
+    }
+    ProofByteWindow { content: source.content, start: source.start, extent: length }
+}
+
+function proof_capture_bytes(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let slot = parser[row + 1]
+    if proof_capture_argument(slot, &flow) { return false }
+    let first = proof_capture_span(parser[row + 2], parser, &flow, engine)
+    if first.content == 0 { return false }
+    let zero = proof_term_constant(0, engine)
+    let last_node = parser[row + 3]
+    let first_row = proof_node_row(parser, parser[row + 2])
+    let source = proof_node_row(parser, parser[first_row + 1])
+    if last_node == 0 and parser[source + 2] == PROOF_CAPTURE_BYTES_MODE {
+        let captured = proof_capture_base(&flow) + 2 * parser[source + 1]
+        if proof_bytes_compare(30, first.start, zero, &flow, engine)
+            and proof_bytes_compare(30, first.extent, flow[captured + 1], &flow, engine) {
+            let old_projection = proof_capture_quotient_base(&flow) + 2 * parser[source + 1]
+            let width = flow[old_projection]
+            let quotient = flow[old_projection + 1]
+            proof_bind_capture(slot, first.content, flow[captured + 1], flow);
+            let output_projection = proof_capture_quotient_base(&flow) + 2 * slot
+            flow[output_projection] = width
+            flow[output_projection + 1] = quotient
+            return true
+        }
+    }
+    let content_id = proof_bytes_version(engine)
+    let mutable length = first.extent
+    if last_node != 0 {
+        let last = proof_capture_span(last_node, parser, &flow, engine)
+        if last.content == 0 { return false }
+        length = proof_term_arithmetic(20, first.extent, last.extent, engine)
+        let suffix = ProofByteRange {
+            destination: content_id, start: first.extent, source: last.content, offset: last.start,
+            length: last.extent, kind: PROOF_RANGE_CAPTURE, guard: 0,
+        }
+        if length == 0 or proof_bytes_add(&suffix, flow, engine) == false { return false }
+    }
+    let prefix = ProofByteRange {
+        destination: content_id, start: zero, source: first.content, offset: first.start,
+        length: first.extent, kind: PROOF_RANGE_CAPTURE, guard: 0,
+    }
+    if proof_bytes_add(&prefix, flow, engine) == false { return false }
+    proof_bind_capture(slot, content_id, length, flow);
+    true
+}
+
+function proof_arbitrary_bytes(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let slot = parser[row + 1]
+    if proof_capture_argument(slot, &flow) { return false }
+    let length = proof_expression(parser[row + 2], parser, &flow, engine, false)
+    let zero = proof_term_constant(0, engine)
+    if proof_bytes_compare(35, length, zero, &flow, engine) == false { return false }
+    proof_bind_capture(slot, proof_bytes_version(engine), length, flow);
+    true
+}
+
+function proof_bind_capture(slot: UnsignedWord, content: UnsignedWord, length: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>) -> () effects { read(flow), write(flow) } {
+    let base = proof_capture_base(&flow)
+    flow[base + slot * 2] = content
+    flow[base + slot * 2 + 1] = length
+    flow[base + 2 * PROOF_CAPTURE_SLOTS] = 1
+    flow[proof_capture_quotient_base(&flow) + 2 * slot] = 0
+    flow[proof_capture_quotient_base(&flow) + 2 * slot + 1] = 0
+}
+
+function proof_capture_alias(slot: UnsignedWord, from_slot: UnsignedWord, flow: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(flow), write(flow) } {
+    let source = proof_capture_base(&flow) + from_slot * 2
+    if flow[source] == 0 or proof_capture_argument(slot, &flow) { return false }
+    let projection = proof_capture_quotient_base(&flow) + 2 * from_slot
+    let width = flow[projection]
+    let quotient = flow[projection + 1]
+    proof_bind_capture(slot, flow[source], flow[source + 1], flow);
+    let output = proof_capture_quotient_base(&flow) + 2 * slot
+    flow[output] = width
+    flow[output + 1] = quotient
+    true
+}
+
+function proof_capture_quotient_base(flow: &Slice<UnsignedWord>) -> UnsignedWord effects { read(flow) } {
+    proof_capture_base(flow) + 3 * PROOF_CAPTURE_SLOTS + 1
+}
+
+function proof_capture_quotient_bounds(length: UnsignedWord, quotient: UnsignedWord, width: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(flow), write(flow), read(engine), write(engine) } {
+    let divisor = proof_term_constant(width, engine)
+    let product = proof_term_arithmetic(22, quotient, divisor, engine)
+    let remainder = proof_term_arithmetic(21, length, product, engine)
+    let zero = proof_term_constant(0, engine)
+    if divisor == 0 or product == 0 or remainder == 0 or zero == 0 { return false }
+    let lower = proof_compare(35, remainder, zero, engine)
+    let upper = proof_compare(32, remainder, divisor, engine)
+    proof_fact(flow, lower, true) and proof_fact(flow, upper, true)
+}
+
+function proof_project_capture(slot: UnsignedWord, width: UnsignedWord, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    if width == 0 { return true }
+    let projection = proof_capture_quotient_base(&flow) + 2 * slot
+    if flow[projection] == width { return true }
+    let capture = proof_capture_base(&flow) + 2 * slot
+    let length = flow[capture + 1]
+    let zero = proof_term_constant(0, engine)
+    let max_word = proof_term_constant(PROOF_WORD_MAX, engine)
+    if flow[capture] == 0 or proof_bytes_compare(35, length, zero, &flow, engine) == false
+        or proof_bytes_compare(33, length, max_word, &flow, engine) == false { return false }
+    let literal = proof_term_value(length, &engine)
+    let quotient = if width == 1 { length }
+        else if literal.valid and literal.high == 0 { proof_term_constant(literal.low / width, engine) }
+        else { proof_term_symbol(64, engine) }
+    if quotient == 0 or proof_capture_quotient_bounds(length, quotient, width, flow, engine) == false {
+        return false
+    }
+    flow[projection] = width
+    flow[projection + 1] = quotient
+    true
+}
+
+function proof_capture_argument(slot: UnsignedWord, flow: &Slice<UnsignedWord>) -> Bool
+    effects { read(flow) } {
+    flow[proof_capture_base(flow) + 2 * PROOF_CAPTURE_SLOTS + 1 + slot] != 0
+}
+
+function proof_mark_capture_argument(slot: UnsignedWord, flow: &mutable Slice<UnsignedWord>) -> ()
+    effects { read(flow), write(flow) } {
+    flow[proof_capture_base(&flow) + 2 * PROOF_CAPTURE_SLOTS + 1 + slot] = 1
+}
+
+function proof_assume_erased_capture(
+    binding: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, argument: Bool,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let row = proof_node_row(parser, binding)
+    let slot = parser[row + 1]
+    let length_node = parser[row + 2]
+    let length = if length_node == 0 { proof_term_symbol(64, engine) }
+        else { proof_expression(length_node, parser, &flow, engine, false) }
+    if length == 0 or proof_capture_argument(slot, &flow) { return false }
+    let zero = proof_term_constant(0, engine)
+    let nonnegative = proof_compare(35, length, zero, engine)
+    if proof_fact(flow, nonnegative, true) == false { return false }
+    proof_bind_capture(slot, proof_bytes_version(engine), length, flow);
+    if argument { proof_mark_capture_argument(slot, flow) };
+    proof_project_capture(slot, parser[row + 3], flow, engine)
+}
+
+function proof_accept_erased_argument(
+    binding: UnsignedWord, caller_slot: UnsignedWord, parser: &Slice<UnsignedWord>, caller: &Slice<UnsignedWord>,
+    callee: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(parser), read(caller), read(callee), write(callee), read(engine), write(engine) } {
+    let row = proof_node_row(parser, binding)
+    let slot = parser[row + 1]
+    let source = proof_capture_base(caller) + 2 * caller_slot
+    if caller[source] == 0 { return false }
+    if proof_capture_extent_value(caller[source + 1], parser[row + 2], parser, &callee, engine) == false {
+        return false
+    }
+    proof_bind_capture(slot, caller[source], caller[source + 1], callee);
+    proof_mark_capture_argument(slot, callee);
+    let required = parser[row + 3]
+    let saved_projection = proof_capture_quotient_base(caller) + 2 * caller_slot
+    if required != 0 and caller[saved_projection] == required {
+        let target = proof_capture_quotient_base(&callee) + 2 * slot
+        callee[target] = required
+        callee[target + 1] = caller[saved_projection + 1]
+        return true
+    }
+    proof_project_capture(slot, required, callee, engine)
+}
+
+function proof_publish_erased_result(
+    binding: UnsignedWord, caller_slot: UnsignedWord, parser: &Slice<UnsignedWord>, caller: &mutable Slice<UnsignedWord>,
+    callee: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(parser), read(caller), write(caller), read(callee), read(engine), write(engine) } {
+    let slot = parser[proof_node_row(parser, binding) + 1]
+    if proof_capture_argument(caller_slot, &caller) { return false }
+    let source = proof_capture_base(callee) + 2 * slot
+    let length = callee[source + 1]
+    if callee[source] == 0 or length == 0 { return false }
+    let nonnegative = proof_compare(35, length, proof_term_constant(0, engine), engine)
+    if proof_fact(caller, nonnegative, true) == false { return false }
+    proof_bind_capture(caller_slot, callee[source], length, caller);
+    let source_projection = proof_capture_quotient_base(callee) + 2 * slot
+    let divisor = callee[source_projection]
+    if divisor != 0 {
+        let destination = proof_capture_quotient_base(&caller) + 2 * caller_slot
+        let quotient = callee[source_projection + 1]
+        if proof_capture_quotient_bounds(length, quotient, divisor, caller, engine) == false { return false }
+        caller[destination] = divisor
+        caller[destination + 1] = quotient
+    };
+    true
+}
+
+function proof_clear_captures(flow: &mutable Slice<UnsignedWord>)
+    -> () effects { read(flow), write(flow) } {
+    let base = proof_capture_base(&flow)
+    let mutable slot: UnsignedWord = 0
+    let mutable retained: UnsignedWord = 0
+    while slot < PROOF_CAPTURE_SLOTS {
+        if proof_capture_argument(slot, &flow) { retained = 1 }
+        else {
+            flow[base + slot * 2] = 0
+            flow[base + slot * 2 + 1] = 0
+            let projection = proof_capture_quotient_base(&flow) + 2 * slot
+            flow[projection] = 0
+            flow[projection + 1] = 0
+        };
+        slot = slot + 1
+    }
+    flow[base + 2 * PROOF_CAPTURE_SLOTS] = retained
+}
+
+function proof_loop_capture_extent(
+    goal: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(parser), read(flow), read(engine), write(engine) } {
+    let capture = proof_capture_base(flow) + 2 * parser[goal + 1]
+    if flow[capture] == 0 { return false }
+    proof_capture_extent_value(flow[capture + 1], parser[goal + 2], parser, flow, engine)
+}
+
+function proof_capture_extent_value(
+    actual: UnsignedWord, expectation: UnsignedWord, parser: &Slice<UnsignedWord>,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(parser), read(flow), read(engine), write(engine) } {
+    if expectation == 0 {
+        let zero = proof_term_constant(0, engine)
+        let maximum = proof_term_constant(PROOF_WORD_MAX, engine)
+        return proof_bytes_compare(35, actual, zero, flow, engine)
+            and proof_bytes_compare(33, actual, maximum, flow, engine)
+    }
+    let expected = proof_expression(expectation, parser, flow, engine, false)
+    proof_bytes_compare(30, actual, expected, flow, engine)
+}
+
+function proof_seed_loop_captures(
+    loop_row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let mutable clause = parser[loop_row]
+    while clause != 0 {
+        let row = proof_node_row(parser, clause)
+        let goal = proof_node_row(parser, parser[row + 1])
+        if parser[goal] == PROOF_CAPTURE_EXTENT {
+            let slot = parser[goal + 1]
+            let capture = proof_capture_base(&flow) + 2 * slot
+            let length = proof_expression(parser[goal + 2], parser, &flow, engine, false)
+            if flow[capture] != 0 or length == 0 { return false }
+            let zero = proof_term_constant(0, engine)
+            let nonnegative = proof_compare(35, length, zero, engine)
+            if proof_fact(flow, nonnegative, true) == false { return false }
+            proof_bind_capture(slot, proof_bytes_version(engine), length, flow);
+        }
+        clause = parser[row]
+    }
+    true
+}
+
+function proof_bytes_compare(
+    operation: UnsignedWord, left: UnsignedWord, right: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    if left == 0 or right == 0 { return false }
+    if operation == 30 and proof_term_same(left, right, &engine) { return true }
+    proof_establish(flow, proof_compare(operation, left, right, engine), true, engine)
+}
+
+function proof_bytes_bounds(
+    start: UnsignedWord, length: UnsignedWord, extent: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    let zero = proof_term_constant(0, engine)
+    let end = proof_term_arithmetic(20, start, length, engine)
+    proof_bytes_compare(35, start, zero, flow, engine) and proof_bytes_compare(35, length, zero, flow, engine)
+        and proof_bytes_compare(33, end, extent, flow, engine)
+}
+
+function proof_bytes_assume_bounds(
+    start: UnsignedWord, length: UnsignedWord, extent: UnsignedWord, guard: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    let zero = proof_term_constant(0, engine)
+    let end = proof_term_arithmetic(20, start, length, engine)
+    let start_valid = proof_compare(35, start, zero, engine)
+    let length_valid = proof_compare(35, length, zero, engine)
+    let end_valid = proof_compare(33, end, extent, engine)
+    let nonnegative = proof_predicate_combine(40, start_valid, length_valid, engine)
+    let bounds = proof_predicate_combine(40, nonnegative, end_valid, engine)
+    if engine[proof_value_predicate_row(guard)] != 1 {
+        // If the arm already entails the bounds, importing their implication
+        // would add an unnecessary case split to every subsequent proof.
+        let before = flow[3]
+        if proof_fact(flow, guard, true) == false { return false }
+        let established = if engine[PROOF_IMPORT_VERIFIED_LOGIC] != 0 {
+            let mutable inspect: [UnsignedWord; 1] = [128]
+            proof_live_guard_exact(bounds, true, &mutable inspect, &flow, &engine)
+        } else {
+            proof_establish(&flow, bounds, true, engine)
+        }
+        flow[3] = before
+        if established { return true }
+    }
+    let inverse = proof_predicate_negate(guard, engine)
+    proof_fact(flow, proof_predicate_combine(41, inverse, bounds, engine), true)
+}
+
+function proof_bytes_fact(id: UnsignedWord, engine: &Slice<UnsignedWord>) -> ProofByteRange
+    effects { read(engine) }
+{
+    let row = PROOF_BYTES_ENGINE + 3 + PROOF_BYTES_FACT_WORDS * (id - 1)
+    ProofByteRange {
+        destination: engine[row], start: engine[row + 1], source: engine[row + 2],
+        offset: engine[row + 3], length: engine[row + 4], kind: engine[row + 5], guard: engine[row + 6],
+    }
+}
+
+// Guards are immutable predicate trees. Fresh evaluations can allocate
+// different IDs for the same comparison. Return the number of matched nodes
+// or zero on a mismatch. The limit bounds work on predicates with shared
+// subexpressions; an inconclusive comparison simply keeps two separate facts.
+function proof_bytes_match_guard(
+    left: UnsignedWord, right: UnsignedWord, limit: UnsignedWord, engine: &Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(engine) } {
+    if limit == 0 { return 0 }
+    if left == right { return 1 }
+    if left == 0 or right == 0 { return 0 }
+    let a = proof_value_predicate_row(left)
+    let b = proof_value_predicate_row(right)
+    let kind = engine[a]
+    if kind != engine[b] { return 0 }
+    if kind == 1 { return if engine[a + 1] == engine[b + 1] { 1 } else { 0 } }
+    if kind >= 30 and kind <= 35 {
+        return if proof_term_same(engine[a + 1], engine[b + 1], engine) { 1 } else { 0 }
+    }
+    let first = proof_bytes_match_guard(engine[a + 1], engine[b + 1], limit - 1, engine)
+    if first == 0 or first >= limit { return 0 }
+    if kind == 2 { return first + 1 }
+    if kind < 40 or kind > 43 { return 0 }
+    let second = proof_bytes_match_guard(engine[a + 2], engine[b + 2], limit - first - 1, engine)
+    if second == 0 { 0 } else { first + second + 1 }
+}
+
+function proof_bytes_find_fact(range: &ProofByteRange, guard: UnsignedWord, engine: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(range), read(engine) } {
+    let mutable id = engine[PROOF_BYTES_ENGINE + 2]
+    while id != 0 {
+        let known = proof_bytes_fact(id, &engine)
+        if known.destination == range.destination and known.source == range.source
+            and known.kind == range.kind and proof_term_same(known.start, range.start, &engine)
+            and proof_term_same(known.offset, range.offset, &engine) and proof_term_same(known.length, range.length, &engine)
+            and proof_bytes_match_guard(known.guard, guard, 128, &engine) != 0
+        { return id }
+        id = id - 1
+    }
+    0
+}
+
+function proof_bytes_add(
+    range: &ProofByteRange, flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), write(flow), read(engine), write(engine) } {
+    let base = proof_bytes_facts(&flow)
+    let count = flow[base]
+    let fact = engine[PROOF_BYTES_ENGINE + 2]
+    let mutable guard = range.guard
+    if guard != 0 {
+        let predicate = proof_value_predicate_row(guard)
+        if engine[predicate] == 1 {
+            if engine[predicate + 1] == 0 { return true }
+            guard = 0
+        }
+    }
+    // The arena is shared across paths. Reuse its immutable row, then grant
+    // it only to the current flow. A reflexive window can become useful
+    // after a disjoint write, so retain the first copy.
+    let mutable id = proof_bytes_find_fact(range, guard, &engine)
+    if id != 0 {
+        let mutable i = count
+        while i != 0 and flow[base + i] != id { i = i - 1 }
+        if i != 0 { return true }
+    }
+    if count >= PROOF_BYTES_FLOW_CAPACITY or id == 0 and fact >= PROOF_BYTES_FACT_CAPACITY {
+        proof_budget_exhausted(engine);
+        return false
+    }
+    if id == 0 {
+        let row = PROOF_BYTES_ENGINE + 3 + PROOF_BYTES_FACT_WORDS * fact
+        engine[row] = range.destination
+        engine[row + 1] = range.start
+        engine[row + 2] = range.source
+        engine[row + 3] = range.offset
+        engine[row + 4] = range.length
+        engine[row + 5] = range.kind
+        engine[row + 6] = guard
+        id = fact + 1
+        engine[PROOF_BYTES_ENGINE + 2] = id
+    }
+    flow[base + count + 1] = id
+    flow[base] = count + 1
+    true
+}
+
+function proof_bytes_contains(
+    known: &ProofByteRange, requested: &ProofByteRange, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(known), read(requested), read(flow), read(engine), write(engine) } {
+    if known.kind != requested.kind
+        or known.destination != requested.destination or known.source != requested.source { return false }
+    if known.guard != 0 and proof_establish(flow, known.guard, true, engine) == false { return false }
+    let relative = proof_term_arithmetic(21, requested.start, known.start, engine)
+    let source = proof_term_arithmetic(20, known.offset, relative, engine)
+    if proof_bytes_compare(30, source, requested.offset, flow, engine) == false { return false }
+    if proof_bytes_bounds(relative, requested.length, known.length, flow, engine) { return true }
+    if requested.kind != PROOF_RANGE_BYTES { return false }
+    // A comparison can extend the equal prefix by the next byte. Keep both
+    // version identities and prove that this is exactly the requested suffix.
+    let zero = proof_term_constant(0, engine)
+    if proof_bytes_compare(35, relative, zero, flow, engine) == false
+        or proof_bytes_compare(33, relative, known.length, flow, engine) == false { return false }
+    let prefix = proof_term_arithmetic(21, known.length, relative, engine)
+    let total = proof_term_arithmetic(20, prefix, proof_term_constant(1, engine), engine)
+    if proof_bytes_compare(30, total, requested.length, flow, engine) == false { return false }
+    let left_index = proof_term_arithmetic(20, known.start, known.length, engine)
+    let right_index = proof_term_arithmetic(20, known.offset, known.length, engine)
+    let left = proof_read_sequence(known.destination, left_index, 8, engine)
+    let right = proof_read_sequence(known.source, right_index, 8, engine)
+    proof_bytes_compare(30, left, right, flow, engine)
+}
+
+function proof_byte_observation(value: UnsignedWord, content: UnsignedWord, engine: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(engine) } {
+    let count = engine[PROOF_SEQUENCE_START]
+    let mutable at: UnsignedWord = 0
+    while at < count {
+        let entry = PROOF_SEQUENCE_START + 1 + 4 * at
+        if engine[entry] == content and engine[entry + 2] == 8
+            and proof_term_same(engine[entry + 3], value, engine)
+        { return engine[entry + 1] }
+        at = at + 1
+    }
+    0
+}
+
+function proof_byte_range_matches_values(
+    known: &ProofByteRange, left: UnsignedWord, right: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(known), read(flow), read(engine), write(engine) } {
+    let start = proof_byte_observation(left, known.destination, &engine)
+    let offset = proof_byte_observation(right, known.source, &engine)
+    if start == 0 or offset == 0 { return false }
+    let point = ProofByteRange {
+        destination: known.destination, start: start, source: known.source, offset: offset,
+        length: proof_term_constant(1, engine), kind: PROOF_RANGE_BYTES, guard: 0,
+    }
+    proof_bytes_contains(known, &point, flow, engine)
+}
+
+function proof_byte_values_equal(
+    left: UnsignedWord, right: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    if proof_value_term_valid(left, &engine) == false or proof_value_term_valid(right, &engine) == false { return false }
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], &engine)
+        if known.kind == PROOF_RANGE_BYTES and (proof_byte_range_matches_values(&known, left, right, flow, engine)
+                or proof_byte_range_matches_values(&known, right, left, flow, engine))
+        { return true }
+        i = i - 1
+    }
+    false
+}
+
+function proof_bytes_known(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    if proof_map_range(range.kind) { return false }
+    let zero = proof_term_constant(0, engine)
+    if proof_bytes_compare(30, range.length, zero, flow, engine) { return true }
+    if range.destination == range.source and proof_bytes_compare(30, range.start, range.offset, flow, engine) {
+        return true
+    }
+    if range.kind == PROOF_RANGE_ELEMENTS or proof_element_frame_kind(range.kind) {
+        return proof_elements_connected(range, flow, engine)
+    }
+    if range.kind == PROOF_RANGE_BYTES and flow[proof_capture_base(flow) + 2 * PROOF_CAPTURE_SLOTS] != 0
+        and proof_capture_ranges_equal(range, flow, engine) { return true }
+    proof_direct_bytes_known(range, flow, engine)
+        or range.kind == PROOF_RANGE_BYTES and (proof_byte_frame_holds(range, PROOF_RANGE_UNCHANGED_BYTES, flow, engine)
+                or proof_byte_frame_with_last_point(range, flow, engine))
+}
+
+// Only the defining edges of a capture may be traversed here. Each
+// contained window is resolved in one exact older content version.
+function proof_capture_ranges_equal(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    let mutable remaining: [UnsignedWord; 1] = [64; 1]
+    proof_capture_range_known(range, flow, engine, &mutable remaining)
+}
+
+function proof_capture_range_known(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+    remaining: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine), read(remaining), write(remaining) } {
+    if remaining[0] == 0 { return false }
+    remaining[0] = remaining[0] - 1
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], &engine)
+        if known.kind == PROOF_RANGE_CAPTURE {
+            if known.destination == range.destination
+                and proof_capture_range_from(&known, range.start, range.source, range.offset,
+                    range.length, flow, engine, remaining) { return true }
+            if known.destination == range.source
+                and proof_capture_range_from(&known, range.offset, range.destination, range.start,
+                    range.length, flow, engine, remaining) { return true }
+        }
+        i = i - 1
+    }
+    false
+}
+
+function proof_capture_range_from(
+    known: &ProofByteRange, start: UnsignedWord, source: UnsignedWord, offset: UnsignedWord,
+    length: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+    remaining: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(known), read(flow), read(engine), write(engine), read(remaining), write(remaining) } {
+    let relative = proof_term_arithmetic(21, start, known.start, engine)
+    if proof_bytes_bounds(relative, length, known.length, flow, engine) == false { return false }
+    let resolved = ProofByteRange {
+        destination: known.source, start: proof_term_arithmetic(20, known.offset, relative, engine),
+        source: source, offset: offset, length: length, kind: PROOF_RANGE_BYTES, guard: 0,
+    }
+    if resolved.start == 0 { return false }
+    if resolved.destination == resolved.source
+        and proof_bytes_compare(30, resolved.start, resolved.offset, flow, engine) { return true }
+    proof_capture_range_known(&resolved, flow, engine, remaining)
+        or proof_direct_bytes_known(&resolved, flow, engine)
+        or proof_byte_frame_holds(&resolved, PROOF_RANGE_BYTES, flow, engine)
+        or proof_byte_frame_holds(&resolved, PROOF_RANGE_UNCHANGED_BYTES, flow, engine)
+}
+
+// Join two known contiguous byte windows. The same current versions and
+// coordinate origins must occur on both sides of the cut.
+function proof_adjacent_bytes_known(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let prefix = proof_bytes_fact(flow[base + i], &engine)
+        let forward = prefix.destination == range.destination and prefix.source == range.source
+        let reverse = prefix.source == range.destination and prefix.destination == range.source
+        if prefix.kind == PROOF_RANGE_BYTES and (forward or reverse) {
+            let start = if forward { prefix.start } else { prefix.offset }
+            let offset = if forward { prefix.offset } else { prefix.start }
+            if proof_term_same(start, range.start, &engine) and proof_term_same(offset, range.offset, &engine)
+                and (prefix.guard == 0 or proof_establish(flow, prefix.guard, true, engine))
+                and proof_bytes_compare(35, prefix.length, proof_term_constant(0, engine), flow, engine)
+                and proof_bytes_compare(33, prefix.length, range.length, flow, engine)
+            {
+                let suffix = ProofByteRange {
+                    destination: range.destination,
+                    start: proof_term_arithmetic(20, range.start, prefix.length, engine),
+                    source: range.source,
+                    offset: proof_term_arithmetic(20, range.offset, prefix.length, engine),
+                    length: proof_term_arithmetic(21, range.length, prefix.length, engine),
+                    kind: PROOF_RANGE_BYTES, guard: 0,
+                }
+                if proof_direct_bytes_known(&suffix, flow, engine) { return true }
+            }
+        }
+        i = i - 1
+    }
+    false
+}
+
+// A cut supplies coordinates only. Each subrange still checks its own
+// exact content versions and the guards of the equality facts it uses.
+function proof_join_byte_ranges(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    let mutable visited: [UnsignedWord; PROOF_BYTE_JOIN_CUTS] = [0; PROOF_BYTE_JOIN_CUTS]
+    let mutable used: UnsignedWord = 0
+    let zero = proof_term_constant(0, engine)
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], &engine)
+        if known.kind == PROOF_RANGE_BYTES or known.kind == PROOF_RANGE_CAPTURE {
+            let mutable side: UnsignedWord = 0
+            while side < 4 {
+                let point = if side < 2 { known.destination } else { known.source }
+                let start = if side < 2 { known.start } else { known.offset }
+                let root = if side modulo 2 == 0 { range.destination } else { range.source }
+                let offset = if side modulo 2 == 0 { range.start } else { range.offset }
+                if point == root {
+                    let end = proof_term_arithmetic(20, start, known.length, engine)
+                    let cut = proof_term_arithmetic(21, end, offset, engine)
+                    let rest = proof_term_arithmetic(21, range.length, cut, engine)
+                    if cut != 0 and rest != 0 and proof_term_same(cut, zero, &engine) == false
+                        and proof_term_same(rest, zero, &engine) == false {
+                        let mutable previous: UnsignedWord = 0
+                        while previous < used and proof_term_same(visited[previous], cut, &engine) == false {
+                            previous = previous + 1
+                        }
+                        if previous == used {
+                            if used == visited.len { return false }
+                            visited[used] = cut
+                            used = used + 1
+                            if proof_byte_ranges_at_cut(range, cut, rest, zero, flow, engine) { return true }
+                        }
+                    }
+                };
+                side = side + 1
+            }
+        };
+        i = i - 1
+    }
+    false
+}
+
+function proof_byte_ranges_at_cut(
+    range: &ProofByteRange, cut: UnsignedWord, rest: UnsignedWord, zero: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    if proof_bytes_compare(35, cut, zero, flow, engine) == false
+        or proof_bytes_compare(35, rest, zero, flow, engine) == false { return false }
+    let prefix = ProofByteRange {
+        destination: range.destination, start: range.start, source: range.source, offset: range.offset,
+        length: cut, kind: PROOF_RANGE_BYTES, guard: 0,
+    }
+    if proof_bytes_known(&prefix, flow, engine) == false
+        and proof_byte_frame_holds(&prefix, PROOF_RANGE_BYTES, flow, engine) == false { return false }
+    let suffix = ProofByteRange {
+        destination: range.destination, source: range.source,
+        start: proof_term_arithmetic(20, range.start, cut, engine),
+        offset: proof_term_arithmetic(20, range.offset, cut, engine),
+        length: rest, kind: PROOF_RANGE_BYTES, guard: 0,
+    }
+    if suffix.start == 0 or suffix.offset == 0 { return false }
+    proof_bytes_known(&suffix, flow, engine) or proof_byte_frame_holds(&suffix, PROOF_RANGE_BYTES, flow, engine)
+}
+
+function proof_element_frame_kind(kind: UnsignedWord) -> Bool {
+    kind == PROOF_RANGE_UNCHANGED_ELEMENTS or kind == PROOF_RANGE_UNCHANGED_BYTES
+}
+
+function proof_direct_bytes_known(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    let mutable i = flow[proof_bytes_facts(&flow)]
+    while i != 0 {
+        let known = proof_bytes_fact(flow[proof_bytes_facts(&flow) + i], &engine)
+        if proof_bytes_contains(&known, range, flow, engine) { return true }
+        let reverse = ProofByteRange {
+            destination: known.source, start: known.offset, source: known.destination,
+            offset: known.start, length: known.length, kind: known.kind, guard: known.guard,
+        }
+        if proof_bytes_contains(&reverse, range, flow, engine) { return true }
+        i = i - 1
+    }
+    false
+}
+
+// A checked UInt8 storage frame supplies equality at corresponding
+// initialized byte indices. Retain the original operand offsets and guard.
+function proof_byte_frame_with_last_point(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    let one = proof_term_constant(1, engine)
+    let count = proof_term_arithmetic(21, range.length, one, engine)
+    if count == 0 { return false }
+    let prefix = ProofByteRange {
+        destination: range.destination, start: range.start, source: range.source, offset: range.offset,
+        length: count, kind: PROOF_RANGE_BYTES, guard: 0,
+    }
+    if proof_byte_frame_holds(&prefix, PROOF_RANGE_UNCHANGED_BYTES, flow, engine) == false { return false }
+    let left_index = proof_term_arithmetic(20, range.start, count, engine)
+    let right_index = proof_term_arithmetic(20, range.offset, count, engine)
+    let left = proof_equivalent_sequence_point(range.destination, left_index, 8, flow, engine)
+    let right = proof_equivalent_sequence_point(range.source, right_index, 8, flow, engine)
+    proof_bytes_compare(30, left, right, flow, engine)
+}
+
+function proof_byte_frame_holds(
+    range: &ProofByteRange, kind: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let frame = proof_bytes_fact(flow[base + i], &engine)
+        if frame.kind == kind
+            and (frame.destination == range.destination or frame.source == range.destination
+                    or frame.destination == range.source or frame.source == range.source)
+            and proof_frame_guard(frame.guard, flow, engine) {
+            let reverse = ProofByteRange {
+                destination: range.source, start: range.offset, source: range.destination,
+                offset: range.start, length: range.length, kind: PROOF_RANGE_BYTES, guard: 0,
+            }
+            if proof_byte_frame_from(&frame, range, flow, engine)
+                or proof_byte_frame_from(&frame, &reverse, flow, engine) { return true }
+            if kind == PROOF_RANGE_BYTES and frame.destination == frame.source {
+                let opposite = ProofByteRange {
+                    destination: frame.source, start: frame.offset, source: frame.destination, offset: frame.start,
+                    length: frame.length, kind: frame.kind, guard: frame.guard,
+                }
+                if proof_byte_frame_from(&opposite, range, flow, engine)
+                    or proof_byte_frame_from(&opposite, &reverse, flow, engine) { return true }
+            }
+        }
+        i = i - 1
+    }
+    false
+}
+
+function proof_byte_frame_from(
+    frame: &ProofByteRange, range: &ProofByteRange, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(frame), read(range), read(flow), read(engine), write(engine) } {
+    let forward = frame.destination == range.destination
+    if forward == false and frame.source != range.destination { return false }
+    let start = if forward { frame.start } else { frame.offset }
+    let other = if forward { frame.offset } else { frame.start }
+    let relative = proof_term_arithmetic(21, range.start, start, engine)
+    if proof_bytes_bounds(relative, range.length, frame.length, flow, engine) == false { return false }
+    let destination = if forward { frame.source } else { frame.destination }
+    let position = proof_term_arithmetic(20, other, relative, engine)
+    if destination == range.source and proof_bytes_compare(30, position, range.offset, flow, engine) { return true }
+    let transferred = ProofByteRange {
+        destination: destination, start: position, source: range.source, offset: range.offset,
+        length: range.length, kind: PROOF_RANGE_BYTES, guard: 0,
+    }
+    proof_direct_bytes_known(&transferred, flow, engine)
+}
+
+function proof_frame_guard_parts(
+    guard: UnsignedWord, truth: Bool, remaining: &mutable Slice<UnsignedWord>,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(remaining), write(remaining), read(flow), read(engine), write(engine) } {
+    if remaining[0] == 0 or proof_value_predicate_valid(guard, &engine) == false { return false }
+    remaining[0] = remaining[0] - 1
+    let row = proof_value_predicate_row(guard)
+    let kind = engine[row]
+    let first = engine[row + 1]
+    if kind == 2 { return proof_frame_guard_parts(first, truth == false, remaining, flow, engine) }
+    if kind == 40 and truth or kind == 41 and truth == false {
+        let second = engine[row + 2]
+        return proof_frame_guard_parts(first, truth, remaining, flow, engine)
+            and proof_frame_guard_parts(second, truth, remaining, flow, engine)
+    }
+    let base = proof_fact_base(flow)
+    let mutable at: UnsignedWord = 0
+    while at < flow[3] {
+        let fact = flow[base + at]
+        let known = fact / 2
+        if (fact modulo 2 == 1) == truth and proof_value_predicate_valid(known, &engine)
+            and proof_bytes_match_guard(guard, known, 128, &engine) != 0 {
+            return true
+        }
+        at = at + 1
+    }
+    if kind == 1 or kind >= 30 and kind <= 35 {
+        return proof_establish_atomic(flow, guard, truth, engine)
+    }
+    false
+}
+
+// Keep ordinary replay first. If it exhausts its budget on a frame guard,
+// check the individual required facts without splitting unrelated choices.
+function proof_frame_guard(
+    guard: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    let prior = engine[PROOF_FAILURE_KIND]
+    if guard == 0 or proof_establish(flow, guard, true, engine) { return true }
+    if (prior != 0 and prior != PROOF_BUDGET_FAILURE) or engine[PROOF_FAILURE_KIND] != PROOF_BUDGET_FAILURE {
+        return false
+    }
+    let mutable remaining: [UnsignedWord; 1] = [128]
+    if proof_frame_guard_parts(guard, true, &mutable remaining, flow, engine) == false { return false }
+    engine[PROOF_FAILURE_KIND] = prior
+    true
+}
+
+// Each edge must preserve the whole requested interval at the same
+// coordinates. Older whole-owner checks keep their exact-start rule.
+function proof_elements_connected(
+    range: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), read(engine), write(engine) } {
+    let count = flow[proof_bytes_facts(flow)]
+    if count > PROOF_BYTES_FLOW_CAPACITY { return false }
+    let frame = proof_element_frame_kind(range.kind)
+    if frame and proof_bytes_compare(30, range.start, range.offset, flow, engine) == false { return false }
+    let mutable reached: [UnsignedWord; PROOF_ELEMENTS_VISIT_CAPACITY] = [0; PROOF_ELEMENTS_VISIT_CAPACITY]
+    reached[0] = range.destination
+    let mutable pending: UnsignedWord = 1
+    let mutable next: UnsignedWord = 0
+    while next < pending {
+        let current = reached[next]
+        let mutable i: UnsignedWord = 1
+        while i <= count {
+            let known = proof_bytes_fact(flow[proof_bytes_facts(flow) + i], &engine)
+            let neighbor = if known.destination == current { known.source }
+                else if known.source == current { known.destination } else { 0 }
+            if (known.kind == PROOF_RANGE_ELEMENTS
+                    or frame and proof_element_frame_kind(known.kind))
+                and neighbor != 0 and neighbor != current
+            {
+                let mutable checked: UnsignedWord = 0
+                while checked < pending and reached[checked] != neighbor { checked = checked + 1 }
+                if checked == pending and proof_frame_guard(known.guard, flow, engine)
+                    and proof_elements_cover(&known, range, flow, engine)
+                {
+                    if neighbor == range.source { return true }
+                    if pending > count { return false }
+                    reached[pending] = neighbor
+                    pending = pending + 1
+                }
+            }
+            i = i + 1
+        }
+        next = next + 1
+    }
+    false
+}
+
+function proof_elements_cover(
+    known: &ProofByteRange, requested: &ProofByteRange,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(known), read(requested), read(flow), read(engine), write(engine) } {
+    if proof_element_frame_kind(requested.kind) {
+        let relative = proof_term_arithmetic(21, requested.start, known.start, engine)
+        return proof_bytes_compare(30, known.start, known.offset, flow, engine)
+            and proof_bytes_bounds(relative, requested.length, known.length, flow, engine)
+    }
+    proof_bytes_compare(30, known.start, requested.start, flow, engine)
+        and proof_bytes_compare(30, known.offset, requested.offset, flow, engine)
+        and proof_bytes_compare(35, known.length, requested.length, flow, engine)
+}
+
+// A checked no-write frame identifies the current bytes of the original
+// mutable slice parameter with its entry bytes at the same index.
+function proof_unchanged_byte_window(
+    left: UnsignedWord, right: UnsignedWord, range: &ProofByteRange,
+    parser: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(range), read(parser), read(flow), read(engine), write(engine) } {
+    if flow[PROOF_TRACK_UNCHANGED] == 0 { return false }
+    let left_row = proof_node_row(parser, left)
+    let right_row = proof_node_row(parser, right)
+    let left_mode = parser[left_row + 2]
+    let right_mode = parser[right_row + 2]
+    if (left_mode == 0 and right_mode == 1 or left_mode == 1 and right_mode == 0) == false { return false }
+    let slot = parser[left_row + 1]
+    if slot != parser[right_row + 1]
+        or flow[PROOF_LOCAL_BASE + slot] != flow[proof_entry_base(flow) + slot] { return false }
+    let signature = function_record(flow[7])
+    let mutable offset: UnsignedWord = 0
+    let mutable parameter: UnsignedWord = 0
+    while parameter < parser[signature + 1] {
+        let ty = parser[signature + 8 + parameter]
+        if offset == slot and ty == slice_code(8, true) {
+            let unchanged = proof_as_predicate(proof_unchanged_value(flow, parameter, false, engine), engine)
+            return unchanged != 0 and proof_establish(flow, unchanged, true, engine)
+                and proof_bytes_compare(30, range.start, range.offset, flow, engine)
+        }
+        offset = offset + value_words(ty)
+        parameter = parameter + 1
+    }
+    false
+}
+
+function proof_bytes_condition(
+    node: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let row = proof_node_row(parser, node)
+    let window = proof_node_row(parser, parser[row + 1])
+    let saved = flow[3]
+    if guard != 0 and proof_fact(flow, guard, true) == false { return false }
+    let start = proof_expression(parser[window + 2], parser, &flow, engine, false)
+    let offset = proof_expression(parser[row + 2], parser, &flow, engine, false)
+    let length = proof_expression(parser[row + 3], parser, &flow, engine, false)
+    flow[3] = saved
+    if start == 0 or offset == 0 or length == 0 { return false }
+    let destination = proof_owner_window(parser[window + 1], start, parser, flow, engine)
+    let source = proof_owner_window(parser[window + 3], offset, parser, flow, engine)
+    let tracked = destination.content != 0 and destination.start != 0 and source.content != 0 and source.start != 0
+    let range = ProofByteRange {
+        destination: destination.content, start: destination.start,
+        source: source.content, offset: source.start, length: length, kind: PROOF_RANGE_BYTES, guard: guard,
+    }
+    if guard != 0 {
+        return proof_bytes_assume_bounds(start, length, destination.extent, guard, flow, engine)
+            and proof_bytes_assume_bounds(offset, length, source.extent, guard, flow, engine)
+            and (tracked == false or proof_bytes_add(&range, flow, engine))
+    }
+    if proof_bytes_bounds(start, length, destination.extent, &flow, engine) == false
+        or proof_bytes_bounds(offset, length, source.extent, &flow, engine) == false { return false }
+    if tracked == false { return proof_bytes_compare(30, length, proof_term_constant(0, engine), &flow, engine) }
+    if proof_bytes_known(&range, &flow, engine)
+        or proof_fixed_fold_transport(&range, 8, &flow, engine)
+        or proof_block_histories_equal(&range, 8, &flow, engine)
+        or proof_computed_results_equal(&range, &flow, engine) { return true }
+    // Both bounds have established nonnegative length. The empty case is
+    // vacuous, so the remaining byte equality can be checked under length > 0.
+    let positive = proof_compare(32, proof_term_constant(0, engine), length, engine)
+    if proof_establish_atomic(&flow, positive, true, engine) {
+        return proof_adjacent_bytes_known(&range, &flow, engine)
+            or proof_byte_frame_holds(&range, PROOF_RANGE_BYTES, &flow, engine)
+            or proof_join_byte_ranges(&range, &flow, engine)
+            or proof_unchanged_byte_window(parser[window + 1], parser[window + 3], &range, parser, &flow, engine)
+    }
+    let previous = flow[3]
+    let holds = proof_fact(flow, positive, true) and (proof_bytes_known(&range, &flow, engine)
+            or proof_adjacent_bytes_known(&range, &flow, engine)
+            or proof_byte_frame_holds(&range, PROOF_RANGE_BYTES, &flow, engine)
+            or proof_join_byte_ranges(&range, &flow, engine))
+    flow[3] = previous
+    holds or proof_unchanged_byte_window(parser[window + 1], parser[window + 3], &range, parser, &flow, engine)
+}
+
+function proof_owner_window(
+    operand: UnsignedWord, index: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> ProofByteWindow effects { read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let window = proof_bytes_window(operand, index, parser, &flow, engine)
+    if window.content != 0 { return window }
+    let row = proof_node_row(parser, operand)
+    let mode = parser[row + 2]
+    if mode == PROOF_FILE_IMAGE_MODE or mode == PROOF_CAPTURE_BYTES_MODE { return window }
+    if mode >= PROOF_INLINE_OWNED and mode <= PROOF_INLINE_BORROWED + 1 { return window }
+    let base = if mode == 2 { proof_result_base(&flow) } else if mode == 1 { proof_entry_base(&flow) } else { PROOF_LOCAL_BASE }
+    let frame = if mode == 2 { MAX_AGGREGATE_WORDS } else { proof_frame_words(&flow) }
+    let slot = proof_resolve_slot(parser[row + 1], base, frame, &flow)
+    if slot >= frame - 1 { return window }
+    let raw = flow[base + slot]
+    let root = if mode == 2 { proof_storage_origin(raw, flow, engine) }
+        else { proof_find_storage_origin(raw, &engine) }
+    let address = proof_bytes_address(root, index, &flow, engine, mode == 1)
+    ProofByteWindow { content: address.root, start: address.index, extent: window.extent }
+}
+
+record ProofBacking {
+    root: UnsignedWord,
+    capacity: UnsignedWord,
+}
+
+function proof_allocation_operand(
+    operand: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> ProofBacking effects { read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let row = proof_node_row(parser, operand)
+    let mode = parser[row + 2]
+    let base = if mode == 2 { proof_result_base(&flow) } else if mode == 1 { proof_entry_base(&flow) } else { PROOF_LOCAL_BASE }
+    let frame = if mode == 2 { MAX_AGGREGATE_WORDS } else { proof_frame_words(&flow) }
+    let resolved = proof_resolve_slot(parser[row + 1], base, frame, &flow)
+    if resolved >= frame or frame - resolved < 3 { return ProofBacking { root: 0, capacity: 0 } }
+    let slot = base + resolved
+    let raw = flow[slot]
+    let root = if proof_bytes_root(raw) { raw } else { proof_storage_origin(raw, flow, engine) }
+    ProofBacking { root: root, capacity: flow[slot + 2] }
+}
+
+function proof_allocation_condition(
+    node: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let row = proof_node_row(parser, node)
+    let left = proof_allocation_operand(parser[row + 1], parser, flow, engine)
+    let right = proof_allocation_operand(parser[row + 2], parser, flow, engine)
+    let zero = proof_term_constant(0, engine)
+    if left.root != 0 and right.root != 0 {
+        if left.root == right.root { return true }
+        // Roots and content versions occupy disjoint ID ranges. An allocation
+        // edge has a fixed length of one, even for an empty initialized prefix.
+        let identity = ProofByteRange {
+            destination: left.root, start: zero, source: right.root, offset: zero,
+            length: proof_term_constant(1, engine), kind: PROOF_RANGE_ELEMENTS, guard: guard,
+        }
+        if guard != 0 { return proof_bytes_add(&identity, flow, engine) }
+        if proof_elements_connected(&identity, &flow, engine) { return true }
+    }
+    guard != 0 or (proof_bytes_compare(30, left.capacity, zero, &flow, engine)
+            and proof_bytes_compare(30, right.capacity, zero, &flow, engine))
+}
+
+function proof_elements_condition(
+    node: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let row = proof_node_row(parser, node)
+    let zero = proof_term_constant(0, engine)
+    let left = proof_owner_window(parser[row + 1], zero, parser, flow, engine)
+    let right = proof_owner_window(parser[row + 2], zero, parser, flow, engine)
+    if left.extent == 0 or right.extent == 0 { return false }
+    let tracked = left.content != 0 and right.content != 0
+    let range = ProofByteRange {
+        destination: left.content, start: left.start, source: right.content, offset: right.start,
+        length: left.extent, kind: PROOF_RANGE_ELEMENTS, guard: guard,
+    }
+    if guard != 0 { return tracked == false or proof_bytes_add(&range, flow, engine) }
+    proof_bytes_compare(30, left.extent, right.extent, &flow, engine)
+        and (if tracked { proof_bytes_known(&range, &flow, engine) }
+            else { proof_bytes_compare(30, left.extent, zero, &flow, engine) })
+}
+
+function proof_elements_range_condition(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let mapped = parser[row] == PROOF_MAPPED_ELEMENTS
+    if mapped and engine[PROOF_MAP_TRACK] == 0 { return guard != 0 }
+    let window = proof_node_row(parser, parser[row + 1])
+    let saved = flow[3]
+    if guard != 0 and proof_fact(flow, guard, true) == false { return false }
+    let start = proof_expression(parser[window + 2], parser, &flow, engine, false)
+    let count = proof_expression(parser[row + 2], parser, &flow, engine, false)
+    let operation = if mapped { proof_map_clause_operation(parser[row + 3], parser, &flow, engine) } else { 0 }
+    flow[3] = saved
+    if start == 0 or count == 0 or mapped and operation == 0 { return false }
+    let left = proof_owner_window(parser[window + 1], start, parser, flow, engine)
+    let right = proof_owner_window(parser[window + 3], start, parser, flow, engine)
+    let tracked = left.content != 0 and left.start != 0 and right.content != 0 and right.start != 0
+    let element = proof_range_element(parser, parser[proof_node_row(parser, parser[window + 1]) + 3])
+    let range = ProofByteRange {
+        destination: left.content, start: left.start, source: right.content, offset: right.start,
+        length: count, kind: if mapped { operation } else { proof_elements_frame_kind(element) }, guard: guard,
+    }
+    if guard != 0 {
+        // A checked guarantee supplies the covered elements. Its length
+        // bounds need not be duplicated in the caller's scalar facts.
+        return tracked == false or proof_bytes_add(&range, flow, engine)
+    }
+    if proof_bytes_bounds(start, count, left.extent, &flow, engine) == false
+        or proof_bytes_bounds(start, count, right.extent, &flow, engine) == false { return false }
+    if tracked == false { return proof_bytes_compare(30, count, proof_term_constant(0, engine), &flow, engine) }
+    if mapped { return proof_map_holds(&range, element, &flow, engine) }
+    proof_elements_frame_holds(&range, &flow, engine)
+        or proof_fixed_fold_transport(&range, element, &flow, engine)
+        or proof_mutable_results_equal(&range, element, &flow, engine)
+        or proof_block_histories_equal(&range, element, &flow, engine)
+}
+
+function proof_elements_frame_kind(element: UnsignedWord) -> UnsignedWord {
+    if element == 8 { PROOF_RANGE_UNCHANGED_BYTES } else { PROOF_RANGE_UNCHANGED_ELEMENTS }
+}
+
+function proof_elements_frame_holds(
+    requested: &ProofByteRange, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(requested), read(flow), read(engine), write(engine) } {
+    let mutable range = ProofByteRange {
+        destination: requested.destination, start: requested.start, source: requested.source,
+        offset: requested.offset, length: requested.length, kind: requested.kind, guard: requested.guard,
+    }
+    if proof_bytes_known(&range, &flow, engine) { return true }
+    while range.destination >= PROOF_BYTES_VERSION_BASE {
+        let write = proof_sequence_write_row(range.destination)
+        let previous = proof_retained_write_parent(&engine, write, range.destination)
+        if previous == 0 or proof_bytes_disjoint(range.start, range.length, engine[write + 2], engine[write + 3], &flow, engine) == false {
+            return false
+        }
+        range.destination = previous
+        if proof_bytes_known(&range, &flow, engine) { return true }
+    }
+    false
+}
+
+function proof_elements_except_writes(
+    window: &ProofByteWindow, entry: UnsignedWord, exception: UnsignedWord, second: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(window), read(flow), read(engine), write(engine) } {
+    let one = proof_term_constant(1, engine)
+    let zero = proof_term_constant(0, engine)
+    let view_end = proof_term_arithmetic(20, window.start, window.extent, engine)
+    let exception_end = proof_term_arithmetic(20, exception, one, engine)
+    let mutable content = window.content
+    while content > entry {
+        let row = proof_sequence_write_row(content)
+        if engine[row] != content { return false }
+        let previous = if second == 0 { engine[row + 1] } else { proof_retained_write_parent(&engine, row, content) }
+        if previous >= content or previous < entry { return false }
+        let start = engine[row + 2]
+        let length = engine[row + 3]
+        if proof_bytes_compare(30, length, zero, flow, engine) == false {
+            let write_end = proof_term_arithmetic(20, start, length, engine)
+            let before = proof_compare(33, write_end, window.start, engine)
+            let after = proof_compare(33, view_end, start, engine)
+            let excluded = proof_predicate_combine(41, before, after, engine)
+            let begins_inside = proof_compare(33, exception, start, engine)
+            let ends_inside = proof_compare(33, write_end, exception_end, engine)
+            let confined = proof_predicate_combine(40, begins_inside, ends_inside, engine)
+            let allowed = proof_predicate_combine(41, excluded, confined, engine)
+            let either_exception = if second == 0 { allowed } else {
+                let end = proof_term_arithmetic(20, second, one, engine)
+                let starts = proof_compare(33, second, start, engine)
+                let ends = proof_compare(33, write_end, end, engine)
+                proof_predicate_combine(41, allowed, proof_predicate_combine(40, starts, ends, engine), engine)
+            }
+            if proof_establish(flow, either_exception, true, engine) == false { return false }
+        }
+        content = previous
+    }
+    content == entry
+}
+
+function proof_elements_except_condition(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let slot = parser[row + 1]
+    let entry = proof_entry_base(&flow) + slot
+    let local = PROOF_LOCAL_BASE + slot
+    let pointer = flow[local]
+    let extent = flow[local + 1]
+    if pointer != flow[entry] or proof_term_same(extent, flow[entry + 1], &engine) == false { return false }
+    let saved = flow[3]
+    if guard != 0 and proof_fact(flow, guard, true) == false { return false }
+    let index = proof_expression(parser[row + 2], parser, &flow, engine, false)
+    let second_node = parser[row + 3]
+    let second = if second_node == 0 { 0 } else { proof_expression(second_node, parser, &flow, engine, false) }
+    flow[3] = saved
+    if index == 0 or second_node != 0 and second == 0 { return false }
+    let zero = proof_term_constant(0, engine)
+    let one = proof_term_constant(1, engine)
+    let address = proof_sequence_address(pointer, zero, engine)
+    let tracked = proof_bytes_root(address.root) and address.index != 0
+    if guard == 0 and (tracked == false or proof_bytes_bounds(index, one, extent, &flow, engine) == false) {
+        return false
+    }
+    if guard != 0 {
+        if proof_bytes_assume_bounds(index, one, extent, guard, flow, engine) == false { return false }
+    }
+    if second != 0 {
+        let ordered = proof_compare(32, index, second, engine)
+        if guard == 0 {
+            if proof_establish(&flow, ordered, true, engine) == false
+                or proof_bytes_bounds(second, one, extent, &flow, engine) == false { return false }
+        } else {
+            let guarded = proof_predicate_combine(41, proof_predicate_negate(guard, engine), ordered, engine)
+            if proof_fact(flow, guarded, true) == false
+                or proof_bytes_assume_bounds(second, one, extent, guard, flow, engine) == false { return false }
+        }
+    }
+    if tracked == false { return true }
+    let root = address.root - PROOF_BYTES_ROOT_BASE
+    let current = flow[proof_bytes_current(&flow) + root]
+    let original = flow[proof_bytes_entry(&flow) + root]
+    if original < PROOF_BYTES_VERSION_BASE or current < original { return false }
+    if current == original { return true }
+    let excluded = proof_term_arithmetic(20, address.index, index, engine)
+    if guard == 0 {
+        let window = ProofByteWindow { content: current, start: address.index, extent: extent }
+        let other = if second == 0 { 0 } else { proof_term_arithmetic(20, address.index, second, engine) }
+        if second != 0 and other == 0 { return false }
+        if proof_elements_except_writes(&window, original, excluded, other, &flow, engine) { return true }
+    }
+    let next = proof_term_arithmetic(20, if second == 0 { index } else { second }, one, engine)
+    let suffix_start = proof_term_arithmetic(20, address.index, next, engine)
+    let suffix_length = proof_term_arithmetic(21, extent, next, engine)
+    if suffix_start == 0 or suffix_length == 0 { return false }
+    let prefix = ProofByteRange {
+        destination: current, start: address.index, source: original, offset: address.index,
+        length: index, kind: PROOF_RANGE_UNCHANGED_ELEMENTS, guard: guard,
+    }
+    let suffix = ProofByteRange {
+        destination: current, start: suffix_start, source: original, offset: suffix_start,
+        length: suffix_length, kind: PROOF_RANGE_UNCHANGED_ELEMENTS, guard: guard,
+    }
+    if second != 0 {
+        let begin = proof_term_arithmetic(20, excluded, one, engine)
+        let count = proof_term_arithmetic(21, proof_term_arithmetic(21, second, index, engine), one, engine)
+        if begin == 0 or count == 0 { return false }
+        let middle = ProofByteRange {
+            destination: current, start: begin, source: original, offset: begin,
+            length: count, kind: PROOF_RANGE_UNCHANGED_ELEMENTS, guard: guard,
+        }
+        if proof_elements_except_range(&middle, flow, engine) == false { return false }
+    }
+    proof_elements_except_range(&prefix, flow, engine) and proof_elements_except_range(&suffix, flow, engine)
+}
+
+function proof_elements_except_range(
+    range: &ProofByteRange, flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), write(flow), read(engine), write(engine) } {
+    if range.guard != 0 { return proof_bytes_add(range, flow, engine) }
+    // A checked callee may supply the frame as ranges instead of exposing
+    // its individual writes. These ranges cover every non-excluded index.
+    proof_elements_frame_holds(range, &flow, engine)
+}
+
+// These edges preserve an entire element at the same absolute index on
+// one backing. Only a covered edge to an older version can forward a read.
+function proof_element_frame_parent(
+    content: UnsignedWord, index: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], &engine)
+        if (proof_element_frame_kind(known.kind) or known.kind == PROOF_RANGE_ELEMENTS)
+            and known.destination == content and known.source >= PROOF_BYTES_VERSION_BASE and known.source < content
+            and (known.guard == 0 or proof_establish_atomic(flow, known.guard, true, engine)
+                    or proof_establish(flow, known.guard, true, engine))
+            and proof_term_same(known.start, known.offset, &engine)
+        {
+            let end = proof_term_arithmetic(20, known.start, known.length, engine)
+            let upper = proof_compare(32, index, end, engine)
+            let relative = proof_term_arithmetic(21, index, known.start, engine)
+            if proof_establish_atomic(flow, upper, true, engine) or proof_establish(flow, upper, true, engine) {
+                let one = proof_term_constant(1, engine)
+                let before_start = proof_term_arithmetic(21, known.start, one, engine)
+                let lower = proof_compare(32, before_start, index, engine)
+                if proof_term_nonnegative(relative, &engine) or proof_establish_atomic(flow, lower, true, engine)
+                    or proof_establish(flow, lower, true, engine) {
+                    return known.source
+                }
+            }
+        }
+        i = i - 1
+    }
+    0
+}
+
+// A zero guard checks a formula. Importing a callee guarantee or a checked
+// invariant records its facts under the guard of the corresponding arm.
+function proof_assume_contents(
+    node: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    if node == 0 { return true }
+    let guard = proof_predicate_constant(true, engine)
+    guard != 0 and proof_bytes_formula(node, parser, flow, engine, guard)
+}
+
+function proof_bytes_formula(
+    node: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    if engine.len <= PROOF_BYTES_FORMULA_DEPTH or engine[PROOF_BYTES_FORMULA_DEPTH] >= 96 {
+        proof_budget_exhausted(engine);
+        return false
+    }
+    engine[PROOF_BYTES_FORMULA_DEPTH] = engine[PROOF_BYTES_FORMULA_DEPTH] + 1
+    let result = proof_bytes_formula_inner(node, parser, flow, engine, guard)
+    engine[PROOF_BYTES_FORMULA_DEPTH] = engine[PROOF_BYTES_FORMULA_DEPTH] - 1
+    result
+}
+
+function proof_bytes_formula_inner(
+    node: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    if node == 0 { return true }
+    let row = proof_node_row(parser, node)
+    let operation = parser[row]
+    if operation == PROOF_BLOCK_DIGEST { return proof_block_digest_formula(row, parser, flow, engine, guard) }
+    if operation == PROOF_BLOCK_HISTORY { return proof_block_history_formula(row, parser, flow, engine, guard) }
+    if operation == PROOF_COMPUTED_BYTES {
+        return proof_audit_allows(engine, PROOF_AUDIT_UNSUPPORTED)
+            and proof_computed_bytes_formula(row, parser, flow, engine, guard)
+    }
+    if operation == PROOF_OPAQUE_MODEL { return proof_opaque_model_formula(row, parser, flow, engine, guard) }
+    if operation == PROOF_ESCAPED_PREFIX { return proof_escaped_prefix_formula(row, parser, flow, engine, guard) }
+    if operation == PROOF_BYTE_PATTERN_ABSENT { return proof_byte_pattern_formula(row, parser, flow, engine, guard) }
+    if operation == PROOF_RADIX_FITS { return proof_radix_fit_formula(row, parser, flow, engine, guard) }
+    if operation == PROOF_LEX_WITNESS { return proof_lex_witness_formula(row, parser, flow, engine, guard) }
+    if operation == PROOF_ALLOCATION_REJECTED {
+        return proof_allocation_rejected_formula(row, parser, flow, engine, guard)
+    }
+    if proof_chain_operation(operation) { return proof_chain_formula(row, parser, flow, engine, guard) }
+    if proof_probe_operation(operation) {
+        return proof_probe_formula(row, parser, flow, engine, guard)
+    }
+    if operation == PROOF_PROBE_VACANCY {
+        return proof_probe_vacancy_formula(row, parser, flow, engine, guard)
+    }
+    if operation == PROOF_RADIX_FOLD {
+        return proof_fold_formula(row, parser, flow, engine, guard)
+    }
+    if operation == PROOF_RADIX_FOLD_PAIR {
+        return proof_fold_pair_formula(row, parser, flow, engine, guard)
+    }
+    if proof_logic_operation(operation) {
+        return proof_logic_formula(row, parser, flow, engine, guard)
+    }
+    if proof_ranked_directive(operation) { return proof_ranked_directive_check(row, parser, flow, engine, guard, guard != 0) }
+    if operation == PROOF_LEMMA_APPLICATION {
+        let empty: [UnsignedWord; 1] = [0]
+        return proof_logic_using(row, parser, flow, engine, &empty[0..0], guard)
+    }
+    if operation == PROOF_PREFIX_ALL {
+        if guard == 0 and proof_logic_prefix_claim(row, parser, &flow, engine, guard) != 0 { return true }
+        if parser[row + 3] == PROOF_PREFIX_FRAMED_RADIX { return proof_fold_prefix_formula(row, parser, flow, engine, guard) }
+        return proof_prefix_formula(row, parser, flow, engine, guard)
+    }
+    if operation == PROOF_PREFIX_INSTANTIATE {
+        let universal = proof_node_row(parser, parser[row + 1])
+        let known = proof_logic_prefix_claim(universal, parser, &flow, engine, guard)
+        if known != 0 { return proof_logic_prefix_instance(known, parser[row + 2], parser, flow, engine, guard) }
+        if parser[universal + 3] == PROOF_PREFIX_FRAMED_RADIX {
+            return proof_fold_prefix_instance(row, parser, flow, engine, guard)
+        }
+        return proof_prefix_instance(row, parser, flow, engine, guard)
+    }
+    if operation == PROOF_BYTES_EQUAL { return proof_bytes_condition(node, parser, flow, engine, guard) }
+    if operation == PROOF_ELEMENTS_EQUAL { return proof_elements_condition(node, parser, flow, engine, guard) }
+    if operation == PROOF_ELEMENTS_RANGE or operation == PROOF_MAPPED_ELEMENTS {
+        return proof_elements_range_condition(row, parser, flow, engine, guard)
+    }
+    if operation == PROOF_STORED_ELEMENT { return proof_stored_element(row, parser, flow, engine, guard) }
+    if operation == PROOF_SAME_ELEMENT_VALUE { return proof_same_element_value(row, parser, flow, engine, guard) }
+    if operation == PROOF_ELEMENTS_EXCEPT { return proof_elements_except_condition(row, parser, flow, engine, guard) }
+    if operation == PROOF_PAIR_SUM or operation == PROOF_PAIR_SUM_AT {
+        return proof_pair_sum_formula(row, parser, flow, engine, guard)
+    }
+    if operation == PROOF_PAIR_TRANSPOSED or operation == PROOF_PAIR_PERMUTED {
+        return proof_pair_formula(row, parser, flow, engine, guard)
+    }
+    if operation == PROOF_ALLOCATION_EQUAL { return proof_allocation_condition(node, parser, flow, engine, guard) }
+    if operation == PROOF_BYTES_AND {
+        return proof_bytes_formula(parser[row + 1], parser, flow, engine, guard)
+            and proof_bytes_formula(parser[row + 2], parser, flow, engine, guard)
+    }
+    if operation != PROOF_BYTES_IF { return true }
+    let saved = flow[3]
+    if guard != 0 and proof_fact(flow, guard, true) == false { return false }
+    let value = proof_expression(parser[row + 1], parser, &flow, engine, false)
+    let predicate = proof_as_predicate(value, engine)
+    if predicate == 0 { return false }
+    let yes_known = proof_establish(&flow, predicate, true, engine)
+    let no_known = yes_known == false and proof_establish(&flow, predicate, false, engine)
+    flow[3] = saved
+    if yes_known { return proof_bytes_formula(parser[row + 2], parser, flow, engine, guard) }
+    if no_known { return proof_bytes_formula(parser[row + 3], parser, flow, engine, guard) }
+    if guard != 0 {
+        let yes = proof_predicate_combine(40, guard, predicate, engine)
+        let no = proof_predicate_combine(40, guard, proof_predicate_negate(predicate, engine), engine)
+        return yes != 0 and no != 0 and proof_bytes_formula(parser[row + 2], parser, flow, engine, yes)
+            and proof_bytes_formula(parser[row + 3], parser, flow, engine, no)
+    }
+    let mutable arm = match proof_clone_flow(&flow) {
+        Success(region) => region,
+        Error(_) => { engine[PROOF_FAILURE_KIND] = 41; return false },
+    }
+    defer release_storage(arm)
+    if proof_fact(&mutable arm, predicate, true) == false
+        or proof_bytes_formula(parser[row + 2], parser, &mutable arm, engine, 0) == false
+    { return false }
+    arm[3] = flow[3]
+    proof_fact(&mutable arm, predicate, false)
+        and proof_bytes_formula(parser[row + 3], parser, &mutable arm, engine, 0)
+}
+
+// Reuse an observation at a provably identical subscript in this version.
+// The equality is local to this proof path, so do not cache it as an alias.
+function proof_equivalent_result_point(
+    pointer: UnsignedWord, index: UnsignedWord, bits: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    if flow[PROOF_TRACK_READS] == 0 { return 0 }
+    let address = proof_bytes_address(pointer, index, flow, engine, false)
+    proof_equivalent_sequence_point(address.root, address.index, bits, flow, engine)
+}
+
+function proof_equivalent_sequence_point(
+    content: UnsignedWord, index: UnsignedWord, bits: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    if content < PROOF_IMMUTABLE_SEQUENCE_BASE or index == 0 { return 0 }
+    let known = proof_observed_sequence(content, index, bits, &engine)
+    if known != 0 { return known }
+    proof_first_sequence_observation(content, index, bits, flow, engine)
+}
+
+function proof_first_sequence_observation(
+    content: UnsignedWord, index: UnsignedWord, bits: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    if content < PROOF_IMMUTABLE_SEQUENCE_BASE or index == 0 { return 0 }
+    let count = engine[PROOF_SEQUENCE_START]
+    if count > PROOF_SEQUENCE_CAPACITY { return 0 }
+    let mutable slot: UnsignedWord = 0
+    while slot < count {
+        let row = PROOF_SEQUENCE_START + 1 + 4 * slot
+        if engine[row] == content and engine[row + 2] == bits
+            and proof_bytes_compare(30, index, engine[row + 1], flow, engine) {
+            return engine[row + 3]
+        }
+        slot = slot + 1
+    }
+    0
+}
+
+function proof_bytes_read(
+    pointer: UnsignedWord, index: UnsignedWord, bits: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, snapshot: Bool,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    if flow[PROOF_TRACK_BYTES] == 0 or (bits != 8 and flow[PROOF_TRACK_READS] == 0) {
+        return proof_read_sequence(pointer, index, bits, engine)
+    }
+    let mutable address = proof_bytes_address(pointer, index, flow, engine, snapshot)
+    if address.root == 0 { return proof_read_sequence(pointer, index, bits, engine) }
+    if flow[PROOF_TRACK_READS] != 0 and address.root >= PROOF_BYTES_VERSION_BASE {
+        let mutable parent = proof_element_frame_parent(address.root, address.index, flow, engine)
+        while parent != 0 {
+            address.root = parent
+            parent = proof_element_frame_parent(address.root, address.index, flow, engine)
+        }
+        let observed = proof_observed_sequence(address.root, address.index, bits, &engine)
+        if observed != 0 { return observed }
+        let stored = proof_read_sequence_write(address, bits, flow, engine)
+        if stored != 0 { return stored }
+        let one = proof_term_constant(1, engine)
+        while address.root >= PROOF_BYTES_VERSION_BASE {
+            let row = proof_sequence_write_row(address.root)
+            let previous = proof_retained_write_parent(&engine, row, address.root)
+            if previous == 0
+                or proof_bytes_disjoint(address.index, one, engine[row + 2], engine[row + 3], flow, engine) == false
+            { return proof_read_sequence(address.root, address.index, bits, engine) }
+            // A new observation belongs to the oldest version justified by
+            // these spans. Keep path-specific aliases out of the cache.
+            address.root = previous
+            let earlier = proof_observed_sequence(address.root, address.index, bits, &engine)
+            if earlier != 0 { return earlier }
+        }
+    }
+    proof_read_sequence(address.root, address.index, bits, engine)
+}
+
+function proof_read_sequence_write(
+    address: SequenceAddress, bits: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    let mutable content = address.root
+    let mutable value: UnsignedWord = 0
+    while content >= PROOF_BYTES_VERSION_BASE and value == 0 {
+        let row = proof_sequence_write_row(content)
+        let previous = proof_retained_write_parent(&engine, row, content)
+        if previous == 0 { return 0 }
+        value = proof_sequence_written_value(content, address.index, bits, &engine)
+        if value == 0 { content = previous }
+    }
+    if value == 0 { return 0 }
+
+    // The first pass checked the identity and age of each retained edge.
+    // Check the spans on that same path before reusing the candidate.
+    let mutable current = address.root
+    let one = proof_term_constant(1, engine)
+    while current != content {
+        let row = proof_sequence_write_row(current)
+        if proof_bytes_disjoint(address.index, one, engine[row + 2], engine[row + 3], flow, engine) == false {
+            return 0
+        }
+        current = engine[row + 1]
+    }
+    value
+}
+
+function proof_bytes_store_origin(
+    content_id: UnsignedWord, index: UnsignedWord, value: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    let count = engine[PROOF_SEQUENCE_START]
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let row = PROOF_SEQUENCE_START + 1 + 4 * i
+        if engine[row + 2] == 8 and proof_term_same(engine[row + 3], value, &engine) {
+            let range = ProofByteRange {
+                destination: content_id, start: index, source: engine[row],
+                offset: engine[row + 1], length: proof_term_constant(1, engine), kind: PROOF_RANGE_BYTES, guard: 0,
+            }
+            return proof_bytes_add(&range, flow, engine)
+        }
+        i = i + 1
+    }
+    true
+}
+
+function proof_bytes_store_fact(
+    known: &ProofByteRange, index: UnsignedWord, value: UnsignedWord, content_id: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(known), read(flow), write(flow), read(engine), write(engine) } {
+    let end = proof_term_arithmetic(20, known.start, known.length, engine)
+    let mutable length = known.length
+    if proof_bytes_compare(30, index, end, &flow, engine) {
+        let source = proof_term_arithmetic(20, known.offset, known.length, engine)
+        let expected = proof_read_sequence(known.source, source, 8, engine)
+        if proof_bytes_compare(30, value, expected, &flow, engine) {
+            length = proof_term_arithmetic(20, known.length, proof_term_constant(1, engine), engine)
+        }
+    } else if proof_bytes_compare(32, index, known.start, &flow, engine) == false
+        and proof_bytes_compare(35, index, end, &flow, engine) == false
+    { return true };
+    if length == 0 { return false }
+    let next = ProofByteRange {
+        destination: content_id, start: known.start, source: known.source, offset: known.offset, length: length,
+        kind: PROOF_RANGE_BYTES, guard: known.guard,
+    }
+    proof_bytes_add(&next, flow, engine)
+}
+
+function proof_sequence_store(
+    address: SequenceAddress, bits: UnsignedWord, value: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>, exact_byte: Bool,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    let track_reads = flow[PROOF_TRACK_READS] != 0
+    if flow[PROOF_TRACK_BYTES] == 0 or (bits != 8 and track_reads == false) { return true }
+    if proof_bytes_root(address.root) == false {
+        proof_bytes_havoc_all(flow, engine)
+        return true
+    }
+    let slot = proof_bytes_current(&flow) + address.root - PROOF_BYTES_ROOT_BASE
+    let previous = flow[slot]
+    if address.index == 0 or previous == 0 { return false }
+    let track_value = track_reads and integer_type(bits)
+    let mutable known_value: UnsignedWord = 0
+    if track_value and exact_byte == false {
+        known_value = proof_observed_sequence(previous, address.index, bits, &engine)
+        if known_value == 0 {
+            let prior = SequenceAddress { root: previous, index: address.index }
+            known_value = proof_read_sequence_write(prior, bits, &flow, engine)
+        }
+    }
+    let identical = known_value != 0 and proof_bytes_compare(30, known_value, value, &flow, engine)
+    let one = proof_term_constant(1, engine)
+    if bits != 8 {
+        if identical { return true }
+        if proof_bytes_call_span(address, one, flow, engine) == false { return false }
+        if track_value {
+            proof_record_sequence_write(flow[slot], previous, address.index, one, bits, value, engine)
+        }
+        return true
+    }
+    let content_id = if identical { previous } else { proof_bytes_version(engine) }
+    if identical == false {
+        if proof_publish_write_version(flow, slot, content_id) == false { return false }
+        if proof_preserve_disjoint_reads(previous, content_id, address.index, one, &flow, engine) == false {
+            return false
+        }
+        if track_value {
+            proof_record_sequence_write(content_id, previous, address.index, one, bits, value, engine)
+        }
+    }
+    let count = flow[proof_bytes_facts(&flow)]
+    let mutable i: UnsignedWord = 1
+    while i <= count {
+        let known = proof_bytes_fact(flow[proof_bytes_facts(&flow) + i], &engine)
+        if known.kind == PROOF_RANGE_BYTES and known.destination == previous
+            and proof_bytes_store_fact(&known, address.index, value, content_id, flow, engine) == false {
+            return false
+        }
+        if content_id != previous {
+            if proof_map_range(known.kind) {
+                if proof_transfer_disjoint_range(&known, previous, content_id, address.index, one, flow, engine) == false {
+                    return false
+                }
+            } else if known.destination == previous and (known.kind >= 30 or proof_element_frame_kind(known.kind))
+                and proof_range_destination_after_write(&known, content_id, address.index, one, flow, engine) == false {
+                return false
+            };
+        }
+        i = i + 1
+    }
+    proof_bytes_store_origin(content_id, address.index, value, flow, engine)
+        and (exact_byte == false or proof_remember_sequence(content_id, address.index, bits, value, engine))
+}
+
+function proof_bytes_disjoint(
+    first: UnsignedWord, first_length: UnsignedWord, second: UnsignedWord, second_length: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    let first_end = proof_term_arithmetic(20, first, first_length, engine)
+    if proof_bytes_compare(33, first_end, second, flow, engine) { return true }
+    let second_end = proof_term_arithmetic(20, second, second_length, engine)
+    proof_bytes_compare(33, second_end, first, flow, engine)
+}
+
+// Each recorded read denotes one element, and the write span uses indices
+// relative to the same backing storage. Only disjoint observations survive.
+function proof_preserve_disjoint_reads(
+    previous: UnsignedWord, current: UnsignedWord, start: UnsignedWord, length: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    if flow[PROOF_TRACK_READS] == 0 { return true }
+    let count = engine[PROOF_SEQUENCE_START]
+    let one = proof_term_constant(1, engine)
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let row = PROOF_SEQUENCE_START + 1 + 4 * i
+        if engine[row] == previous and engine[row + 2] < PROOF_RECORD_FIELD_STRIDE {
+            let index = engine[row + 1]
+            if proof_bytes_disjoint(index, one, start, length, flow, engine) {
+                let ty = engine[row + 2]
+                let value = engine[row + 3]
+                if proof_remember_sequence(current, index, ty, value, engine) == false { return false }
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+function proof_transfer_disjoint_range(
+    known: &ProofByteRange, previous: UnsignedWord, content: UnsignedWord, at: UnsignedWord, length: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(known), read(flow), write(flow), read(engine), write(engine) } {
+    let changes_destination = known.destination == previous
+    let changes_source = known.source == previous
+    if changes_destination == false and changes_source == false { return true }
+    if changes_destination and proof_bytes_disjoint(known.start, known.length, at, length, &flow, engine) == false
+        or changes_source and proof_bytes_disjoint(known.offset, known.length, at, length, &flow, engine) == false {
+        return true
+    }
+    // Keep one original endpoint of a reflexive range. The write left
+    // the elements in this interval unchanged.
+    let snapshot = changes_destination and changes_source and proof_term_same(known.start, known.offset, &engine)
+    let next = ProofByteRange {
+        destination: if changes_destination { content } else { known.destination },
+        start: known.start, source: if changes_source and snapshot == false { content } else { known.source },
+        offset: known.offset, length: known.length, kind: known.kind, guard: known.guard,
+    }
+    proof_bytes_add(&next, flow, engine)
+}
+
+function proof_bytes_call_span(
+    address: SequenceAddress, length: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    let slot = proof_bytes_current(&flow) + address.root - PROOF_BYTES_ROOT_BASE
+    let previous = flow[slot]
+    if address.index == 0 or length == 0 or previous == 0 { return false }
+    let content_id = proof_bytes_version(engine)
+    if proof_publish_write_version(flow, slot, content_id) == false { return false }
+    if proof_preserve_disjoint_reads(previous, content_id, address.index, length, &flow, engine) == false { return false }
+    if flow[PROOF_TRACK_READS] != 0 or flow[PROOF_TRACK_RECORDS] != 0 {
+        proof_record_sequence_write(content_id, previous, address.index, length, 0, 0, engine)
+    }
+    let count = flow[proof_bytes_facts(&flow)]
+    let mutable i: UnsignedWord = 1
+    while i <= count {
+        let known = proof_bytes_fact(flow[proof_bytes_facts(&flow) + i], &engine)
+        let changes_destination = known.destination == previous
+        if known.kind <= PROOF_RANGE_ELEMENTS or proof_map_range(known.kind) {
+            if proof_transfer_disjoint_range(&known, previous, content_id, address.index, length, flow, engine) == false {
+                return false
+            }
+        } else if changes_destination and (known.kind >= 30 or proof_element_frame_kind(known.kind))
+            and proof_range_destination_after_write(&known, content_id, address.index, length, flow, engine) == false {
+            return false
+        };
+        i = i + 1
+    }
+    true
+}
+
+function proof_forget_elements_at(
+    address: SequenceAddress, flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    if flow[PROOF_TRACK_READS] == 0 and flow[PROOF_TRACK_RECORDS] == 0 { return true }
+    if proof_bytes_root(address.root) == false {
+        proof_bytes_havoc_all(flow, engine)
+        return true
+    }
+    proof_bytes_call_span(address, proof_term_constant(1, engine), flow, engine)
+}
+
+// The record effect walker handles these frame words. Scalar leaves and
+// payload-free tags cannot reach byte storage through a nested record.
+function proof_scalar_record_type(parser: &Slice<UnsignedWord>, ty: UnsignedWord, depth: UnsignedWord)
+    -> Bool effects { read(parser) }
+{
+    if depth >= 32 or aggregate_type(ty) == false { return false }
+    let id = aggregate_id(ty)
+    if id >= parser[21] or transparent_record(parser, ty) == false { return false }
+    let row = aggregate_layout(parser, id)
+    if parser[row + 4] != 2 { return false }
+    let fields = parser[row + 5]
+    let mutable field: UnsignedWord = 0
+    while field < fields {
+        let member = parser[row + LAYOUT_HEADER_WORDS + 3 * field + 1]
+        if member != 2 and integer_type(member) == false and payload_free_enum(parser, member) == false
+            and proof_scalar_record_type(parser, member, depth + 1) == false { return false }
+        field = field + 1
+    }
+    true
+}
+
+function proof_scalar_record_reference(parser: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(parser) }
+{
+    if record_reference(ty) == false { return false }
+    let referent = referent_type(ty)
+    proof_inline_owner_array(parser, referent) != 0 or proof_scalar_record_type(parser, referent, 0)
+}
+
+function proof_snapshot_operand(parser: &Slice<UnsignedWord>, node: UnsignedWord,
+    incoming: UnsignedWord, width: UnsignedWord) -> Bool effects { read(parser) } {
+    if node == 0 { return false }
+    let row = proof_node_row(parser, node)
+    if parser[row] == PROOF_LOCAL {
+        return parser[row + 1] < incoming and parser[row + 2] == width
+    }
+    parser[row] == PROOF_LITERAL and signed_integer_type(parser[row + 2]) == false
+        and (width == 64 or parser[row + 1] < 256)
+}
+
+// An exact positive snapshot equality describes all observations after the
+// call. Its index and payload must come from the incoming scalar arguments.
+function proof_snapshot_update_summary(parser: &Slice<UnsignedWord>, node: UnsignedWord,
+    slot: UnsignedWord, incoming: UnsignedWord, element: UnsignedWord, depth: UnsignedWord)
+    -> UnsignedWord effects { read(parser) } {
+    if node == 0 or depth >= 96 { return 0 }
+    let row = proof_node_row(parser, node)
+    if parser[row] == 40 or parser[row] == PROOF_BYTES_AND {
+        let left = proof_snapshot_update_summary(parser, parser[row + 1], slot, incoming, element, depth + 1)
+        if left != 0 { return left }
+        return proof_snapshot_update_summary(parser, parser[row + 2], slot, incoming, element, depth + 1)
+    }
+    if parser[row] != PROOF_LOGIC_SEQUENCE_EQUAL { return 0 }
+    let current = proof_node_row(parser, parser[row + 1])
+    let update = proof_node_row(parser, parser[row + 2])
+    if parser[current] != PROOF_LOGIC_SEQUENCE_VIEW or parser[current + 1] != slot
+        or parser[current + 2] != 0 or parser[current + 3] != element
+        or parser[update] != PROOF_LOGIC_SEQUENCE_UPDATE { return 0 }
+    let captured = proof_node_row(parser, parser[update + 1])
+    if parser[captured] != PROOF_OLD { return 0 }
+    let entry = proof_node_row(parser, parser[captured + 1])
+    if parser[entry] != PROOF_LOGIC_SEQUENCE_VIEW or parser[entry + 1] != slot
+        or parser[entry + 2] != 0 or parser[entry + 3] != element
+        or proof_snapshot_operand(parser, parser[update + 2], incoming, 64) == false
+        or proof_snapshot_operand(parser, parser[update + 3], incoming, element) == false { return 0 }
+    update
+}
+
+function proof_publish_subview_update(parser: &Slice<UnsignedWord>, summary: UnsignedWord,
+    pointer: UnsignedWord, length: UnsignedWord, element: UnsignedWord, callee: &Slice<UnsignedWord>,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(parser), read(callee), read(flow), write(flow), read(engine), write(engine) } {
+    let index = proof_node_row(parser, parser[summary + 2])
+    let payload = proof_node_row(parser, parser[summary + 3])
+    let at = if parser[index] == PROOF_LITERAL { proof_term_constant(parser[index + 1], engine) }
+        else { callee[PROOF_LOCAL_BASE + parser[index + 1]] }
+    let value = if parser[payload] == PROOF_LITERAL { proof_term_constant(parser[payload + 1], engine) }
+        else { callee[PROOF_LOCAL_BASE + parser[payload + 1]] }
+    let zero = proof_term_constant(0, engine)
+    if proof_bytes_compare(35, at, zero, callee, engine) == false
+        or proof_bytes_compare(32, at, length, callee, engine) == false { return false }
+    let address = proof_sequence_address(pointer, at, engine)
+    // This rebases final observations. The call still uses its declared
+    // writable view when the compiler checks effects and ownership.
+    proof_sequence_store(address, element, value, flow, engine, false)
+}
+
+function proof_only_writable_parameter(parser: &Slice<UnsignedWord>, signature: UnsignedWord,
+    selected: UnsignedWord) -> Bool effects { read(parser) } {
+    let mutable parameter: UnsignedWord = 0
+    while parameter < parser[signature + 1] {
+        if parameter != selected and proof_record_writes(parser, signature, parameter) { return false }
+        parameter = parameter + 1
+    }
+    true
+}
+
+function proof_bytes_call_effects(
+    parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>, callee: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(parser), read(flow), write(flow), read(callee), write(callee), read(engine), write(engine) } {
+    if flow[PROOF_TRACK_BYTES] == 0 { return true }
+    let signature = function_record(callee[7])
+    let zero = proof_term_constant(0, engine)
+    let mutable parameter: UnsignedWord = 0
+    let mutable slot: UnsignedWord = 0
+    while parameter < parser[signature + 1] {
+        let ty = parser[signature + 8 + parameter]
+        if proof_record_writes(parser, signature, parameter) and proof_scalar_record_reference(parser, ty) == false {
+            let pointer = callee[PROOF_LOCAL_BASE + slot]
+            let address = proof_sequence_address(pointer, zero, engine)
+            if proof_bytes_root(address.root) {
+                let length = callee[PROOF_LOCAL_BASE + slot + 1]
+                let element = if slice_type(ty) { slice_element(ty) } else { 0 }
+                let summary = if pointer >= PROOF_IMMUTABLE_VIEW_BASE and pointer < PROOF_BYTES_VERSION_BASE
+                    and (element == 8 or element == 64) and flow[PROOF_TRACK_READS] != 0
+                    and proof_only_writable_parameter(parser, signature, parameter) {
+                    let proof_row = proof_function_row(parser, callee[7])
+                    proof_snapshot_update_summary(parser, parser[proof_row + 1], slot, callee[12], element, 0)
+                } else { 0 }
+                if summary != 0 {
+                    if proof_publish_subview_update(parser, summary, pointer, length, element, &callee, flow, engine) == false {
+                        return false
+                    }
+                } else if proof_bytes_call_span(address, length, flow, engine) == false { return false }
+            } else {
+                proof_bytes_havoc_all(flow, engine)
+            };
+        }
+        slot = slot + value_words(ty)
+        parameter = parameter + 1
+    }
+    proof_bytes_transfer(callee, &flow, false)
+    true
+}

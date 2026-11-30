@@ -1,0 +1,136 @@
+implementation InlineBufferedBytes of BufferedBytes {
+    function filled(count: UnsignedWord) -> BufferWindow {
+        BufferWindow { first: 0, last: count }
+    }
+
+    function discard(window: &mutable BufferWindow, count: UnsignedWord) -> () {
+        window.first = window.first + count
+    }
+
+    function take(window: &mutable BufferWindow, buffer: &Slice<UInt8>, output: &mutable Slice<UInt8>)
+        -> UnsignedWord imports Copy = Bytes
+    {
+        let first = window.first
+        let available = window.last - first
+        let length = if output.len < available { output.len } else { available }
+        let copied = Copy.copy(output, 0, buffer, first, length)
+        if copied.ok == false { return 0 }
+        window.first = first + length
+        length
+    }
+
+    function append(window: &mutable BufferWindow, buffer: &mutable Slice<UInt8>, input: &Slice<UInt8>)
+        -> UnsignedWord imports Copy = Bytes
+    {
+        let last = window.last
+        let room = buffer.len - last
+        let length = if input.len < room { input.len } else { room }
+        proof {
+            assert same_bytes(buffer, window.first, old(buffer), window.first, last - window.first)
+        }
+        let copied = Copy.copy(&mutable buffer[last..last + length], 0, input, 0, length)
+        if copied.ok == false { return 0 }
+        window.last = last + length
+        length
+    }
+
+    function valid(window: &BufferWindow, capacity: UnsignedWord) -> Bool {
+        window.first <= window.last and window.last <= capacity
+    }
+
+    function input_offset(window: &BufferWindow, capacity: UnsignedWord) -> UnsignedWord {
+        if window.first == window.last { 0 } else { window.last }
+    }
+
+    function commit_input(window: &mutable BufferWindow, capacity: UnsignedWord, count: UnsignedWord) -> Bool {
+        if count == 0 { return false }
+        if window.first == window.last {
+            if count > capacity { return false }
+            window.first = 0
+            window.last = count
+            return true
+        }
+        if count > capacity - window.last { return false }
+        window.last = window.last + count
+        true
+    }
+
+    private function minimum(left: UnsignedWord, right: UnsignedWord) -> UnsignedWord
+        requires left > 0 and right > 0
+        ensures result > 0 and result <= left and result <= right
+        terminates
+    {
+        if left < right { left } else { right }
+    }
+
+    private function copy_window(
+        source_window: &mutable BufferWindow, source: &Slice<UInt8>,
+        target_window: &mutable BufferWindow, target: &mutable Slice<UInt8>,
+        at: UnsignedWord, count: UnsignedWord,
+    ) -> () imports Copy = Bytes effects {
+        read(source_window), write(source_window), read(source), read(target_window), write(target_window),
+        read(target), write(target)
+    }
+        requires source_window.first <= source_window.last and source_window.last <= source.len
+            and count <= source_window.last - source_window.first
+        requires target_window.first <= target_window.last and target_window.last <= target.len
+            and (if target_window.first == target_window.last { at == 0 } else { at == target_window.last })
+            and count <= target.len - at
+        ensures source_window.first == old(source_window.first) + count
+            and source_window.first <= source_window.last and source_window.last == old(source_window.last)
+            and target_window.last == at + count and target_window.first <= target_window.last
+            and target_window.last <= target.len
+            and (if old(target_window.first) == old(target_window.last) {
+                target_window.first == 0
+            } else { target_window.first == old(target_window.first) })
+            and same_bytes(target, at, old(source), old(source_window.first), count)
+            and same_bytes(target, old(target_window.first), old(target), old(target_window.first),
+                old(target_window.last) - old(target_window.first))
+        terminates
+    {
+        let first = target_window.first
+        let last = target_window.last
+        let source_first = source_window.first
+        if first == last {
+            Copy.copy(&mutable target[0..count], 0, source, source_first, count);
+            source_window.first = source_first + count
+            target_window.first = 0
+            target_window.last = count
+            return
+        }
+        proof { assert at == last }
+        proof { assert same_bytes(target, first, old(target), first, last - first) }
+        Copy.copy(&mutable target[at..at + count], 0, source, source_first, count);
+        source_window.first = source_first + count
+        target_window.last = at + count
+    }
+
+    private function memory_transfer_size(available: UnsignedWord, space: UnsignedWord, maximum: UnsignedWord,
+        cancelled: Bool) -> MemoryTransfer
+        ensures result.count <= available and result.count <= space and result.count <= maximum
+        terminates
+    {
+        if cancelled { return MemoryTransfer { status: MemoryCancelled, count: 0, at: 0 } }
+        if maximum == 0 { return MemoryTransfer { status: MemoryIdle, count: 0, at: 0 } }
+        if available == 0 { return MemoryTransfer { status: MemoryEnded, count: 0, at: 0 } }
+        if space == 0 { return MemoryTransfer { status: MemoryNeedsSpace, count: 0, at: 0 } }
+        let count = minimum(available, minimum(space, maximum))
+        MemoryTransfer { status: MemoryProgress, count: count, at: 0 }
+    }
+
+    function transfer_memory(
+        source_window: &mutable BufferWindow, source: &Slice<UInt8>,
+        target_window: &mutable BufferWindow, target: &mutable Slice<UInt8>,
+        maximum: UnsignedWord, cancelled: Bool,
+    ) -> MemoryTransfer {
+        let at = if target_window.first == target_window.last { 0 } else { target_window.last }
+        let available = source_window.last - source_window.first
+        let step = memory_transfer_size(available, target.len - at, maximum, cancelled)
+        if step.count == 0 { return MemoryTransfer { status: step.status, count: 0, at: 0 } }
+        proof { assert step.count <= source_window.last - source_window.first }
+        proof { assert step.count <= target.len - at }
+        proof { assert if target_window.first == target_window.last { at == 0 } else { at == target_window.last } }
+        copy_window(source_window, source, target_window, target, at, step.count)
+        MemoryTransfer { status: MemoryProgress, count: step.count, at: at }
+    }
+}

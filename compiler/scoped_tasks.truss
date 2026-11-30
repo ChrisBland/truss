@@ -1,0 +1,145 @@
+// Copyright Bret Taylor
+
+// A task type cannot appear in a source signature. Its synthesized code
+// carries the join type while ordinary strict-owner flow checks its scope.
+function task_transferable(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    let mutable current = ty
+    while channel_endpoint(current) or storage_type(current) or array_type(current) {
+        current = if channel_endpoint(current) { channel_element(current) }
+        else if storage_type(current) { storage_element(current) } else { sequence_element(state, current) }
+    }
+    if current == 1 or current == 2 or current == BYTE_REGION_TYPE or integer_type(current) or mutex_type(current) { return true }
+    if aggregate_type(current) == false or opaque_type(state, current) { return false }
+    let id = aggregate_id(current)
+    if id >= state[21] { return false }
+    let row = aggregate_layout(state, id)
+    state[row + 4] == 2 and state[row + LAYOUT_TASK_TRANSFERABLE] != 0
+}
+
+function scoped_worker_input(state: &Slice<UnsignedWord>, target: UnsignedWord) -> UnsignedWord
+    effects { read(state) }
+{
+    if target == 0 or target > state[3] or target == state[11] { return 0 }
+    let id = target - 1
+    let row = function_record(id)
+    let obligation = proof_function_row(state, id)
+    let arity = state[row + 1]
+    let valid_arguments = arity == 1 or arity == 2 and state[row + 9] == CANCELLATION_TOKEN_TYPE
+    if valid_arguments == false or state[row + 5] != 0 or state[row + 6] != 0
+        or state[row + 7] modulo 2 != 0 or state[obligation] != 0 or state[obligation + 2] == 0
+    { return 0 }
+    let input = state[row + 8]
+    if value_words(input) == 0 or value_words(input) > 7
+        or value_words(state[row + 2]) > REGISTER_ABI_WORDS
+        or task_transferable(state, input) == false or task_transferable(state, state[row + 2]) == false
+    { return 0 }
+    input
+}
+
+function scoped_worker_shape(state: &Slice<UnsignedWord>, target: UnsignedWord) -> UnsignedWord
+    effects { read(state) }
+{
+    let row = function_record(target - 1)
+    value_words(state[row + 2]) + (if state[row + 1] == 2 { TASK_CANCELLABLE } else { 0 })
+}
+
+function emit_scoped_spawn_result(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    target: UnsignedWord, input: UnsignedWord, slot: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    let width = value_words(input)
+    let failed = label_id(state)
+    let done = label_id(state)
+    store_value(words, state, slot, input)
+    load_value(words, state, slot, input)
+    instruction(words, state, NATIVE_SPAWN_TASK, target, width, scoped_worker_shape(&state, target))
+    store_value(words, state, slot + width, 64)
+    load_value(words, state, slot + width, 64)
+    instruction(words, state, 9, failed, 0, 0)
+    instruction(words, state, 3, 0, 0, 0)
+    load_value(words, state, slot + width, 64)
+    emit_zero_words(words, state, width - 1)
+    instruction(words, state, 8, done, 0, 0)
+    instruction(words, state, 7, failed, 0, 0)
+    instruction(words, state, 3, 1, 0, 0)
+    load_value(words, state, slot, input)
+    instruction(words, state, 7, done, 0, 0)
+}
+
+function parse_scoped_spawn(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_SCOPED_SPAWN
+    pm_run(input, tokens, words, state)
+}
+
+function parse_scoped_join(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_SCOPED_JOIN
+    pm_run(input, tokens, words, state)
+}
+
+function proof_scoped_task(
+    instruction: &ProofInstruction, parser: &Slice<UnsignedWord>,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(instruction), read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    if instruction.operation == NATIVE_CANCELLATION_REQUESTED {
+        return proof_pop(flow) != 0 and proof_push(flow, proof_term_symbol(1, engine))
+    }
+    if instruction.operation == NATIVE_REQUEST_CANCELLATION { return proof_pop(flow) != 0 }
+    if flow[10] != 0 { return false }
+    if instruction.operation == NATIVE_SPAWN_TASK {
+        let width = instruction.second
+        if width > flow[2] { return false }
+        flow[2] = flow[2] - width
+        return proof_push(flow, proof_term_symbol(64, engine))
+    }
+    if proof_pop(flow) == 0 { return false }
+    let output = task_output(instruction.second)
+    let width = value_words(output)
+    if width == 0 { return true }
+    let saved = flow[11]
+    let slot = proof_record_allocate(flow, width)
+    if slot == 0 or proof_seed_record_words(output, slot - 1, parser, flow, engine) == false { return false }
+    let mutable word: UnsignedWord = 0
+    while word < width {
+        if proof_push(flow, flow[PROOF_LOCAL_BASE + slot - 1 + word]) == false { return false }
+        word = word + 1
+    }
+    flow[11] = saved
+    true
+}
+
+function parse_cancellation_requested(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    state[PM_ENTRY] = PM_CANCELLATION_REQUESTED
+    pm_run(input, tokens, words, state)
+}
+
+function parse_request_cancellation(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let at = state[0]
+    if call_effects_allowed(state[function_record(state[4]) + 5], 8) == false { return parse_error_at(state, SOURCE_UNDECLARED_EFFECT, at) }
+    let place = argument_place(input, tokens, &state)
+    let span = ungroup_call_argument(tokens, state[1], at, place.after)
+    if place.local == 0 or task_type(place.ty) == false or span.end != span.start + 1 {
+        return parse_error_at(state, 38, at)
+    }
+    state[0] = place.after
+    accept(tokens, state, ',');
+    if accept(tokens, state, ')') == false { return parse_error_at(state, 38, at) }
+    let slot = state[local_record(&state, place.local - 1) + 2]
+    owned_instruction(words, state, OWNED_USE_INSTRUCTION, place.ty, slot, at)
+    load_value(words, state, slot, place.ty)
+    instruction(words, state, NATIVE_REQUEST_CANCELLATION, place.ty, 0, 0)
+    1
+}

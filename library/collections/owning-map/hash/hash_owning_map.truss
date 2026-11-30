@@ -1,0 +1,641 @@
+implementation HashOwningMap of OwningMap {
+
+    private record MapRow { key: UInt64, value: UInt64 }
+    private record MapBucket { head: UInt64, next: UInt64 }
+    private record MapHit { index: UInt64, value: UInt64 }
+    representation Table { rows: Storage<MapRow>, buckets: Storage<MapBucket> }
+
+    model predicate valid(table: &Table) {
+        chain_index_or_empty(table.rows, table.buckets, table.rows.len)
+            and forall(i, table.rows.len, forall(j, i, table.rows[j].key != table.rows[i].key))
+    }
+    model predicate empty_bindings(table: &Table) { table.rows.len == 0 }
+    model predicate has(table: &Table, key: UInt64, value: UInt64) {
+        exists(i, table.rows.len, table.rows[i].key == key and table.rows[i].value == value)
+    }
+    model predicate missing(table: &Table, key: UInt64) {
+        forall(i, snapshot(table.rows).len, snapshot(table.rows)[i].key != key)
+    }
+    model predicate under_limit(table: &Table, limit: UInt64) { table.rows.len < limit }
+    model predicate keeps_others(next: &Table, before: &Table, key: UInt64) {
+        forall(i, before.rows.len, if before.rows[i].key != key {
+            exists(j, next.rows.len, next.rows[j].key == before.rows[i].key and next.rows[j].value == before.rows[i].value)
+        } else { true })
+    }
+    model predicate same_bindings(next: &Table, before: &Table) {
+        next.rows.len == before.rows.len and forall(i, before.rows.len,
+            snapshot(next.rows)[i].key == snapshot(before.rows)[i].key
+                and snapshot(next.rows)[i].value == snapshot(before.rows)[i].value)
+    }
+
+    private record ReserveFailure { table: Table, reason: AllocationError }
+
+    const MAX_ROWS: UInt64 = 9223372036854775807 / 16
+
+    model lemma empty_is_missing(table: &Table, key: UInt64) {
+        assert prove_forall(i, table.rows.len, table.rows[i].key != key, true)
+    }
+
+    model lemma excludes_binding(table: &Table, key: UInt64, value: UInt64) {
+        assert eliminate(i, table.rows.len, table.rows[i].key == key and table.rows[i].value == value,
+            false, instantiate(r, snapshot(table.rows).len, snapshot(table.rows)[r].key != key, i))
+    }
+
+    model lemma unique_value(table: &Table, key: UInt64, first: UInt64, second: UInt64) {
+        assert eliminate(i, table.rows.len, table.rows[i].key == key and table.rows[i].value == first, first == second,
+            eliminate(j, table.rows.len, table.rows[j].key == key and table.rows[j].value == second, first == second,
+                if i < j {
+                    instantiate(a, table.rows.len, forall(b, a, table.rows[b].key != table.rows[a].key), j, i)
+                } else { if j < i {
+                    instantiate(a, table.rows.len, forall(b, a, table.rows[b].key != table.rows[a].key), i, j)
+                } else { i == j and snapshot(table.rows)[i].value == snapshot(table.rows)[j].value } }))
+    }
+
+    model lemma preserved(next: &Table, before: &Table, watch: UInt64, expected: UInt64) {
+        assert eliminate(i, before.rows.len, before.rows[i].key == watch and before.rows[i].value == expected,
+            has(next, watch, expected),
+            instantiate(r, before.rows.len, snapshot(next.rows)[r].key == snapshot(before.rows)[r].key
+                and snapshot(next.rows)[r].value == snapshot(before.rows)[r].value, i)
+                and witness(j, next.rows.len, next.rows[j].key == watch and next.rows[j].value == expected, i))
+    }
+
+    model lemma preserved_absence(next: &Table, before: &Table, key: UInt64) {
+        assert prove_forall(i, next.rows.len, next.rows[i].key != key,
+            instantiate(r, before.rows.len, snapshot(next.rows)[r].key == snapshot(before.rows)[r].key
+                and snapshot(next.rows)[r].value == snapshot(before.rows)[r].value, i)
+            and instantiate(r, snapshot(before.rows).len, snapshot(before.rows)[r].key != key, i))
+    }
+
+    model lemma kept_other(next: &Table, before: &Table, key: UInt64, watch: UInt64, expected: UInt64) {
+        assert eliminate(i, before.rows.len, before.rows[i].key == watch and before.rows[i].value == expected,
+            has(next, watch, expected),
+            instantiate(r, before.rows.len, if before.rows[r].key != key {
+                exists(j, next.rows.len, next.rows[j].key == before.rows[r].key
+                    and next.rows[j].value == before.rows[r].value)
+            } else { true }, i)
+            and eliminate(w, next.rows.len, next.rows[w].key == before.rows[i].key
+                and next.rows[w].value == before.rows[i].value,
+                has(next, watch, expected),
+                witness(j, next.rows.len, next.rows[j].key == watch and next.rows[j].value == expected, w)))
+    }
+
+    function empty() -> Result<Table, AllocationError> {
+        let rows = try allocate<MapRow>(0)
+        let buckets = match allocate<MapBucket>(0) {
+            Success(owner) => owner,
+            Error(error) => { release_storage(rows); return Error(error) },
+        }
+        Success(Table { rows: rows, buckets: buckets })
+    }
+
+    private function locate_indexed(rows: &Slice<MapRow>, buckets: &Slice<MapBucket>, key: UInt64)
+        -> UInt64 effects { read(rows), read(buckets) }
+        requires buckets.len != 0 and rows.len <= buckets.len and forall(h, buckets.len, buckets[h].head <= rows.len)
+            and forall(r, rows.len, buckets[r].next <= r) and chain_index(rows, buckets, rows.len)
+        ensures result <= rows.len and if result < rows.len { rows[result].key == key }
+            else { forall(r, rows.len, rows[r].key != key) }
+        terminates
+    {
+        let home = key modulo buckets.len
+        proof { assert instantiate(h, buckets.len, buckets[h].head <= rows.len, home) }
+        let mutable link = buckets[home].head
+        while link != 0
+            invariant link <= rows.len and chain_cursor(rows, buckets, rows.len, key, home, link)
+            decreases link
+        {
+            let index = link - 1
+            if rows[index].key == key { return index }
+            proof { assert instantiate(r, rows.len, buckets[r].next <= r, index) }
+            let before = link
+            link = buckets[index].next
+            proof { assert chain_cursor_advance(rows, buckets, rows.len, key, home, before, link) }
+        }
+        proof { assert chain_cursor_absence(rows, buckets, rows.len, key, home) }
+        rows.len
+    }
+
+    private function locate_unindexed(rows: &Slice<MapRow>, key: UInt64) -> UInt64
+        effects { read(rows) }
+        ensures result <= rows.len and forall(prior, result, rows[prior].key != key)
+            and if result < rows.len { rows[result].key == key } else { true }
+        terminates
+    {
+        let mutable i: UInt64 = 0
+        while i < rows.len
+            invariant i <= rows.len
+            invariant forall(prior, i, rows[prior].key != key)
+            decreases rows.len - i
+        {
+            if rows[i].key == key { return i }
+            i = i + 1
+        }
+        i
+    }
+
+    private function locate(rows: &Slice<MapRow>, buckets: &Slice<MapBucket>, key: UInt64)
+        -> UInt64 effects { read(rows), read(buckets) }
+        requires chain_index_or_empty(rows, buckets, rows.len)
+        ensures result <= rows.len and if result < rows.len { rows[result].key == key }
+            else { forall(r, rows.len, rows[r].key != key) }
+        terminates
+    {
+        if buckets.len == 0 { return locate_unindexed(rows, key) }
+        proof { assert chain_index(rows, buckets, rows.len) }
+        locate_indexed(rows, buckets, key)
+    }
+
+    private function lookup_rows(rows: &Slice<MapRow>, buckets: &Slice<MapBucket>, key: UInt64) -> Option<MapHit>
+        effects { read(rows), read(buckets) }
+        requires chain_index_or_empty(rows, buckets, rows.len)
+        ensures match result {
+            Some(found) => if found.index < rows.len {
+                rows[found.index].key == key and rows[found.index].value == found.value
+            } else { false },
+            None => forall(r, rows.len, rows[r].key != key),
+        }
+        terminates
+    {
+        let index = locate(rows, buckets, key)
+        if index < rows.len {
+            Some(MapHit { index: index, value: rows[index].value })
+        } else { None }
+    }
+
+    function lookup(table: &Table, key: UInt64) -> Option<UInt64> {
+        match lookup_rows(&table.rows, &table.buckets, key) {
+            Some(hit) => {
+                proof { assert witness(i, table.rows.len, table.rows[i].key == key
+                    and table.rows[i].value == hit.value, hit.index) }
+                Some(hit.value)
+            },
+            None => None,
+        }
+    }
+
+    private function growth(length: UInt64, capacity: UInt64) -> UInt64
+        requires length <= capacity and length < MAX_ROWS and capacity <= MAX_ROWS
+        ensures result >= capacity and result > length and result <= MAX_ROWS
+            and if length < capacity { result == capacity } else {
+                if capacity == 0 { result == 1 } else {
+                    if to_natural(capacity) * 2 >= MAX_ROWS { result == MAX_ROWS }
+                    else { result == to_natural(capacity) * 2 }
+                }
+            }
+        terminates
+    {
+        if length < capacity { return capacity }
+        let room = MAX_ROWS - capacity
+        let extra = if capacity < room { capacity } else { room }
+        let doubled = capacity + extra
+        let needed = length + 1
+        if doubled > needed { doubled } else { needed }
+    }
+
+    private function reserve_buckets(capacity: UInt64) -> Result<Storage<MapBucket>, AllocationError>
+        effects { host_io }
+        ensures match result { Success(owner) => owner.len == capacity and owner.capacity == capacity
+            and forall(h, owner.len, owner[h].head <= 0), Error(reason) => allocation_rejected(reason, to_natural(capacity) * 16) }
+    {
+        let mutable buckets = try allocate<MapBucket>(capacity)
+        let zero = MapBucket { head: 0, next: 0 }
+        while buckets.len < capacity
+            invariant buckets.len <= capacity and buckets.capacity == capacity
+            invariant forall(h, buckets.len, buckets[h].head <= 0)
+            decreases capacity - buckets.len
+        {
+            let stored = initialize_next(buckets, zero)
+            proof { assert stored }
+        }
+        Success(buckets)
+    }
+
+    private function prepend(rows: &Slice<MapRow>, slots: &mutable Slice<MapBucket>, row: UInt64) -> ()
+        effects { read(rows), read(slots), write(slots) }
+        requires row < rows.len and row < slots.len
+            and forall(bucket, slots.len, slots[bucket].head <= row)
+            and forall(index, row, slots[index].next <= index)
+            and chain_index(rows, slots, row)
+        ensures chain_index(rows, slots, to_natural(row) + 1)
+            and forall(bucket, slots.len, slots[bucket].head <= to_natural(row) + 1)
+            and forall(index, to_natural(row) + 1, slots[index].next <= index)
+        terminates
+    {
+        let home = rows[row].key modulo slots.len
+        proof { assert instantiate(bucket, slots.len, slots[bucket].head <= row, home) }
+        proof { assert instantiate(bucket, slots.len, slots[bucket].head <= row, row) }
+        let next = slots[home].head
+        let row_head = slots[row].head
+        slots[row] = MapBucket { head: row_head, next: next }
+        if home < row {
+            proof { assert instantiate(index, row, slots[index].next <= index, home) }
+            let home_next = slots[home].next
+            slots[home] = MapBucket { head: row + 1, next: home_next }
+            proof { assert slots[row].next == next }
+            proof { assert slots[row].head <= row }
+        } else if home == row {
+            slots[row] = MapBucket { head: row + 1, next: next }
+            proof { assert slots[row].next == next }
+            proof { assert slots[row].head <= row + 1 }
+        } else {
+            let home_next = slots[home].next
+            slots[home] = MapBucket { head: row + 1, next: home_next }
+            proof { assert slots[row].next == next }
+            proof { assert slots[row].head <= row }
+        }
+        proof {
+            assert if home < row { same_elements_except(slots, home, row) }
+                else { if row < home { same_elements_except(slots, row, home) }
+                    else { same_elements_except(slots, row) } }
+            assert chain_index_prepend(rows, slots, row, home)
+        }
+    }
+
+    private function index_rows(rows: &Slice<MapRow>, slots: &mutable Slice<MapBucket>)
+        -> () effects { read(rows), read(slots), write(slots) }
+        requires rows.len <= slots.len and forall(bucket, slots.len, slots[bucket].head <= 0)
+        ensures forall(bucket, slots.len, slots[bucket].head <= rows.len)
+            and forall(row, rows.len, slots[row].next <= row) and chain_index(rows, slots, rows.len)
+        terminates
+    {
+        let mutable index: UInt64 = 0
+        while index < rows.len
+            invariant index <= rows.len
+            invariant forall(bucket, slots.len, slots[bucket].head <= index)
+            invariant forall(row, index, slots[row].next <= row)
+            invariant chain_index(rows, slots, index)
+            decreases rows.len - index
+        {
+            prepend(rows, slots, index)
+            index = index + 1
+        }
+    }
+
+    private function rebuild(rows: &Slice<MapRow>, slots: &mutable Slice<MapBucket>)
+        -> () effects { read(rows), read(slots), write(slots) }
+        requires rows.len <= slots.len
+        ensures forall(bucket, slots.len, slots[bucket].head <= rows.len)
+            and forall(row, rows.len, slots[row].next <= row) and chain_index(rows, slots, rows.len)
+        terminates
+    {
+        let mutable index: UInt64 = 0
+        while index < slots.len
+            invariant index <= slots.len
+            invariant forall(bucket, index, slots[bucket].head <= 0)
+            decreases slots.len - index
+        {
+            slots[index] = MapBucket { head: 0, next: 0 }
+            index = index + 1
+        }
+        index_rows(rows, slots)
+    }
+
+    private function append_ready(rows: Storage<MapRow>, buckets: Storage<MapBucket>, key: UInt64, value: UInt64)
+        -> Table
+        requires rows.len < rows.capacity and rows.len < buckets.len
+        requires rows.len <= buckets.len and forall(h, buckets.len, buckets[h].head <= rows.len)
+            and forall(r, rows.len, buckets[r].next <= r)
+        requires chain_index(rows, buckets, rows.len)
+        requires forall(i, rows.len, forall(j, i, rows[j].key != rows[i].key))
+        requires forall(i, rows.len, rows[i].key != key)
+        ensures chain_index(result.rows, result.buckets, result.rows.len) and result.rows.len <= result.buckets.len
+            and forall(h, result.buckets.len, result.buckets[h].head <= result.rows.len)
+            and forall(r, result.rows.len, result.buckets[r].next <= r)
+            and same_elements_range(result.rows, old(rows), 0, old(rows.len))
+            and result.rows.len == old(rows.len) + 1
+            and result.rows[old(rows.len)].key == key and result.rows[old(rows.len)].value == value
+            and forall(i, result.rows.len, forall(j, i, result.rows[j].key != result.rows[i].key))
+        terminates
+    {
+        let mutable current = rows
+        let mutable index = buckets
+        let stored = initialize_next(current, MapRow { key: key, value: value })
+        proof {
+            assert stored
+            assert same_elements_range(current, old(rows), 0, old(rows.len))
+            assert prove_forall(i, current.len, forall(j, i, current[j].key != current[i].key),
+                prove_forall(j, i, current[j].key != current[i].key,
+                    if i < old(rows.len) {
+                        instantiate(a, old(rows.len), forall(b, a, old(rows[b].key) != old(rows[a].key)), i, j)
+                    } else {
+                        instantiate(r, old(rows.len), old(rows[r].key) != key, j)
+                    }))
+        }
+        prepend(&current, &mutable index, current.len - 1)
+        Table { rows: current, buckets: index }
+    }
+
+    private function grow_table(rows: Storage<MapRow>, buckets: Storage<MapBucket>)
+        -> Result<Table, ReserveFailure> imports V = Vec effects { host_io }
+        requires rows.len < MAX_ROWS
+        ensures match result {
+            Success(table) => table.rows.len == old(rows.len)
+                and table.rows.len < table.rows.capacity and table.rows.len < table.buckets.len
+                and same_elements_range(table.rows, old(rows), 0, old(rows.len))
+                and table.rows.len <= table.buckets.len
+                    and forall(h, table.buckets.len, table.buckets[h].head <= table.rows.len)
+                    and forall(r, table.rows.len, table.buckets[r].next <= r)
+                and chain_index(table.rows, table.buckets, table.rows.len),
+            Error(failure) => same_elements(failure.table.rows, old(rows))
+                and same_allocation(failure.table.rows, old(rows))
+                and failure.table.rows.capacity == old(rows.capacity)
+                and same_elements(failure.table.buckets, old(buckets))
+                    and same_allocation(failure.table.buckets, old(buckets))
+                and failure.table.buckets.capacity == old(buckets.capacity)
+                and if old(rows.len) < old(rows.capacity) {
+                    allocation_rejected(failure.reason, to_natural(old(rows.capacity)) * 16)
+                } else {
+                    if old(rows.capacity) == 0 { allocation_rejected(failure.reason, 16) } else {
+                        if to_natural(old(rows.capacity)) * 2 >= MAX_ROWS {
+                            allocation_rejected(failure.reason, to_natural(MAX_ROWS) * 16)
+                        } else {
+                            allocation_rejected(failure.reason, to_natural(old(rows.capacity)) * 32)
+                        }
+                    }
+                },
+        }
+    {
+        let capacity = growth(rows.len, rows.capacity)
+        let mutable fresh = match reserve_buckets(capacity) {
+            Success(owner) => owner,
+            Error(reason) => {
+                return Error(ReserveFailure { table: Table { rows: rows, buckets: buckets }, reason: reason })
+            },
+        }
+        let current = match V.grow<MapRow>(rows, capacity) {
+            Success(owner) => owner,
+            Error(failure) => {
+                let reason = failure.reason
+                let original = failure.original
+                release_storage(fresh)
+                return Error(ReserveFailure {
+                    table: Table { rows: original, buckets: buckets }, reason: reason,
+                })
+            },
+        }
+        index_rows(&current, &mutable fresh)
+        release_storage(buckets)
+        Success(Table { rows: current, buckets: fresh })
+    }
+
+    function put(table: Table, key: UInt64, value: UInt64, limit: UInt64)
+        -> MapPut
+    {
+        let rows = table.rows
+        let buckets = table.buckets
+        let mutable current = rows
+        let prior = locate(&current, &buckets, key)
+        if prior < current.len {
+            let previous_row = current[prior]
+            let previous = previous_row.value
+            proof { assert previous_row.key == key }
+            if buckets.len != 0 {
+                proof { assert chain_index(current, buckets, current.len) }
+            }
+            current[prior] = MapRow { key: key, value: value }
+            if buckets.len != 0 {
+                proof {
+                    assert current[prior].key == previous_row.key
+                    assert same_elements_range(current, old(table.rows), 0, prior)
+                    assert same_elements_range(current, old(table.rows), to_natural(prior) + 1, current.len - to_natural(prior) - 1)
+                    assert chain_index_refresh(current, buckets, current.len, prior)
+                }
+            }
+            proof {
+                assert prove_forall(p, current.len, snapshot(current)[p].key == old(snapshot(table.rows))[p].key, if p == prior {
+                    snapshot(current)[prior].key == old(snapshot(table.rows))[prior].key
+                } else { true })
+                assert prove_forall(i, current.len, forall(j, i, current[j].key != current[i].key),
+                    prove_forall(j, i, current[j].key != current[i].key,
+                        instantiate(p, current.len, snapshot(current)[p].key == old(snapshot(table.rows))[p].key, i)
+                        and instantiate(p, current.len, snapshot(current)[p].key == old(snapshot(table.rows))[p].key, j)
+                        and instantiate(a, old(table.rows.len), forall(b, a, old(table.rows[b].key) != old(table.rows[a].key)), i, j)))
+                assert witness(i, current.len, current[i].key == key and current[i].value == value, prior)
+                assert witness(i, old(table.rows.len), old(table.rows[i].key) == key
+                    and old(table.rows[i].value) == previous, prior)
+                assert prove_forall(i, old(table.rows.len), if old(snapshot(table.rows))[i].key != key {
+                    exists(j, current.len, snapshot(current)[j].key == old(snapshot(table.rows))[i].key
+                        and snapshot(current)[j].value == old(snapshot(table.rows))[i].value)
+                } else { true }, if old(snapshot(table.rows))[i].key != key {
+                    witness(j, current.len, snapshot(current)[j].key == old(snapshot(table.rows))[i].key
+                        and snapshot(current)[j].value == old(snapshot(table.rows))[i].value, i)
+                } else { true })
+                assert prove_forall(i, current.len, if snapshot(current)[i].key != key {
+                    exists(j, old(table.rows.len), old(snapshot(table.rows))[j].key == snapshot(current)[i].key
+                        and old(snapshot(table.rows))[j].value == snapshot(current)[i].value)
+                } else { true }, if snapshot(current)[i].key != key {
+                    witness(j, old(table.rows.len), old(snapshot(table.rows))[j].key == snapshot(current)[i].key
+                        and old(snapshot(table.rows))[j].value == snapshot(current)[i].value, i)
+                } else { true })
+            }
+            return Replaced(Table { rows: current, buckets: buckets }, previous)
+        }
+        proof { assert forall(r, old(table.rows.len), old(table.rows[r].key) != key) }
+        if current.len >= limit or current.len >= MAX_ROWS {
+            return PutFailed(Table { rows: current, buckets: buckets }, SizeOverflow)
+        }
+        if buckets.len == 0 and current.len < current.capacity {
+            let index = current.len
+            let stored = initialize_next(current, MapRow { key: key, value: value })
+            proof {
+                assert stored
+                assert same_elements_range(current, old(table.rows), 0, old(table.rows.len))
+                assert prove_forall(i, current.len, forall(j, i, current[j].key != current[i].key),
+                    prove_forall(j, i, current[j].key != current[i].key,
+                        snapshot(current)[j].key == old(snapshot(table.rows))[j].key and if i < index {
+                            snapshot(current)[i].key == old(snapshot(table.rows))[i].key and
+                            instantiate(a, old(table.rows.len), forall(b, a, old(table.rows[b].key) != old(table.rows[a].key)), i, j)
+                        } else {
+                            snapshot(current)[i].key == key
+                                and instantiate(r, old(table.rows.len), old(table.rows[r].key) != key, j)
+                        }))
+                assert prove_forall(i, old(table.rows.len), if old(snapshot(table.rows))[i].key != key {
+                    exists(j, current.len, snapshot(current)[j].key == old(snapshot(table.rows))[i].key
+                        and snapshot(current)[j].value == old(snapshot(table.rows))[i].value)
+                } else { true }, if old(snapshot(table.rows))[i].key != key {
+                    witness(j, current.len, snapshot(current)[j].key == old(snapshot(table.rows))[i].key
+                        and snapshot(current)[j].value == old(snapshot(table.rows))[i].value, i)
+                } else { true })
+                assert prove_forall(i, current.len, if snapshot(current)[i].key != key {
+                    exists(j, old(table.rows.len), old(snapshot(table.rows))[j].key == snapshot(current)[i].key
+                        and old(snapshot(table.rows))[j].value == snapshot(current)[i].value)
+                } else { true }, if snapshot(current)[i].key != key {
+                    if i < old(table.rows.len) {
+                        witness(j, old(table.rows.len), old(snapshot(table.rows))[j].key == snapshot(current)[i].key
+                            and old(snapshot(table.rows))[j].value == snapshot(current)[i].value, i)
+                    } else { i == index and snapshot(current)[i].key == key }
+                } else { true })
+                assert witness(i, current.len, current[i].key == key and current[i].value == value, index)
+            }
+            return Added(Table { rows: current, buckets: buckets })
+        }
+        let ready = if current.len == current.capacity or current.len >= buckets.len {
+            match grow_table(current, buckets) {
+                Success(grown) => grown,
+                Error(failure) => {
+                    proof {
+                        assert same_elements_range(failure.table.rows, old(table.rows), 0, old(table.rows.len))
+                        assert prove_forall(i, old(table.rows.len), snapshot(failure.table.rows)[i].key == old(snapshot(table.rows))[i].key
+                            and snapshot(failure.table.rows)[i].value == old(snapshot(table.rows))[i].value, true)
+                        assert prove_forall(i, failure.table.rows.len, failure.table.rows[i].key != key,
+                            instantiate(a, old(table.rows.len), old(table.rows[a].key) != key, i)
+                            and snapshot(failure.table.rows)[i].key == old(snapshot(table.rows))[i].key)
+                        assert prove_forall(i, failure.table.rows.len, forall(j, i, failure.table.rows[j].key != failure.table.rows[i].key),
+                            prove_forall(j, i, failure.table.rows[j].key != failure.table.rows[i].key,
+                                instantiate(a, old(table.rows.len), forall(b, a, old(table.rows[b].key) != old(table.rows[a].key)), i, j)
+                                and snapshot(failure.table.rows)[i].key == old(snapshot(table.rows))[i].key
+                                and snapshot(failure.table.rows)[j].key == old(snapshot(table.rows))[j].key))
+                    }
+                    let reason = failure.reason
+                    return PutFailed(failure.table, reason)
+                },
+            }
+        } else {
+            proof { assert chain_index(current, buckets, current.len) }
+            Table { rows: current, buckets: buckets }
+        }
+        proof {
+            assert same_elements_range(ready.rows, old(table.rows), 0, old(table.rows.len))
+            assert prove_forall(i, ready.rows.len, forall(j, i, ready.rows[j].key != ready.rows[i].key),
+                prove_forall(j, i, ready.rows[j].key != ready.rows[i].key,
+                    instantiate(a, old(table.rows.len), forall(b, a, old(table.rows[b].key) != old(table.rows[a].key)), i, j)
+                    and snapshot(ready.rows)[i].key == old(snapshot(table.rows))[i].key
+                    and snapshot(ready.rows)[j].key == old(snapshot(table.rows))[j].key))
+        }
+        let ready_rows = ready.rows
+        let index = ready_rows.len
+        let next = append_ready(ready_rows, ready.buckets, key, value)
+        proof {
+            assert index == old(table.rows.len) and next.rows.len == index + 1
+            assert next.rows[index].key == key and next.rows[index].value == value
+            assert same_elements_range(next.rows, old(table.rows), 0, old(table.rows.len))
+            assert prove_forall(i, old(table.rows.len), if old(snapshot(table.rows))[i].key != key {
+                exists(j, next.rows.len, snapshot(next.rows)[j].key == old(snapshot(table.rows))[i].key
+                    and snapshot(next.rows)[j].value == old(snapshot(table.rows))[i].value)
+            } else { true }, if old(snapshot(table.rows))[i].key != key {
+                witness(j, next.rows.len, snapshot(next.rows)[j].key == old(snapshot(table.rows))[i].key
+                    and snapshot(next.rows)[j].value == old(snapshot(table.rows))[i].value, i)
+            } else { true })
+            assert prove_forall(i, next.rows.len, if snapshot(next.rows)[i].key != key {
+                exists(j, old(table.rows.len), old(snapshot(table.rows))[j].key == snapshot(next.rows)[i].key
+                    and old(snapshot(table.rows))[j].value == snapshot(next.rows)[i].value)
+            } else { true }, if snapshot(next.rows)[i].key != key {
+                if i < old(table.rows.len) {
+                    witness(j, old(table.rows.len), old(snapshot(table.rows))[j].key == snapshot(next.rows)[i].key
+                        and old(snapshot(table.rows))[j].value == snapshot(next.rows)[i].value, i)
+                } else { i == index and snapshot(next.rows)[i].key == key }
+            } else { true })
+            assert witness(i, next.rows.len, next.rows[i].key == key and next.rows[i].value == value, index)
+        }
+        Added(next)
+    }
+
+    function remove(table: Table, key: UInt64) -> MapRemoval {
+        let rows = table.rows
+        let buckets = table.buckets
+        let mutable current = rows
+        let mutable index = buckets
+        if index.len != 0 {
+            proof { assert chain_index(current, index, current.len) }
+        }
+        let found = match lookup_rows(&current, &index, key) {
+            Some(hit) => hit,
+            None => { return Absent(Table { rows: current, buckets: index }) },
+        }
+        let last = current.len - 1
+        if found.index < last {
+            current[found.index] = current[last]
+        }
+        pop_initialized(current);
+        if index.len != 0 { rebuild(&current, &mutable index) }
+        proof {
+            assert prove_forall(i, current.len, forall(j, i, current[j].key != current[i].key),
+                prove_forall(j, i, current[j].key != current[i].key, if i == found.index {
+                    instantiate(a, old(table.rows.len), forall(b, a, old(table.rows[b].key) != old(table.rows[a].key)), last, j)
+                } else { if j == found.index {
+                    instantiate(a, old(table.rows.len), forall(b, a, old(table.rows[b].key) != old(table.rows[a].key)), last, i)
+                } else {
+                    instantiate(a, old(table.rows.len), forall(b, a, old(table.rows[b].key) != old(table.rows[a].key)), i, j)
+                } }))
+            assert prove_forall(i, current.len, current[i].key != key, if i == found.index {
+                instantiate(a, old(table.rows.len), forall(b, a, old(table.rows[b].key) != old(table.rows[a].key)), last, found.index)
+            } else { if i < found.index {
+                instantiate(a, old(table.rows.len), forall(b, a, old(table.rows[b].key) != old(table.rows[a].key)), found.index, i)
+            } else {
+                instantiate(a, old(table.rows.len), forall(b, a, old(table.rows[b].key) != old(table.rows[a].key)), i, found.index)
+            } })
+            assert witness(i, old(table.rows.len), old(table.rows[i].key) == key
+                and old(table.rows[i].value) == found.value, found.index)
+            assert old(snapshot(table.rows))[found.index].key == key
+            assert old(snapshot(table.rows))[found.index].value == found.value
+            assert if found.index < current.len {
+                snapshot(current)[found.index].key == old(snapshot(table.rows))[last].key
+                    and snapshot(current)[found.index].value == old(snapshot(table.rows))[last].value
+            } else { true }
+            assert prove_forall(p, current.len, if p == found.index {
+                snapshot(current)[p].key == old(snapshot(table.rows))[last].key
+                    and snapshot(current)[p].value == old(snapshot(table.rows))[last].value
+            } else {
+                snapshot(current)[p].key == old(snapshot(table.rows))[p].key
+                    and snapshot(current)[p].value == old(snapshot(table.rows))[p].value
+            }, if p == found.index {
+                snapshot(current)[p].key == snapshot(current)[found.index].key
+                    and snapshot(current)[p].value == snapshot(current)[found.index].value
+            } else { true })
+            assert prove_forall(i, old(table.rows.len), if old(snapshot(table.rows))[i].key != key {
+                exists(j, current.len, snapshot(current)[j].key == old(snapshot(table.rows))[i].key
+                    and snapshot(current)[j].value == old(snapshot(table.rows))[i].value)
+            } else { true }, if old(snapshot(table.rows))[i].key != key {
+                if i == found.index { old(snapshot(table.rows))[i].key == key } else { if i == last {
+                    if found.index < current.len {
+                        instantiate(p, current.len, if p == found.index {
+                            snapshot(current)[p].key == old(snapshot(table.rows))[last].key
+                                and snapshot(current)[p].value == old(snapshot(table.rows))[last].value
+                        } else {
+                            snapshot(current)[p].key == old(snapshot(table.rows))[p].key
+                                and snapshot(current)[p].value == old(snapshot(table.rows))[p].value
+                        }, found.index)
+                        and old(snapshot(table.rows))[i].key == old(snapshot(table.rows))[last].key
+                            and old(snapshot(table.rows))[i].value == old(snapshot(table.rows))[last].value
+                        and witness(j, current.len, snapshot(current)[j].key == old(snapshot(table.rows))[i].key
+                            and snapshot(current)[j].value == old(snapshot(table.rows))[i].value, found.index)
+                    } else { i == found.index }
+                } else {
+                    instantiate(p, current.len, if p == found.index {
+                        snapshot(current)[p].key == old(snapshot(table.rows))[last].key
+                            and snapshot(current)[p].value == old(snapshot(table.rows))[last].value
+                    } else {
+                        snapshot(current)[p].key == old(snapshot(table.rows))[p].key
+                            and snapshot(current)[p].value == old(snapshot(table.rows))[p].value
+                    }, i)
+                    and witness(j, current.len, snapshot(current)[j].key == old(snapshot(table.rows))[i].key
+                        and snapshot(current)[j].value == old(snapshot(table.rows))[i].value, i)
+                } }
+            } else { true })
+            assert prove_forall(i, current.len, if snapshot(current)[i].key != key {
+                exists(j, old(table.rows.len), old(snapshot(table.rows))[j].key == snapshot(current)[i].key
+                    and old(snapshot(table.rows))[j].value == snapshot(current)[i].value)
+            } else { true }, if snapshot(current)[i].key != key {
+                instantiate(p, current.len, if p == found.index {
+                    snapshot(current)[p].key == old(snapshot(table.rows))[last].key
+                        and snapshot(current)[p].value == old(snapshot(table.rows))[last].value
+                } else {
+                    snapshot(current)[p].key == old(snapshot(table.rows))[p].key
+                        and snapshot(current)[p].value == old(snapshot(table.rows))[p].value
+                }, i)
+                and if i == found.index {
+                    witness(j, old(table.rows.len), old(snapshot(table.rows))[j].key == snapshot(current)[i].key
+                        and old(snapshot(table.rows))[j].value == snapshot(current)[i].value, last)
+                } else {
+                    witness(j, old(table.rows.len), old(snapshot(table.rows))[j].key == snapshot(current)[i].key
+                        and old(snapshot(table.rows))[j].value == snapshot(current)[i].value, i)
+                }
+            } else { true })
+        }
+        Removed(Table { rows: current, buckets: index }, found.value)
+    }
+
+    function close(table: Table) -> () {
+        release_storage(table.rows)
+        release_storage(table.buckets)
+    }
+}

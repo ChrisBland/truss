@@ -1,0 +1,292 @@
+// Copyright Bret Taylor
+
+// Machine instructions shared by the sizing and byte-emission passes.
+// 0x7ffffff0 bytes leaves every frame-relative displacement representable.
+const AMD64_FRAME_WORDS: UnsignedWord = 268435454
+const AMD64_STACK_PAGE: UnsignedWord = 4096
+const AMD64_UD2: UnsignedWord = 2831
+const AMD64_REL32_MODULUS: UnsignedWord = 4294967296
+const AMD64_PUSH_OPERAND: UnsignedWord = 343747101512 // sub rsp, 8; push rax
+const AMD64_POP_RAX: UnsignedWord = 37656676440 // pop rax; add rsp, 8
+const AMD64_POP_RCX: UnsignedWord = 37656676441 // pop rcx; add rsp, 8
+
+record Amd64Encoder { position: UnsignedWord, writing: Bool, exhausted: Bool }
+
+function amd64_put(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, bytes: UnsignedWord, value: UnsignedWord)
+    -> () effects { write(code), read(out), write(out) } {
+    let at = out.position
+    if bytes > AMD64_ELF_MAX_TEXT - at or out.writing and (at > code.len or bytes > code.len - at) {
+        out.exhausted = true
+        return
+    }
+    if out.writing { elf_put(code, at, bytes, value) }
+    out.position = at + bytes
+}
+
+function amd64_local_offset(slot: UnsignedWord) -> UnsignedWord {
+    AMD64_REL32_MODULUS - 8 * (slot + 1)
+}
+
+function amd64_function(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, locals: UnsignedWord, abi: UnsignedWord,
+) -> () effects { write(code), read(out), write(out) } {
+    // push rbp; mov rbp, rsp.
+    amd64_put(code, out, 4, 3850979413)
+    let indirect = abi >= NATIVE_INDIRECT_RESULT
+    let parameters = abi modulo NATIVE_INDIRECT_RESULT
+    let frame_words = locals + (if indirect { 1 } else { 0 })
+    let frame = ((frame_words + 1) / 2) * 16
+    if frame >= AMD64_STACK_PAGE {
+        amd64_put(code, out, 5, 185 + 256 * (frame / AMD64_STACK_PAGE)) // mov ecx, page count
+        let page = out.position
+        amd64_put(code, out, 3, 15499592) // sub rsp, imm32
+        amd64_put(code, out, 4, AMD64_STACK_PAGE)
+        amd64_put(code, out, 4, 2360518) // mov byte [rsp], 0 (touch the page)
+        amd64_put(code, out, 2, 51711) // dec ecx
+        amd64_small_relative(code, out, 117, page) // jnz
+    }
+    amd64_put(code, out, 3, 15499592) // sub rsp, remaining extent
+    amd64_put(code, out, 4, frame modulo AMD64_STACK_PAGE)
+    if indirect {
+        // Preserve the caller's destination across any calls made by this body.
+        amd64_put(code, out, 3, 10324300) // mov [rbp + disp32], r11
+        amd64_put(code, out, 4, amd64_local_offset(locals))
+    }
+    let mutable index: UnsignedWord = 0
+    while index < parameters {
+        // Private direct calls pass checked argument words in their 16-byte
+        // operand slots. The last argument is nearest the return address.
+        if indirect {
+            // R10 carries the extent of the result slots beneath the arguments.
+            amd64_put(code, out, 4, 361007946) // mov rax, [rbp + r10 + disp32]
+        } else { amd64_put(code, out, 3, 8751944) } // mov rax, [rbp + disp32]
+        amd64_put(code, out, 4, 16 * (parameters - index))
+        amd64_put(code, out, 3, 8751432) // mov [rbp + disp32], rax
+        amd64_put(code, out, 4, amd64_local_offset(index))
+        index = index + 1
+    }
+}
+
+function amd64_rsp_load(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    register: UnsignedWord, offset: UnsignedWord) -> () effects { write(code), read(out), write(out) } {
+    // mov register, [rsp + disp32]
+    let rex = if register < 8 { 72 } else { 76 }
+    let modrm = 132 + 8 * (register modulo 8)
+    amd64_put(code, out, 4, rex + 139 * 256 + modrm * 65536 + 36 * 16777216)
+    amd64_put(code, out, 4, offset)
+}
+
+function amd64_return_register(word: UnsignedWord) -> UnsignedWord {
+    let registers: [UnsignedWord; REGISTER_ABI_WORDS] = [0, 2, 1, 6, 7, 8, 9, 10]
+    registers[word]
+}
+
+function amd64_push_results(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    result: UnsignedWord) -> () effects { write(code), read(out), write(out) } {
+    let mutable index: UnsignedWord = 0
+    while index < result {
+        let register = amd64_return_register(index)
+        amd64_put(code, out, 4, 149717832) // sub rsp, 8
+        if register >= 8 { amd64_put(code, out, 1, 65) }
+        amd64_put(code, out, 1, 80 + register modulo 8)
+        index = index + 1
+    }
+}
+
+function amd64_drop_arguments(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    arguments: UnsignedWord) -> () effects { write(code), read(out), write(out) } {
+    if arguments != 0 {
+        amd64_put(code, out, 3, 12878152) // add rsp, argument extent
+        amd64_put(code, out, 4, 16 * arguments)
+    }
+}
+
+function amd64_call(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, arguments: UnsignedWord, result: UnsignedWord,
+) -> UnsignedWord effects { write(code), read(out), write(out) } {
+    let indirect = result > REGISTER_ABI_WORDS
+    if indirect {
+        amd64_put(code, out, 3, 15499592) // sub rsp, result extent
+        amd64_put(code, out, 4, 16 * result)
+        amd64_put(code, out, 3, 14911817) // mov r11, rsp (destination)
+        amd64_put(code, out, 2, 47681) // mov r10d, result extent
+        amd64_put(code, out, 4, 16 * result)
+    }
+    let site = out.position
+    amd64_put(code, out, 5, 232) // E8 rel32, patched by the ELF writer.
+    if indirect and arguments != 0 {
+        // Slide the returned operand slots over the consumed arguments from
+        // high addresses to low. The two slot ranges can overlap.
+        let mutable remaining = result
+        while remaining > 0 {
+            remaining = remaining - 1
+            amd64_rsp_load(code, out, 0, 16 * remaining)
+            amd64_put(code, out, 4, 612665672) // mov [rsp + disp32], rax
+            amd64_put(code, out, 4, 16 * (arguments + remaining))
+        }
+    }
+    amd64_drop_arguments(code, out, arguments)
+    if indirect == false { amd64_push_results(code, out, result) }
+    site
+}
+
+function amd64_return(code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    result: UnsignedWord, locals: UnsignedWord) -> () effects { write(code), read(out), write(out) } {
+    if result <= 1 {
+        // Pop the result, or zero EAX for a unit return. Then leave; ret.
+        amd64_put(code, out, if result == 1 { 3 } else { 4 }, if result == 1 { 12831064 } else { 3284779057 })
+        return
+    }
+    let indirect = result > REGISTER_ABI_WORDS
+    if indirect {
+        amd64_put(code, out, 3, 10324812) // mov r11, [rbp + disp32]
+        amd64_put(code, out, 4, amd64_local_offset(locals))
+    }
+    let mutable index: UnsignedWord = 0
+    while index < result {
+        let offset = 16 * (result - index - 1)
+        if indirect {
+            amd64_rsp_load(code, out, 0, offset)
+            amd64_put(code, out, 3, 8620361) // mov [r11 + disp32], rax
+            amd64_put(code, out, 4, offset)
+        } else { amd64_rsp_load(code, out, amd64_return_register(index), offset) }
+        index = index + 1
+    }
+    amd64_put(code, out, 2, 50121) // leave; ret
+}
+
+function amd64_fit_unsigned(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, bits: UnsignedWord,
+) -> () effects { write(code), read(out), write(out) } {
+    if bits < 64 {
+        amd64_put(code, out, 3, 12749128) // mov rdx, rax
+        amd64_put(code, out, 3, 15384904) // shr rdx, immediate; updates ZF
+        amd64_put(code, out, 1, bits)
+        amd64_put(code, out, 4, 185533044) // jz over ud2
+    }
+}
+
+function amd64_unsigned_arithmetic(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, operation: UnsignedWord, bits: UnsignedWord,
+) -> () effects { write(code), read(out), write(out) } {
+    amd64_put(code, out, 5, AMD64_POP_RCX)
+    amd64_put(code, out, 5, AMD64_POP_RAX)
+    if operation <= 22 {
+        let instruction: UnsignedWord = if operation == 20 { 13107528 } // add rax, rcx
+            else if operation == 21 { 13117768 } else { 14808904 } // sub or unsigned mul
+        amd64_put(code, out, 3, instruction)
+        amd64_put(code, out, 4, 185533043) // jnc over ud2 (carry, borrow, or high product)
+    } else {
+        amd64_put(code, out, 3, 13206856) // test rcx, rcx
+        amd64_put(code, out, 4, 185533045) // jnz over ud2
+        amd64_put(code, out, 5, 1039235863089) // xor edx, edx; div rcx
+        if operation == 24 { amd64_put(code, out, 3, 13666632) } // mov rax, rdx (remainder)
+    }
+    amd64_fit_unsigned(code, out, bits)
+    amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+}
+
+function amd64_compare(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder, operation: UnsignedWord,
+) -> () effects { write(code), read(out), write(out) } {
+    let condition: UnsignedWord = if operation == 30 { 148 } else if operation == 31 { 149 }
+        else if operation == 32 { 146 } else if operation == 33 { 150 } else if operation == 34 { 151 } else { 147 }
+    amd64_put(code, out, 5, AMD64_POP_RCX)
+    amd64_put(code, out, 5, AMD64_POP_RAX)
+    amd64_put(code, out, 3, 13121864) // cmp rax, rcx
+    amd64_put(code, out, 3, 12582927 + 256 * condition) // setcc al
+    amd64_put(code, out, 3, 12629519) // movzx eax, al
+    amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+}
+
+function amd64_branch_displacement(operation: UnsignedWord) -> UnsignedWord {
+    if operation == 8 { 1 } else { 10 }
+}
+
+function amd64_emit_record(
+    code: &mutable Slice<UInt8>, out: &mutable Amd64Encoder,
+    operation: UnsignedWord, first: UnsignedWord, second: UnsignedWord, third: UnsignedWord, locals: UnsignedWord,
+) -> Bool effects { write(code), read(out), write(out) } {
+    if operation == 1 and second <= AMD64_FRAME_WORDS and third < 2 * NATIVE_INDIRECT_RESULT
+        and third modulo NATIVE_INDIRECT_RESULT <= second
+        and third modulo NATIVE_INDIRECT_RESULT <= MAX_CALL_ARGUMENT_WORDS
+        and (third < NATIVE_INDIRECT_RESULT or second < AMD64_FRAME_WORDS) {
+        amd64_function(code, out, second, third)
+    } else if operation == 2 and first <= MAX_AGGREGATE_WORDS and second == 0 and third == 0 {
+        amd64_return(code, out, first, locals)
+    } else if operation == 3 and (third == 0 or valid_native_operand(operation, first, second, third, locals)) {
+        // Checked storage allocation error literals carry provenance in third.
+        amd64_put(code, out, 2, 47176) // movabs rax, imm64
+        amd64_put(code, out, 8, first)
+        amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+    } else if operation == 4 and first < locals and second == 0 and third == 0 {
+        amd64_put(code, out, 3, 8751944) // mov rax, [rbp + disp32]
+        amd64_put(code, out, 4, amd64_local_offset(first))
+        amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+    } else if operation == 5 and first < locals and (second <= 1 or integer_type(second)) and third == 0 {
+        amd64_put(code, out, 5, AMD64_POP_RAX)
+        amd64_put(code, out, 3, 8751432) // mov [rbp + disp32], rax
+        amd64_put(code, out, 4, amd64_local_offset(first))
+    } else if operation == 6 and first == 0 and second == 0 and third == 0 {
+        amd64_put(code, out, 4, 281314120) // add rsp, 16
+    } else if operation == 7 and second == 0 and third == 0 {
+        return true // A label binds to the current byte offset.
+    } else if operation == 8 and second == 0 and third == 0 {
+        amd64_put(code, out, 5, 233) // jmp rel32
+    } else if (operation == 9 or operation == 14) and second == 0 and third == 0 {
+        amd64_put(code, out, 5, AMD64_POP_RAX)
+        amd64_put(code, out, 3, 12617032) // test rax, rax
+        amd64_put(code, out, 6, if operation == 9 { 33807 } else { 34063 }) // jz/jnz rel32
+    } else if operation == 10 and first != 0 and second < NATIVE_INDIRECT_RESULT
+        and second <= MAX_CALL_ARGUMENT_WORDS and third <= MAX_AGGREGATE_WORDS {
+        amd64_call(code, out, second, third);
+    } else if operation == 13 and first == 0 and second == 0 and third == 0 {
+        amd64_put(code, out, 2, AMD64_UD2)
+    } else if operation == 15 and first == 0 and second == 0 and third == 0 {
+        amd64_put(code, out, 4, 604277576) // mov rax, [rsp]
+        amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+    } else if (operation == 16 or operation == 25) and valid_native_operand(operation, first, second, third, locals) {
+        amd64_array(code, out, operation, first, second, integer_bits(third))
+    } else if (operation == 17 or operation == 18) and native_width(integer_bits(first)) and second == 0 {
+        amd64_index(code, out, operation == 18, integer_bits(first))
+    } else if (operation == RECORD_ARRAY_REPEAT or operation == RECORD_ARRAY_LITERAL)
+        and valid_native_operand(operation, first, second, third, locals) {
+        amd64_record_array(code, out, operation, first, second, record_storage_width(third))
+    } else if (operation == RECORD_INDEX_LOAD or operation == RECORD_INDEX_STORE)
+        and valid_native_operand(operation, first, second, third, locals) {
+        amd64_record_index(code, out, operation == RECORD_INDEX_STORE, record_storage_width(first))
+    } else if operation == RECORD_SLICE_VIEW and valid_native_operand(operation, first, second, third, locals) {
+        amd64_slice_stride(code, out, 8 * record_storage_width(first))
+    } else if operation == INDEXED_STORE_GUARD and first == 0 and second == 0 and third == 0 {
+        amd64_rsp_load(code, out, 1, 0)
+        amd64_rsp_load(code, out, 2, 16)
+        amd64_index_guard(code, out)
+    } else if operation >= 27 and operation <= 29 and valid_native_operand(operation, first, second, third, locals) {
+        amd64_reference(code, out, operation, first, second, third)
+    } else if operation == 38 and native_width(integer_bits(first)) and second == 0 and third == 0 {
+        amd64_slice(code, out, integer_bits(first))
+    } else if operation == 19 and first == 0 and second == 0 and third == 0 {
+        amd64_put(code, out, 5, AMD64_POP_RAX)
+        amd64_put(code, out, 4, 604277064) // mov [rsp], rax (short-circuit result)
+    } else if operation == NATIVE_MASKED_MODULO and valid_native_operand(operation, first, second, third, locals) {
+        amd64_put(code, out, 5, AMD64_POP_RCX) // The checked divisor was a power of two.
+        amd64_put(code, out, 5, AMD64_POP_RAX)
+        let shift = (64 - second) * 16777216
+        amd64_put(code, out, 4, 14729544 + shift) // shl rax, 64 - second
+        amd64_put(code, out, 4, 15253832 + shift) // shr rax, 64 - second
+        amd64_put(code, out, 5, AMD64_PUSH_OPERAND)
+    } else if operation >= 20 and operation <= 24 and native_width(first) and second == 0 and third == 0 {
+        amd64_unsigned_arithmetic(code, out, operation, first)
+    } else if operation >= 30 and operation <= 35 and (operation < 32 or signed_integer_type(first) == false)
+        and second == 0 and third == 0 {
+        amd64_compare(code, out, operation)
+    } else if operation == 36 and native_width(first) and second == 0 and third == 0 {
+        amd64_put(code, out, 4, 604277576) // mov rax, [rsp]
+        amd64_fit_unsigned(code, out, first)
+    } else if operation == INLINE_ARRAY_COPY and valid_native_operand(operation, first, second, third, locals) {
+        amd64_inline_array_copy(code, out, first, second, third)
+    } else if amd64_storage_record(operation) {
+        return amd64_emit_storage_record(code, out, operation, first, second, third, locals)
+    } else { return amd64_emit_integer_record(code, out, operation, first, second, third) };
+    out.exhausted == false
+}

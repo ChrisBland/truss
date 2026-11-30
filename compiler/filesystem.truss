@@ -1,0 +1,227 @@
+// Copyright Bret Taylor
+
+const PATH_CAPACITY: UnsignedWord = 1024
+const FILE_FAILURE: UnsignedWord = 18446744073709551615
+const DIRECTORY_BATCH_CAPACITY: UnsignedWord = 8192
+
+// Darwin releases this exclusive lock when the descriptor closes or its
+// process exits. It is the same directory lock used by the Rust bootstrap.
+const FILESYSTEM_DIRECTORY_LOCK_FLAGS: UInt32 = 17825824 // O_CLOEXEC | O_DIRECTORY | O_EXLOCK
+external function filesystem_open_checked(path: &Slice<UInt8>, flags: UInt32, mode: UInt16) -> UInt32
+    effects { host_io, read(path) } = "open_checked";
+external function filesystem_close_descriptor(fd: UInt32) -> UInt32 effects { host_io } = "close";
+
+function filesystem_lock_directory(path: &Slice<UInt8>) -> Option<UInt32> effects { host_io, read(path) } {
+    let descriptor = filesystem_open_checked(path, FILESYSTEM_DIRECTORY_LOCK_FLAGS, 0)
+    if descriptor < 2147483648 { Some(descriptor) } else { None }
+}
+
+record DirectoryLookup {
+    present: Bool,
+    regular_file: Bool,
+    ok: Bool,
+}
+
+function filesystem_append(
+    output: &mutable Slice<UInt8>, at: UnsignedWord, input: &Slice<UInt8>,
+    offset: UnsignedWord, length: UnsignedWord,
+) -> UnsignedWord imports Byte = Bytes effects { write(output), read(input) } {
+    let copied = Byte.copy(output, at, input, offset, length)
+    if copied.ok { copied.next } else { FILE_FAILURE }
+}
+
+function filesystem_string_length(path: &Slice<UInt8>) -> UnsignedWord
+    imports Path = Paths effects { read(path) }
+{
+    let measured = Path.measure(path)
+    if measured.valid { measured.count } else { FILE_FAILURE }
+}
+
+// Join a NUL-terminated directory path and a counted relative name.
+function filesystem_join(
+    output: &mutable Slice<UInt8>, directory: &Slice<UInt8>, name: &Slice<UInt8>,
+    start: UnsignedWord, length: UnsignedWord,
+) -> Bool imports Path = Paths effects { write(output), read(directory), read(name) } {
+    Path.join(output, directory, name, start, length)
+}
+
+function file_read(fd: UInt32, output: &mutable Slice<UInt8>) -> UnsignedWord
+    imports FileIo = Files effects { host_io, write(output) }
+{
+    if fd != 0 { return FILE_FAILURE }
+    while true {
+        match FileIo.read_input(output) {
+            Progress(count) => { return count },
+            EndOfInput => { return 0 },
+            Interrupted => {},
+            Failed(_) => { return FILE_FAILURE },
+        };
+    }
+    FILE_FAILURE
+}
+
+function filesystem_read_file(path: &Slice<UInt8>, output: &mutable Slice<UInt8>)
+    -> UnsignedWord imports FileIo = Files effects { host_io, read(path), write(output) }
+{
+    let file = FileIo.open_read(path)
+    let result = FileIo.read_all(&file, output)
+    if FileIo.close(file) == false { return FILE_FAILURE }
+    match result {
+        Complete(length) => length,
+        Limit => FILE_FAILURE,
+        ReadFailed(_) => FILE_FAILURE,
+    }
+}
+
+function filesystem_read_regular_file(path: &Slice<UInt8>, output: &mutable Slice<UInt8>)
+    -> UnsignedWord effects { host_io, read(path), write(output) }
+{
+    let length = filesystem_string_length(path)
+    if length == 0 or length == FILE_FAILURE { return FILE_FAILURE }
+    let name = filesystem_last_separator(path, length)
+    if name == length or name >= PATH_CAPACITY { return FILE_FAILURE }
+    let mutable directory: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if name == 0 {
+        directory[0] = '.'
+    } else {
+        if filesystem_append(&mutable directory, 0, path, 0, name) == FILE_FAILURE {
+            return FILE_FAILURE
+        }
+    };
+    let found = filesystem_find_entry(&directory, &path[name..length], true)
+    if found.ok == false or found.present == false or found.regular_file == false {
+        return FILE_FAILURE
+    }
+    filesystem_read_file(path, output)
+}
+
+function filesystem_write_descriptor(fd: UInt32, input: &Slice<UInt8>, length: UnsignedWord)
+    -> Bool imports FileIo = Files effects { host_io, read(input) }
+{
+    if fd != 1 or length > input.len { return false }
+    FileIo.write_all_output(&input[0..length])
+}
+
+function filesystem_remove(path: &Slice<UInt8>) -> Bool
+    imports FileIo = Files effects { host_io, read(path) }
+{
+    FileIo.remove(path)
+}
+
+function filesystem_last_separator(path: &Slice<UInt8>, length: UnsignedWord) -> UnsignedWord
+    effects { read(path) }
+{
+    let mutable i = length
+    while i > 0 {
+        i = i - 1
+        if path[i] == '/' { return i + 1 }
+    }
+    0
+}
+
+function filesystem_make_parents(path: &Slice<UInt8>, parent_length: UnsignedWord) -> Bool
+    imports FileIo = Files effects { host_io, read(path) }
+{
+    let mutable parent: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if parent_length >= parent.len { return false }
+    let mutable i: UnsignedWord = 0
+    while i < parent_length {
+        if path[i] == '/' and i != 0 and path[i - 1] != '/' {
+            if FileIo.make_directory(&parent) == false {
+                let directory = FileIo.open_directory(&parent, true)
+                let opened = FileIo.directory_open(&directory)
+                let closed = FileIo.close_directory(directory)
+                if opened == false or closed == false { return false }
+            }
+        }
+        parent[i] = path[i]
+        i = i + 1
+    }
+    true
+}
+
+// The temporary is created in the destination's directory so rename can
+// publish a complete file atomically. Failures clean up the staging file.
+function filesystem_publish_file(
+    path: &Slice<UInt8>, input: &Slice<UInt8>, length: UnsignedWord, executable: Bool,
+) -> Bool effects { host_io, read(path), read(input) } {
+    filesystem_publish_with_mode(path, input, length, Some(executable))
+}
+
+// None keeps the temporary file's private permissions.
+function filesystem_publish_with_mode(
+    path: &Slice<UInt8>, input: &Slice<UInt8>, length: UnsignedWord, executable: Option<Bool>,
+) -> Bool imports FileIo = Files effects { host_io, read(path), read(input) } {
+    let mutable temporary: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    if filesystem_write_temporary(path, input, length, executable, &mutable temporary) == false {
+        return false
+    }
+    if FileIo.rename(&temporary, path) { return true }
+    FileIo.remove(&temporary);
+    false
+}
+
+function filesystem_write_temporary(
+    path: &Slice<UInt8>, input: &Slice<UInt8>, length: UnsignedWord, executable: Option<Bool>,
+    temporary: &mutable Slice<UInt8>,
+) -> Bool imports FileIo = Files
+    effects { host_io, read(path), read(input), read(temporary), write(temporary) }
+{
+    if length > input.len { return false }
+    let path_length = filesystem_string_length(path)
+    if path_length == 0 or path_length == FILE_FAILURE or path[path_length - 1] == '/' {
+        return false
+    }
+    let parent_length = filesystem_last_separator(path, path_length)
+    if filesystem_make_parents(path, parent_length) == false { return false }
+    let suffix = ".truss-XXXXXX"
+    let end = filesystem_append(temporary, 0, path, 0, parent_length)
+    let used = filesystem_append(temporary, end, &suffix, 0, suffix.len)
+    if used >= temporary.len { return false }
+    temporary[used] = 0
+    temporary[temporary.len - 1] = 0
+    let file = FileIo.create_temporary(temporary)
+    if FileIo.open_error(&file) != 0 { FileIo.close(file); return false }
+    let written = FileIo.write_all(&file, &input[0..length])
+    let permissions = written and match executable {
+        Some(value) => FileIo.set_executable(&file, value),
+        None => true,
+    }
+    let closed = FileIo.close(file)
+    if permissions and closed { return true }
+    FileIo.remove(&temporary);
+    false
+}
+
+function filesystem_find_entry(
+    path: &Slice<UInt8>, name: &Slice<UInt8>, follow_directory: Bool,
+) -> DirectoryLookup imports FileIo = Files effects { host_io, read(path), read(name) } {
+    let invalid = DirectoryLookup { present: false, regular_file: false, ok: false }
+    let directory = FileIo.open_directory(path, follow_directory)
+    if FileIo.directory_open(&directory) == false {
+        FileIo.close_directory(directory);
+        return invalid
+    }
+    let mutable buffer: [UInt8; DIRECTORY_BATCH_CAPACITY] = [0; DIRECTORY_BATCH_CAPACITY]
+    let mutable batch = FileIo.read_directory(&directory, &mutable buffer)
+    while batch.ok and batch.count > 0 {
+        let mutable offset: UnsignedWord = 0
+        let mutable index: UInt32 = 0
+        while index < batch.count {
+            let entry = FileIo.directory_entry(&buffer, offset)
+            if entry.bytes == 0 {
+                FileIo.close_directory(directory);
+                return invalid
+            }
+            if source_path_matches(&buffer, entry.name_offset, entry.name_length, name) {
+                let closed = FileIo.close_directory(directory)
+                return DirectoryLookup { present: true, regular_file: entry.regular_file, ok: closed }
+            }
+            offset = offset + entry.bytes
+            index = index + 1
+        }
+        batch = FileIo.read_directory(&directory, &mutable buffer)
+    }
+    let closed = FileIo.close_directory(directory)
+    DirectoryLookup { present: false, regular_file: false, ok: closed and batch.ok }
+}

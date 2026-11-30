@@ -1,0 +1,200 @@
+implementation InlineTar of Tar {
+    const MAX_SIZE: UnsignedWord = 8589934591
+
+    private function zero(input: &Slice<UInt8>) -> Bool effects { read(input) } terminates {
+        let mutable at: UnsignedWord = 0
+        while at < input.len invariant at <= input.len decreases input.len - at {
+            if input[at] != 0 { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function field_length(input: &Slice<UInt8>) -> UnsignedWord effects { read(input) }
+        ensures result <= input.len terminates
+    {
+        let mutable at: UnsignedWord = 0
+        while at < input.len invariant at <= input.len decreases input.len - at {
+            if input[at] == 0 { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function numeric_padding(input: &Slice<UInt8>, start: UnsignedWord) -> Bool effects { read(input) }
+        requires start <= input.len terminates
+    {
+        let mutable at = start
+        while at < input.len invariant at <= input.len decreases input.len - at {
+            let byte = input[at]
+            if byte != 0 and byte != ' ' { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function octal(input: &Slice<UInt8>) -> Option<UnsignedWord> effects { read(input) } terminates {
+        let mutable at: UnsignedWord = 0
+        while at < input.len and input[at] == ' ' invariant at <= input.len decreases input.len - at {
+            at = at + 1
+        }
+        let mutable value: UnsignedWord = 0
+        while at < input.len invariant at <= input.len decreases input.len - at {
+            let byte = input[at]
+            if byte < '0' or byte > '7' {
+                if numeric_padding(input, at) { return Some(value) }
+                return None
+            }
+            if value > 2305843009213693951 { return None }
+            value = 8 * value + UnsignedWord(byte - '0')
+            at = at + 1
+        }
+        Some(value)
+    }
+
+    private function checksum(block: &Slice<UInt8>, kind: UInt8) -> UnsignedWord effects { read(block) }
+        requires block.len == 512 ensures result <= 130560 terminates
+    {
+        let mutable at: UnsignedWord = 0
+        let mutable sum: UnsignedWord = 0
+        while at < block.len
+            invariant at <= block.len and to_natural(sum) <= 255 * to_natural(at)
+            decreases block.len - at
+        {
+            let byte: UInt8 = if at >= 148 and at < 156 { 32 } else { if at == 156 { kind } else { block[at] } }
+            sum = sum + UnsignedWord(byte)
+            at = at + 1
+        }
+        sum
+    }
+
+    private function supported_type(kind: UInt8) -> Bool
+        ensures if result { kind == 0 or kind == '0' or kind == '5' } else { true } terminates
+    {
+        kind == 0 or kind == '0' or kind == '5'
+    }
+
+    private function read_entry(block: &Slice<UInt8>) -> TarRead effects { read(block) }
+        requires block.len == 512
+        ensures match result {
+            TarHeaderReady(header) => 0 < header.name_bytes and header.name_bytes <= 100
+                and header.prefix_bytes <= 155 and header.size <= MAX_SIZE and header.mode <= 4095
+                and (if header.directory { header.size == 0 and block[156] == '5' }
+                    else { block[156] == 0 or block[156] == '0' }),
+            TarMalformed => true,
+            TarChecksumMismatch => true,
+            TarUnsupported(kind) => block[156] == kind,
+            TarEnd => false,
+            TarIncomplete => false,
+        }
+        terminates
+    {
+        if block[257] != 'u' or block[258] != 's' or block[259] != 't' or block[260] != 'a' or block[261] != 'r'
+            or block[262] != 0 or block[263] != '0' or block[264] != '0' { return TarMalformed }
+        let expected = match octal(&block[148..156]) { Some(value) => value, None => { return TarMalformed } }
+        let kind = block[156]
+        if checksum(block, kind) != expected { return TarChecksumMismatch }
+        if supported_type(kind) == false { return TarUnsupported(kind) }
+        let name = field_length(&block[0..100])
+        if name == 0 { return TarMalformed }
+        let size = match octal(&block[124..136]) { Some(value) => value, None => { return TarMalformed } }
+        if size > MAX_SIZE or (kind == '5' and size != 0) { return TarMalformed }
+        let mode = match octal(&block[100..108]) { Some(value) => value, None => { return TarMalformed } }
+        if mode > 4095 { return TarMalformed }
+        let uid = match octal(&block[108..116]) { Some(value) => value, None => { return TarMalformed } }
+        let gid = match octal(&block[116..124]) { Some(value) => value, None => { return TarMalformed } }
+        let mtime = match octal(&block[136..148]) { Some(value) => value, None => { return TarMalformed } }
+        TarHeaderReady(TarHeader {
+            name_bytes: name, prefix_bytes: field_length(&block[345..500]), size: size, mode: mode,
+            uid: uid, gid: gid, mtime: mtime, directory: kind == '5',
+        })
+    }
+
+    function read_header(input: &Slice<UInt8>) -> TarRead {
+        if input.len < 512 { return TarIncomplete }
+        if zero(&input[0..512]) {
+            if input.len < 1024 { return TarIncomplete }
+            if zero(&input[512..1024]) { return TarEnd }
+            return TarMalformed
+        }
+        read_entry(&input[0..512])
+    }
+
+    function body_extent(size: UnsignedWord, start: UnsignedWord, limit: UnsignedWord) -> Option<TarBody> {
+        if size > MAX_SIZE { return None }
+        let blocks = (size + 511) / 512
+        let padded = blocks * 512
+        if padded > limit - start { return None }
+        Some(TarBody { end: start + size, next: start + padded, blocks: blocks })
+    }
+
+    private function clear(output: &mutable Slice<UInt8>) -> () effects { write(output) } terminates {
+        let mutable at: UnsignedWord = 0
+        while at < output.len invariant at <= output.len decreases output.len - at {
+            output[at] = 0
+            at = at + 1
+        }
+    }
+
+    private function write_octal(output: &mutable Slice<UInt8>, value: UnsignedWord) -> ()
+        effects { write(output) } terminates
+    {
+        let mutable remaining = value
+        let mutable at = output.len
+        while at > 0 invariant at <= output.len decreases at {
+            at = at - 1
+            output[at] = UInt8(48 + remaining modulo 8)
+            remaining = remaining / 8
+        }
+    }
+
+    private function write_entry(name: &Slice<UInt8>, prefix: &Slice<UInt8>, size: UnsignedWord, directory: Bool,
+        block: &mutable Slice<UInt8>) -> () imports B = Bytes effects { read(name), read(prefix), read(block), write(block) }
+        requires name.len <= 100 and prefix.len <= 155 and block.len == 512
+        ensures (if directory { block[156] == '5' } else { block[156] == '0' })
+        terminates
+    {
+        clear(block)
+        let mode: UnsignedWord = if directory { 493 } else { 420 }
+        write_octal(&mutable block[100..107], mode)
+        write_octal(&mutable block[108..115], 0)
+        write_octal(&mutable block[116..123], 0)
+        write_octal(&mutable block[124..135], size)
+        write_octal(&mutable block[136..147], 0)
+        block[155] = ' '
+        block[257] = 'u'
+        block[258] = 's'
+        block[259] = 't'
+        block[260] = 'a'
+        block[261] = 'r'
+        block[263] = '0'
+        block[264] = '0'
+        write_octal(&mutable block[329..336], 0)
+        write_octal(&mutable block[337..344], 0)
+        B.copy(&mutable block[0..100], 0, name, 0, name.len);
+        B.copy(&mutable block[345..500], 0, prefix, 0, prefix.len);
+        let kind: UInt8 = if directory { '5' } else { '0' }
+        let sum = checksum(&block[0..512], kind)
+        write_octal(&mutable block[148..154], sum)
+        block[156] = kind
+    }
+
+    function write_header(name: &Slice<UInt8>, prefix: &Slice<UInt8>, size: UnsignedWord, directory: Bool,
+        output: &mutable Slice<UInt8>) -> TarWrite {
+        if name.len == 0 or name.len > 100 or prefix.len > 155 or size > MAX_SIZE or (directory and size != 0) {
+            return TarInvalidInput
+        }
+        if field_length(name) != name.len or field_length(prefix) != prefix.len { return TarInvalidInput }
+        if output.len < 512 { return TarShortBuffer }
+        proof { assert same_bytes(output, 512, old(output), 512, output.len - 512) }
+        write_entry(name, prefix, size, directory, &mutable output[0..512])
+        TarWritten
+    }
+
+    function write_end(output: &mutable Slice<UInt8>) -> Bool {
+        if output.len < 1024 { return false }
+        proof { assert same_bytes(output, 1024, old(output), 1024, output.len - 1024) }
+        clear(&mutable output[0..1024])
+        true
+    }
+}

@@ -1,0 +1,85 @@
+implementation DarwinPrepare of SqlitePrepare {
+    private record NativeSession { database: UInt64, statement: UInt64, parameters: UInt32 }
+    representation Owner { sessions: Storage<NativeSession>, cache: Storage<UInt8> }
+
+    model predicate prepared(owner: &Owner) {
+        owner.sessions.len > 0 and owner.sessions[0].statement != 0
+    }
+
+    external function open_native() -> UInt64 effects { host_io } = "sqlite_open_memory";
+    external function prepare_native(database: UInt64, sql: &Slice<UInt8>) -> UInt64
+        effects { host_io, read(sql) } = "sqlite_prepare_one";
+    external function parameters_native(statement: UInt64) -> UInt32
+        effects { host_io } = "sqlite_parameter_count";
+    external function finalize_native(statement: UInt64) -> UInt32 effects { host_io } = "sqlite_finalize";
+    external function close_native(database: UInt64) -> UInt32 effects { host_io } = "sqlite_close";
+
+    function open() -> Result<Owner, AllocationError> {
+        let sessions = try allocate<NativeSession>(1)
+        let cache = match allocate<UInt8>(160) {
+            Success(storage) => storage,
+            Error(error) => { release_storage(sessions); return Error(error) },
+        }
+        Success(Owner { sessions: sessions, cache: cache })
+    }
+
+    function prepare(owner: Owner, sql: &Slice<UInt8>) -> PreparedChange {
+        let mutable sessions = owner.sessions
+        let cache = owner.cache
+        if sessions.len != 0 or sessions.capacity == 0 { return RejectedOwner(Owner { sessions: sessions, cache: cache }) }
+        let database = open_native()
+        if database == 0 { return RejectedOwner(Owner { sessions: sessions, cache: cache }) }
+        let statement = prepare_native(database, sql)
+        if statement == 0 {
+            close_native(database);
+            return RejectedOwner(Owner { sessions: sessions, cache: cache })
+        }
+        let parameters = parameters_native(statement)
+        let added = initialize_next(sessions, NativeSession { database: database, statement: statement, parameters: parameters })
+        proof { assert added and sessions.len == 1 and sessions[0].statement != 0 }
+        PreparedOwner(Owner { sessions: sessions, cache: cache })
+    }
+
+    function parameters(owner: &Owner) -> UInt32 {
+        parameters_of(&owner.sessions)
+    }
+
+    private function parameters_of(sessions: &Slice<NativeSession>) -> UInt32
+        effects { read(sessions) } terminates
+    {
+        if sessions.len == 0 { 0 } else { sessions[0].parameters }
+    }
+
+    external function step_native(statement: UInt64) -> UInt32 effects { host_io } = "sqlite_step";
+    external function type_native(statement: UInt64, index: UInt32) -> UInt32 effects { host_io } = "sqlite_column_type";
+    external function integer_native(statement: UInt64, index: UInt32) -> Int64 effects { host_io } = "sqlite_column_integer";
+
+    private function statement_of(sessions: &Slice<NativeSession>) -> UInt64
+        effects { read(sessions) } terminates
+    {
+        if sessions.len == 0 { 0 } else { sessions[0].statement }
+    }
+
+    function read_first(owner: &Owner, destination: &mutable Slice<UInt8>) -> Bool {
+        if destination.len == 0 { return false }
+        let statement = statement_of(&owner.sessions)
+        if statement == 0 or step_native(statement) != 100 { return false }
+        if type_native(statement, 0) != 1 { return false }
+        let integer = integer_native(statement, 0)
+        if integer < 0 or integer > 255 { return false }
+        destination[0] = UInt8(integer)
+        true
+    }
+
+    function close(owner: Owner) -> () {
+        let sessions = owner.sessions
+        let cache = owner.cache
+        if sessions.len > 0 {
+            let current = sessions[0]
+            if current.statement != 0 { finalize_native(current.statement); }
+            if current.database != 0 { close_native(current.database); }
+        };
+        release_storage(sessions)
+        release_storage(cache)
+    }
+}

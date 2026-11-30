@@ -1,0 +1,1706 @@
+implementation InlineUnicodeNormalization of UnicodeNormalization {
+    const SCALAR_RADIX: UInt64 = 2097152
+    const PAIR_RADIX: UInt64 = 4398046511104
+    const DECOMP_RADIX: UInt64 = 8796093022208
+
+    private record OrderedRun { end: UnsignedWord, unordered: Bool }
+    private record DecodedScalar { valid: Bool, next: UnsignedWord, scalar: UInt32 }
+
+    function canonical_class(scalar: UInt32) -> UInt8 imports U = Unicode {
+        if scalar < 768 { return 0 }
+        if U.is_scalar(scalar) == false { return 0 }
+        class_mapping(scalar)
+    }
+
+    private function one(scalar: UInt32) -> CanonicalDecomposition
+        ensures result.count == 1 and result.first == scalar and result.second == 0 and result.third == 0 and result.fourth == 0
+        terminates
+    {
+        CanonicalDecomposition { count: 1, first: scalar, second: 0, third: 0, fourth: 0 }
+    }
+
+    private function hangul_decomposition(scalar: UInt32) -> CanonicalDecomposition
+        requires 44032 <= scalar and scalar < 55204
+        ensures (result.count == 2 or result.count == 3)
+            and 4352 <= result.first and result.first <= 4370
+            and 4449 <= result.second and result.second <= 4469
+            and (if result.count == 2 { result.third == 0 } else { 4520 <= result.third and result.third <= 4546 })
+            and result.fourth == 0
+        terminates
+    {
+        let index = scalar - 44032
+        let first = 4352 + index / 588
+        let second = 4449 + (index modulo 588) / 28
+        let trailing = index modulo 28
+        if trailing == 0 {
+            return CanonicalDecomposition { count: 2, first: first, second: second, third: 0, fourth: 0 }
+        }
+        CanonicalDecomposition { count: 3, first: first, second: second, third: 4519 + trailing, fourth: 0 }
+    }
+
+    function decompose(scalar: UInt32) -> CanonicalDecomposition imports U = Unicode {
+        if scalar < 192 { return one(scalar) }
+        if U.is_scalar(scalar) == false {
+            return CanonicalDecomposition { count: 0, first: 0, second: 0, third: 0, fourth: 0 }
+        }
+        if 44032 <= scalar and scalar < 55204 { return hangul_decomposition(scalar) }
+        let entry = decomposition_mapping(UInt64(scalar))
+        if entry == 0 or entry / DECOMP_RADIX != UInt64(scalar) { return one(scalar) }
+        let pair = (entry modulo DECOMP_RADIX) / 2
+        let first = UInt32(pair / SCALAR_RADIX)
+        let second = UInt32(pair modulo SCALAR_RADIX)
+        if U.is_scalar(first) == false or U.is_scalar(second) == false { return one(scalar) }
+        if entry modulo 2 != 0 {
+            let extra = decomposition_tail(UInt64(scalar))
+            if extra / PAIR_RADIX != UInt64(scalar) { return one(scalar) }
+            let third = UInt32((extra modulo PAIR_RADIX) / SCALAR_RADIX)
+            let fourth = UInt32(extra modulo SCALAR_RADIX)
+            if U.is_scalar(third) == false or U.is_scalar(fourth) == false { return one(scalar) }
+            let count: UInt8 = if fourth != 0 { 4 } else { 3 }
+            return CanonicalDecomposition { count: count, first: first, second: second, third: third, fourth: fourth }
+        }
+        if second == 0 { return one(first) }
+        CanonicalDecomposition { count: 2, first: first, second: second, third: 0, fourth: 0 }
+    }
+
+    private function hangul_composite(starter: UInt32, following: UInt32) -> UInt32
+        ensures result == 0 or (44032 <= result and result < 55204)
+        terminates
+    {
+        if 4352 <= starter and starter < 4371 and 4449 <= following and following < 4470 {
+            return 44032 + (starter - 4352) * 588 + (following - 4449) * 28
+        }
+        if 44032 <= starter and starter < 55204 and (starter - 44032) modulo 28 == 0
+            and 4519 < following and following < 4547 {
+            let composite = starter + (following - 4519)
+            if composite < 55204 { return composite }
+        }
+        0
+    }
+
+    function compose(starter: UInt32, next: UInt32) -> Option<UInt32> imports U = Unicode {
+        if next < 768 or starter > 1114111 or next > 1114111 { return None }
+        let hangul = hangul_composite(starter, next)
+        if hangul != 0 { return Some(hangul) }
+        let key = UInt64(starter) * SCALAR_RADIX + UInt64(next)
+        let entry = composition_mapping(key)
+        if entry == 0 or entry / SCALAR_RADIX != key { return None }
+        let scalar = UInt32(entry modulo SCALAR_RADIX)
+        if U.is_scalar(scalar) { Some(scalar) } else { None }
+    }
+
+    // Entries carry the computed class with the scalar so reordering does
+    // not revisit the database. All packed fields fit within UInt32.
+    private function entry(scalar: UInt32) -> UInt32
+        requires scalar <= 1114111
+        terminates
+    {
+        UInt32(canonical_class(scalar)) * 2097152 + scalar
+    }
+
+    private function point(value: UInt32) -> UInt32 terminates { value modulo 2097152 }
+    private function grade(value: UInt32) -> UInt8 terminates { UInt8((value / 2097152) modulo 256) }
+
+    private function append_decomposition(values: &CanonicalDecomposition, output: &mutable Slice<UInt32>)
+        -> UnsignedWord effects { read(values), write(output) }
+        ensures result <= output.len and result <= 4
+        terminates
+    {
+        let count = UnsignedWord(values.count)
+        if count == 0 or count > 4 or count > output.len { return 0 }
+        if values.first > 1114111 or values.second > 1114111 or values.third > 1114111 or values.fourth > 1114111 { return 0 }
+        output[0] = entry(values.first)
+        if count >= 2 { output[1] = entry(values.second) }
+        if count >= 3 { output[2] = entry(values.third) }
+        if count == 4 { output[3] = entry(values.fourth) }
+        count
+    }
+
+    private function decode(input: &Slice<UInt8>, at: UnsignedWord) -> DecodedScalar
+        imports U = Utf8 effects { read(input) }
+        ensures if result.valid { at < result.next and result.next <= input.len } else { true }
+        terminates
+    {
+        let step = U.next_scalar(input, at)
+        DecodedScalar { valid: step.valid, next: step.next, scalar: step.scalar }
+    }
+
+    private function expand_scalar(scalar: UInt32, work: &mutable Slice<UInt32>) -> UnsignedWord
+        effects { write(work) }
+        ensures result <= work.len
+        terminates
+    {
+        let values = decompose(scalar)
+        append_decomposition(&values, work)
+    }
+
+    private function expand(input: &Slice<UInt8>, work: &mutable Slice<UInt32>) -> Option<UnsignedWord>
+        effects { read(input), write(work) }
+        ensures match result { Some(count) => count <= work.len, None => true }
+        terminates
+    {
+        let mutable read_at: UnsignedWord = 0
+        let mutable write_at: UnsignedWord = 0
+        while read_at < input.len
+            invariant read_at <= input.len and write_at <= work.len
+            decreases input.len - read_at
+        {
+            let step = decode(input, read_at)
+            if step.valid == false { return None }
+            let count = expand_scalar(step.scalar, &mutable work[write_at..work.len])
+            if count == 0 { return None }
+            write_at = write_at + count
+            read_at = step.next
+        }
+        Some(write_at)
+    }
+
+    private function combining_run(input: &Slice<UInt32>, start: UnsignedWord) -> OrderedRun
+        effects { read(input) }
+        requires start < input.len
+        ensures start < result.end and result.end <= input.len
+        terminates
+    {
+        let mutable end = start + 1
+        let mutable previous = grade(input[start])
+        let mutable unordered = false
+        while end < input.len
+            invariant start < end and end <= input.len
+            decreases input.len - end
+        {
+            let current = grade(input[end])
+            if current == 0 { return OrderedRun { end: end, unordered: unordered } }
+            if current < previous { unordered = true }
+            previous = current
+            end = end + 1
+        }
+        OrderedRun { end: end, unordered: unordered }
+    }
+
+    private function order_run(work: &mutable Slice<UInt32>, start: UnsignedWord, end: UnsignedWord,
+        spare: UnsignedWord) -> Bool
+        effects { read(work), write(work) }
+        requires start <= end and end <= spare and spare <= work.len
+        requires end - start <= work.len - spare
+        terminates
+    {
+        let extent = end - start
+        let mutable positions: [UInt64; 256] = [0; 256]
+        let mutable index: UnsignedWord = 0
+        while index < extent invariant index <= extent decreases extent - index {
+            let lane = UnsignedWord(grade(work[start + index]))
+            let count = positions[lane]
+            if count >= extent { return false }
+            positions[lane] = count + 1
+            index = index + 1
+        }
+        let mutable lane: UnsignedWord = 0
+        let mutable total: UnsignedWord = 0
+        while lane < 256 invariant lane <= 256 and total <= extent decreases 256 - lane {
+            let count = positions[lane]
+            if count > extent - total { return false }
+            positions[lane] = total
+            total = total + count
+            lane = lane + 1
+        }
+        index = 0
+        while index < extent invariant index <= extent decreases extent - index {
+            let value = work[start + index]
+            let bucket = UnsignedWord(grade(value))
+            let at = positions[bucket]
+            if at >= extent { return false }
+            work[spare + at] = value
+            positions[bucket] = at + 1
+            index = index + 1
+        }
+        index = 0
+        while index < extent invariant index <= extent decreases extent - index {
+            work[start + index] = work[spare + index]
+            index = index + 1
+        }
+        true
+    }
+
+    private function canonical_order(work: &mutable Slice<UInt32>, count: UnsignedWord, spare: UnsignedWord) -> Bool
+        effects { read(work), write(work) }
+        requires count <= spare and spare <= work.len and count <= work.len - spare
+        terminates
+    {
+        let mutable start: UnsignedWord = 0
+        while start < count invariant start <= count decreases count - start {
+            if grade(work[start]) == 0 {
+                start = start + 1
+            } else {
+                let run = combining_run(&work[0..count], start)
+                if run.unordered {
+                    if order_run(work, start, run.end, spare) == false { return false }
+                };
+                start = run.end
+            }
+        }
+        true
+    }
+
+    private function compose_in_place(work: &mutable Slice<UInt32>) -> UnsignedWord
+        effects { read(work), write(work) }
+        ensures result <= work.len
+        terminates
+    {
+        let mutable read_at: UnsignedWord = 0
+        let mutable write_at: UnsignedWord = 0
+        let mutable starter: UnsignedWord = 0
+        let mutable previous: UInt8 = 0
+        let mutable have_starter = false
+        while read_at < work.len
+            invariant write_at <= read_at and read_at <= work.len
+            invariant if have_starter { starter < write_at } else { true }
+            decreases work.len - read_at
+        {
+            let value = work[read_at]
+            let current = grade(value)
+            let combined = if have_starter and (previous == 0 or previous < current) {
+                compose(point(work[starter]), point(value))
+            } else { None }
+            match combined {
+                Some(scalar) => { work[starter] = entry(scalar) },
+                None => {
+                    work[write_at] = value
+                    if current == 0 {
+                        starter = write_at
+                        have_starter = true
+                    };
+                    write_at = write_at + 1
+                    previous = current
+                },
+            };
+            read_at = read_at + 1
+        }
+        write_at
+    }
+
+    private function stage_utf8(input: &Slice<UInt32>, staging: &mutable Slice<UInt8>) -> Option<UnsignedWord>
+        imports U = Utf8 effects { read(input), write(staging) }
+        ensures match result { Some(count) => count <= staging.len, None => true }
+        terminates
+    {
+        let mutable index: UnsignedWord = 0
+        let mutable used: UnsignedWord = 0
+        while index < input.len
+            invariant index <= input.len and used <= staging.len
+            decreases input.len - index
+        {
+            let count = U.encode_scalar(point(input[index]), &mutable staging[used..staging.len])
+            if count == 0 { return None }
+            used = used + count
+            index = index + 1
+        }
+        Some(used)
+    }
+
+    private function prepare(form: NormalizationForm, input: &Slice<UInt8>, work: &mutable Slice<UInt32>,
+        staging: &mutable Slice<UInt8>) -> Option<UnsignedWord>
+        effects { read(input), read(work), write(work), write(staging) }
+        ensures match result { Some(count) => count <= staging.len, None => true }
+        terminates
+    {
+        let half = work.len / 2
+        if half > work.len or half > work.len - half { return None }
+        let count = match expand(input, &mutable work[0..half]) { Some(used) => used, None => { return None } }
+        if canonical_order(work, count, half) == false { return None }
+        let used = if form == NFC { compose_in_place(&mutable work[0..count]) } else { count }
+        stage_utf8(&work[0..used], staging)
+    }
+
+    private function publish(staged: &Slice<UInt8>, output: &mutable Slice<UInt8>, count: UnsignedWord) -> ()
+        effects { read(staged), write(output) }
+        requires count <= staged.len and count <= output.len
+        ensures same_bytes(output, 0, staged, 0, count)
+            and same_bytes(output, count, old(output), count, output.len - count)
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        while at < count
+            invariant at <= count and same_bytes(output, 0, staged, 0, at)
+                and same_bytes(output, count, old(output), count, output.len - count)
+            decreases count - at
+        {
+            output[at] = staged[at]
+            at = at + 1
+        }
+    }
+
+    function normalize(form: NormalizationForm, input: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+        scalars: &mutable Slice<UInt32>, staging: &mutable Slice<UInt8>) -> NormalizationResult
+        imports U = Utf8
+    {
+        let validation = U.validate(input)
+        if validation.valid == false { return NormalizationInvalidUtf8(validation.prefix) }
+        let count = match prepare(form, input, scalars, staging) {
+            Some(used) => used, None => { return NormalizationScratchTooSmall },
+        }
+        if count > output.len { return NormalizationOutputTooSmall(count) }
+        publish(&staging, output, count)
+        Normalized(count)
+    }
+
+    private function lower_bound(key: UInt64, entries: &Slice<UInt64>) -> UInt64
+        effects { read(entries) }
+        terminates
+    {
+        let mutable low: UnsignedWord = 0
+        let mutable high = entries.len
+        while low < high
+            invariant low <= high and high <= entries.len
+            decreases high - low
+        {
+            let width = high - low
+            let half = width / 2
+            let middle = low + (if half < width { half } else { 0 })
+            if entries[middle] < key { low = middle + 1 } else { high = middle }
+        }
+        if low < entries.len { entries[low] } else { 0 }
+    }
+
+    private function class_in_page(scalar: UInt32, entries: &Slice<UInt32>) -> UInt8
+        effects { read(entries) }
+        requires scalar <= 1114111
+        terminates
+    {
+        let key = scalar * 256 + 255
+        let mutable low: UnsignedWord = 0
+        let mutable high = entries.len
+        while low < high
+            invariant low <= high and high <= entries.len
+            decreases high - low
+        {
+            let width = high - low
+            let half = width / 2
+            let middle = low + (if half < width { half } else { 0 })
+            if entries[middle] <= key { low = middle + 1 } else { high = middle }
+        }
+        if low == 0 { return 0 }
+        UInt8(entries[low - 1] modulo 256)
+    }
+
+    // BEGIN GENERATED NORMALIZATION TABLES
+    private function class_mapping(key: UInt32) -> UInt8
+        requires key <= 1114111
+        terminates {
+        if key < 43053 { return class_mapping_group_0(key) }
+        class_mapping_group_1(key)
+    }
+
+    private function class_mapping_group_0(key: UInt32) -> UInt8
+        requires key <= 1114111
+        terminates {
+        if key < 1472 {
+            let values: [UInt32; 64] = [
+                0, 196838, 202216, 202460, 203496, 203736,
+                203996, 205258, 205788, 206794, 207324, 209921,
+                211420, 212454, 214512, 214758, 215004, 215782,
+                216540, 216832, 217318, 218076, 219110, 219368,
+                219612, 220134, 220393, 220650, 221161, 221418,
+                221929, 222182, 225280, 295910, 296960, 365020,
+                365286, 366300, 366566, 367326, 367580, 367846,
+                369372, 370918, 371420, 371686, 372190, 372452,
+                372710, 372746, 373003, 373260, 373517, 373774,
+                374031, 374288, 374545, 374802, 375059, 375572,
+                375829, 376086, 376320, 376599,
+            ]
+            return class_in_page(key, &values)
+        }
+        if key < 1867 {
+            let values: [UInt32; 64] = [
+                376832, 377112, 377369, 377600, 378086, 378332,
+                378368, 378642, 378880, 397542, 399390, 399647,
+                399904, 400128, 412443, 412700, 412957, 413214,
+                413471, 413728, 413985, 414242, 414694, 415196,
+                415718, 416988, 417254, 417756, 417792, 421923,
+                422144, 448230, 449792, 450534, 451548, 451814,
+                451840, 452582, 452864, 453340, 453606, 454108,
+                454144, 463140, 463360, 471270, 471516, 471782,
+                472284, 472550, 473052, 473830, 474076, 474598,
+                474844, 475110, 475868, 476134, 476380, 476646,
+                476892, 477158, 477404, 477670,
+            ]
+            return class_in_page(key, &values)
+        }
+        if key < 2877 {
+            let values: [UInt32; 64] = [
+                477952, 519142, 520924, 521190, 521216, 523740,
+                523776, 530150, 530944, 531430, 533504, 533990,
+                534528, 535014, 536064, 547292, 547840, 563174,
+                563676, 564454, 565248, 576230, 577500, 578790,
+                582144, 582620, 582886, 583388, 583654, 584156,
+                584422, 585180, 585755, 586012, 586269, 586726,
+                587484, 587750, 588252, 588774, 589824, 605191,
+                605440, 609545, 609792, 610790, 611036, 611302,
+                611584, 637959, 638208, 642313, 642560, 655078,
+                655104, 670727, 670976, 675081, 675328, 703495,
+                703744, 707849, 708096, 736263,
+            ]
+            return class_in_page(key, &values)
+        }
+        if key < 5908 {
+            let values: [UInt32; 64] = [
+                736512, 740617, 740864, 773385, 773632, 801799,
+                802048, 806153, 806400, 808276, 808539, 808704,
+                834567, 834816, 838921, 839168, 867081, 867584,
+                871689, 871936, 903689, 903936, 931943, 932361,
+                932608, 936043, 936960, 964726, 965129, 965376,
+                968826, 969728, 989404, 989696, 996828, 996864,
+                997340, 997376, 997848, 997888, 1012097, 1012354,
+                1012480, 1012868, 1012992, 1014402, 1015296, 1015938,
+                1016064, 1016550, 1016841, 1017088, 1017574, 1017856,
+                1033948, 1033984, 1062663, 1062912, 1063177, 1063680,
+                1084892, 1084928, 1269222, 1269760,
+            ]
+            return class_in_page(key, &values)
+        }
+        if key < 7413 {
+            let values: [UInt32; 64] = [
+                1512457, 1512960, 1520649, 1520896, 1561097, 1561344,
+                1564134, 1564160, 1616356, 1616384, 1653214, 1653478,
+                1653724, 1653760, 1710054, 1710300, 1710336, 1728521,
+                1728768, 1734118, 1735936, 1736668, 1736704, 1749222,
+                1750492, 1752038, 1752540, 1752576, 1753052, 1753574,
+                1754076, 1754598, 1755868, 1756134, 1756928, 1782791,
+                1783040, 1786889, 1787136, 1797094, 1797340, 1797606,
+                1799168, 1813001, 1813504, 1828359, 1828608, 1831433,
+                1831936, 1849095, 1849344, 1888486, 1889024, 1889281,
+                1889756, 1891046, 1891548, 1892582, 1892608, 1892865,
+                1894656, 1895900, 1895936, 1897702,
+            ]
+            return class_in_page(key, &values)
+        }
+        let values: [UInt32; 64] = [
+            1897728, 1898726, 1899008, 1949926, 1950428, 1950694,
+            1952476, 1952742, 1953258, 1953494, 1953756, 1953994,
+            1954278, 1963752, 1964004, 1964508, 1964762, 1965030,
+            1965289, 1965532, 1965798, 1966044, 1966080, 2150630,
+            2150913, 2151654, 2152449, 2153446, 2153728, 2154982,
+            2155008, 2155777, 2156518, 2156764, 2157030, 2157057,
+            2157788, 2158822, 2158848, 2944998, 2945536, 2981641,
+            2981888, 3006694, 3014656, 3156698, 3156964, 3157224,
+            3157470, 3157728, 3158016, 3184904, 3185408, 10907622,
+            10907648, 10908902, 10911232, 10919654, 10919936, 10940646,
+            10940928, 11011593, 11011840, 11021321,
+        ]
+        class_in_page(key, &values)
+    }
+
+    private function class_mapping_group_1(key: UInt32) -> UInt8
+        requires key <= 1114111
+        terminates {
+        if key < 69452 {
+            let values: [UInt32; 64] = [
+                11021568, 11060233, 11060480, 11067622, 11072000, 11086812,
+                11087360, 11096841, 11097088, 11121415, 11121664, 11124745,
+                11124992, 11186406, 11186432, 11186918, 11187420, 11187456,
+                11188198, 11188480, 11189990, 11190272, 11190758, 11190784,
+                11204105, 11204352, 11267337, 11267584, 16457242, 16457472,
+                16654566, 16656348, 16658150, 16658432, 16907740, 16907776,
+                16965852, 16965888, 17004262, 17005312, 17436124, 17436160,
+                17436646, 17436672, 17447142, 17447169, 17447644, 17447680,
+                17448713, 17448960, 17491430, 17491676, 17491712, 17638630,
+                17639424, 17656294, 17657344, 17738726, 17739008, 17759708,
+                17760256, 17778396, 17778918, 17779676,
+            ]
+            return class_in_page(key, &values)
+        }
+        if key < 71739 {
+            let values: [UInt32; 64] = [
+                17779942, 17780188, 17780992, 17793766, 17794012, 17794278,
+                17794524, 17794560, 17843721, 17843968, 17854473, 17854720,
+                17858313, 17858560, 17873161, 17873415, 17873664, 17891558,
+                17892096, 17904393, 17904896, 17920775, 17921024, 17940489,
+                17940736, 17943047, 17943296, 17970441, 17970695, 17970944,
+                18016519, 18016777, 18017024, 18037511, 18038016, 18042121,
+                18042368, 18048742, 18050304, 18051302, 18052352, 18075145,
+                18075904, 18104841, 18105088, 18105863, 18106112, 18112230,
+                18112256, 18137609, 18137863, 18138112, 18202377, 18202631,
+                18202880, 18235145, 18235392, 18265609, 18265863, 18266112,
+                18295561, 18295808, 18364681, 18364935,
+            ]
+            return class_in_page(key, &values)
+        }
+        if key < 123628 {
+            let values: [UInt32; 64] = [
+                18365184, 18431241, 18431744, 18432775, 18433024, 18472969,
+                18473216, 18494473, 18494720, 18499337, 18499584, 18520329,
+                18520576, 18628361, 18628608, 18694663, 18694912, 18695177,
+                18695680, 18716425, 18716672, 18825481, 18825984, 23146249,
+                23146496, 23785473, 23786752, 23802086, 23803648, 24113158,
+                24113664, 29138433, 29138688, 30500312, 30500609, 30501376,
+                30502370, 30502616, 30503680, 30505948, 30507776, 30508518,
+                30509788, 30510080, 30517990, 30518784, 30556902, 30557440,
+                31457510, 31459072, 31459558, 31463680, 31464422, 31465984,
+                31466470, 31466752, 31467238, 31468288, 31494118, 31494144,
+                31535334, 31536896, 31633126, 31633152,
+            ]
+            return class_in_page(key, &values)
+        }
+        let values: [UInt32; 14] = [
+            31648998, 31649792, 31780072, 31780572, 31780838, 31780864,
+            31846118, 31846364, 31846400, 32035036, 32036608, 32064742,
+            32066055, 32066304,
+        ]
+        class_in_page(key, &values)
+    }
+
+    private function decomposition_mapping(key: UInt64) -> UInt64
+        requires key <= 1114111
+        terminates {
+        if key < 3549 { return decomposition_mapping_group_0(key) }
+        if key < 8056 { return decomposition_mapping_group_1(key) }
+        if key < 63897 { return decomposition_mapping_group_2(key) }
+        if key < 119230 { return decomposition_mapping_group_3(key) }
+        if key < 194941 { return decomposition_mapping_group_4(key) }
+        decomposition_mapping_group_5(key)
+    }
+
+    private function decomposition_mapping_group_0(key: UInt64) -> UInt64
+        requires key <= 1114111
+        terminates {
+        if key < 267 {
+            let values: [UInt64; 64] = [
+                1688850132895232, 1697646225917442, 1706442318939652, 1715238411961862,
+                1724034504984080, 1732830598006292, 1750422792439374, 1759218893850112,
+                1768014986872322, 1776811079894532, 1785607172916752, 1794403282716160,
+                1803199375738370, 1811995468760580, 1820791561782800, 1838383768798726,
+                1847179866015232, 1855975959037442, 1864772052059652, 1873568145081862,
+                1882364238104080, 1908752542336512, 1917548635358722, 1926344728380932,
+                1935140821403152, 1943936931202562, 1970325243823616, 1979121336845826,
+                1987917429868036, 1996713522890246, 2005509615912464, 2014305708934676,
+                2031897903367758, 2040694004778496, 2049490097800706, 2058286190822916,
+                2067082283845136, 2075878393644544, 2084674486666754, 2093470579688964,
+                2102266672711184, 2119858879727110, 2128654976943616, 2137451069965826,
+                2146247162988036, 2155043256010246, 2163839349032464, 2190227653264896,
+                2199023746287106, 2207819839309316, 2216615932331536, 2225412042130946,
+                2243004228175376, 2251800086316552, 2260596313556488, 2269392272360972,
+                2278188499600908, 2286984458405456, 2295780685645392, 2304576652838402,
+                2313372880078338, 2322168838882820, 2330965066122756, 2339761024927246,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 348 {
+            let values: [UInt64; 64] = [
+                2348557252167182, 2357353210971672, 2366149438211608, 2374945401210392,
+                2383741628450328, 2410129777493512, 2418926004733448, 2427721963537932,
+                2436518190777868, 2445314149582350, 2454110376822286, 2462906335626832,
+                2471702562866768, 2480498521671192, 2489294748911128, 2498090716104196,
+                2506886943344132, 2515682902148620, 2524479129388556, 2533275088193038,
+                2542071315432974, 2550867274237518, 2559663501477454, 2568459464476164,
+                2577255691716100, 2603643840759302, 2612440067999238, 2621236026803720,
+                2630032254043656, 2638828212848140, 2647624440088076, 2656420398892624,
+                2665216626132560, 2674012584936974, 2709196961220100, 2717993188460036,
+                2726789151458894, 2735585378698830, 2753177434719746, 2761973661959682,
+                2770769620764238, 2779565848004174, 2788361806808600, 2797158034048536,
+                2841138373330434, 2849934600570370, 2858730559374926, 2867526786614862,
+                2876322745419288, 2885118972659224, 2920303214724616, 2929099441964552,
+                2937895400769036, 2946691628008972, 2955487586813462, 2964283814053398,
+                2990671971485186, 2999468198725122, 3008264157529678, 3017060384769614,
+                3025856343574040, 3034652570813976, 3043448533812738, 3052244761052674,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 491 {
+            let values: [UInt64; 64] = [
+                3061040719857156, 3069836947097092, 3078632905901646, 3087429133141582,
+                3096225091946008, 3105021319185944, 3113817282184782, 3122613509424718,
+                3131409468229144, 3140205695469080, 3166593844512262, 3175390071752198,
+                3184186030556680, 3192982257796616, 3201778216601100, 3210574443841036,
+                3219370402645524, 3228166629885460, 3236962588689942, 3245758815929878,
+                3254554774734416, 3263351001974352, 3272146969167364, 3280943196407300,
+                3289739163600388, 3298535390840324, 3307331349644816, 3316127446861314,
+                3324923674101250, 3333719632905742, 3342515860145678, 3351311818950168,
+                3360108046190104, 3659175028590134, 3667971255830070, 3791116449089078,
+                3799912676329014, 4054999155869208, 4063795383109144, 4072591375468056,
+                4081387602707992, 4090183586678296, 4098979813918232, 4107775797888536,
+                4116572025128472, 4125367983932945, 4134164211172881, 4142960169977361,
+                4151756397217297, 4160552356021777, 4169348583261713, 4178144542066193,
+                4186940769306129, 4204532737246737, 4213328964486673, 4222124923291151,
+                4230921150531087, 4239717667177992, 4248513894417928, 4274901506590232,
+                4283697733830168, 4292493709411864, 4301289936651800, 4310085912233552,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 884 {
+            let values: [UInt64; 64] = [
+                4318882139473488, 4327678098277969, 4336474325517905, 4345271794271768,
+                4354068805846552, 4362862583612952, 4398046808901122, 4406843036141058,
+                4433231210350080, 4442027437590016, 4450823341868565, 4459619569108501,
+                4468416085755394, 4477212312995330, 4486008347297282, 4494804574537218,
+                4503599900001822, 4512396127241758, 4521192086046242, 4529988313286178,
+                4538784288867870, 4547580516107806, 4556376474912290, 4565172702152226,
+                4573968677733918, 4582764904973854, 4591560863778338, 4600357091018274,
+                4609153074988574, 4617949302228510, 4626745261032994, 4635541488272930,
+                4644337459660318, 4653133686900254, 4661929645704738, 4670725872944674,
+                4679521844332062, 4688318071571998, 4697114030376482, 4705910257616418,
+                4714706208032332, 4723502435272268, 4732298398271052, 4741094625510988,
+                4767482720028184, 4776278947268120, 4837851434845710, 4846647662085646,
+                4855443637667406, 4864239864907342, 4873035865654801, 4881832092894737,
+                4890628051699207, 4899424278939143, 4908220237743630, 4917016464983566,
+                4925812423788047, 4934608651027983, 4943404651775496, 4952200879015432,
+                7318352615702528, 7327148712919040, 7344740974460928, 7353537021347330,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 1258 {
+            let values: [UInt64; 64] = [
+                7775749155061760, 7863707409317888, 7925280517654018, 7934079735432706,
+                7942872766611456, 7951671938254338, 7960468039665154, 7969264141075970,
+                7986856352286210, 8004448563496450, 8013244673295874, 8022040833426961,
+                8250739117786640, 8259535261140496, 8268331404494338, 8277127514293762,
+                8285923615704578, 8294719717115394, 8303515860469265, 8532214228715024,
+                8541010372068880, 8549806439925250, 8558602558113282, 8567398667912706,
+                8611379170772482, 8620175263794704, 9007203637790208, 9015999730812432,
+                9033591908468226, 9068776226031120, 9112756775028226, 9121552859661824,
+                9130348998821388, 9227105975928332, 9508581086856716, 9710891213784576,
+                9719687306806800, 9737279484462594, 9772464003352080, 9816444351022594,
+                9825240435656192, 9834036574815756, 10045143012869662, 10053939110086174,
+                10704849595270668, 10713645822510604, 10836790965437964, 10845587192677900,
+                10854383151482384, 10863179378722320, 10889567544542732, 10898363771782668,
+                10924752734520848, 10933548831737360, 10942344106870288, 10951140334110224,
+                10959936297109008, 10968732524348944, 10995120673392136, 11003916900632072,
+                11012712859436560, 11021509086676496, 11030305070646800, 11039101297886736,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        let values: [UInt64; 64] = [
+            11065490289985040, 11074286387201552, 11083081691694608, 11091877918934544,
+            11100673835795976, 11109470063035912, 11118266021840400, 11127062249080336,
+            11135858207884822, 11144654435124758, 11153450410706448, 11162246637946384,
+            11188634799572496, 11197431026812432, 13809872650898598, 13818668743920808,
+            13827464975355048, 13836260929965226, 13845057169788072, 15199656078216360,
+            15217248180374696, 15366781833055400, 20626847968531064, 20697216746263160,
+            20723605037912696, 21040264260883064, 21049060358099576, 21057856455316088,
+            21066652569309816, 21075448683303544, 21084244780520056, 21093040911291000,
+            21101837021090424, 22051815705023356, 22060611798045614, 22201349127017336,
+            22210145224233848, 22227737464804216, 22966609828123768, 22992998132356216,
+            23300861245527160, 23309657342743672, 23318453456737400, 23344841798718584,
+            25403128757098156, 25429517036164732, 25438313129186990, 25579050458158712,
+            25587846555375224, 26071632141359022, 26546621382662012, 26555417479878524,
+            26564213568706478, 27654929640331436, 28710461310507434, 28772033991023018,
+            28780830084045228, 28798422270089604, 28807218363111813, 29924322713803388,
+            29933118811019900, 29941914899847854, 31190960725564308, 31208552911608734,
+        ]
+        lower_bound(key * DECOMP_RADIX, &values)
+    }
+
+    private function decomposition_mapping_group_1(key: UInt64) -> UInt64
+        requires key <= 1114111
+        terminates {
+        if key < 7713 {
+            let values: [UInt64; 64] = [
+                31217349004630943, 31226145097653182, 34366351820726126, 34454312792891246,
+                34498293278973806, 34542273765056366, 34586254251138926, 34700603347181418,
+                34788564482924260, 34806156668968680, 34814953034620672, 34832545224859392,
+                34911709785235200, 35070039598047086, 35158000570212206, 35201981056294766,
+                35245961542377326, 35289942028459886, 35404291124502378, 36363065888874588,
+                60851400539649642, 60868992734082666, 60886584928515690, 60904177122948714,
+                60921769317381738, 60956953706247786, 61317593692124778, 61335185886557802,
+                61361574174013034, 61370370271229546, 61387962469856874, 67553994683188810,
+                67562790910428746, 67571586873427470, 67580383100667406, 67589179059471942,
+                67597975286711878, 67606771245516386, 67615567472756322, 67624363435755087,
+                67633159662995023, 67641955625993742, 67650751853233678, 67659547812038214,
+                67668344039278150, 67677139998082658, 67685936225322594, 67694732184127054,
+                67703528411366990, 67712324370171482, 67721120597411418, 67729916560410121,
+                67738712787650057, 67747508746454537, 67756304973694473, 67765100932499034,
+                67773897159738970, 67782693118543456, 67791489345783392, 67800285304587855,
+                67809081531827791, 67817877494826510, 67826673722066446, 67835469685065224,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 7777 {
+            let values: [UInt64; 64] = [
+                67844265912305160, 67853061875303950, 67861858102543886, 67870654061348422,
+                67879450288588358, 67888246247392784, 67897042474632720, 67905838433437262,
+                67914634660677198, 67923430619481692, 67932226846721628, 67941022809720416,
+                67949819036960352, 67958614995764753, 67967411223004689, 67976207190197762,
+                67985003417437698, 67993799376242246, 68002595603482182, 68011391562286690,
+                68020187789526626, 68028983752525382, 68037779979765318, 68046575938569799,
+                68055372165809735, 68064168124614242, 68072964351854178, 68081760310658650,
+                68090556537898586, 68099352500897282, 68108148728137218, 68116944686941710,
+                68125740914181646, 68134536872986182, 68143333100226118, 68152129063224846,
+                68160925290464782, 68169721249269318, 68178517476509254, 68187313435313762,
+                68196109662553698, 68204905621358170, 68213701848598106, 68222497811596807,
+                68231294038836743, 68240089997641223, 68248886224881159, 68257682183685641,
+                68266478410925577, 68275274369730057, 68284070596969993, 68292866559968770,
+                68301662787208706, 68310458746013198, 68319254973253134, 68328050940446222,
+                68336847167686158, 68345643126490694, 68354439353730630, 68363235312535111,
+                68372031539775047, 68380827498579554, 68389623725819490, 68398419688818190,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 7846 {
+            let values: [UInt64; 64] = [
+                68407215916058126, 68416011874862662, 68424808102102598, 68433604060907011,
+                68442400288146947, 68451196246951449, 68459992474191385, 68468788432995911,
+                68477584660235847, 68486380623234574, 68495176850474510, 68503972809279046,
+                68512769036518982, 68521564995323490, 68530361222563426, 68539157181367898,
+                68547953408607834, 68556749371606600, 68565545598846536, 68574341557651040,
+                68583137784890976, 68591933743695450, 68600729970935386, 68609525929739783,
+                68618322156979719, 68627118115784201, 68635914343024137, 68644710306022918,
+                68653506533262854, 68662302492067398, 68671098719307334, 68679894682306048,
+                68688690909545984, 68697486868350466, 68706283095590402, 68715079054394896,
+                68723875281634832, 68732671240439310, 68741467467679246, 68750263426483782,
+                68759059653723718, 68767855616722446, 68776651843962382, 68785447802766864,
+                68794244030006800, 68803039993005582, 68811836220245518, 68820632183244292,
+                68829428410484228, 68838224369288774, 68847020596528710, 68855816555333218,
+                68864612782573154, 68873408800097890, 68882204943451664, 68891001049056788,
+                68899797150467604, 68917390435419662, 68961369566742086, 68970165793982022,
+                68978961752786450, 68987757980026386, 68996553938830853, 69005350166070789,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 7910 {
+            let values: [UInt64; 64] = [
+                69014146124875269, 69022942352115205, 69031738310919685, 69040534538159621,
+                69049330496964101, 69058126724204037, 69066922683008583, 69075718910248519,
+                69084514869052941, 69093311096292877, 69102107055097357, 69110903282337293,
+                69119699241141773, 69128495468381709, 69137291427186189, 69146087654426125,
+                69154883613230663, 69163679840470599, 69172475816052294, 69181272043292230,
+                69190068002096658, 69198864229336594, 69207660188141062, 69216456415380998,
+                69225252374185477, 69234048601425413, 69242844560229893, 69251640787469829,
+                69260436746274309, 69269232973514245, 69278028932318725, 69286825159558661,
+                69295621118363207, 69304417345603143, 69313213321184786, 69322009548424722,
+                69330805507229254, 69339601734469190, 69348397718439494, 69357193945679430,
+                69365989904483858, 69374786131723794, 69383582090528261, 69392378317768197,
+                69401174276572677, 69409970503812613, 69418766462617093, 69427562689857029,
+                69436358648661509, 69445154875901445, 69453950834705991, 69462747061945927,
+                69471543020750391, 69480339247990327, 69489135206794807, 69497931434034743,
+                69506727392839223, 69515523620079159, 69524319578883639, 69533115806123575,
+                69541911764928055, 69550707992167991, 69559503976138310, 69568300203378246,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 7984 {
+            let values: [UInt64; 64] = [
+                69577096162182674, 69585892389422610, 69594688348227127, 69603484575467063,
+                69612280534271543, 69621076761511479, 69629872720315959, 69638668947555895,
+                69647464906360375, 69656261133600311, 69665057092404791, 69673853319644727,
+                69682649295226368, 69691445522466304, 69700241481270854, 69709037708510790,
+                69717833667315218, 69726629894555154, 69735425853359622, 69744222080599558,
+                69805798187861542, 69814594280883752, 69823390373905959, 69832186466928169,
+                69840982559950375, 69849778652972585, 69858574745994791, 69867370839017001,
+                69876166797821478, 69884962890843688, 69893758983865895, 69902555076888105,
+                69911351169910311, 69920147262932521, 69928943355954727, 69937739448976937,
+                69946535692994086, 69955331786016296, 69964127879038503, 69972923972060713,
+                69981720065082919, 69990516158105129, 70016904302954022, 70025700395976232,
+                70034496488998439, 70043292582020649, 70052088675042855, 70060884768065065,
+                70087273189738022, 70096069282760232, 70104865375782439, 70113661468804649,
+                70122457561826855, 70131253654849065, 70140049747871271, 70148845840893481,
+                70157641799697958, 70166437892720168, 70175233985742375, 70184030078764585,
+                70192826171786791, 70201622264809001, 70210418357831207, 70219214450853417,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        let values: [UInt64; 64] = [
+            70228010686481958, 70236806779504168, 70245602872526375, 70254398965548585,
+            70263195058570791, 70271991151593001, 70280787244615207, 70289583337637417,
+            70298379296441894, 70307175389464104, 70315971482486311, 70324767575508521,
+            70333563668530727, 70342359761552937, 70351155854575143, 70359951947597353,
+            70368748200003110, 70377544293025320, 70386340386047527, 70395136479069737,
+            70403932572091943, 70412728665114153, 70439116809963046, 70447912902985256,
+            70456708996007463, 70465505089029673, 70474301182051879, 70483097275074089,
+            70509485713524262, 70518281806546472, 70527077899568679, 70535873992590889,
+            70544670085613095, 70553466178635305, 70562262271657511, 70571058364679721,
+            70588650416506408, 70606242602550825, 70623834788595241, 70641426974639657,
+            70650223218656806, 70659019311679016, 70667815404701223, 70676611497723433,
+            70685407590745639, 70694203683767849, 70702999776790055, 70711795869812265,
+            70720591828616742, 70729387921638952, 70738184014661159, 70746980107683369,
+            70755776200705575, 70764572293727785, 70773368386749991, 70782164479772201,
+            70790960606348800, 70799756699371010, 70808552809170432, 70817348902192642,
+            70826145003603456, 70834941096625666, 70843737198036480, 70852533291058690,
+        ]
+        lower_bound(key * DECOMP_RADIX, &values)
+    }
+
+    private function decomposition_mapping_group_2(key: UInt64) -> UInt64
+        requires key <= 1114111
+        terminates {
+        if key < 8123 {
+            let values: [UInt64; 64] = [
+                70861329409246720, 70870125502268930, 70878921620456960, 70887717713479170,
+                70896513823278592, 70905309916300802, 70931698094704167, 70940494187726377,
+                70949290280748583, 70958086373770793, 70966882466792999, 70975678559815209,
+                70984474652837415, 70993270745859625, 71002066704664103, 71010862797686313,
+                71019658890708519, 71028454983730729, 71037251076752935, 71046047169775145,
+                71054843262797351, 71063639355819561, 71072435608225319, 71081231701247529,
+                71090027794269735, 71098823887291945, 71107619980314151, 71116416073336361,
+                71125212166358567, 71134008259380777, 71142804218185255, 71151600311207465,
+                71160396404229671, 71169192497251881, 71177988590274087, 71186784683296297,
+                71195580776318503, 71204376869340713, 71213173172078119, 71221969265100329,
+                71230765358122535, 71239561451144745, 71248357544166951, 71257153637189161,
+                71265949730211367, 71274745823233577, 71283541782038055, 71292337875060265,
+                71301133968082471, 71309930061104681, 71318726154126887, 71327522247149097,
+                71336318340171303, 71345114433193513, 71353910559770124, 71362706652792328,
+                71371502745814529, 71380298838836874, 71389094931858947, 71406687117903492,
+                71415483210925701, 71424279169730060, 71433075262752264, 71441871355774464,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 8622 {
+            let values: [UInt64; 64] = [
+                71450667448796674, 71459463541819018, 71477055895633920, 71503440882173572,
+                71512240259335681, 71521036352358026, 71529832445380099, 71547424631424644,
+                71556220724446853, 71565016674862592, 71573812767884802, 71582608869295616,
+                71591404962317826, 71600201055340170, 71609027380905472, 71617823473927682,
+                71626619566950020, 71635385570035212, 71644181663057416, 71652977756079633,
+                71661773849101841, 71688162128168580, 71696958221190673, 71705754179995148,
+                71714550273017352, 71723346366039552, 71732142459061762, 71749765133501952,
+                71758561226524162, 71767357319546500, 71776123108722188, 71784919201744392,
+                71793715294766609, 71802511387788817, 71811307464033830, 71820103557056040,
+                71828899666855556, 71837695759877649, 71846491718682124, 71855287811704328,
+                71864083904726528, 71872879997748738, 71881676073993768, 71890468975150592,
+                71899265068172802, 71908060859203584, 71934452799899137, 71943248892921482,
+                71952044985943555, 71969637171988100, 71978433265010309, 71987229181871616,
+                71996025274893826, 72004821409859072, 72013617502881282, 72022413595903626,
+                72031206513836032, 72057628406054912, 72066424503271424, 74643649316519936,
+                74678830073118720, 74687626124199444, 75664028214494832, 75672824315905648,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 12406 {
+            let values: [UInt64; 64] = [
+                75839950091716208, 76112629227062896, 76121425336862320, 76130221421495920,
+                76596414557193840, 76640395043276400, 76666783334925936, 76877889668122224,
+                76895481862555248, 77132976470623856, 77159364779050608, 77185753066505840,
+                77203345265133168, 77405618851284592, 77423247695545968, 77520004634904176,
+                77528764149401200, 77537560250812016, 77546393010439792, 77555189107656304,
+                77581577441248880, 77590373538465392, 77616761830114928, 77625557927331440,
+                77687130591069808, 77695926688286320, 77722314996713072, 77731111093929584,
+                77757499385579120, 77766295482795632, 78074158851819120, 78082954970007152,
+                78091751067223664, 78100547168634480, 78531555529590384, 78540351626806896,
+                78549147803715184, 78557943900931696, 78619516686304880, 78628312783521392,
+                78637108880737904, 78645904977954416, 79173684866056192, 79182480963272704,
+                96510778663765616, 108754945980784946, 108772538175217970, 108790130369650994,
+                108807722564084018, 108825314758517042, 108842906952950066, 108860499147383090,
+                108878091341816114, 108895683536249138, 108913275730682162, 108930867925115186,
+                108948460119548210, 108974848411197746, 108992440605630770, 109010032800063794,
+                109071605480579378, 109080401573601588, 109097993772228914, 109106789865251124,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 63769 {
+            let values: [UInt64; 64] = [
+                109124382063878450, 109133178156900660, 109150770355527986, 109159566448550196,
+                109177158647177522, 109185954740199732, 109388264657412402, 109476225952538930,
+                109599371313570098, 109616963508003122, 109634555702436146, 109652147896869170,
+                109669740091302194, 109687332285735218, 109704924480168242, 109722516674601266,
+                109740108869034290, 109757701063467314, 109775293257900338, 109792885452333362,
+                109819273743982898, 109836865938415922, 109854458132848946, 109916030813364530,
+                109924826906386740, 109942419105014066, 109951215198036276, 109968807396663602,
+                109977603489685812, 109995195688313138, 110003991781335348, 110021583979962674,
+                110030380072984884, 110232689990197554, 110259078575448370, 110267874672664882,
+                110276670769881394, 110285466867097906, 110320651285324082, 560698304233472000,
+                560707060245725184, 560715899112259584, 560724693049409536, 560733456967925760,
+                560742218034315264, 560751020246827008, 560759897638043648, 560768693731065856,
+                560777414347587584, 560786271107022848, 560795002465157120, 560803802588905472,
+                560812608001671168, 560821426051874816, 560830231926013952, 560839035241627648,
+                560847832924291072, 560856630351101952, 560865434593656832, 560874189293092864,
+                560882988712198144, 560891788823363584, 560900588158582784, 560909401829933056,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 63833 {
+            let values: [UInt64; 64] = [
+                560918212070342656, 560927017319530496, 560935732416348160, 560944533823553536,
+                560953355212423168, 560962158918107136, 560970976561463296, 560979798361374720,
+                560988524870893568, 560997340941385728, 561006160530898944, 561014960478486528,
+                561023715119202304, 561032544561135616, 561041347394404352, 561050099107495936,
+                561058904113414144, 561067706997014528, 561076509071114240, 561085337183453184,
+                561094063181266944, 561102861627293696, 561111658957635584, 561120474268958720,
+                561129276867346432, 561138080732413952, 561146882022178816, 561155687887929344,
+                561164490444374016, 561173286898106368, 561182091123884032, 561190897161601024,
+                561199697805443072, 561208496628957184, 561217252532158464, 561226049644396544,
+                561234850170798080, 561243652878237696, 561252465324851200, 561261273744932864,
+                561270048728023040, 561278791171702784, 561287593862365184, 561296421479776256,
+                561305221993594880, 561314002936791040, 561322805908471808, 561331623442776064,
+                561340430495514624, 561349159886520320, 561357959779581952, 561366770573639680,
+                561375570722553856, 561384368111616000, 561393179371241472, 561401976571559936,
+                561410798518272000, 561419522163081216, 561428367350431744, 561437113317326848,
+                561445909343240192, 561454748721479680, 561463548715204608, 561472351464587264,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        let values: [UInt64; 64] = [
+            561481167438610432, 561489951766609920, 561498704167567360, 561507507990691840,
+            561516339500417024, 561525070342651904, 561533881124126720, 561542681692471296,
+            561551498677321728, 561560296821358592, 561569056033865728, 561577892811636736,
+            561586644629585920, 561595457810202624, 561604234995302400, 561613064101691392,
+            561621852326199296, 561630673828315136, 561639425499463680, 561648226537570304,
+            561657055526518784, 561665865880174592, 561674668822495232, 561683431696629760,
+            561692266402414592, 561701024746700800, 561709810597232640, 561718640945135616,
+            561727403462754304, 561736218635665408, 561744973158940672, 561753772183781376,
+            561762568679456768, 561771389166551040, 561780207162228736, 561789009194385408,
+            561797814292578304, 561806617889210368, 561815346495881216, 561824143985606656,
+            561832945652858880, 561841747622100992, 561850551067738112, 561859358137253888,
+            561868164078501888, 561876990785748992, 561885791966461952, 561894592543195136,
+            561903388866904064, 561912103141638144, 561920920889851904, 561929722020233216,
+            561938556679880704, 561947300235051008, 561956099666739200, 561964896229523456,
+            561973695115952128, 561982502521012224, 561991300920901632, 562000100503584768,
+            562008902237945856, 562017702802096128, 562026501558501376, 562035313451466752,
+        ]
+        lower_bound(key * DECOMP_RADIX, &values)
+    }
+
+    private function decomposition_mapping_group_3(key: UInt64) -> UInt64
+        requires key <= 1114111
+        terminates {
+        if key < 63961 {
+            let values: [UInt64; 64] = [
+                562044098572189696, 562052906698670080, 562061706176495616, 562070432262389760,
+                562079228942614528, 562088027292172288, 562096853496102912, 562105675333763072,
+                562114473473605632, 562123222452011008, 562132019803324416, 562140819679608832,
+                562149624576475136, 562158438453346304, 562167225113378816, 562175981943521280,
+                562184786714558464, 562193588100792320, 562202386152554496, 562211184804102144,
+                562220001927364608, 562228798787944448, 562237606897647616, 562246403712090112,
+                562255219056967680, 562264020258652160, 562272816695607296, 562281613661044736,
+                562290331853258752, 562299173190238208, 562307995078230016, 562316796556738560,
+                562325534839668736, 562334311223656448, 562343109816483840, 562351917804552192,
+                562360714237313024, 562369520371499008, 562378321199890432, 562387125664743424,
+                562395926539272192, 562404738444820480, 562413546885873664, 562422359156326400,
+                562431094025093120, 562439941280235520, 562448664740495360, 562457483323375616,
+                562466279919714304, 562475081708601344, 562483879257047040, 562492681175957504,
+                562501478678265856, 562510278068011008, 562519079148060672, 562527904559267840,
+                562536624479535104, 562545438561927168, 562554290799902720, 562563011408035840,
+                562571821384204288, 562580635533705216, 562589467328643072, 562598212288905216,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 64030 {
+            let values: [UInt64; 64] = [
+                562607010231615488, 562615813652086784, 562624622026031104, 562633455695822848,
+                562642178384330752, 562650976515784704, 562659781559451648, 562668588045959168,
+                562677385460187136, 562686183004438528, 562694983648280576, 562703787395907584,
+                562712585485418496, 562721391875457024, 562730197992865792, 562738994161385472,
+                562747799830003712, 562756601384009728, 562765324852658176, 562774150452609024,
+                562782917969838080, 562791745952153600, 562800545031520256, 562809359789195264,
+                562818173770924032, 562826975987630080, 562835774530125824, 562844511533793280,
+                562853314287370240, 562862131976863744, 562870920432058368, 562879716881596416,
+                562888514526511104, 562897300075053056, 562906093857013760, 562914918668435456,
+                562923649699414016, 562932502121938944, 562941245618388992, 562950041497501696,
+                562958851142320128, 562967651719053312, 562976475741945856, 562985236061749248,
+                562994051050110976, 563002840256086016, 563011679865012224, 563020468513144832,
+                563029279642746880, 563038062037172224, 563046812261285888, 563055593779101696,
+                563064394703962112, 563090785776435200, 563108393103917056, 563134759279001600,
+                563143591124271104, 563152391109607424, 563161189828263936, 563169986063892480,
+                563178782186274816, 563187578455457792, 563196406521659392, 563205174059859968,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 64101 {
+            let values: [UInt64; 64] = [
+                563213973369913344, 563231572354924544, 563249169800626176, 563275563716837376,
+                563284360636137472, 563319553539440640, 563328349686988800, 563337145964560384,
+                563345946939752448, 563354729250291712, 563363531622187008, 563372251441790976,
+                563381048847630336, 563389845368471552, 563398643055329280, 563407439261597696,
+                563416235811799040, 563425034371072000, 563433830904496128, 563442627408560128,
+                563451425481293824, 563460222010523648, 563469022113300480, 563477818248265728,
+                563486618795638784, 563495415777853440, 563504212030259200, 563513008542711808,
+                563521808247029760, 563530604956614656, 563539401783640064, 563548199973814272,
+                563557001376825344, 563565798153519104, 563574595353837568, 563583393913110528,
+                563592190798856192, 563600989001613312, 563609789855170560, 563618586673807360,
+                563627382812966912, 563636178901794816, 563644975028371456, 563653771146559488,
+                563662567268941824, 563671363563290624, 563680159660507136, 563688956500115456,
+                563697752865767424, 563706550296772608, 563715348755382272, 563724144936484864,
+                563732941264388096, 563741738636673024, 563750535346257920, 563759333486100480,
+                563768130166325248, 563776926259347456, 563785724357246976, 563794525521182720,
+                563803322176241664, 563812119791796224, 563820916119699456, 563829713932386304,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 64167 {
+            let values: [UInt64; 64] = [
+                563838510247706624, 563847309218021376, 563856105856303104, 563864909109002240,
+                563873706393206784, 563882502737887232, 563891238944636928, 563900553088729088,
+                563908867247833088, 563935199751045120, 563943999665078272, 563952795435139072,
+                563961589481340928, 563970387474382848, 563979183814868992, 563987981279428608,
+                563996777586360320, 564005576510537728, 564014372301570048, 564023168679804928,
+                564031965079011328, 564040763822833664, 564049560289148928, 564058356990345216,
+                564067153150476288, 564075950375960576, 564084747299454976, 564093547326734336,
+                564102343449116672, 564111140146118656, 564119936524353536, 564128733871472640,
+                564137530459422720, 564146326258843648, 564155122913902592, 564163918813986816,
+                564172715519377408, 564181511889223680, 564190309659967488, 564199106122088448,
+                564207902441603072, 564216699625144320, 564225496917737472, 564234293694431232,
+                564243089804230656, 564251886144716800, 564260686679506944, 564269483045158912,
+                564278280778153984, 564287078590840832, 564295874616754176, 564304671074680832,
+                564313468224667648, 564322265726976000, 564331068501524480, 564339858747686912,
+                564348655352414208, 564357451961335808, 564366249425895424, 564375046143868928,
+                564383842459189248, 564392639500124160, 564401435601534976, 564410232411783168,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 64309 {
+            let values: [UInt64; 64] = [
+                564419028576108544, 564427824773988352, 564436621227720704, 564445417278799872,
+                564454215032766464, 564463013160026112, 564471810389704704, 564480607267061760,
+                564489404299608064, 564498201034358784, 564506998511501312, 564515795439190016,
+                564524595076399104, 564533391827927040, 564542191720988672, 564550989726613504,
+                564559786109042688, 564568582269173760, 564577379607904256, 564586175940001792,
+                564594971844280320, 564603768163794944, 564612564244234240, 564621360265953280,
+                564630156677742592, 564638953110503424, 564647750805749760, 564656549247582208,
+                564665346657615872, 564674143987957760, 564682941007921152, 564691741421076480,
+                564700537946112000, 564709334521479168, 564718131172343808, 564726927416360960,
+                564735723559714816, 564744519854063616, 564753318996344832, 564762119963148288,
+                564771337692774400, 564780133760630784, 564788942272987136, 564797196965249024,
+                564805997869137920, 564814794100572160, 564824159343869952, 564832966740541440,
+                564841799353368576, 564850080520077312, 564858876927672320, 565456846211517288,
+                565474438502419310, 565571195487914882, 565579991580937092, 565588787673959289,
+                565597583766981497, 565606379755146094, 565615175848168304, 565623971941190520,
+                565632768038407032, 565641564135623544, 565650360232840056, 565659156330056568,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        let values: [UInt64; 64] = [
+            565667952427273080, 565676748524489592, 565694340718922616, 565703136816139128,
+            565711932913355640, 565720729010572152, 565729525107788664, 565747117302221688,
+            565764709496654712, 565773505593871224, 565791097788304248, 565799893885520760,
+            565817486079953784, 565826282177170296, 565835078274386808, 565843874371603320,
+            565852670468819832, 565861466473761650, 565870262550006654, 565879058684971902,
+            565887854815742846, 589488047196734990, 589725541741889038, 613844440347451764,
+            613862032541884788, 613993973979160948, 615146262752272974, 615155058849489486,
+            619904951317046908, 619913747410069166, 620397532773754770, 620415124968187766,
+            620494289834747780, 620520678134785938, 620978075181655940, 620995667367700336,
+            621004463460722578, 623141915101112692, 623150711194134880, 623168303380179322,
+            625384919891323742, 625393715988540254, 633248630798692960, 795175984457499196,
+            795184780550521426, 795193576643543614, 795202372782703166, 795211168829588032,
+            795219964922610237, 795228761015632467, 795237557108654653, 822822118017391310,
+            822830914093636302, 822839710186658511, 1047914245762818762, 1047923041860035274,
+            1047931837953057483, 1047940634046079691, 1047949430139101899, 1047958226232124107,
+            1047967022325146315, 1048732282824925898, 1048741078922142410, 1048749875010970315,
+        ]
+        lower_bound(key * DECOMP_RADIX, &values)
+    }
+
+    private function decomposition_mapping_group_4(key: UInt64) -> UInt64
+        requires key <= 1114111
+        terminates {
+        if key < 194621 {
+            let values: [UInt64; 64] = [
+                1048758671108186827, 1048767467197014731, 1048776263294231243, 1711367942408503296,
+                1711376738480553984, 1711385534611324928, 1711394797652017152, 1711403128001134592,
+                1711411924421312512, 1711420720568860672, 1711429516959678464, 1711438313556017152,
+                1711447109779062784, 1711455906199240704, 1711464702191599616, 1711473468014329856,
+                1711482764051611648, 1711491090999148544, 1711499887121530880, 1711508683281661952,
+                1711517479454375936, 1711526743317151744, 1711535040778731520, 1711543867666333696,
+                1711552663918739456, 1711561927886372864, 1711570256146726912, 1711579052294275072,
+                1711587845333843968, 1711596644513873920, 1711605440644644864, 1711614855389118464,
+                1711623033099124736, 1711631829250867200, 1711640594054381568, 1711649421671792640,
+                1711658217810952192, 1711667014088523776, 1711675810202517504, 1711684574745985024,
+                1711693402724106240, 1711702198825517056, 1711710995031785472, 1711719791217082368,
+                1711728587356241920, 1711737383453458432, 1711746179617783808, 1711754975920521216,
+                1711763772047097856, 1711772568177868800, 1711781364375748608, 1711790160510713856,
+                1711798956612124672, 1711807752705146880, 1711816548798169088, 1711825815915724800,
+                1711834172059811840, 1711842937391808512, 1711851733572911104, 1711861001592242176,
+                1711869325809287168, 1711878121927475200, 1711886918108577792, 1711895714839134208,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 194685 {
+            let values: [UInt64; 64] = [
+                1711904510504337408, 1711913306664468480, 1711922102891708416, 1711930899228000256,
+                1711939695673344000, 1711948491875418112, 1711957288249458688, 1711966084409589760,
+                1711974880641024000, 1711983676734046208, 1711992472915148800, 1712001269083668480,
+                1712010065210245120, 1712018861366181888, 1712027658885267456, 1712036453837438976,
+                1712045251075506176, 1712054046338056192, 1712062842577879040, 1712071633918754816,
+                1712080437423112192, 1712089232308174848, 1712098028560580608, 1712106824758460416,
+                1712115620306223104, 1712124417099694080, 1712133213188521984, 1712142009797443584,
+                1712151282866716672, 1712159602277089280, 1712168398391083008, 1712177194547019776,
+                1712185990723928064, 1712194786850504704, 1712203583211962368, 1712212857413697536,
+                1712221653783543808, 1712229972069842944, 1712238768359997440, 1712247564503351296,
+                1712256360265023488, 1712265156953636864, 1712273914962378752, 1712282711114121216,
+                1712291545912180736, 1712300342231695360, 1712309138324717568, 1712318413885407232,
+                1712326731068604416, 1712335527249707008, 1712344323405643776, 1712353119548997632,
+                1712362395759804416, 1712370711785373696, 1712379507907756032, 1712388307544965120,
+                1712397100211240960, 1712405856974274560, 1712414692657332224, 1712423488809074688,
+                1712432285246029824, 1712441081125142528, 1712450359693148160, 1712458674074550272,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 194749 {
+            let values: [UInt64; 64] = [
+                1712467951887581184, 1712476266440949760, 1712485062521389056, 1712493858685714432,
+                1712502655202361344, 1712511451299577856, 1712520206913372160, 1712529043598868480,
+                1712537839872245760, 1712546636053348352, 1712555432330919936, 1712564187592392704,
+                1712573508883578880, 1712581779887489024, 1712590617000804352, 1712599413106409472,
+                1712608209212014592, 1712617005388922880, 1712626425091063808, 1712634597793071104,
+                1712643879431307264, 1712652675524329472, 1712661023665684480, 1712669782316154880,
+                1712678578409177088, 1712687333318328320, 1712696672661798912, 1712705519363293184,
+                1712713763049701376, 1712722559180472320, 1712731313900879872, 1712740151563649024,
+                1712748947870580736, 1712757744005545984, 1712766540241174528, 1712775336904622080,
+                1712784090823917568, 1712792886791110656, 1712801725263380480, 1712811009103626240,
+                1712819317663334400, 1712828114297421824, 1712836910407221248, 1712845706508632064,
+                1712854502593265664, 1712863298879225856, 1712872095056134144, 1712880891300151296,
+                1712889687334453248, 1712898483473612800, 1712907279763767296, 1712916075940675584,
+                1712924872050475008, 1712933668252549120, 1712942464391708672, 1712951260761554944,
+                1712960057206898688, 1712968853446721536, 1712977650059837440, 1712986935493918720,
+                1712995242166190080, 1713004037986582528, 1713012834532589568, 1713021630738857984,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 194813 {
+            let values: [UInt64; 64] = [
+                1713030427238727680, 1713039713012547584, 1713048019684818944, 1713056815387770880,
+                1713065611363352576, 1713074362917060608, 1713083204354703360, 1713092000535805952,
+                1713100796758851584, 1713109592692490240, 1713118343642218496, 1713127185784504320,
+                1713135981999161344, 1713145270528638976, 1713153574684327936, 1713162371939172352,
+                1713171167298191360, 1713179917018988544, 1713188759786225664, 1713197509133729792,
+                1713206305075757056, 1713215125520908288, 1713223921626513408, 1713232740716904448,
+                1713241536390496256, 1713250360472109056, 1713259091251429376, 1713267925185462272,
+                1713276721295261696, 1713285517413449728, 1713294313762324480, 1713303109809209344,
+                1713312400293232640, 1713320654708670464, 1713329498788724736, 1713338294391013376,
+                1713347091343867904, 1713355887650799616, 1713365177564397568, 1713373479874592768,
+                1713382275502047232, 1713391072622673920, 1713399819898191872, 1713408665001656320,
+                1713417461501526016, 1713426257892343808, 1713435054782283776, 1713444344775573504,
+                1713452647182237696, 1713461393065246720, 1713470239661883392, 1713479531311923200,
+                1713487832061837312, 1713496577663827968, 1713505424373710848, 1713514220655476736,
+                1713523016861745152, 1713531812958961664, 1713541106001510400, 1713549870410760192,
+                1713558698644733952, 1713566997947613184, 1713576292718215168, 1713584590607613952,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 194877 {
+            let values: [UInt64; 64] = [
+                1713593386759356416, 1713602182424559616, 1713610979251585024, 1713619775512379392,
+                1713628571844476928, 1713637367711006720, 1713646163971801088, 1713654960127737856,
+                1713663756275286016, 1713673050152501248, 1713681348121591808, 1713690145267384320,
+                1713698941624647680, 1713707684856856576, 1713716534200762368, 1713725330277007360,
+                1713734624628178944, 1713742921599025152, 1713751719256522752, 1713761013498642432,
+                1713769809792991232, 1713778107904688128, 1713786904480055296, 1713795700459831296,
+                1713804496540270592, 1713813238388359168, 1713822088923447296, 1713830885230379008,
+                1713839681298235392, 1713848477617750016, 1713857708005785600, 1713866070441328640,
+                1713875365950128128, 1713883662992277504, 1713892959511904256, 1713901255765524480,
+                1713910051913072640, 1713918848119341056, 1713928146421547008, 1713936440506712064,
+                1713945236687814656, 1713954535963099136, 1713963332991451136, 1713971625927376896,
+                1713980422091702272, 1713989161414819840, 1713998014386798592, 1714006753651195904,
+                1714015549744218112, 1714024403345342464, 1714033199526445056, 1714041995707547648,
+                1714050791884455936, 1714059588266885120, 1714068326717587456, 1714077180830416896,
+                1714086482731335680, 1714094773125513216, 1714104075303256064, 1714112365521272832,
+                1714121621372928000, 1714129958378405888, 1714139262959484928, 1714148059148976128,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        let values: [UInt64; 64] = [
+            1714156855829200896, 1714165084684550144, 1714173880827904000, 1714182735892840448,
+            1714192040935292928, 1714200837024120832, 1714209633280720896, 1714218429482795008,
+            1714226716534112256, 1714235512631328768, 1714244308724350976, 1714253104997728256,
+            1714261841963646976, 1714270697456402432, 1714279434204217344, 1714288230632783872,
+            1714297597448945664, 1714305882646380544, 1714314678999449600, 1714323475360907264,
+            1714332211420856320, 1714341580099289088, 1714349864218787840, 1714359172771872768,
+            1714367969045250048, 1714376252736929792, 1714385049215827968, 1714393784390778880,
+            1714402641758388224, 1714411437893353472, 1714420234007347200, 1714429544611446784,
+            1714438341958565888, 1714447138051588096, 1714455419046330368, 1714464154019954688,
+            1714473527421173760, 1714481808231366656, 1714490604336971776, 1714499338547232768,
+            1714508712686649344, 1714516993727528960, 1714525727333810176, 1714534586005848064,
+            1714543382077898752, 1714552178292555776, 1714561492491173888, 1714569770893836288,
+            1714578504298790912, 1714587363499311104, 1714596159839797248, 1714604956213837824,
+            1714613688884789248, 1714623067969290240, 1714631864192335872, 1714640077319045120,
+            1714649456990748672, 1714657734068011008, 1714667049600417792, 1714675326367301632,
+            1714684122883948544, 1714692919023108096, 1714702235700559872, 1714711032099766272,
+        ]
+        lower_bound(key * DECOMP_RADIX, &values)
+    }
+
+    private function decomposition_mapping_group_5(key: UInt64) -> UInt64
+        requires key <= 1114111
+        terminates {
+        if key < 195005 {
+            let values: [UInt64; 64] = [
+                1714719307683856384, 1714728624843653120, 1714736899937009664, 1714746163036422144,
+                1714754427048427520, 1714763288492900352, 1714772084925661184, 1714780815553986560,
+                1714789677359169536, 1714798432075382784, 1714807791824142336, 1714816587975884800,
+                1714825328091725824, 1714834124222496768, 1714842454735192064, 1714851250840797184,
+                1714860061538385920, 1714868776886861824, 1714877639711260672, 1714886435779117056,
+                1714895231947636736, 1714903976593326080, 1714912824217567232, 1714921620318978048,
+                1714930416453943296, 1714939212718931968, 1714948533158674432, 1714956804900782080,
+                1714965601228685312, 1714974397615308800, 1714983194018709504, 1714991989532917760,
+                1715000786271862784, 1715009582541045760, 1715018379103830016, 1715027174106333184,
+                1715035970698477568, 1715044766799888384, 1715053562960019456, 1715062883416539136,
+                1715071680805601280, 1715080476269477888, 1715088680017723392, 1715097544586952704,
+                1715106340688363520, 1715115136928186368, 1715124464204644352, 1715132729441386496,
+                1715142051433021440, 1715150252878594048, 1715159048988393472, 1715168440269930496,
+                1715177237575106560, 1715185437309403136, 1715194303082397696, 1715203099225751552,
+                1715211895364911104, 1715220691466321920, 1715229487827779584, 1715238283782389760,
+                1715247080437448704, 1715255876345921536, 1715264673072283648, 1715273468825567232,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        if key < 195069 {
+            let values: [UInt64; 64] = [
+                1715282265199607808, 1715291061405876224, 1715299786971676672, 1715308653973602304,
+                1715317450200842240, 1715326175393349632, 1715335042785345536, 1715343838890950656,
+                1715353165429211136, 1715361431563534336, 1715370227685916672, 1715378952203141120,
+                1715387819989401600, 1715396525623869440, 1715405944432623616, 1715414741297397760,
+                1715422933242871808, 1715431729373642752, 1715440598317531136, 1715449394733514752,
+                1715458191485042688, 1715466988429508608, 1715476317446602752, 1715484580976263168,
+                1715493377161560064, 1715502173632069632, 1715510970110967808, 1715520300625428480,
+                1715528968762818560, 1715537358742355968, 1715546154772463616, 1715554951083589632,
+                1715564154049265664, 1715572544225935360, 1715581340738387968, 1715590676495728640,
+                1715599472701997056, 1715607730477072384, 1715616526960164864, 1715625323187404800,
+                1715634658420457472, 1715642915415392256, 1715651712703791104, 1715660509463707648,
+                1715669305560924160, 1715678101268070400, 1715686898959122432, 1715695695169585152,
+                1715705032315240448, 1715713288924299264, 1715722003454885888, 1715730881294893056,
+                1715740218285359104, 1715748392073691136, 1715757270698033152, 1715766005516468224,
+                1715774863286730752, 1715784202835722240, 1715792999822131200, 1715801169202249728,
+                1715809965328826368, 1715818844544565248, 1715828186274594816, 1715836353859551232,
+            ]
+            return lower_bound(key * DECOMP_RADIX, &values)
+        }
+        let values: [UInt64; 33] = [
+            1715845779047841792, 1715854029097009152, 1715862825190031360, 1715871621408882688,
+            1715880964627890176, 1715889214370873344, 1715897927051771904, 1715906806854713344,
+            1715915603476217856, 1715924399682486272, 1715933196027166720, 1715941908167000064,
+            1715951339252482048, 1715959585463861248, 1715968382823563264, 1715977179709308928,
+            1715985889705852928, 1715994685928898560, 1716003568432971776, 1716012917935046656,
+            1716021074254102528, 1716030510351777792, 1716039307556290560, 1716048104198766592,
+            1716056346417168384, 1716065055113478144, 1716073938863259648, 1716082734977253376,
+            1716091531099635712, 1716100327234600960, 1716109123356983296, 1716117919605194752,
+            1716127272722759680,
+        ]
+        lower_bound(key * DECOMP_RADIX, &values)
+    }
+
+    private function decomposition_tail(key: UInt64) -> UInt64
+        requires key <= 1114111
+        terminates {
+        decomposition_tail_group_0(key)
+    }
+
+    private function decomposition_tail_group_0(key: UInt64) -> UInt64
+        requires key <= 1114111
+        terminates {
+        if key < 7850 {
+            let values: [UInt64; 64] = [
+                2062685432709120, 2067083479220224, 2071481519439872, 2075879565950976,
+                2080277635530752, 2084675682041856, 2089073703387136, 2093471749898240,
+                2102267851309056, 2106665897820160, 2111063944331264, 2115461990842368,
+                2163840502464512, 2168238548975616, 2225413147328512, 2229811193839616,
+                2436519386152960, 2440917432664064, 2445315479175168, 2449713525686272,
+                2462907665219584, 2467305711730688, 4011020030836736, 4151757519192064,
+                14403609213009920, 15608674470854656, 33812183190077440, 33816581236588544,
+                33864959746113536, 33869357792624640, 33873755841232896, 33878153887744000,
+                33900144130785280, 33904542177296384, 33979308957499392, 33983707004010496,
+                34023289428901888, 34027687475412992, 34111250352832512, 34115648399343616,
+                34120046460534784, 34124444507045888, 34128842536779776, 34133240583290880,
+                34137638631899136, 34142036678410240, 34181619103301632, 34186017149812736,
+                34216803481681920, 34221201528193024, 34225599574704128, 34229997621215232,
+                34234395667726336, 34238793714237440, 34304764399321088, 34309162445832192,
+                34313560507023360, 34317958553534464, 34498278445809664, 34502676492320768,
+                34507074536734720, 34511472583245824, 34515870648631296, 34520268695142400,
+            ]
+            return lower_bound(key * PAIR_RADIX, &values)
+        }
+        if key < 7950 {
+            let values: [UInt64; 64] = [
+                34524666729070592, 34529064775581696, 34533462819995648, 34537860866506752,
+                34542258910920704, 34546656957431808, 34551055001845760, 34555453048356864,
+                34559851113742336, 34564249160253440, 34568647194181632, 34573045240692736,
+                34577443293495296, 34581841340006400, 34612627655098368, 34617025701609472,
+                34621423746023424, 34625821792534528, 34630219857920000, 34634617904431104,
+                34639015938359296, 34643413984870400, 34647812029284352, 34652210075795456,
+                34691792492298240, 34696190538809344, 34700588583223296, 34704986629734400,
+                34709384695119872, 34713782741630976, 34718180775559168, 34722578822070272,
+                34726976866484224, 34731374912995328, 34735772957409280, 34740171003920384,
+                34744569048334336, 34748967094845440, 34753365160230912, 34757763206742016,
+                34762161240670208, 34766559287181312, 34770957400801280, 34775355447312384,
+                34797345608564736, 34801743655075840, 34806141699489792, 34810539746000896,
+                34814937811386368, 34819335857897472, 34823733891825664, 34828131938336768,
+                34832530051956736, 34836928098467840, 34911694815756288, 34916092862267392,
+                34920490910875648, 34924888957386752, 34929287140212736, 34933685186723840,
+                34946879187845120, 34951277234356224, 34955675282964480, 34960073329475584,
+            ]
+            return lower_bound(key * PAIR_RADIX, &values)
+        }
+        if key < 8065 {
+            let values: [UInt64; 64] = [
+                34964471512301568, 34968869558812672, 34982063559933952, 34986461606445056,
+                34990859655053312, 34995257701564416, 35017247932022784, 35021645978533888,
+                35026044027142144, 35030442073653248, 35052432304111616, 35056830350622720,
+                35061228399230976, 35065626445742080, 35070024628568064, 35074422675079168,
+                35087616676200448, 35092014722711552, 35096412771319808, 35100810817830912,
+                35105209000656896, 35109607047168000, 35122801048289280, 35127199094800384,
+                35131597143408640, 35135995189919744, 35140393372745728, 35144791419256832,
+                35157985420378112, 35162383466889216, 35166781515497472, 35171179562008576,
+                35175577744834560, 35179975791345664, 35193169792466944, 35197567838978048,
+                35201965887586304, 35206363934097408, 35228354164555776, 35232752211066880,
+                35237150259675136, 35241548306186240, 35263538536644608, 35267936583155712,
+                35272334631763968, 35276732678275072, 35281130861101056, 35285528907612160,
+                35303120955244544, 35311917050363904, 35320713279700992, 35333907280822272,
+                35338305327333376, 35342703375941632, 35347101422452736, 35351499605278720,
+                35355897651789824, 35369091652911104, 35373489699422208, 35377887748030464,
+                35382285794541568, 35386683977367552, 35391082023878656, 35465848820858880,
+            ]
+            return lower_bound(key * PAIR_RADIX, &values)
+        }
+        if key < 90406 {
+            let values: [UInt64; 64] = [
+                35470246867369984, 35474644769178437, 35479042815689541, 35483440864297797,
+                35487838910808901, 35492237093634885, 35496635140145989, 35501033192947712,
+                35505431239458816, 35509829141267269, 35514227187778373, 35518625236386629,
+                35523023282897733, 35527421465723717, 35531819512234821, 35536217565036544,
+                35540615611547648, 35545013513356101, 35549411559867205, 35553809608475461,
+                35558207654986565, 35562605837812549, 35567003884323653, 35571401937125376,
+                35575799983636480, 35580197885444933, 35584595931956037, 35588993980564293,
+                35593392027075397, 35597790209901381, 35602188256412485, 35606586309214208,
+                35610984355725312, 35615382257533765, 35619780304044869, 35624178352653125,
+                35628576399164229, 35632974581990213, 35637372628501317, 35641770681303040,
+                35646168727814144, 35650566629622597, 35654964676133701, 35659362724741957,
+                35663760771253061, 35668158954079045, 35672557000590149, 35685751146414080,
+                35694547239436288, 35707741378969600, 35756119890591744, 35764915983613952,
+                35778110123147264, 35826488490065920, 35830886538674176, 35848478861033472,
+                35896857234243584, 35901255282851840, 35918847605211136, 35967226123124736,
+                35976022216146944, 35989216355680256, 282794393753092096, 282798791801700352,
+            ]
+            return lower_bound(key * PAIR_RADIX, &values)
+        }
+        let values: [UInt64; 13] = [
+            397609982463311872, 397614380509822976, 397618778558431232, 411419855101624320,
+            523965919022546944, 523970317071155200, 523974715119763456, 523979113168371712,
+            523983511216979968, 524374937348079616, 524379335394590720, 524383733443198976,
+            524388131489710080,
+        ]
+        lower_bound(key * PAIR_RADIX, &values)
+    }
+
+    private function composition_mapping(key: UInt64) -> UInt64
+        requires key <= 2336461225983
+        terminates {
+        if key < 411042564 { return composition_mapping_group_0(key) }
+        if key < 16760439618 { return composition_mapping_group_1(key) }
+        composition_mapping_group_2(key)
+    }
+
+    private function composition_mapping_group_0(key: UInt64) -> UInt64
+        requires key <= 2336461225983
+        terminates {
+        if key < 150995758 {
+            let values: [UInt64; 64] = [
+                263884518728302, 268282565239392, 272680611750511, 285874633834688,
+                285874635931841, 285874638028994, 285874640126147, 285874642223360,
+                285874646417666, 285874648515110, 285874650611908, 285874652716706,
+                285874654806213, 285874659000781, 285874665292288, 285874669486594,
+                285874707242656, 285874711436800, 285874717720836, 290272695033346,
+                290272753753604, 290272783113734, 294670728954118, 294670731051272,
+                294670741537034, 294670752022796, 294670808645831, 299068788055562,
+                299068798533902, 299068846775820, 299068855164432, 299068867747346,
+                299068876135950, 303466819879112, 303466821976265, 303466824073418,
+                303466826178236, 303466828267794, 303466832462100, 303466834559254,
+                303466836656331, 303466838761146, 303466845045018, 303466851336708,
+                303466855531014, 303466893287096, 303466901668392, 303466903765272,
+                303466914258456, 303466920549914, 307864881077790, 312262914998772,
+                312262917095708, 312262921297440, 312262925484318, 312262927581472,
+                312262938067430, 312262994690338, 316660963606820, 316660974100002,
+                316660976197158, 316660984578590, 316661032820260, 316661041208872,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        if key < 171967271 {
+            let values: [UInt64; 64] = [
+                316661055888938, 321059005923532, 321059008020685, 321059010117838,
+                321059012215080, 321059014312234, 321059018506540, 321059020603696,
+                321059022700751, 321059024805576, 321059031089615, 321059037381128,
+                321059041575434, 321059079331530, 321059089809710, 321059106594348,
+                325457056629044, 329855101050416, 329855124111848, 329855172353586,
+                329855180734774, 329855201713716, 334253147554105, 334253170622781,
+                334253218864694, 334253227245883, 334253239836220, 334253248224826,
+                338651194072638, 338651206655552, 338651265375810, 343049238479352,
+                343049240576323, 343049244770513, 343049253166660, 343049263644999,
+                343049311886918, 343049320268101, 343049332858442, 343049341247048,
+                347447284990162, 347447287087315, 347447289184468, 347447291281621,
+                347447293378892, 347447297573198, 347447299670574, 347447301767382,
+                347447303872206, 347447308058960, 347447310156241, 347447316447756,
+                347447320642062, 347447341613472, 347447358398156, 347447368876522,
+                351845333605972, 351845346188886, 360641426620756, 360641439211096,
+                360641449689432, 360641455981072, 360641460175378, 360641497931354,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        if key < 203424516 {
+            let values: [UInt64; 64] = [
+                360641506312534, 360641527291486, 365039473131866, 365039475229020,
+                365039485722208, 365039496200544, 365039544442466, 365039550726680,
+                365039552823646, 369437532233322, 369437542711652, 369437590953580,
+                369437597237786, 369437599334754, 369437611925104, 369437620313710,
+                373835564056793, 373835566153946, 373835568251099, 373835570348392,
+                373835572445546, 373835576639852, 373835580834012, 373835582938854,
+                373835585028462, 373835587125616, 373835589222867, 373835595514388,
+                373835599708694, 373835620680111, 373835637464804, 373835639561842,
+                373835647943026, 373835658436214, 373835664727668, 378233616866940,
+                378233683975806, 382631657086592, 382631659183746, 382631661273460,
+                382631671766662, 382631673863812, 382631730486920, 387029718277770,
+                387029720374924, 391427750108914, 391427752198365, 391427754295670,
+                391427756400376, 391427758490162, 391427764788878, 391427766878584,
+                391427768983286, 391427823509236, 395825798709625, 395825800814224,
+                395825811292539, 395825821778301, 395825870020242, 395825899380372,
+                426612122190048, 426612124287201, 426612126384354, 426612128481507,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        if key < 220201734 {
+            let values: [UInt64; 64] = [
+                426612130578689, 426612134772995, 426612136870439, 426612138967268,
+                426612141072035, 426612143161573, 426612147356110, 426612153647617,
+                426612157841923, 426612195597985, 426612199792129, 426612206076165,
+                431010183388675, 431010242108933, 431010271469063, 435408217309447,
+                435408219406601, 435408229892363, 435408240378125, 435408297001191,
+                439806276410891, 439806286889231, 439806335131149, 439806343519761,
+                439806356102675, 439806364491279, 444204308234472, 444204310331625,
+                444204312428778, 444204314533565, 444204316623123, 444204320817429,
+                444204322914583, 444204325011691, 444204327116475, 444204333400347,
+                444204339692037, 444204343886343, 444204381642425, 444204390023721,
+                444204392120601, 444204402613785, 444204408905243, 448602369433119,
+                453000403354101, 453000405451037, 453000409652769, 453000413839647,
+                453000415936801, 453000426422759, 453000483045667, 457398451962149,
+                457398462455331, 457398464552487, 457398472933919, 457398521175589,
+                457398529564201, 457398544244267, 457398550535830, 461796494278892,
+                461796496376045, 461796498473198, 461796500570409, 461796502667563,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        if key < 241173283 {
+            let values: [UInt64; 64] = [
+                461796506861869, 461796511056111, 461796513160905, 461796519444944,
+                461796525736457, 461796529930763, 461796567686859, 461796578165039,
+                461796594949677, 466194544984373, 466194565956080, 470592589405745,
+                470592612467177, 470592660708915, 470592669090103, 470592690069045,
+                474990635909434, 474990658978110, 474990707220023, 474990715601212,
+                474990728191549, 474990736580155, 479388682427967, 479388695010881,
+                479388753731139, 483786726834681, 483786728931652, 483786733125873,
+                483786741521989, 483786752000328, 483786800242247, 483786808623430,
+                483786821213771, 483786829602377, 488184773345522, 488184775442675,
+                488184777539828, 488184779636981, 488184781734221, 488184785928527,
+                488184788025903, 488184790122742, 488184792227535, 488184796414289,
+                488184798511570, 488184804803085, 488184808997391, 488184829968801,
+                488184846753485, 488184857231851, 492582821961301, 492582834544215,
+                501378914976085, 501378927566425, 501378938044761, 501378944336401,
+                501378948530707, 501378986286683, 501378994667863, 501379015646815,
+                505776961487195, 505776963584349, 505776974077537, 505776984555873,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        let values: [UInt64; 64] = [
+            505777032797795, 505777039082009, 505777041178975, 510175020588651,
+            510175022685847, 510175031066981, 510175079308909, 510175085593115,
+            510175087690083, 510175100280433, 510175108669039, 514573052412153,
+            514573054509306, 514573056606459, 514573058703721, 514573060800875,
+            514573064995181, 514573069189372, 514573071294183, 514573073383791,
+            514573075480945, 514573077578196, 514573083869717, 514573088064023,
+            514573109035440, 514573125820133, 514573127917171, 514573136298355,
+            514573146791543, 514573153082997, 518971105222269, 518971172331135,
+            523369145441921, 523369147539075, 523369149628789, 523369160121991,
+            523369162219141, 523369166413464, 523369218842249, 527767206633099,
+            527767208730253, 532165238464243, 532165240553725, 532165242650999,
+            532165244755705, 532165246845491, 532165253144207, 532165255233791,
+            532165257338615, 532165259435673, 532165311864565, 536563287064954,
+            536563289169553, 536563299647868, 536563310133630, 536563358375571,
+            536563387735701, 738873424486381, 738873426576261, 738873562898369,
+            853222633774758, 853222635871908, 853222640066218, 853222652649128,
+        ]
+        lower_bound(key * SCALAR_RADIX, &values)
+    }
+
+    private function composition_mapping_group_1(key: UInt64) -> UInt64
+        requires key <= 2336461225983
+        terminates {
+        if key < 698352384 {
+            let values: [UInt64; 64] = [
+                862018735178206, 866416775397882, 870814821908988, 870814828200418,
+                875212868427272, 888407005863616, 888407007960766, 888407012155076,
+                888407024737986, 910397240516142, 932387470974674, 932387473071824,
+                932387477266134, 932387489849044, 936785519582796, 936785525867052,
+                936785534262862, 941183572378154, 949979659108862, 967571843056091,
+                967571845153239, 967571851444693, 967571868221913, 993960122130087,
+                993960124227237, 993960128421547, 993960141004457, 1002756223533535,
+                1007154263753211, 1011552310264317, 1011552316555747, 1015950356782601,
+                1029144494218945, 1029144496316095, 1029144500510405, 1029144513093315,
+                1051134728871471, 1073124959330003, 1073124961427153, 1073124965621463,
+                1073124978204373, 1077523007938125, 1077523014222381, 1077523022618191,
+                1081921060733483, 1090717147464191, 1108309331411420, 1108309333508568,
+                1108309339800022, 1108309356577242, 1134697610485424, 1134697612582574,
+                1134697616776884, 1134697629359794, 1139095656996529, 1139095659093679,
+                1139095663287989, 1139095675870899, 1205066354662932, 1205066356760086,
+                1209464401174037, 1209464403271191, 1460153052307024, 1460153054404178,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        if key < 1944060672 {
+            let values: [UInt64; 64] = [
+                1464551098818129, 1464551100915283, 1521725718142564, 1526123764653669,
+                1548113997209190, 1552512043720295, 1583298356715128, 1587696403226233,
+                1592094464417402, 1596492510928507, 1684453439053467, 1829588959239900,
+                1829588961337050, 1829588965531360, 1829588978114270, 1829589032640226,
+                1833987005751005, 1833987007848155, 1833987012042465, 1833987024625375,
+                1833987079151331, 1895559656906474, 1895559659003624, 1895559663197934,
+                1895559675780844, 1895559730306800, 1899957703417579, 1899957705514729,
+                1899957709709039, 1899957722291949, 1899957776817905, 1930744054153710,
+                2155044409442796, 2159442455953901, 2418927200109024, 2423325246620129,
+                2427723297332764, 2432121343843869, 2454111572197936, 2458509618709041,
+                2893916240085487, 4015418075258810, 4015418077348742, 4015418083647417,
+                4015418087841720, 4015418115104520, 4015418117201673, 4015418219962300,
+                4033010261303240, 4033010263393160, 4033010301148952, 4033010303246105,
+                4041806354325450, 4041806356415369, 4041806394171176, 4041806396268329,
+                4041806499028940, 4050602447347674, 4050602449437578, 4050602455736281,
+                4050602459930584, 4050602464117674, 4050602487193400, 4050602489290553,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        if key < 2034238208 {
+            let values: [UInt64; 64] = [
+                4076990726414328, 4076990728504204, 4076990766260040, 4076990768357193,
+                4085786861379564, 4103379005480938, 4103379007570830, 4103379013869545,
+                4103379018063848, 4103379022250923, 4103379047423833, 4120971191525370,
+                4120971193615247, 4120971231371112, 4120971233468265, 4120971336228860,
+                4134165475762100, 4142961568784324, 4156155563614064, 4156155565704108,
+                4156155572002737, 4156155576197040, 4156155603459840, 4156155605556993,
+                4156155702026166, 4156155708317619, 4173747749658482, 4173747751748525,
+                4173747789504272, 4173747791601425, 4182543842680692, 4182543844770734,
+                4182543882526496, 4182543884623649, 4182543981092806, 4182543987384259,
+                4191339935702902, 4191339937792943, 4191339944091601, 4191339948285904,
+                4191339952473034, 4191339975548720, 4191339977645873, 4191340074115030,
+                4217728214769528, 4217728216859596, 4217728254615360, 4217728256712513,
+                4226524347637732, 4226524349734885, 4244116493836154, 4244116495926221,
+                4244116502224865, 4244116506419168, 4244116510606283, 4244116533682000,
+                4244116535779153, 4244116632248294, 4261708679880572, 4261708681970638,
+                4261708719726432, 4261708721823585, 4261708818292726, 4261708824584179,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        if key < 3372222036 {
+            let values: [UInt64; 64] = [
+                4266106726391762, 4266106728481680, 4266106864803799, 4270504772902882,
+                4270504774992816, 4270504911314919, 4283699057139700, 4301291100570579,
+                4301291115250644, 4529989533828103, 4573969994745040, 4573969998939346,
+                4587164123792387, 4595960214717440, 4595960227300566, 4595960231494657,
+                4600358273811649, 4600358278005980, 4604756324517086, 4609154354250765,
+                4609154362639586, 4609154366833689, 4609154371028196, 4617950449370124,
+                4635542650094822, 4657532874261742, 4657532878455822, 4657532882650352,
+                4657532888941810, 4675125068694772, 4692717254739192, 4701513347761388,
+                4714707483100369, 4714707487294675, 4727901612147795, 4736697703072848,
+                4736697715655895, 4736697719850065, 4741095762166978, 4741095766361309,
+                4745493812872415, 4749891842606173, 4749891850994915, 4749891855189049,
+                4749891859383525, 4758687937725532, 4776280138450151, 4798270362617071,
+                4798270366811230, 4798270371005681, 4798270377297139, 4815862557050101,
+                4833454743094521, 4842250836116717, 4881833254716503, 5013774664729718,
+                5018172711240823, 5453579301160154, 5457977347671259, 5523948045337834,
+                5528346091848939, 6926926650279458, 6926926652376611, 6926926654473765,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        if key < 16647193413 {
+            let values: [UInt64; 64] = [
+                7072062187243044, 7080858280265254, 7604225815086786, 7678992605775571,
+                7692186745308864, 10309025979697449, 10344210351786289, 10357404491319604,
+                11008315647592907, 11008315700021708, 12697166313163595, 12697166363495240,
+                12697166365592396, 13027020122360724, 13255718488509386, 13255718540938188,
+                13260116535020491, 13818668760697928, 14350832654879936, 14381618940611786,
+                14381618980457671, 14381618982554824, 14399211166502091, 14944569154080074,
+                14944569206508876, 14948967200591179, 15591082284813786, 15591082295299548,
+                15591082328853982, 15604276424347101, 18177134916800550, 30421302323976966,
+                30430098416999176, 30438894510021386, 30447690603043596, 30456486696065806,
+                30474078882110226, 30654398789065531, 30663194882087741, 30671990975109952,
+                30676389021621057, 30689583161154371, 34014493335887416, 34018891382398521,
+                34172823010287196, 34177221056798301, 34208007388667496, 34212405435178601,
+                34480686261870252, 34480686270258870, 34485084308381357, 34485084316769975,
+                34586239378136774, 34590637424647879, 34674200308358872, 34678598354869977,
+                34902898722742018, 34902898724839172, 34902898861154054, 34902898867445632,
+                34907296769253123, 34907296771350277, 34907296907665159, 34907296913956737,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        let values: [UInt64; 64] = [
+            34911694960467842, 34916093006978947, 34920491053490052, 34924889100001157,
+            34929287146512262, 34933685193023367, 34938083094830858, 34938083096928012,
+            34938083233242894, 34938083239534472, 34942481141341963, 34942481143439117,
+            34942481279753999, 34942481286045577, 34946879332556682, 34951277379067787,
+            34955675425578892, 34960073472089997, 34964471518601102, 34968869565112207,
+            34973267466919698, 34973267469016852, 34977665513430803, 34977665515527957,
+            35008451839008538, 35008451841105692, 35012849885519643, 35012849887616797,
+            35043636211097378, 35043636213194532, 35043636349509414, 35043636355800976,
+            35048034257608483, 35048034259705637, 35048034396020519, 35048034402312081,
+            35052432448823186, 35056830495334291, 35061228541845396, 35065626588356501,
+            35070024634867606, 35074422681378711, 35078820583186218, 35078820585283372,
+            35078820721598254, 35078820727889816, 35083218629697323, 35083218631794477,
+            35083218768109359, 35083218774400921, 35087616820912026, 35092014867423131,
+            35096412913934236, 35100810960445341, 35105209006956446, 35109607053467551,
+            35114004955275058, 35114004957372212, 35114005093687094, 35118403001786163,
+            35118403003883317, 35118403140198199, 35149189327363898, 35149189329461052,
+        ]
+        lower_bound(key * SCALAR_RADIX, &values)
+    }
+
+    private function composition_mapping_group_2(key: UInt64) -> UInt64
+        requires key <= 2336461225983
+        terminates {
+        if key < 18152948536 {
+            let values: [UInt64; 64] = [
+                35149189465775934, 35153587373875003, 35153587375972157, 35153587512287039,
+                35184373699452738, 35184373701549892, 35188771745963843, 35188771748060997,
+                35219558071541578, 35219558073638732, 35223956118052683, 35223956120149837,
+                35254742443630418, 35254742445727572, 35254742582042454, 35259140490141523,
+                35259140492238677, 35259140628553559, 35294324862230363, 35294324864327517,
+                35294325000642399, 35325111187808098, 35325111189905252, 35325111326220134,
+                35325111332511648, 35329509234319203, 35329509236416357, 35329509372731239,
+                35329509379022753, 35333907425533858, 35338305472044963, 35342703518556068,
+                35347101565067173, 35351499611578278, 35355897658089383, 35360295559896938,
+                35360295561994092, 35360295698308974, 35360295704600488, 35364693606408043,
+                35364693608505197, 35364693744820079, 35364693751111593, 35369091797622698,
+                35373489844133803, 35377887890644908, 35382285937156013, 35386683983667118,
+                35391082030178223, 35395480076689330, 35413072262733762, 35448256634822642,
+                35703343332466615, 35742925606363085, 35742925608460238, 35742925744775119,
+                35773712076644295, 35984818309177335, 36020002536562653, 36020002538659806,
+                36020002674974687, 37788017351467418, 37796813444489627, 37805609537511854,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        if key < 26099069081 {
+            let values: [UInt64; 64] = [
+                38069492328178125, 38078288421200335, 38087084514222542, 38293792700244484,
+                38315782932800009, 38328977072333324, 38434530188599844, 38443326281622054,
+                38544481351377473, 38575267676955204, 38584063769977415, 38597257909510729,
+                38619248142066285, 38707209072288354, 38720403211821680, 38724801258332785,
+                38781975862977140, 38786373909488245, 38799568049021560, 38803966095532665,
+                38817160235065984, 38821558281577089, 38825956328088288, 38830354374599393,
+                38852344607154820, 38856742653665925, 38869936793199240, 38874334839710345,
+                38918315304821474, 38922713351332579, 38993082095510188, 39019470374576813,
+                39023868421087918, 39032664514110127, 39063450839687914, 39067848886199019,
+                39072246932710124, 39076644979221229, 54351084874903700, 54373075107459148,
+                54381871200481358, 54390667293503568, 54399463386525778, 54408259479547988,
+                54417055572570198, 54425851665592408, 54434647758614618, 54443443851636828,
+                54452239944659038, 54461036037681248, 54469832130703458, 54483026270236773,
+                54491822363258983, 54500618456281193, 54531404781858928, 54531404783956081,
+                54544598921392243, 54544598923489396, 54557793060925558, 54557793063022711,
+                54570987200458873, 54570987202556026, 54584181339992188, 54584181342089341,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        if key < 196178177383 {
+            let values: [UInt64; 64] = [
+                54733714921369758, 54773297339969780, 54795287572525228, 54804083665547438,
+                54812879758569648, 54821675851591858, 54830471944614068, 54839268037636278,
+                54848064130658488, 54856860223680698, 54865656316702908, 54874452409725118,
+                54883248502747328, 54892044595769538, 54905238735302853, 54914034828325063,
+                54922830921347273, 54953617246925008, 54953617249022161, 54966811386458323,
+                54966811388555476, 54980005525991638, 54980005528088791, 54993199665524953,
+                54993199667622106, 55006393805058268, 55006393807155421, 55094354735280375,
+                55098752781791480, 55103150828302585, 55107548874813690, 55155927386435838,
+                294783467078616521, 294818651450705380, 306917822196420762, 306926618289442972,
+                306970598754554027, 307586325494698286, 307590723541209391, 309934883453604683,
+                309934883506033484, 310194368489264003, 310203164552926085, 310233950893183886,
+                310255941140419473, 310475843430323143, 310475843451294661, 310475843465974728,
+                311562161438659772, 311562161459631291, 311562161465922750, 312683663833765306,
+                312688061880276411, 316611121249327416, 397574798089216289, 397574798091313443,
+                397574798093410597, 397574798112284962, 397587992230846758, 397587992232943912,
+                397592390277357863, 397623176602935588, 411389068776140137, 411406660962184552,
+            ]
+            return lower_bound(key * SCALAR_RADIX, &values)
+        }
+        let values: [UInt64; 1] = [
+            411415457055206762,
+        ]
+        lower_bound(key * SCALAR_RADIX, &values)
+    }
+    // END GENERATED NORMALIZATION TABLES
+}

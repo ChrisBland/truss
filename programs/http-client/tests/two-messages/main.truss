@@ -1,0 +1,221 @@
+record AppendedOffer { count: UnsignedWord, carry: UInt8, ready: Bool }
+
+function append_offer(storage: &mutable Slice<UInt8>, input: &Slice<UInt8>, carry: UInt8)
+    -> AppendedOffer imports H = HttpClient, B = BufferedBytes
+    effects { read(storage), write(storage), read(input) }
+    requires input.len <= storage.len and carry < 4
+    ensures result.count <= input.len and result.carry < 4
+        and (if result.count > 0 { same_bytes(storage, 0, input, 0, result.count) } else { true })
+    terminates
+{
+    let mutable cursor = H.begin_head()
+    cursor.matched = carry
+    let mutable window = B.filled(input.len)
+    let step = append_response_head(storage, &mutable cursor, input, &mutable window)
+    if step.consumed == 0 {
+        return AppendedOffer { count: 0, carry: carry, ready: step.status == ClientHeadReady }
+    }
+    AppendedOffer { count: step.consumed, carry: cursor.matched, ready: step.status == ClientHeadReady }
+}
+
+function cap_offer(at: UnsignedWord, end: UnsignedWord, offered: UnsignedWord) -> UnsignedWord
+    requires at <= end
+    ensures at <= result and result <= end
+    terminates
+{
+    if offered <= at { at } else { if offered <= end { offered } else { end } }
+}
+
+function append_partitions(storage: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+    origin: UnsignedWord, ends: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(storage), write(storage), read(input), read(ends) }
+    requires origin <= input.len and input.len - origin <= storage.len
+    ensures result <= input.len - origin and same_bytes(storage, 0, input, origin, result)
+        and same_bytes(input, origin + result, old(input), origin + result, input.len - origin - result)
+    terminates
+{
+    let mutable at = origin
+    let mutable carry: UInt8 = 0
+    let mutable next: UnsignedWord = 0
+    while true
+        invariant origin <= at and at <= input.len and next <= ends.len and carry < 4
+        invariant same_bytes(storage, 0, input, origin, at - origin)
+        decreases to_natural(ends.len) - to_natural(next)
+    {
+        let end = if next < ends.len { cap_offer(at, input.len, ends[next]) } else { input.len }
+        let step = append_offer(&mutable storage[at - origin..storage.len], &input[at..end], carry)
+        proof { assert same_bytes(storage, 0, input, origin, at - origin) }
+        if step.count > 0 {
+            proof { assert same_bytes(storage, at - origin, input, at, step.count) }
+            proof { assert same_bytes(storage, 0, input, origin, at - origin + step.count) }
+        }
+        at = at + step.count
+        if step.ready or at < end or next == ends.len { return at - origin }
+        carry = step.carry
+        next = next + 1
+    }
+    at - origin
+}
+
+enum BodyAdvance { AdvanceComplete, AdvanceProgress, AdvancePaused, AdvanceStopped }
+
+function advance_offered_body(input: &Slice<UInt8>, window: &mutable B.BufferWindow,
+    body: &mutable H.ClientBodyCursor, line: &mutable Slice<UInt8>, eof: Bool)
+    -> BodyAdvance imports B = BufferedBytes, H = HttpClient
+    effects { host_io, read(input), read(window), write(window), read(body), write(body), read(line), write(line) }
+    requires window.first <= window.last and window.last <= input.len
+    ensures old(window.first) <= window.first and window.first <= window.last and window.last == old(window.last)
+        and (match result {
+            AdvanceProgress => old(window.first) < window.first,
+            AdvanceComplete => true,
+            AdvancePaused => true,
+            AdvanceStopped => true,
+        })
+{
+    let mutable transfer = BodyTransfer { decoded: 0, consumed: 0, payload: 0, acknowledged: 0 }
+    match consume_body(input, window, body, line, eof, &mutable transfer) {
+        BodyProgress => AdvanceProgress,
+        BodyDone(status) => if status == FetchComplete { AdvanceComplete } else { AdvanceStopped },
+        BodyNeedsInput => AdvancePaused,
+        BodyOutputFailure => AdvanceStopped,
+    }
+}
+
+function drain_offered_window(input: &Slice<UInt8>, window: &mutable B.BufferWindow,
+    body: &mutable H.ClientBodyCursor, line: &mutable Slice<UInt8>, eof: Bool)
+    -> BodyAdvance imports B = BufferedBytes, H = HttpClient
+    effects { host_io, read(input), read(window), write(window), read(body), write(body), read(line), write(line) }
+    requires window.first <= window.last and window.last <= input.len
+    ensures old(window.first) <= window.first and window.first <= window.last and window.last == old(window.last)
+{
+    let start = window.first
+    let end = window.last
+    while true
+        invariant start <= window.first and window.first <= window.last and window.last == end
+        decreases to_natural(window.last) - to_natural(window.first)
+    {
+        match advance_offered_body(input, window, body, line, eof) {
+            AdvanceProgress => {},
+            AdvanceComplete => { return AdvanceComplete },
+            AdvancePaused => { return AdvancePaused },
+            AdvanceStopped => { return AdvanceStopped },
+        };
+    }
+    AdvanceStopped
+}
+
+function drain_partitions(input: &Slice<UInt8>, window: &mutable B.BufferWindow,
+    body: &mutable H.ClientBodyCursor, line: &mutable Slice<UInt8>, ends: &Slice<UnsignedWord>)
+    -> Bool imports B = BufferedBytes, H = HttpClient
+    effects { host_io, read(input), read(window), write(window), read(body), write(body), read(line), write(line), read(ends) }
+    requires window.first <= window.last and window.last <= input.len
+    ensures old(window.first) <= window.first and window.first <= window.last and window.last <= input.len
+        and same_bytes(input, window.first, old(input), window.first, input.len - window.first)
+{
+    let start = window.first
+    let mutable next: UnsignedWord = 0
+    while next < ends.len
+        invariant start <= window.first and window.first <= window.last and window.last <= input.len
+        invariant next <= ends.len
+        decreases to_natural(ends.len) - to_natural(next)
+    {
+        match drain_offered_window(input, window, body, line, false) {
+            AdvanceComplete => { return true },
+            AdvancePaused => {
+                if window.first != window.last { return false }
+                window.last = cap_offer(window.last, input.len, ends[next])
+                next = next + 1
+            },
+            AdvanceProgress => { return false },
+            AdvanceStopped => { return false },
+        };
+    }
+    window.last = input.len
+    drain_offered_window(input, window, body, line, true) == AdvanceComplete
+}
+
+record Handoff { start: UnsignedWord, copied: UnsignedWord, accepted: Bool }
+
+function append_after_body(input: &Slice<UInt8>, window: &mutable B.BufferWindow,
+    body: &mutable H.ClientBodyCursor, line: &mutable Slice<UInt8>, head: &mutable Slice<UInt8>,
+    ends: &Slice<UnsignedWord>, declared: UnsignedWord) -> Handoff imports B = BufferedBytes, H = HttpClient
+    effects { host_io, read(input), read(window), write(window), read(body), write(body), read(line), write(line),
+        read(head), write(head), read(ends) }
+    requires window.first <= window.last and window.last <= input.len and input.len <= head.len
+        and declared <= input.len - window.first
+    ensures old(window.first) <= window.first and window.first <= window.last and window.last <= input.len
+        and same_bytes(input, window.first, old(input), window.first, input.len - window.first)
+        and (if result.accepted {
+            result.start == old(window.first) + declared
+                and to_natural(result.start) + to_natural(result.copied) == to_natural(window.first)
+                and same_bytes(head, 0, input, result.start, result.copied)
+        } else { unchanged(head) })
+{
+    let body_start = window.first
+    if drain_partitions(input, window, body, line, ends) == false {
+        return Handoff { start: window.first, copied: 0, accepted: false }
+    }
+    if window.first != body_start + declared {
+        return Handoff { start: window.first, copied: 0, accepted: false }
+    }
+    let start = window.first
+    window.last = input.len
+    let copied = append_partitions(head, input, start, ends)
+    B.discard(window, copied)
+    Handoff { start: start, copied: copied, accepted: true }
+}
+
+function exercise_two(input: &Slice<UInt8>, ends: &Slice<UnsignedWord>,
+    first: &Slice<UInt8>, second: &Slice<UInt8>, suffix: &Slice<UInt8>)
+    -> UInt8 imports B = BufferedBytes, H = HttpClient, S = Bytes
+    effects { host_io, read(input), read(ends), read(first), read(second), read(suffix) }
+    requires 4 <= input.len and input.len <= 128
+{
+    let mutable window = B.filled(input.len)
+    B.discard(&mutable window, 4)
+    let mutable head: [UInt8; 128] = [165; 128]
+    let count = append_partitions(&mutable head[0..128], input, 4, ends)
+    if count != first.len or S.starts_with(&head[0..128], 0, first) == false { return 1 }
+    B.discard(&mutable window, count)
+    let response = H.parse_response(&head[0..count], ClientGet)
+    if response.kind != ClientFixedBody or response.length != 4 { return 2 }
+    let mutable body = H.begin_body(response, 128, 128)
+    let mutable line: [UInt8; 128] = [165; 128]
+    if response.length > input.len - window.first { return 8 }
+    window.last = window.first
+    let next = append_after_body(input, &mutable window, &mutable body, &mutable line[0..128],
+        &mutable head[0..128], ends, response.length)
+    if next.accepted == false or next.start != 4 + first.len + 4 or next.copied != second.len { return 3 }
+    if S.starts_with(&head[0..128], 0, second) == false { return 4 }
+    let next_response = H.parse_response(&head[0..next.copied], ClientGet)
+    if next_response.kind != ClientChunkedBody { return 5 }
+    body = H.begin_body(next_response, 128, 128)
+    window.last = window.first
+    if drain_partitions(input, &mutable window, &mutable body, &mutable line[0..128], ends) == false {
+        return 6
+    }
+    if input.len - window.first != suffix.len or S.starts_with(input, window.first, suffix) == false {
+        return 7
+    }
+    0
+}
+
+function verify_schedule(ends: &Slice<UnsignedWord>) -> UInt8 effects { host_io, read(ends) } {
+    exercise_two(&"skipHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nABCDHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nxy\r\n0\r\n\r\nnext",
+        ends, &"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n",
+        &"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", &"next")
+}
+
+function main() -> UInt8 effects { host_io } {
+    let ends: [UnsignedWord; 18] = [0, 5, 40, 41, 43, 43, 44, 45, 47, 91, 92, 94, 95, 96, 97, 99, 102, 104]
+    let fragmented = verify_schedule(&ends[0..18])
+    if fragmented != 0 { return fragmented }
+    let mutable split: UnsignedWord = 0
+    while split <= 109 invariant split <= 110 {
+        let cuts: [UnsignedWord; 3] = [split, split, 109]
+        let result = verify_schedule(&cuts[0..3])
+        if result != 0 { return result }
+        split = split + 1
+    }
+    0
+}

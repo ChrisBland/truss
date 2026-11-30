@@ -1,0 +1,394 @@
+implementation InlineZip64 of Zip64 {
+    const END_SIGNATURE: UInt32 = 101010256
+    const END64_SIGNATURE: UInt32 = 101075792
+    const LOCATOR_SIGNATURE: UInt32 = 117853008
+    const CENTRAL_SIGNATURE: UInt32 = 33639248
+    const LOCAL_SIGNATURE: UInt32 = 67324752
+    const SHORT_SENTINEL: UnsignedWord = 65535
+    const LONG_SENTINEL: UnsignedWord = 4294967295
+
+    private record EndFields {
+        disk: UnsignedWord, central_disk: UnsignedWord,
+        disk_count: UnsignedWord, count: UnsignedWord, size: UnsignedWord, start: UnsignedWord,
+    }
+
+    private function directory(footer: UnsignedWord, count: UnsignedWord, size: UnsignedWord, start: UnsignedWord)
+        -> Zip64Directory
+        ensures match result {
+            Zip64Opened(cursor) => cursor.start == cursor.at and cursor.at <= cursor.end and cursor.end <= footer
+                and (if cursor.remaining == 0 { cursor.at == cursor.end } else { cursor.at < cursor.end }),
+            Zip64DirectoryMalformed => true, Zip64DirectoryMissing => true, Zip64DirectoryUnsupported => true,
+        }
+        terminates
+    {
+        if start > footer or size != footer - start { return Zip64DirectoryMalformed }
+        if count > size / 46 or (count == 0 and size != 0) { return Zip64DirectoryMalformed }
+        if count != 0 and start == footer { return Zip64DirectoryMalformed }
+        Zip64Opened(Zip64Cursor { start: start, at: start, end: footer, remaining: count })
+    }
+
+    private function classic_fields(footer: &Slice<UInt8>) -> EndFields
+        imports B = ByteOrder effects { read(footer) }
+        requires footer.len == 22
+        terminates
+    {
+        EndFields {
+            disk: UnsignedWord(B.read_little_16(&footer[4..6])),
+            central_disk: UnsignedWord(B.read_little_16(&footer[6..8])),
+            disk_count: UnsignedWord(B.read_little_16(&footer[8..10])),
+            count: UnsignedWord(B.read_little_16(&footer[10..12])),
+            size: UnsignedWord(B.read_little_32(&footer[12..16])),
+            start: UnsignedWord(B.read_little_32(&footer[16..20])),
+        }
+    }
+
+    private function classic_directory(at: UnsignedWord, legacy: EndFields) -> Zip64Directory
+        ensures match result {
+            Zip64Opened(cursor) => cursor.start == cursor.at and cursor.at <= cursor.end and cursor.end <= at
+                and (if cursor.remaining == 0 { cursor.at == cursor.end } else { cursor.at < cursor.end }),
+            Zip64DirectoryMalformed => true, Zip64DirectoryMissing => true, Zip64DirectoryUnsupported => true,
+        }
+        terminates
+    {
+        if legacy.disk != 0 or legacy.central_disk != 0 { return Zip64DirectoryUnsupported }
+        if legacy.count == SHORT_SENTINEL or legacy.disk_count != legacy.count
+            or legacy.size == LONG_SENTINEL or legacy.start == LONG_SENTINEL { return Zip64DirectoryMalformed }
+        directory(at, legacy.count, legacy.size, legacy.start)
+    }
+
+    private function mirror(legacy: UnsignedWord, sentinel: UnsignedWord, actual: UnsignedWord) -> Bool terminates {
+        legacy == sentinel or legacy == actual
+    }
+
+    private function extended_directory(region: &Slice<UInt8>, locator: &Slice<UInt8>, legacy: EndFields)
+        -> Zip64Directory imports B = ByteOrder effects { read(region), read(locator) }
+        requires locator.len == 20
+        ensures match result {
+            Zip64Opened(cursor) => cursor.start == cursor.at and cursor.at <= cursor.end and cursor.end <= region.len
+                and (if cursor.remaining == 0 { cursor.at == cursor.end } else { cursor.at < cursor.end }),
+            Zip64DirectoryMalformed => true, Zip64DirectoryMissing => true, Zip64DirectoryUnsupported => true,
+        }
+        terminates
+    {
+        if B.read_little_32(&locator[4..8]) != 0 or B.read_little_32(&locator[16..20]) != 1 {
+            return Zip64DirectoryUnsupported
+        }
+        let at = B.read_little_64(&locator[8..16])
+        if at > region.len or region.len - at < 56 { return Zip64DirectoryMalformed }
+        extended_fields(&region[at..at + 56], at, region.len - at - 12, legacy)
+    }
+
+    private function extended_fields(fixed: &Slice<UInt8>, at: UnsignedWord, size_after_prefix: UnsignedWord,
+        legacy: EndFields) -> Zip64Directory imports B = ByteOrder effects { read(fixed) }
+        requires fixed.len == 56
+        ensures match result {
+            Zip64Opened(cursor) => cursor.start == cursor.at and cursor.at <= cursor.end and cursor.end <= at
+                and (if cursor.remaining == 0 { cursor.at == cursor.end } else { cursor.at < cursor.end }),
+            Zip64DirectoryMalformed => true, Zip64DirectoryMissing => true, Zip64DirectoryUnsupported => true,
+        }
+        terminates
+    {
+        if B.read_little_32(&fixed[0..4]) != END64_SIGNATURE { return Zip64DirectoryMalformed }
+        let size = B.read_little_64(&fixed[4..12])
+        if size != size_after_prefix { return Zip64DirectoryMalformed }
+        if B.read_little_16(&fixed[14..16]) > 45 { return Zip64DirectoryUnsupported }
+        compatible_directory(at, legacy, wide_fields(fixed))
+    }
+
+    private function wide_fields(fixed: &Slice<UInt8>) -> EndFields
+        imports B = ByteOrder effects { read(fixed) }
+        requires fixed.len == 56
+        terminates
+    {
+        EndFields {
+            disk: UnsignedWord(B.read_little_32(&fixed[16..20])),
+            central_disk: UnsignedWord(B.read_little_32(&fixed[20..24])),
+            disk_count: B.read_little_64(&fixed[24..32]),
+            count: B.read_little_64(&fixed[32..40]),
+            size: B.read_little_64(&fixed[40..48]),
+            start: B.read_little_64(&fixed[48..56]),
+        }
+    }
+
+    private function compatible_directory(at: UnsignedWord, legacy: EndFields, wide: EndFields) -> Zip64Directory
+        ensures match result {
+            Zip64Opened(cursor) => cursor.start == cursor.at and cursor.at <= cursor.end and cursor.end <= at
+                and (if cursor.remaining == 0 { cursor.at == cursor.end } else { cursor.at < cursor.end }),
+            Zip64DirectoryMalformed => true, Zip64DirectoryMissing => true, Zip64DirectoryUnsupported => true,
+        }
+        terminates
+    {
+        if wide.disk != 0 or wide.central_disk != 0 { return Zip64DirectoryUnsupported }
+        if mirror(legacy.disk, SHORT_SENTINEL, 0) == false
+            or mirror(legacy.central_disk, SHORT_SENTINEL, 0) == false { return Zip64DirectoryUnsupported }
+        if wide.disk_count != wide.count or mirror(legacy.disk_count, SHORT_SENTINEL, wide.count) == false
+            or mirror(legacy.count, SHORT_SENTINEL, wide.count) == false
+            or mirror(legacy.size, LONG_SENTINEL, wide.size) == false
+            or mirror(legacy.start, LONG_SENTINEL, wide.start) == false { return Zip64DirectoryMalformed }
+        directory(at, wide.count, wide.size, wide.start)
+    }
+
+    private function end_directory(input: &Slice<UInt8>, at: UnsignedWord) -> Zip64Directory
+        imports B = ByteOrder effects { read(input) }
+        requires at <= input.len and input.len - at >= 22
+        ensures match result {
+            Zip64Opened(cursor) => cursor.start == cursor.at and cursor.at <= cursor.end and cursor.end <= input.len
+                and (if cursor.remaining == 0 { cursor.at == cursor.end } else { cursor.at < cursor.end }),
+            Zip64DirectoryMalformed => true, Zip64DirectoryMissing => true, Zip64DirectoryUnsupported => true,
+        }
+        terminates
+    {
+        let legacy = classic_fields(&input[at..at + 22])
+        if at >= 20 {
+            let start = at - 20
+            if B.read_little_32(&input[start..start + 4]) == LOCATOR_SIGNATURE {
+                return extended_directory(&input[0..start], &input[start..at], legacy)
+            }
+        }
+        classic_directory(at, legacy)
+    }
+
+    function open(input: &Slice<UInt8>) -> Zip64Directory imports B = ByteOrder {
+        if input.len < 22 { return Zip64DirectoryMissing }
+        let last = input.len - 22
+        let floor = if last > 65535 { last - 65535 } else { 0 }
+        let mutable at = last
+        while true invariant floor <= at and at <= last decreases at - floor {
+            if B.read_little_32(&input[at..at + 4]) == END_SIGNATURE {
+                let comment = UnsignedWord(B.read_little_16(&input[at + 20..at + 22]))
+                if comment == last - at { return end_directory(input, at) }
+            }
+            if at == floor { return Zip64DirectoryMissing }
+            at = at - 1
+        }
+        Zip64DirectoryMissing
+    }
+
+    private record ExtraField { valid: Bool, found: Bool, start: UnsignedWord, end: UnsignedWord }
+
+    private function find_zip64(input: &Slice<UInt8>) -> ExtraField
+        imports B = ByteOrder effects { read(input) }
+        ensures if result.valid and result.found { result.start <= result.end and result.end <= input.len } else { true }
+        terminates
+    {
+        let invalid = ExtraField { valid: false, found: false, start: 0, end: 0 }
+        let mutable result = ExtraField { valid: true, found: false, start: 0, end: 0 }
+        let mutable at: UnsignedWord = 0
+        while at < input.len
+            invariant at <= input.len and (if result.found { result.start <= result.end and result.end <= at } else { true })
+            decreases input.len - at
+        {
+            if input.len - at < 4 { return invalid }
+            let tag = B.read_little_16(&input[at..at + 2])
+            let count = UnsignedWord(B.read_little_16(&input[at + 2..at + 4]))
+            let data = at + 4
+            if count > input.len - data { return invalid }
+            let end = data + count
+            if tag == 1 {
+                if result.found { return invalid }
+                result = ExtraField { valid: true, found: true, start: data, end: end }
+            }
+            at = end
+        }
+        if result.found and (result.start > result.end or result.end > input.len) { return invalid }
+        result
+    }
+
+    private function supported(flags: UInt16, method: UInt16) -> Bool
+        ensures if result { method == 0 or method == 8 } else { true }
+        terminates
+    {
+        let options = if flags >= 2048 { flags - 2048 } else { flags }
+        if method == 0 { options == 0 }
+        else { method == 8 and options <= 6 and options modulo 2 == 0 }
+    }
+
+    private record CentralExtent {
+        valid: Bool, name_start: UnsignedWord, name_end: UnsignedWord, extra_end: UnsignedWord, next: UnsignedWord,
+    }
+
+    private function central_extent(input: &Slice<UInt8>, at: UnsignedWord, limit: UnsignedWord) -> CentralExtent
+        imports B = ByteOrder effects { read(input) }
+        requires at <= limit and limit <= input.len and limit - at >= 46
+        ensures if result.valid {
+            at < result.name_start and result.name_start < result.name_end
+                and result.name_end <= result.extra_end and result.extra_end <= result.next and result.next <= limit
+        } else { true }
+        terminates
+    {
+        let invalid = CentralExtent { valid: false, name_start: 0, name_end: 0, extra_end: 0, next: 0 }
+        if B.read_little_32(&input[at..at + 4]) != CENTRAL_SIGNATURE { return invalid }
+        let filename = UnsignedWord(B.read_little_16(&input[at + 28..at + 30]))
+        let extra = UnsignedWord(B.read_little_16(&input[at + 30..at + 32]))
+        let comment = UnsignedWord(B.read_little_16(&input[at + 32..at + 34]))
+        let start = at + 46
+        let tail = filename + extra + comment
+        if filename == 0 or tail > limit - start { return invalid }
+        CentralExtent { valid: true, name_start: start, name_end: start + filename,
+            extra_end: start + filename + extra, next: start + tail }
+    }
+
+    private record CentralData {
+        size: UnsignedWord, compressed: UnsignedWord, header: UnsignedWord, disk: UnsignedWord,
+        crc32: UInt32, method: UInt16, flags: UInt16,
+    }
+
+    private function raw_central(input: &Slice<UInt8>, at: UnsignedWord) -> CentralData
+        imports B = ByteOrder effects { read(input) }
+        requires at <= input.len and input.len - at >= 46
+        terminates
+    {
+        CentralData {
+            size: UnsignedWord(B.read_little_32(&input[at + 24..at + 28])),
+            compressed: UnsignedWord(B.read_little_32(&input[at + 20..at + 24])),
+            header: UnsignedWord(B.read_little_32(&input[at + 42..at + 46])),
+            disk: UnsignedWord(B.read_little_16(&input[at + 34..at + 36])),
+            crc32: B.read_little_32(&input[at + 16..at + 20]),
+            method: B.read_little_16(&input[at + 10..at + 12]),
+            flags: B.read_little_16(&input[at + 8..at + 10]),
+        }
+    }
+
+    // Central ZIP64 fields appear in the order of their legacy sentinels.
+    private function extended_central(input: &Slice<UInt8>, raw: CentralData) -> Option<CentralData>
+        imports B = ByteOrder effects { read(input) }
+        terminates
+    {
+        let mutable value = raw
+        let mutable at: UnsignedWord = 0
+        if raw.size == LONG_SENTINEL {
+            if input.len < 8 { return None }
+            value.size = B.read_little_64(&input[0..8])
+            at = 8
+        }
+        if raw.compressed == LONG_SENTINEL {
+            if at > input.len or input.len - at < 8 { return None }
+            value.compressed = B.read_little_64(&input[at..at + 8])
+            at = at + 8
+        }
+        if raw.header == LONG_SENTINEL {
+            if at > input.len or input.len - at < 8 { return None }
+            value.header = B.read_little_64(&input[at..at + 8])
+            at = at + 8
+        }
+        if raw.disk == SHORT_SENTINEL {
+            if at > input.len or input.len - at < 4 { return None }
+            value.disk = UnsignedWord(B.read_little_32(&input[at..at + 4]))
+            at = at + 4
+        }
+        if at == 0 or at != input.len { return None }
+        Some(value)
+    }
+
+    private function central_data(extra: &Slice<UInt8>, raw: CentralData) -> Option<CentralData>
+        effects { read(extra) }
+        terminates
+    {
+        let field = find_zip64(extra)
+        if field.valid == false { return None }
+        if field.found {
+            return extended_central(&extra[field.start..field.end], raw)
+        }
+        if raw.size == LONG_SENTINEL or raw.compressed == LONG_SENTINEL
+            or raw.header == LONG_SENTINEL or raw.disk == SHORT_SENTINEL { return None }
+        Some(raw)
+    }
+
+    private function agrees_sizes(extra: &Slice<UInt8>, size: UnsignedWord, compressed: UnsignedWord,
+        central: CentralData) -> Bool
+        imports B = ByteOrder effects { read(extra) }
+        terminates
+    {
+        let field = find_zip64(extra)
+        if field.valid == false { return false }
+        if field.found == false {
+            return size != LONG_SENTINEL and compressed != LONG_SENTINEL
+                and size == central.size and compressed == central.compressed
+        }
+        // A seekable force-ZIP64 writer may retain redundant local size words.
+        if field.end - field.start != 16 { return false }
+        let at = field.start
+        let full_size = B.read_little_64(&extra[at..at + 8])
+        let full_compressed = B.read_little_64(&extra[at + 8..at + 16])
+        mirror(size, LONG_SENTINEL, full_size) and mirror(compressed, LONG_SENTINEL, full_compressed)
+            and full_size == central.size and full_compressed == central.compressed
+    }
+
+    private record ZipSpan { start: UnsignedWord, end: UnsignedWord }
+
+    private function local_data(input: &Slice<UInt8>, fields: &Slice<UInt8>, name: &Slice<UInt8>,
+        central: CentralData) -> Option<ZipSpan>
+        imports B = ByteOrder, M = Bytes effects { read(input), read(fields), read(name) }
+        requires fields.len == 12
+        ensures match result {
+            Some(span) => span.start <= span.end and span.end <= input.len,
+            None => true,
+        }
+        terminates
+    {
+        let header = central.header
+        if header > input.len or input.len - header < 30 { return None }
+        if B.read_little_32(&input[header..header + 4]) != LOCAL_SIGNATURE
+            or B.read_little_16(&input[header + 4..header + 6]) > 45
+            or M.starts_with(&input[header..header + 30], 6, fields) == false { return None }
+        let filename = UnsignedWord(B.read_little_16(&input[header + 26..header + 28]))
+        let extra = UnsignedWord(B.read_little_16(&input[header + 28..header + 30]))
+        if filename != name.len { return None }
+        let body = header + 30
+        if filename + extra > input.len - body { return None }
+        if M.starts_with(&input[body..body + filename], 0, name) == false { return None }
+        let start = body + filename + extra
+        if central.compressed > input.len - start { return None }
+        let compressed = UnsignedWord(B.read_little_32(&input[header + 18..header + 22]))
+        let size = UnsignedWord(B.read_little_32(&input[header + 22..header + 26]))
+        if agrees_sizes(&input[body + filename..start], size, compressed, central) == false { return None }
+        Some(ZipSpan { start: start, end: start + central.compressed })
+    }
+
+    function next(input: &Slice<UInt8>, cursor: Zip64Cursor) -> Zip64Next imports B = ByteOrder {
+        if cursor.start > cursor.at or cursor.at > cursor.end or cursor.end > input.len { return Zip64EntryMalformed }
+        if cursor.remaining == 0 {
+            return if cursor.at == cursor.end { Zip64End } else { Zip64EntryMalformed }
+        }
+        if cursor.end - cursor.at < 46 { return Zip64EntryMalformed }
+        let at = cursor.at
+        let extent = central_extent(input, at, cursor.end)
+        if extent.valid == false { return Zip64EntryMalformed }
+        let remaining = cursor.remaining - 1
+        if remaining == 0 and extent.next != cursor.end { return Zip64EntryMalformed }
+        if remaining > (cursor.end - extent.next) / 46 { return Zip64EntryMalformed }
+        let raw = raw_central(input, at)
+        if B.read_little_16(&input[at + 6..at + 8]) > 45
+            or supported(raw.flags, raw.method) == false { return Zip64EntryUnsupported }
+        let central = match central_data(&input[extent.name_end..extent.extra_end], raw) {
+            Some(checked) => checked,
+            None => { return Zip64EntryMalformed },
+        }
+        if central.disk != 0 or (central.method != 0 and central.method != 8) { return Zip64EntryUnsupported }
+        if central.method == 0 and central.size != central.compressed { return Zip64EntryMalformed }
+        match local_data(&input[0..cursor.start], &input[at + 8..at + 20],
+            &input[extent.name_start..extent.name_end], central) {
+            Some(span) => {
+                let entry = Zip64Entry { name_start: extent.name_start, name_end: extent.name_end, data_start: span.start,
+                    data_end: span.end, size: central.size, crc32: central.crc32, method: central.method }
+                let rest = Zip64Cursor { start: cursor.start, at: extent.next, end: cursor.end, remaining: remaining }
+                Zip64EntryReady(Zip64Item { entry: entry, rest: rest })
+            },
+            None => Zip64EntryMalformed,
+        }
+    }
+
+    function decode(input: &Slice<UInt8>, entry: Zip64Entry, output: &mutable Slice<UInt8>) -> Zip64Decode
+        imports Z = Zip
+    {
+        let source = Z.ZipEntry { name_start: entry.name_start, name_end: entry.name_end,
+            data_start: entry.data_start, data_end: entry.data_end, size: entry.size, crc32: entry.crc32, method: entry.method }
+        match Z.decode(input, source, output) {
+            ZipDecoded(count) => Zip64Decoded(count),
+            ZipShortOutput => Zip64ShortOutput,
+            ZipBadEntry => Zip64BadEntry,
+            ZipBadData => Zip64BadData,
+            ZipCrcMismatch => Zip64CrcMismatch,
+        }
+    }
+}

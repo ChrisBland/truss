@@ -1,0 +1,296 @@
+record SelectedHead { one: UnsignedWord, other: UnsignedWord, accepted: Bool }
+
+function copy_selected_head(input: &Slice<UInt8>, left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>)
+    -> SelectedHead imports H = Http, C = HttpClient effects { read(input), read(left), read(right) }
+    ensures result.one <= input.len and result.one == result.other
+        and (if result.accepted { result.one > 0 } else { true })
+    terminates
+{
+    let end = H.request_head_end(input, 0)
+    if end == 0 or end > 64 { return SelectedHead { one: 0, other: 0, accepted: false } }
+    let mutable first: [UInt8; 64] = [165; 64]
+    let mutable second: [UInt8; 64] = [25; 64]
+    let one = copy_payload(&mutable first[0..64], input, 0, 0, end, left)
+    let other = copy_payload(&mutable second[0..64], input, 0, 0, end, right)
+    proof { assert same_bytes(first, 0, second, 0, end) }
+    let response = C.parse_response(&first[0..one], ClientGet)
+    SelectedHead { one: one, other: other, accepted: response.kind == ClientChunkedBody }
+}
+
+record PairedMessage {
+    start: UnsignedWord, one_end: UnsignedWord, other_end: UnsignedWord,
+    delivered: UnsignedWord, complete: Bool,
+}
+
+function paired_response(output: &mutable Slice<UInt8>, other: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    start: UnsignedWord, left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>)
+    -> PairedMessage effects { read(output), write(output), read(other), write(other), read(wire), read(left), read(right) }
+    requires start <= wire.len
+    ensures result.start == start and start <= result.one_end and result.one_end <= wire.len
+        and result.one_end == result.other_end
+        and result.delivered <= output.len and result.delivered <= other.len
+        and same_bytes(output, 0, other, 0, result.delivered)
+        and same_bytes(wire, result.one_end, old(wire), result.one_end, wire.len - result.one_end)
+    terminates
+{
+    let head = copy_selected_head(&wire[start..wire.len], left, right)
+    if head.accepted == false {
+        return PairedMessage { start: start, one_end: start, other_end: start, delivered: 0, complete: false }
+    }
+    let one_body = start + head.one
+    let other_body = start + head.other
+    let body = paired_body_terminal(output, other, &wire[one_body..wire.len], left, right, false)
+    PairedMessage { start: start, one_end: one_body + body.one_consumed,
+        other_end: other_body + body.other_consumed, delivered: body.delivered,
+        complete: body.one_status == BODY_TERMINAL_COMPLETE }
+}
+
+record PairedResponses {
+    first_one: UnsignedWord, first_other: UnsignedWord, second_start: UnsignedWord,
+    second_one: UnsignedWord, second_other: UnsignedWord, first_delivered: UnsignedWord,
+    delivered: UnsignedWord, started_second: Bool, complete: Bool,
+}
+
+function paired_responses(output: &mutable Slice<UInt8>, other: &mutable Slice<UInt8>, wire: &Slice<UInt8>,
+    left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>) -> PairedResponses
+    effects { read(output), write(output), read(other), write(other), read(wire), read(left), read(right) }
+    ensures result.first_one == result.first_other and result.first_one <= result.second_one
+        and result.second_one == result.second_other and result.second_one <= wire.len
+        and result.first_delivered <= result.delivered
+        and result.delivered <= output.len and result.delivered <= other.len
+        and (if result.started_second {
+            result.second_start == result.first_one
+        } else { result.complete == false and result.second_one == result.first_one })
+        and same_bytes(output, 0, other, 0, result.delivered)
+        and same_bytes(wire, result.second_one, old(wire), result.second_one, wire.len - result.second_one)
+    terminates
+{
+    let first = paired_response(output, other, wire, 0, left, right)
+    if first.complete == false {
+        return PairedResponses { first_one: first.one_end, first_other: first.other_end, second_start: 0,
+            second_one: first.one_end, second_other: first.other_end, first_delivered: first.delivered,
+            delivered: first.delivered, started_second: false, complete: false }
+    }
+    let written = first.delivered
+    let next = paired_response(&mutable output[written..output.len], &mutable other[written..other.len],
+        wire, first.one_end, left, right)
+    proof { assert same_bytes(output, 0, other, 0, written) }
+    proof { assert same_bytes(output, written, other, written, next.delivered) }
+    let total = written + next.delivered
+    proof { assert same_bytes(output, 0, other, 0, total) }
+    PairedResponses { first_one: first.one_end, first_other: first.other_end, second_start: next.start,
+        second_one: next.one_end, second_other: next.other_end, first_delivered: written,
+        delivered: total, started_second: true, complete: next.complete }
+}
+
+function check_paired_responses() -> UInt8 imports B = Bytes {
+    let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\nX:a\r\n\r\nHTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\nnext"
+    let one: [UnsignedWord; 8] = [5, 1, 2, 40, 2, 2, 12, 1]
+    let other: [UnsignedWord; 8] = [6, 9, 1, 33, 7, 11, 8, 2]
+    let mutable left: [UInt8; 8] = [165; 8]
+    let mutable right: [UInt8; 8] = [25; 8]
+    let pair = paired_responses(&mutable left[0..8], &mutable right[0..8], &wire, &one[0..8], &other[0..8])
+    if pair.started_second == false or pair.complete == false or pair.first_delivered != 2 or pair.delivered != 5 { return 60 }
+    if pair.first_one != 64 or pair.first_other != 64 or pair.second_start != 64 { return 61 }
+    if pair.second_one != wire.len - 4 or pair.second_other != wire.len - 4 { return 62 }
+    if B.matching_prefix(&left[0..5], 0, &"abxyz") != 5 or B.matching_prefix(&right[0..5], 0, &"abxyz") != 5 {
+        return 63
+    }
+    if wire[pair.second_one] != 'n' or left[5] != 165 or right[5] != 25 { return 64 }
+    0
+}
+
+record ReceiveScript { next: UnsignedWord, part: UnsignedWord }
+
+function clamp_offer(available: UnsignedWord, capacity: UnsignedWord) -> UnsignedWord
+    ensures result <= available and result <= capacity
+    terminates
+{
+    if available <= capacity { available } else { capacity }
+}
+
+function copy_script_offer(input: &Slice<UInt8>, buffer: &mutable Slice<UInt8>,
+    origin: UnsignedWord, count: UnsignedWord) -> () imports X = Bytes effects { read(input), write(buffer) }
+    requires origin <= input.len and count <= input.len - origin and count <= buffer.len
+    ensures same_bytes(buffer, 0, input, origin, count)
+    terminates
+{
+    let copied = X.copy(&mutable buffer[0..count], 0, input, origin, count)
+    proof { assert copied.ok }
+}
+
+function refill_script(input: &Slice<UInt8>, widths: &Slice<UnsignedWord>, buffer: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, script: &mutable ReceiveScript)
+    -> Bool imports B = BufferedBytes
+    effects { read(input), read(widths), write(buffer), read(window), write(window), read(script), write(script) }
+    requires window.first == window.last and window.last <= buffer.len
+    requires script.next <= input.len and script.part <= widths.len
+    ensures script.next <= input.len and script.part <= widths.len and window.last <= buffer.len
+        and (if result {
+            window.first == 0 and window.last > 0
+                and to_natural(script.next) == to_natural(old(script.next)) + to_natural(window.last)
+                and same_bytes(buffer, 0, input, old(script.next), window.last)
+        } else { unchanged(window) and unchanged(script) and unchanged(buffer) })
+    terminates
+{
+    let origin = script.next
+    let part = script.part
+    let available = input.len - origin
+    let offered = if part < widths.len { offered_count(available, widths[part]) } else { available }
+    let count = clamp_offer(offered, buffer.len)
+    if count == 0 { return false }
+    copy_script_offer(input, buffer, origin, count)
+    let accepted = publish_receive(window, buffer.len, count)
+    proof { assert accepted }
+    script.next = origin + count
+    if part < widths.len { script.part = part + 1 };
+    true
+}
+
+function ensure_script_offer(input: &Slice<UInt8>, widths: &Slice<UnsignedWord>, buffer: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, script: &mutable ReceiveScript) -> Bool imports B = BufferedBytes
+    effects { read(input), read(widths), write(buffer), read(window), write(window), read(script), write(script) }
+    ensures if result { window.first < window.last and window.last <= buffer.len } else { true }
+    terminates
+{
+    if window.first > window.last or window.last > buffer.len { return false }
+    if window.first < window.last { return true }
+    if script.next > input.len or script.part > widths.len { return false }
+    if refill_script(input, widths, buffer, window, script) == false { return false }
+    if window.first >= window.last or window.last > buffer.len { return false }
+    true
+}
+
+function consume_script_body(output: &mutable Slice<UInt8>, buffer: &Slice<UInt8>, line: &mutable Slice<UInt8>,
+    body: &mutable H.ClientBodyCursor, window: &mutable B.BufferWindow, delivered: UnsignedWord)
+    -> NextOffer imports H = HttpClient, B = BufferedBytes
+    effects { read(output), write(output), read(buffer), read(line), write(line), read(body), write(body),
+        read(window), write(window) }
+    requires window.first < window.last and window.last <= buffer.len
+    requires delivered <= output.len
+    requires to_natural(delivered) + to_natural(body.body_left) <= to_natural(output.len)
+    ensures old(window.first) <= window.first and window.first <= window.last
+        and window.last == old(window.last) and result.consumed == window.first
+        and delivered <= result.delivered and result.delivered <= output.len
+    terminates
+{
+    let start = window.first
+    let step = actual_step(output, buffer, line, body, start, window.last, delivered)
+    B.discard(window, step.consumed - start)
+    step
+}
+
+function collect_scripted_head(input: &Slice<UInt8>, widths: &Slice<UnsignedWord>, buffer: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, script: &mutable ReceiveScript, head: &mutable Slice<UInt8>, delimiter: &Slice<UInt8>)
+    -> UnsignedWord imports H = HttpClient, B = BufferedBytes
+    effects { read(input), read(widths), read(buffer), write(buffer), read(window), write(window),
+        read(script), write(script), read(head), write(head), read(delimiter) }
+    requires delimiter.len == 4
+        and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+    ensures result <= head.len and (if result > 0 {
+        result >= 4 and same_bytes(head, result - 4, delimiter, 0, 4)
+            and byte_pattern_absent(byte_window(head, 0, result - 1), 13, 10, 13, 10)
+    } else { true })
+{
+    let mutable used: UnsignedWord = 0
+    while true
+        invariant used <= head.len
+        invariant byte_pattern_absent(byte_window(head, 0, used), 13, 10, 13, 10)
+    {
+        if ensure_script_offer(input, widths, buffer, window, script) == false { return 0 }
+        let first = window.first
+        let step = H.append_first_head(head, &buffer[first..window.last], delimiter, used)
+        B.discard(window, step.consumed)
+        used = used + step.consumed
+        if step.complete { return used }
+        if used == head.len or step.consumed == 0 { return 0 }
+    }
+    0
+}
+
+function collect_scripted_body(output: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+    widths: &Slice<UnsignedWord>, buffer: &mutable Slice<UInt8>, window: &mutable B.BufferWindow,
+    script: &mutable ReceiveScript, body: &mutable H.ClientBodyCursor) -> Bool
+    imports H = HttpClient, B = BufferedBytes effects { read(output), write(output), read(input), read(widths),
+        read(buffer), write(buffer), read(window), write(window), read(script), write(script), read(body), write(body) }
+{
+    let mutable delivered: UnsignedWord = 0
+    let mutable line: [UInt8; 64] = [165; 64]
+    while true {
+        if ensure_script_offer(input, widths, buffer, window, script) == false { return false }
+        if delivered > output.len { return false }
+        if body.body_left > output.len - delivered { return false }
+        let step = consume_script_body(output, &buffer[0..buffer.len], &mutable line[0..64], body, window, delivered)
+        delivered = step.delivered
+        if step.state != KEEP_GOING { return step.state == FINISHED }
+    }
+    false
+}
+
+function scripted_response(output: &mutable Slice<UInt8>, input: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    buffer: &mutable Slice<UInt8>, window: &mutable B.BufferWindow,
+    script: &mutable ReceiveScript, expected_status: UInt16) -> Bool
+    imports H = HttpClient, B = BufferedBytes effects { read(output), write(output), read(input), read(widths),
+        read(buffer), write(buffer), read(window), write(window), read(script), write(script) }
+{
+    let mutable head: [UInt8; 64] = [165; 64]
+    let head_end = collect_scripted_head(input, widths, buffer, window, script, &mutable head[0..64], &"\r\n\r\n")
+    if head_end == 0 or head_end > 64 { return false }
+    let response = H.parse_response(&head[0..head_end], ClientGet)
+    if response.kind != ClientChunkedBody or response.status != expected_status { return false }
+    let mutable body = H.begin_body(response, output.len, input.len)
+    collect_scripted_body(output, input, widths, buffer, window, script, &mutable body)
+}
+
+function observed_wire_offset(script: &ReceiveScript, window: &B.BufferWindow)
+    -> UnsignedWord imports B = BufferedBytes effects { read(script), read(window) }
+    requires window.first <= window.last and window.last <= script.next
+    ensures result == script.next - window.last + window.first and result <= script.next
+    terminates
+{
+    script.next - window.last + window.first
+}
+
+function checked_wire_offset(input: &Slice<UInt8>, buffer: &Slice<UInt8>, script: &ReceiveScript,
+    window: &B.BufferWindow) -> UnsignedWord imports B = BufferedBytes, X = Bytes
+    effects { read(input), read(buffer), read(script), read(window) }
+{
+    if window.first > window.last or window.last > buffer.len { return 0 }
+    if window.last > script.next or script.next > input.len { return 0 }
+    let start = observed_wire_offset(script, window)
+    let tail = window.last - window.first
+    if X.matching_prefix(&buffer[window.first..window.last], 0, &input[start..script.next]) != tail { return 0 }
+    start
+}
+
+function check_scripted_responses(input: &Slice<UInt8>, widths: &Slice<UnsignedWord>) -> Bool
+    imports H = HttpClient, B = BufferedBytes, X = Bytes effects { read(input), read(widths) }
+{
+    let mutable buffer: [UInt8; 160] = [165; 160]
+    let mutable body: [UInt8; 8] = [25; 8]
+    let mutable window = B.filled(0)
+    let mutable script = ReceiveScript { next: 0, part: 0 }
+    if scripted_response(&mutable body[0..2], input, widths, &mutable buffer[0..160], &mutable window,
+        &mutable script, 200) == false { return false }
+    if checked_wire_offset(input, &buffer[0..160], &script, &window) != 64 { return false }
+    if scripted_response(&mutable body[2..5], input, widths, &mutable buffer[0..160], &mutable window,
+        &mutable script, 201) == false { return false }
+    let end = checked_wire_offset(input, &buffer[0..160], &script, &window)
+    if end != 129 or end >= input.len or input[end] != 'n' { return false }
+    X.matching_prefix(&body[0..5], 0, &"abxyz") == 5 and body[5] == 25
+}
+
+function check_continuous_responses() -> UInt8 {
+    let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\nX:a\r\n\r\nHTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\nnext"
+    let varied: [UnsignedWord; 9] = [45, 1, 2, 11, 3, 1, 21, 41, 64]
+    let alternate: [UnsignedWord; 8] = [64, 1, 49, 1, 2, 4, 5, 7]
+    if check_scripted_responses(&wire, &varied[0..9]) == false { return 65 }
+    if check_scripted_responses(&wire, &alternate[0..8]) == false { return 66 }
+    let mutable cut: UnsignedWord = 1
+    while cut < wire.len {
+        let widths: [UnsignedWord; 2] = [cut, wire.len - cut]
+        if check_scripted_responses(&wire, &widths[0..2]) == false { return 67 }
+        cut = cut + 1
+    }
+    0
+}

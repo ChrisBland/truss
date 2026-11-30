@@ -1,0 +1,152 @@
+implementation InlineDnsResolver of DnsResolver {
+    const ADDRESS_BYTES: UnsignedWord = 21
+    const MAX_ADDRESSES: UnsignedWord = 32
+    const MAX_ADDRESS_BYTES: UnsignedWord = 672
+
+    private function valid_config(config: &DnsResolverConfig) -> Bool effects { read(config) } terminates {
+        config.port != 0 and (config.family == 6
+                or (config.family == 4 and config.high == 0 and config.low <= 4294967295 and config.scope == 0))
+    }
+
+    private function same_peer(config: &DnsResolverConfig, offer: &DnsResolverOffer) -> Bool
+        effects { read(config), read(offer) }
+        ensures result == (config.family == offer.family and config.port == offer.port and config.scope == offer.scope
+                and config.high == offer.high and config.low == offer.low)
+        terminates {
+        config.family == offer.family and config.port == offer.port and config.scope == offer.scope
+            and config.high == offer.high and config.low == offer.low
+    }
+
+    function observe(config: &DnsResolverConfig, offer: &DnsResolverOffer, query: &Slice<UInt8>, packet: &Slice<UInt8>)
+        -> ResolverDecision imports X = DnsExchange {
+        if offer.at >= config.deadline { return ResolverTimedOut }
+        if valid_config(config) == false { return ResolverInvalidConfig }
+        if (offer.tcp and config.fallback == false) or same_peer(config, offer) == false { return ResolverWait }
+        match X.match_response(query, packet, offer.truncated, config.maximum_addresses) {
+            DnsAnswers(value) => ResolverReady(ResolverWindow {
+                start: value.start, end: value.end, count: value.count, kind: value.kind, owner: value.owner,
+                alias_hops: value.alias_hops, minimum_alias_ttl: value.minimum_alias_ttl,
+            }),
+            DnsFollowAlias(value) => ResolverFollow(ResolverAliasWindow {
+                owner: value.owner, kind: value.kind, hops: value.hops, minimum_ttl: value.minimum_ttl,
+                previous_id: value.previous_id, recursive: value.recursive,
+            }),
+            InvalidDnsQuery => ResolverInvalidQuery,
+            UnmatchedDnsResponse => ResolverWait,
+            DnsResponseTruncated => {
+                if config.fallback and offer.tcp == false { ResolverTcpRetry } else { ResolverTruncated }
+            },
+            MalformedDnsResponse => ResolverMalformed,
+            DnsResponseLimit => ResolverLimit,
+            DnsAliasCycle => ResolverAliasCycle,
+            DnsAliasDepth => ResolverAliasDepth,
+            DnsNoAddress => ResolverNoAddress,
+            DnsNameError => ResolverNameError,
+            DnsServerError(code) => ResolverServerError(code),
+        }
+    }
+
+    function chain_budget(deadline: UnsignedWord, maximum_hops: UInt8) -> ResolverChainBudget {
+        ResolverChainBudget { deadline: deadline, maximum_hops: if maximum_hops > 8 { 8 } else { maximum_hops },
+            hops: 0, minimum_alias_ttl: 4294967295 }
+    }
+
+    function follow_alias(budget: &mutable ResolverChainBudget, alias: &ResolverAliasWindow,
+        packet: &Slice<UInt8>, at: UnsignedWord, id: UInt16, output: &mutable Slice<UInt8>)
+        -> ResolverFollowWrite imports X = DnsExchange
+    {
+        if at >= budget.deadline { return ResolverFollowTimedOut }
+        if budget.maximum_hops > 8 or budget.hops > budget.maximum_hops or alias.hops == 0 {
+            return ResolverFollowInvalid
+        }
+        if alias.hops > budget.maximum_hops - budget.hops { return ResolverFollowDepth }
+        let window = X.DnsAliasWindow { owner: alias.owner, kind: alias.kind, hops: alias.hops,
+            minimum_ttl: alias.minimum_ttl, previous_id: alias.previous_id, recursive: alias.recursive }
+        match X.alias_query(packet, &window, id, output) {
+            DnsAliasQueryWritten(count) => {
+                budget.hops = budget.hops + alias.hops
+                if alias.minimum_ttl < budget.minimum_alias_ttl { budget.minimum_alias_ttl = alias.minimum_ttl }
+                ResolverFollowWritten(count)
+            },
+            DnsAliasQueryNoSpace(needed) => ResolverFollowNoSpace(needed),
+            DnsAliasQueryInvalid => ResolverFollowInvalid,
+        }
+    }
+
+    function publish_chain(budget: &ResolverChainBudget, packet: &Slice<UInt8>, window: &ResolverWindow,
+        at: UnsignedWord, output: &mutable Slice<UInt8>) -> ResolverChainWrite
+    {
+        if at >= budget.deadline { return ResolverChainTimedOut }
+        if budget.maximum_hops > 8 or budget.hops > budget.maximum_hops { return ResolverChainInvalidWindow }
+        if window.alias_hops > budget.maximum_hops - budget.hops { return ResolverChainDepth }
+        match publish(packet, window, output) {
+            ResolverWritten(count) => ResolverChainWritten(ResolverPublishedChain { count: count,
+                hops: budget.hops + window.alias_hops,
+                minimum_alias_ttl: if window.minimum_alias_ttl < budget.minimum_alias_ttl {
+                    window.minimum_alias_ttl
+                } else { budget.minimum_alias_ttl },
+            }),
+            ResolverOutputLimit => ResolverChainOutputLimit,
+            ResolverInvalidWindow => ResolverChainInvalidWindow,
+        }
+    }
+
+    private function write_address(output: &mutable Slice<UInt8>, family: UInt8, high: UInt64, low: UInt64, ttl: UInt32)
+        -> () imports E = ByteOrder effects { write(output) }
+        requires output.len == ADDRESS_BYTES
+        terminates {
+        output[0] = family
+        E.write_big_64(&mutable output[1..9], high)
+        E.write_big_64(&mutable output[9..17], low)
+        E.write_big_32(&mutable output[17..21], ttl)
+    }
+
+    private function collect(packet: &Slice<UInt8>, window: &ResolverWindow, output: &mutable Slice<UInt8>) -> Bool
+        imports X = DnsExchange effects { read(packet), read(window), write(output) }
+        requires window.count <= MAX_ADDRESSES and ADDRESS_BYTES * to_natural(window.count) <= output.len
+        terminates {
+        let source = X.DnsAnswerWindow {
+            start: window.start, end: window.end, count: window.count, kind: window.kind, owner: window.owner,
+            alias_hops: window.alias_hops, minimum_alias_ttl: window.minimum_alias_ttl,
+        }
+        let mutable at: UnsignedWord = 0
+        let mutable next = window.start
+        while at < window.count invariant at <= window.count decreases window.count - at {
+            let item = match X.next_address(packet, &source, next) {
+                Some(value) => value, None => { return false },
+            }
+            let pos = ADDRESS_BYTES * at
+            let end = pos + ADDRESS_BYTES
+            write_address(&mutable output[pos..end], item.address.family, item.address.high, item.address.low, item.address.ttl)
+            next = item.next
+            at = at + 1
+        }
+        match X.next_address(packet, &source, next) { Some(_) => false, None => true }
+    }
+
+    function publish(packet: &Slice<UInt8>, window: &ResolverWindow, output: &mutable Slice<UInt8>)
+        -> ResolverWrite imports B = Bytes {
+        if window.count == 0 or window.count > MAX_ADDRESSES { return ResolverInvalidWindow }
+        let used = ADDRESS_BYTES * window.count
+        if used > output.len { return ResolverOutputLimit }
+        let mutable staged: [UInt8; MAX_ADDRESS_BYTES] = [0; MAX_ADDRESS_BYTES]
+        if collect(packet, window, &mutable staged) == false { return ResolverInvalidWindow }
+        let copied = B.copy(output, 0, &staged, 0, used)
+        if copied.ok { ResolverWritten(window.count) } else { ResolverOutputLimit }
+    }
+
+    function address(output: &Slice<UInt8>, index: UnsignedWord) -> Option<ResolverAddress> imports E = ByteOrder {
+        if index >= MAX_ADDRESSES { return None }
+        let start = ADDRESS_BYTES * index
+        let end = start + ADDRESS_BYTES
+        if end > output.len { return None }
+        let family = output[start]
+        if family != 4 and family != 6 { return None }
+        Some(ResolverAddress {
+            family: family,
+            high: E.read_big_64(&output[start + 1..start + 9]),
+            low: E.read_big_64(&output[start + 9..start + 17]),
+            ttl: E.read_big_32(&output[start + 17..end]),
+        })
+    }
+}

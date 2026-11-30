@@ -1,0 +1,188 @@
+record ReceiveScript { next: UnsignedWord, part: UnsignedWord }
+
+function clamp_offer(available: UnsignedWord, capacity: UnsignedWord) -> UnsignedWord
+    ensures result <= available and result <= capacity
+    terminates
+{
+    if available <= capacity { available } else { capacity }
+}
+
+function copy_script_offer(input: &Slice<UInt8>, buffer: &mutable Slice<UInt8>,
+    origin: UnsignedWord, count: UnsignedWord) -> () imports X = Bytes effects { read(input), write(buffer) }
+    requires origin <= input.len and count <= input.len - origin and count <= buffer.len
+    ensures same_bytes(buffer, 0, input, origin, count)
+    terminates
+{
+    let copied = X.copy(&mutable buffer[0..count], 0, input, origin, count)
+    proof { assert copied.ok }
+}
+
+record OfferPlan { count: UnsignedWord, next_part: UnsignedWord }
+
+function plan_script_offer(available: UnsignedWord, capacity: UnsignedWord,
+    widths: &Slice<UnsignedWord>, part: UnsignedWord) -> OfferPlan effects { read(widths) }
+    requires part <= widths.len
+    ensures result.count <= available and result.count <= capacity and result.next_part <= widths.len
+    terminates
+{
+    if part < widths.len {
+        let count = clamp_offer(clamp_offer(available, widths[part]), capacity)
+        return OfferPlan { count: count, next_part: part + 1 }
+    }
+    OfferPlan { count: clamp_offer(available, capacity), next_part: part }
+}
+
+function publish_nonempty_offer(wire: &Slice<UInt8>, buffer: &mutable Slice<UInt8>, window: &mutable B.BufferWindow,
+    origin: UnsignedWord, count: UnsignedWord) -> () imports B = BufferedBytes
+    effects { read(wire), write(buffer), read(window), write(window) }
+    requires window.first == window.last and window.last <= buffer.len
+    requires origin <= wire.len and count > 0 and count <= wire.len - origin and count <= buffer.len
+    ensures window.first == 0 and window.last == count and same_bytes(buffer, 0, wire, origin, count)
+    terminates
+{
+    copy_script_offer(wire, buffer, origin, count)
+    let accepted = publish_receive(window, buffer.len, count)
+    proof { assert accepted }
+}
+
+function fill_exact_offer(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, buffer: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, script: &mutable ReceiveScript, origin: UnsignedWord)
+    -> () imports B = BufferedBytes
+    effects { read(wire), read(widths), write(buffer), read(window), write(window), read(script), write(script) }
+    requires window.first <= window.last and window.last <= buffer.len
+    requires script.next <= wire.len and script.part <= widths.len
+    requires to_natural(origin) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+    requires same_bytes(buffer, window.first, wire, origin, window.last - window.first)
+    ensures window.first <= window.last and window.last <= buffer.len
+        and script.next <= wire.len and script.part <= widths.len
+        and origin <= wire.len and window.last - window.first <= wire.len - origin
+        and to_natural(origin) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+        and same_bytes(buffer, window.first, wire, origin, window.last - window.first)
+    terminates
+{
+    if window.first < window.last { return }
+    proof { assert origin == script.next }
+    let plan = plan_script_offer(wire.len - origin, buffer.len, widths, script.part)
+    let count = plan.count
+    if count == 0 { return }
+    publish_nonempty_offer(wire, buffer, window, origin, count)
+    script.next = origin + count
+    script.part = plan.next_part
+}
+
+function append_wire_head_with_window(head: &mutable Slice<UInt8>, cursor: &mutable C.ClientHeadCursor,
+    buffer: &Slice<UInt8>, window: &mutable B.BufferWindow, wire: &Slice<UInt8>, origin: UnsignedWord)
+    -> C.ClientHeadStep imports C = HttpClient, B = BufferedBytes
+    effects { read(head), write(head), read(cursor), write(cursor), read(buffer), read(window), write(window), read(wire) }
+    requires window.first <= window.last and window.last <= buffer.len
+    requires origin <= wire.len and window.last - window.first <= wire.len - origin
+    requires same_bytes(buffer, window.first, wire, origin, window.last - window.first)
+    ensures result.consumed <= old(window.last) - old(window.first)
+        and window.first == old(window.first) + result.consumed and window.last == old(window.last)
+        and window.first <= window.last and window.last <= buffer.len
+        and to_natural(origin) + to_natural(result.consumed) <= to_natural(wire.len)
+        and same_bytes(buffer, window.first, wire, origin + result.consumed, window.last - window.first)
+    terminates
+{
+    append_response_head(head, cursor, buffer, window)
+}
+
+record ReadyWindow { origin: UnsignedWord, ready: Bool }
+
+function collect_head_window(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, buffer: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, script: &mutable ReceiveScript, head: &mutable Slice<UInt8>,
+    start: UnsignedWord) -> ReadyWindow imports C = HttpClient, B = BufferedBytes
+    effects { read(wire), read(widths), read(buffer), write(buffer), read(window), write(window),
+        read(script), write(script), read(head), write(head) }
+    requires window.first <= window.last and window.last <= buffer.len
+    requires start <= wire.len and script.next <= wire.len and script.part <= widths.len
+    requires to_natural(start) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+    requires same_bytes(buffer, window.first, wire, start, window.last - window.first)
+    ensures result.origin >= start and result.origin <= wire.len
+        and window.first <= window.last and window.last <= buffer.len
+        and script.next <= wire.len and script.part <= widths.len
+        and to_natural(result.origin) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+        and same_bytes(buffer, window.first, wire, result.origin, window.last - window.first)
+    terminates
+{
+    let mutable origin = start
+    let mutable cursor = C.begin_head()
+    while true
+        invariant origin >= start
+        invariant origin <= wire.len
+        invariant window.first <= window.last
+        invariant window.last <= buffer.len
+        invariant script.next <= wire.len
+        invariant script.part <= widths.len
+        invariant to_natural(origin) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+        invariant same_bytes(buffer, window.first, wire, origin, window.last - window.first)
+        decreases to_natural(wire.len) - to_natural(origin)
+    {
+        fill_exact_offer(wire, widths, buffer, window, script, origin)
+        proof { assert window.first <= window.last }
+        proof { assert window.last <= buffer.len }
+        proof { assert script.next <= wire.len }
+        proof { assert script.part <= widths.len }
+        if window.first == window.last { return ReadyWindow { origin: origin, ready: false } }
+        let step = append_wire_head_with_window(head, &mutable cursor, &buffer[0..buffer.len], window, wire, origin)
+        proof { assert window.first <= window.last }
+        proof { assert window.last <= buffer.len }
+        proof { assert to_natural(origin) + to_natural(step.consumed) <= to_natural(wire.len) }
+        origin = origin + step.consumed
+        if step.status == ClientHeadReady { return ReadyWindow { origin: origin, ready: true } }
+        if step.status != ClientHeadWaiting { return ReadyWindow { origin: origin, ready: false } }
+        if step.consumed == 0 { return ReadyWindow { origin: origin, ready: false } }
+    }
+    ReadyWindow { origin: origin, ready: false }
+}
+
+function ready_case(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, prebuffered: Bool,
+    boundary: UnsignedWord) -> Bool imports B = BufferedBytes, X = Bytes
+    effects { read(wire), read(widths) }
+{
+    if wire.len < 4 { return false }
+    let mutable buffer: [UInt8; 8] = [165; 8]
+    let mutable head: [UInt8; 32] = [165; 32]
+    let mutable window = B.filled(0)
+    let mutable script = ReceiveScript { next: 1, part: 0 }
+    if prebuffered {
+        copy_script_offer(wire, &mutable buffer[3..6], 1, 3)
+        window = B.filled(6)
+        B.discard(&mutable window, 3)
+        script.next = 4
+    }
+    let got = collect_head_window(wire, widths, &mutable buffer[0..8], &mutable window,
+        &mutable script, &mutable head[0..32], 1)
+    if got.ready == false or got.origin != boundary or script.next < boundary { return false }
+    if window.last - window.first != script.next - boundary { return false }
+    if X.matching_prefix(&head[0..boundary - 1], 0, &wire[1..boundary]) != boundary - 1 { return false }
+    X.matching_prefix(&buffer[window.first..window.last], 0, &wire[boundary..script.next]) == script.next - boundary
+}
+
+function stalled_case() -> Bool imports B = BufferedBytes {
+    let wire = "qHTTP/1.1 200 OK\r\n\r\nrest"
+    let widths: [UnsignedWord; 1] = [0]
+    let mutable buffer: [UInt8; 8] = [165; 8]
+    let mutable head: [UInt8; 32] = [165; 32]
+    let mutable window = B.filled(0)
+    let mutable script = ReceiveScript { next: 1, part: 0 }
+    let got = collect_head_window(&wire, &widths[0..1], &mutable buffer[0..8], &mutable window,
+        &mutable script, &mutable head[0..32], 1)
+    got.ready == false and got.origin == 1 and window.first == 0 and window.last == 0
+        and script.next == 1 and script.part == 0 and buffer[0] == 165 and head[0] == 165
+}
+
+function main() -> UInt8 {
+    let wire = "qHTTP/1.1 200 OK\r\n\r\nrest"
+    let boundary = wire.len - 4
+    let mutable cut: UnsignedWord = 1
+    while cut < wire.len - 1 {
+        let widths: [UnsignedWord; 2] = [cut, wire.len - 1 - cut]
+        if ready_case(&wire, &widths[0..2], false, boundary) == false { return 1 }
+        cut = cut + 1
+    }
+    let varied: [UnsignedWord; 5] = [1, 2, 1, 7, 5]
+    if ready_case(&wire, &varied[0..5], true, boundary) == false { return 2 }
+    if stalled_case() == false { return 3 }
+    0
+}

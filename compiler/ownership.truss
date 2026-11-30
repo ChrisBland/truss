@@ -1,0 +1,783 @@
+// Copyright Bret Taylor
+
+// An opaque type belongs to the binding that chose its representation.
+// Only that provider can inspect fields or construct representation values.
+const SCOPE_OPAQUE_LAYOUT: UnsignedWord = 2
+const SCOPE_RESOURCE_LAYOUT: UnsignedWord = 4
+const LAYOUT_OWNERSHIP: UnsignedWord = 8
+const AFFINE_VALUE: UnsignedWord = 1
+const STRICT_VALUE: UnsignedWord = 2
+
+function opaque_layout_flag(flag: UnsignedWord) -> Bool {
+    flag == SCOPE_OPAQUE_LAYOUT or flag == SCOPE_RESOURCE_LAYOUT
+}
+
+function opaque_type(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    aggregate_type(ty) and opaque_layout_flag(state[state[PARSER_LAYOUT_FLAGS_OFFSET] + aggregate_id(ty)])
+}
+
+function unrepresented_opaque_declaration(state: &Slice<UnsignedWord>, id: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    if opaque_layout_flag(state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id]) == false { return false }
+    let binding = scope_binding(state[state[PARSER_LAYOUT_SCOPE_OFFSET] + id])
+    binding != 0 and scope_has_provider(state, binding) == false
+}
+
+function nominal_without_layout(ty: UnsignedWord) -> Bool {
+    aggregate_type(ty) and record_storage_width(ty) == 0
+}
+
+function opaque_visible(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    if opaque_type(state, ty) == false { return true }
+    let binding = scope_binding(state[state[PARSER_LAYOUT_SCOPE_OFFSET] + aggregate_id(ty)])
+    state[SCOPE_CONTEXT] == scope_provider(binding)
+}
+
+function owned_type(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    value_ownership(state, ty) != 0
+}
+
+function nominal_resource_type(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    aggregate_type(ty) and state[state[PARSER_LAYOUT_FLAGS_OFFSET] + aggregate_id(ty)] == SCOPE_RESOURCE_LAYOUT
+}
+
+function release_required_type(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    value_ownership(state, ty) == STRICT_VALUE
+}
+
+function value_ownership(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> UnsignedWord
+    effects { read(state) }
+{
+    if ty == BYTE_REGION_TYPE or storage_type(ty) or task_type(ty)
+        or channel_endpoint(ty) or mutex_type(ty) or nominal_resource_type(state, ty)
+    {
+        return STRICT_VALUE
+    }
+    if opaque_type(state, ty) { return AFFINE_VALUE }
+    if aggregate_type(ty) { return state[aggregate_layout(state, aggregate_id(ty)) + LAYOUT_OWNERSHIP] }
+    0
+}
+
+function transparent_record(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    aggregate_type(ty) and opaque_type(state, ty) == false and enum_type(state, ty) == false
+}
+
+function resource_has_owned_fields(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    if nominal_resource_type(state, ty) == false { return false }
+    let row = aggregate_layout(state, aggregate_id(ty))
+    state[row + LAYOUT_OWNERSHIP] == STRICT_VALUE
+}
+
+function resource_has_storage(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) } {
+    if resource_has_owned_fields(state, ty) == false { return false }
+    let row = aggregate_layout(state, aggregate_id(ty))
+    let mutable field: UnsignedWord = 0
+    while field < state[row + 5] {
+        if storage_type(state[row + LAYOUT_HEADER_WORDS + 3 * field + 1]) { return true }
+        field = field + 1
+    }
+    false
+}
+
+function owning_record(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool
+    effects { read(state) }
+{
+    (transparent_record(state, ty) and owned_type(state, ty)) or resource_has_owned_fields(state, ty)
+}
+
+function collect_opaque_type(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let at = state[0]
+    let name = at + 3
+    let id = state[17]
+    let strict = token_is(input, tokens, at + 1, &"resource")
+    if id >= state[PARSER_LAYOUT_CAPACITY] { parser_capacity_error(state, 3); return false }
+    if (strict == false and token_is(input, tokens, at + 1, &"owned") == false)
+        or token_is(input, tokens, at + 2, &"type") == false
+        or identifier_token(input, tokens, name) == false
+        or scalar_type(input, tokens, name) != 0
+        or token_is(input, tokens, name, &"ByteRegion") or token_is(input, tokens, name, &"Natural")
+        or token_is(input, tokens, name, &"Slice") or token_is(input, tokens, name, &"Option")
+        or token_is(input, tokens, name, &"Result")
+        or token_is(input, tokens, name, &"Storage") or intrinsic_enum_kind(input, tokens, name) != 0
+        or token_is(input, tokens, name, &"Cancellation") or token_is(input, tokens, name, &"Mutex")
+        or channel_intrinsic_name(input, tokens, name)
+        or find_layout(input, tokens, &state, name) != 0
+    { parse_error_at(state, 19, at); return false }
+    let row = parser_allocate_layout(state, id, LAYOUT_HEADER_WORDS + 3 * MAX_AGGREGATE_WORDS)
+    if row == 0 { return false }
+    state[row] = name
+    state[state[PARSER_LAYOUT_SCOPE_OFFSET] + id] = state[SCOPE_CONTEXT]
+    state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id] = if strict { SCOPE_RESOURCE_LAYOUT } else { SCOPE_OPAQUE_LAYOUT }
+    state[17] = id + 1
+    state[0] = name + 1
+    accept(tokens, state, ';');
+    index_layout(input, tokens, state, id)
+}
+
+function collect_opaque_representation(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let name = state[0] + 1
+    let named = find_layout(input, tokens, &state, name)
+    if named == 0 or opaque_layout_flag(state[state[PARSER_LAYOUT_FLAGS_OFFSET] + named - 1]) == false {
+        parse_error_at(state, 19, name);
+        return false
+    }
+    let row = aggregate_layout(&state, named - 1)
+    if state[row + 1] != 0 { parse_error_at(state, 19, name); return false }
+    state[0] = name + 1
+    state[row + 1] = state[0] + 1
+    if skip_braced(tokens, state) == false { return false }
+    state[row + 2] = state[0] - 1
+    true
+}
+
+function record_field_words(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    if array_type(ty) {
+        return (inline_array_bytes(state, ty) + 7) / 8
+    }
+    value_words(ty)
+}
+
+function inline_array_bytes(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    array_length(state, ty) * (integer_bits(sequence_element(state, ty)) / 8)
+}
+
+// These records annotate access to a move-tracked frame slot. The compiler checks
+// definite availability on the instruction graph and erases the records.
+const OWNED_INIT_INSTRUCTION: UnsignedWord = 103
+const OWNED_USE_INSTRUCTION: UnsignedWord = 104
+const OWNED_MOVE_INSTRUCTION: UnsignedWord = 105
+const OWNED_RELEASE_REQUIRED: UnsignedWord = 16
+const OWNED_INVALID_JOIN: UnsignedWord = 3
+
+function owned_instruction(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, operation: UnsignedWord,
+    ty: UnsignedWord, slot: UnsignedWord, token: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    if owned_type(&state, ty) {
+        owned_place_instruction(words, state, operation, ty, slot, token)
+    }
+}
+
+// A transparent record can be consumed a field at a time. Its ordinary
+// fields also carry liveness, so an entire move invalidates every projection.
+function owned_place_instruction(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, operation: UnsignedWord,
+    ty: UnsignedWord, slot: UnsignedWord, token: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    // Every pending sibling occupies a distinct positive-width frame word.
+    // The aggregate layout bound limits this frontier even
+    // when a record wraps another record through an arbitrarily long chain.
+    let mutable types: [UnsignedWord; MAX_AGGREGATE_WORDS] = [0; MAX_AGGREGATE_WORDS]
+    let mutable slots: [UnsignedWord; MAX_AGGREGATE_WORDS] = [0; MAX_AGGREGATE_WORDS]
+    types[0] = ty
+    slots[0] = slot
+    let mutable pending: UnsignedWord = 1
+    while pending != 0 {
+        pending = pending - 1
+        let current = types[pending]
+        let place = slots[pending]
+        if transparent_record(&state, current) or resource_has_owned_fields(&state, current) {
+            let row = aggregate_layout(&state, aggregate_id(current))
+            let mutable field = state[row + 5]
+            // Reverse insertion retains the original left-to-right markers.
+            while field != 0 {
+                field = field - 1
+                let at = row + LAYOUT_HEADER_WORDS + 3 * field
+                let member = state[at + 1]
+                if record_field_words(&state, member) != 0 {
+                    if pending >= MAX_AGGREGATE_WORDS { parse_error_at(state, 23, token); return }
+                    types[pending] = member
+                    slots[pending] = place + state[at + 2]
+                    pending = pending + 1
+                }
+            }
+        } else {
+            let width = record_field_words(&state, current)
+            let release = if release_required_type(&state, current) { OWNED_RELEASE_REQUIRED } else { 0 }
+            if width != 0 { instruction(words, state, operation, place, token, width + release) }
+            if operation == OWNED_INIT_INSTRUCTION and (storage_type(current) or current == BYTE_REGION_TYPE) {
+                instruction(words, state, PROOF_STORAGE_INSTRUCTION, place, current, 0)
+            }
+        };
+    }
+}
+
+function owned_marker(kind: UnsignedWord) -> Bool {
+    kind >= OWNED_INIT_INSTRUCTION and kind <= OWNED_MOVE_INSTRUCTION
+}
+
+record OwnedRegion {
+    begin: UnsignedWord,
+    end: UnsignedWord,
+    slot: UnsignedWord,
+    width: UnsignedWord,
+    token: UnsignedWord,
+    release_required: Bool,
+}
+
+function proof_reads_owned_slot(
+    state: &Slice<UnsignedWord>, region: &OwnedRegion, node: UnsignedWord, depth: UnsignedWord,
+) -> Bool effects { read(state), read(region) } {
+    if node == 0 { return false }
+    if depth >= 96 or node > state[PARSER_PROOF_NODE_COUNT] { return true }
+    let row = proof_node_row(state, node)
+    let kind = state[row]
+    // A quantified index carries a binder ordinal instead of a child node.
+    if kind == PROOF_QUANTIFIED_INDEX or kind == PROOF_LOGIC_OLD or kind == PROOF_LOGIC_SEQUENCE_EMPTY { return false }
+    if kind == PROOF_CALL_ACCOUNTING or kind == PROOF_CAPTURE_LENGTH
+        or kind == PROOF_CAPTURE_QUOTIENT or kind == PROOF_PROJECT_BYTES or kind == PROOF_CAPTURE_ALIAS { return false }
+    let first = state[row + 1]
+    let second = state[row + 2]
+    if kind == PROOF_LOGIC_SEQUENCE_VIEW {
+        return second == 0 and first >= region.slot and first < region.slot + region.width
+    }
+    if kind == PROOF_RANKED_APPLICATION or kind == PROOF_RANKED_DEFINITION {
+        return proof_reads_owned_slot(state, region, second, depth + 1)
+            or proof_reads_owned_slot(state, region, state[row + 3], depth + 1)
+    }
+    if kind == PROOF_LOGIC_SEQUENCE_SINGLETON or kind == PROOF_LOGIC_SEQUENCE_LENGTH or kind == PROOF_LOGIC_TYPED_TERM {
+        return proof_reads_owned_slot(state, region, first, depth + 1)
+    }
+    if kind == PROOF_LOCAL or kind == PROOF_INDEX or kind == PROOF_RECORD_INDEX or kind == PROOF_ELEMENTS_EXCEPT {
+        if first >= region.slot and first < region.slot + region.width { return true }
+        if kind == PROOF_ELEMENTS_EXCEPT and proof_reads_owned_slot(state, region, state[row + 3], depth + 1) {
+            return true
+        }
+        if kind != PROOF_LOCAL { return proof_reads_owned_slot(state, region, second, depth + 1) }
+        return false
+    }
+    if kind == PROOF_RESULT_INDEX or kind == PROOF_RESULT_RECORD_INDEX
+        or kind == PROOF_ENTRY_INDEX or kind == PROOF_ENTRY_RECORD_INDEX {
+        return proof_reads_owned_slot(state, region, second, depth + 1)
+    }
+    if kind == PROOF_BYTES_OPERAND {
+        return (second == 0 or second == PROOF_INLINE_OWNED or second == PROOF_INLINE_BORROWED)
+            and first >= region.slot and first < region.slot + region.width
+    }
+    if kind == PROOF_OPAQUE_MODEL {
+        let mutable pending = second
+        while pending != 0 {
+            let argument = proof_node_row(state, pending)
+            let slot = state[argument + 2]
+            if state[argument + 1] != PROOF_MODEL_ERASED_BYTES_TYPE
+                and state[argument + 3] == 0 and slot >= region.slot and slot < region.slot + region.width { return true }
+            pending = state[argument]
+        }
+        return false
+    }
+    if kind == PROOF_COMPUTED_BYTES or kind == PROOF_BLOCK_DIGEST {
+        let windows = proof_node_row(state, second)
+        let output = proof_node_row(state, state[windows + 1])
+        let input = proof_node_row(state, state[windows + 2])
+        return proof_reads_owned_slot(state, region, state[output + 1], depth + 1)
+            or proof_reads_owned_slot(state, region, state[output + 2], depth + 1)
+            or proof_reads_owned_slot(state, region, state[output + 3], depth + 1)
+            or proof_reads_owned_slot(state, region, state[input + 1], depth + 1)
+            or proof_reads_owned_slot(state, region, state[input + 2], depth + 1)
+            or proof_reads_owned_slot(state, region, state[input + 3], depth + 1)
+    }
+    if kind == PROOF_CAPTURE_BYTES {
+        return proof_reads_owned_slot(state, region, second, depth + 1)
+            or proof_reads_owned_slot(state, region, state[row + 3], depth + 1)
+    }
+    if kind == PROOF_ARBITRARY_BYTES or kind == PROOF_CAPTURE_EXTENT {
+        return proof_reads_owned_slot(state, region, second, depth + 1)
+    }
+    if kind == PROOF_CAPTURE_WINDOW {
+        return proof_reads_owned_slot(state, region, first, depth + 1)
+            or proof_reads_owned_slot(state, region, second, depth + 1)
+            or proof_reads_owned_slot(state, region, state[row + 3], depth + 1)
+    }
+    if kind == PROOF_BYTE_PATTERN_ABSENT {
+        let parts = proof_node_row(state, first)
+        let mutable part: UnsignedWord = 1
+        while part <= 2 {
+            let window_node = state[parts + part]
+            if window_node != 0 {
+                let span = proof_node_row(state, window_node)
+                if proof_reads_owned_slot(state, region, state[span + 1], depth + 1)
+                    or proof_reads_owned_slot(state, region, state[span + 2], depth + 1)
+                    or proof_reads_owned_slot(state, region, state[span + 3], depth + 1) { return true }
+            }
+            part = part + 1
+        }
+        return false
+    }
+    if kind == PROOF_BLOCK_HISTORY {
+        let operands = proof_node_row(state, second)
+        let views = proof_node_row(state, state[operands + 1])
+        let source = proof_node_row(state, state[views + 3])
+        if state[source + 1] != 0 {
+            let first_part = proof_node_row(state, state[source + 2])
+            if proof_reads_owned_slot(state, region, state[first_part + 1], depth + 1)
+                or proof_reads_owned_slot(state, region, state[first_part + 2], depth + 1)
+                or proof_reads_owned_slot(state, region, state[first_part + 3], depth + 1) { return true }
+            if state[source + 1] == 2 {
+                let padding = proof_node_row(state, state[source + 3])
+                if proof_reads_owned_slot(state, region, state[padding], depth + 1)
+                    or proof_reads_owned_slot(state, region, state[padding + 3], depth + 1) { return true }
+            } else if state[source + 3] != 0 {
+                let last_part = proof_node_row(state, state[source + 3])
+                if proof_reads_owned_slot(state, region, state[last_part + 1], depth + 1)
+                    or proof_reads_owned_slot(state, region, state[last_part + 2], depth + 1)
+                    or proof_reads_owned_slot(state, region, state[last_part + 3], depth + 1) { return true }
+            }
+        }
+        return (state[views] == PROOF_BLOCK_INLINE_VIEWS
+                and proof_reads_owned_slot(state, region, state[views + 1], depth + 1))
+            or proof_reads_owned_slot(state, region, state[operands + 3], depth + 1)
+    }
+    if kind == PROOF_MAPPED_ELEMENTS {
+        let link = proof_node_row(state, state[row + 3])
+        let operation = proof_node_row(state, state[link + 1])
+        return proof_reads_owned_slot(state, region, first, depth + 1)
+            or proof_reads_owned_slot(state, region, second, depth + 1)
+            or proof_reads_owned_slot(state, region, state[operation + 2], depth + 1)
+    }
+    if kind == PROOF_PROBE_VACANCY {
+        let operands = proof_node_row(state, second)
+        return proof_reads_owned_slot(state, region, first, depth + 1)
+            or proof_reads_owned_slot(state, region, state[operands + 1], depth + 1)
+            or proof_reads_owned_slot(state, region, state[operands + 2], depth + 1)
+            or proof_reads_owned_slot(state, region, state[operands + 3], depth + 1)
+    }
+    if proof_probe_operation(kind) {
+        let args = proof_node_row(state, first)
+        let views = proof_node_row(state, state[args + 1])
+        if proof_reads_owned_slot(state, region, state[views + 1], depth + 1)
+            or proof_reads_owned_slot(state, region, state[views + 2], depth + 1)
+            or proof_reads_owned_slot(state, region, state[views + 3], depth + 1)
+            or proof_reads_owned_slot(state, region, state[args + 3], depth + 1) { return true }
+        if kind == PROOF_PROBE_REFRESH or kind == PROOF_REFRESH_WORD_KEY {
+            return proof_reads_owned_slot(state, region, second, depth + 1)
+        }
+        if kind == PROOF_APPEND_WORD_KEY {
+            let step = proof_node_row(state, second)
+            return proof_reads_owned_slot(state, region, state[step + 1], depth + 1)
+                or proof_reads_owned_slot(state, region, state[step + 2], depth + 1)
+        }
+        if kind == PROOF_UNIQUE_WORD_KEYS or kind == PROOF_PROBE_INDEX_OR_EMPTY { return false }
+        if kind != PROOF_PROBE_INDEX {
+            let query = proof_node_row(state, second)
+            if proof_reads_owned_slot(state, region, state[query + 1], depth + 1)
+                or proof_reads_owned_slot(state, region, state[query + 2], depth + 1) { return true }
+            if state[query + 3] == 0 { return false }
+            if kind == PROOF_ROW_KEY_PREFIX or kind == PROOF_WORD_KEY_SAME_ROW {
+                return proof_reads_owned_slot(state, region, state[query + 3], depth + 1)
+            }
+            let step = proof_node_row(state, state[query + 3])
+            return proof_reads_owned_slot(state, region, state[step + 1], depth + 1)
+                or proof_reads_owned_slot(state, region, state[step + 2], depth + 1)
+        }
+        if second == 0 { return false }
+        let placed = proof_node_row(state, second)
+        return proof_reads_owned_slot(state, region, state[placed + 1], depth + 1)
+            or proof_reads_owned_slot(state, region, state[placed + 2], depth + 1)
+            or proof_reads_owned_slot(state, region, state[placed + 3], depth + 1)
+    }
+    if kind == PROOF_LEX_RANK or kind == PROOF_LEX_WITNESS {
+        let keys = first
+        let witness = kind == PROOF_LEX_WITNESS
+        let arguments = if witness { proof_node_row(state, second) } else { row }
+        let operands = proof_node_row(state, state[arguments + 3])
+        let arena = state[operands + 1]
+        let left = if witness { state[arguments + 1] } else { second }
+        return (keys >= region.slot and keys < region.slot + region.width)
+            or (arena >= region.slot and arena < region.slot + region.width)
+            or proof_reads_owned_slot(state, region, left, depth + 1)
+            or (witness and (proof_reads_owned_slot(state, region, state[arguments + 2], depth + 1)
+                    or proof_reads_owned_slot(state, region, state[operands + 3], depth + 1)))
+    }
+    if kind == PROOF_PAIR_TRANSPOSED or kind == PROOF_PAIR_PERMUTED {
+        return (first >= region.slot and first < region.slot + region.width)
+            or (second >= region.slot and second < region.slot + region.width)
+            or (kind == PROOF_PAIR_TRANSPOSED
+                    and proof_reads_owned_slot(state, region, state[row + 3], depth + 1))
+    }
+    if kind == PROOF_PAIR_SUM or kind == PROOF_PAIR_SUM_AT {
+        // The view operands are local slots. Only the bound, total, and
+        // optional witness in the descriptor are expression nodes.
+        if (first >= region.slot and first < region.slot + region.width)
+            or (second >= region.slot and second < region.slot + region.width) { return true }
+        let detail = proof_node_row(state, state[row + 3])
+        let field = proof_node_row(state, state[detail + 3])
+        return proof_reads_owned_slot(state, region, state[detail + 1], depth + 1)
+            or proof_reads_owned_slot(state, region, state[detail + 2], depth + 1)
+            or proof_reads_owned_slot(state, region, state[field + 3], depth + 1)
+    }
+    // An old expression reads the entry snapshot, even after the owner moved.
+    if kind < PROOF_IF or kind == PROOF_UNCHANGED { return false }
+    if proof_reads_owned_slot(state, region, first, depth + 1)
+        or proof_reads_owned_slot(state, region, second, depth + 1)
+    { return true }
+    (kind == PROOF_IF or kind == PROOF_IF_INTEGER or kind == PROOF_BYTES_IF or kind == PROOF_LOGIC_ELIMINATE
+            or kind == PROOF_LOGIC_SEQUENCE_UPDATE or kind == PROOF_LOGIC_SEQUENCE_SLICE
+            or kind == PROOF_BYTES_EQUAL or kind == PROOF_BYTES_WINDOW or kind == PROOF_INLINE_FOLD_BOUNDS)
+        and proof_reads_owned_slot(state, region, state[row + 3], depth + 1)
+}
+
+// The two processed bits represent arrivals without and with the owner.
+// A repeated arrival needs no second check. A distinct arrival keeps both
+// bits and checks the continuation with its own availability.
+function owned_join_delta(processed: UnsignedWord, available: Bool) -> UnsignedWord
+    ensures if processed > 3 { result == OWNED_INVALID_JOIN } else {
+        if available {
+            if processed < 2 { result == 2 } else { result == 0 }
+        } else {
+            if processed == 0 or processed == 2 { result == 1 } else { result == 0 }
+        }
+    }
+    terminates
+{
+    if processed > 3 { return OWNED_INVALID_JOIN }
+    if available { return if processed < 2 { 2 } else { 0 } }
+    if processed == 0 or processed == 2 { 1 } else { 0 }
+}
+
+// The low bit of a pending location records whether its slot is available.
+// Both availability states are explored once for each reachable record.
+function check_owned_slot(
+    words: &Slice<UnsignedWord>, work: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    region: &OwnedRegion, guarantee: UnsignedWord,
+) -> Bool effects { read(words), read(work), write(work), read(state), write(state), read(region) } {
+    let labels = state[12]
+    let maximum_records = (work.len - labels) / 5
+    if region.begin >= region.end or region.end > words.len
+        or (region.end - region.begin) / 4 > maximum_records
+    { return false }
+    let records = (region.end - region.begin) / 4
+    let visited = labels
+    let pending = visited + maximum_records
+    let pending_capacity = 2 * records
+    let mutable clear: UnsignedWord = 0
+    while clear < records {
+        work[visited + clear] = 0
+        clear = clear + 1
+    }
+    // Bits 0/1 mark processed states and bits 2/3 mark queued states.
+    // Each (record, availability) pair is queued at most once.
+    work[visited] = 4
+    work[pending] = 2 * region.begin
+    let mutable size: UnsignedWord = 1
+    while size != 0 {
+        size = size - 1
+        let mut_entry = work[pending + size]
+        let mutable pc = mut_entry / 2
+        let mutable available = mut_entry modulo 2 != 0
+        let mutable active = true
+        while active and pc < region.end {
+            let index = (pc - region.begin) / 4
+            let marks = work[visited + index]
+            let delta = owned_join_delta(marks modulo 4, available)
+            if delta == OWNED_INVALID_JOIN { return false }
+            if delta == 0 {
+                active = false
+            } else {
+                work[visited + index] = marks + delta
+                let operation = words[pc]
+                let operand = words[pc + 1]
+                if owned_marker(operation) and operand == region.slot {
+                    if operation == OWNED_INIT_INSTRUCTION {
+                        if region.release_required and available {
+                            parse_error_at(state, 22, words[pc + 2]);
+                            return false
+                        }
+                        available = true
+                    } else {
+                        if available == false {
+                            parse_error_at(state, 20, words[pc + 2]);
+                            return false
+                        }
+                        if operation == OWNED_MOVE_INSTRUCTION { available = false }
+                    };
+                }
+                if available == false and operation == PROOF_ASSERT_INSTRUCTION
+                    and proof_reads_owned_slot(&state, region, operand, 0)
+                {
+                    parse_error_at(state, 20, words[pc + 2]);
+                    return false
+                }
+                if available == false and operation == PROOF_LOOP_INSTRUCTION {
+                    let loop_row = words[pc + 3]
+                    let mutable clause = state[loop_row]
+                    while clause != 0 {
+                        let at = proof_node_row(&state, clause)
+                        if proof_reads_owned_slot(&state, region, state[at + 1], 0) {
+                            parse_error_at(state, 20, state[at + 2]);
+                            return false
+                        }
+                        clause = state[at]
+                    }
+                    if proof_reads_owned_slot(&state, region, state[loop_row + 1], 0) {
+                        parse_error_at(state, 20, state[loop_row + 4]);
+                        return false
+                    }
+                }
+                if operation == 2 or operation == 13 {
+                    // An exhaustive match has a defensive trap after its last tag.
+                    // Actual returns must discharge both ownership and proof obligations.
+                    if operation == 2 {
+                        if available and region.release_required {
+                            parse_error_at(state, 22, region.token);
+                            return false
+                        }
+                        if available == false and proof_reads_owned_slot(&state, region, guarantee, 0) {
+                            parse_error_at(state, 20, region.token);
+                            return false
+                        }
+                    }
+                    active = false
+                } else if operation == 8 or operation == 9 or operation == 14 {
+                    if operand >= labels { return false }
+                    let target = work[operand]
+                    if target == 0 or target - 1 < region.begin or target - 1 >= region.end {
+                        return false
+                    }
+                    if operation == 8 {
+                        pc = target - 1
+                    } else {
+                        let next = target - 1
+                        let seen = (next - region.begin) / 4
+                        let mark: UnsignedWord = if available { 2 } else { 1 }
+                        if work[visited + seen] / mark modulo 2 == 0
+                            and work[visited + seen] / (4 * mark) modulo 2 == 0
+                        {
+                            if size == pending_capacity { return false }
+                            work[visited + seen] = work[visited + seen] + 4 * mark
+                            work[pending + size] = 2 * next + (if available { 1 } else { 0 })
+                            size = size + 1
+                        }
+                        pc = pc + 4
+                    };
+                } else {
+                    pc = pc + 4
+                };
+            };
+        }
+    }
+    true
+}
+
+// With no branch or proof-state reads, all owner states can advance in one
+// pass. Keys use a half-full table; each value holds the release requirement and
+// current availability bit. This avoids a whole-function traversal per owner.
+function check_owned_straightline(
+    words: &Slice<UnsignedWord>, work: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    id: UnsignedWord,
+) -> Bool effects { read(words), read(work), write(work), read(state), write(state) } {
+    let row = proof_function_row(&state, id)
+    let begin = state[row + 4]
+    let end = state[row + 7]
+    let base = state[12]
+    let capacity = 2 * ((end - begin) / 4)
+    let values = base + capacity
+    let mutable clear: UnsignedWord = 0
+    while clear < capacity { work[base + clear] = 0; clear = clear + 1 }
+    let mutable live: UnsignedWord = 0
+    let mutable pc = begin + 4
+    while pc < end {
+        let operation = words[pc]
+        if owned_marker(operation) {
+            let slot = words[pc + 1]
+            let key = slot + 1
+            let mutable bucket = slot modulo capacity
+            while work[base + bucket] != 0 and work[base + bucket] != key {
+                bucket = (bucket + 1) modulo capacity
+            }
+            if work[base + bucket] == 0 {
+                work[base + bucket] = key
+                work[values + bucket] = if words[pc + 3] >= OWNED_RELEASE_REQUIRED { 2 } else { 0 }
+            }
+            let previous = work[values + bucket]
+            let available = previous modulo 2 != 0
+            let required = previous >= 2
+            if operation == OWNED_INIT_INSTRUCTION {
+                if available and required { parse_error_at(state, 22, words[pc + 2]); return false }
+                if available == false {
+                    work[values + bucket] = previous + 1
+                    if required { live = live + 1 }
+                }
+            } else {
+                if available == false { parse_error_at(state, 20, words[pc + 2]); return false }
+                if operation == OWNED_MOVE_INSTRUCTION {
+                    work[values + bucket] = previous - 1
+                    if required { live = live - 1 }
+                }
+            }
+        }
+        if operation == 2 {
+            if live != 0 { parse_error_at(state, 22, state[function_record(id)]); return false }
+            return true
+        }
+        pc = pc + 4
+    }
+    false
+}
+
+function check_owned_function(
+    words: &Slice<UnsignedWord>, work: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    id: UnsignedWord,
+) -> Bool effects { read(words), read(work), write(work), read(state), write(state) } {
+    let row = proof_function_row(&state, id)
+    let begin = state[row + 4]
+    let end = state[row + 7]
+    let guarantee = state[row + 1]
+    if end == 0 { return true }
+    let mutable has_owner = false
+    let mutable straightline = guarantee == 0
+    let mutable inspect = begin + 4
+    while inspect < end {
+        let operation = words[inspect]
+        if owned_marker(operation) { has_owner = true }
+        if operation == 8 or operation == 9 or operation == 14 or operation == 13
+            or operation == PROOF_ASSERT_INSTRUCTION or operation == PROOF_LOOP_INSTRUCTION {
+            straightline = false
+        }
+        inspect = inspect + 4
+    }
+    if has_owner == false { return true }
+    if straightline { return check_owned_straightline(words, work, state, id) }
+    let labels = state[12]
+    let records = (work.len - labels) / 5
+    let checked = labels + 3 * records
+    let capacity = 2 * ((end - begin) / 4)
+    let mutable clear: UnsignedWord = 0
+    while clear < capacity {
+        work[checked + clear] = 0
+        clear = clear + 1
+    }
+    let mutable pc = begin + 4
+    while pc < end {
+        if owned_marker(words[pc]) {
+            let slot = words[pc + 1]
+            let key = slot + 1
+            let mutable bucket = slot modulo capacity
+            while work[checked + bucket] != 0 and work[checked + bucket] != key {
+                bucket = (bucket + 1) modulo capacity
+            }
+            if work[checked + bucket] == 0 {
+                work[checked + bucket] = key
+                let flags = words[pc + 3]
+                let region = OwnedRegion {
+                    begin: begin, end: end, slot: slot, width: flags modulo OWNED_RELEASE_REQUIRED,
+                    token: words[pc + 2], release_required: flags >= OWNED_RELEASE_REQUIRED,
+                }
+                if check_owned_slot(words, work, state, &region, guarantee) == false {
+                    parse_error_at(state, 20, words[pc + 2]);
+                    return false
+                }
+            }
+        }
+        pc = pc + 4
+    }
+    true
+}
+
+function check_owned_program(
+    words: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(words), read(state), write(state) } {
+    let length = state[2]
+    let mutable pc: UnsignedWord = 0
+    while pc < length and owned_marker(words[pc]) == false { pc = pc + 4 }
+    if pc == length { return true }
+    check_owned_flow(words, state)
+}
+
+function check_owned_flow(
+    words: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> Bool effects { host_io, read(words), read(state), write(state) } {
+    let length = state[2]
+    if length > words.len or length modulo 4 != 0 { return false }
+    let labels = state[12]
+    let mutable records: UnsignedWord = 0
+    let mutable id: UnsignedWord = 0
+    while id < state[3] {
+        let row = proof_function_row(&state, id)
+        let begin = state[row + 4]
+        let end = state[row + 7]
+        if end != 0 {
+            if begin >= end or end > length or begin modulo 4 != 0 or end modulo 4 != 0 { return false }
+            let count = (end - begin) / 4
+            if count > records { records = count }
+        }
+        id = id + 1
+    }
+    if labels > STORAGE_MAP_LIMIT / 8 or records > (STORAGE_MAP_LIMIT / 8 - labels) / 5 {
+        parse_error_at(state, 41, 0);
+        return false
+    }
+    let mutable work = match workspace_words(labels + 5 * records) {
+        Success(region) => region,
+        Error(_) => { parse_error_at(state, 41, 0); return false },
+    }
+    defer release_storage(work)
+    check_owned_flow_work(words, state, &mutable work)
+}
+
+function check_owned_flow_work(
+    words: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, work: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(words), read(state), write(state), read(work), write(work) } {
+    let length = state[2]
+    let labels = state[12]
+    let mutable pc: UnsignedWord = 0
+    while pc < length {
+        if words[pc] == 7 {
+            let label = words[pc + 1]
+            if label >= labels or work[label] != 0 { parse_error(state, 10); return false }
+            work[label] = pc + 1
+        }
+        pc = pc + 4
+    }
+    let mutable id: UnsignedWord = 0
+    while id < state[3] {
+        if check_owned_function(words, work, state, id) == false { return false }
+        id = id + 1
+    }
+    true
+}
+
+// An inline array occupies consecutive frame words. The descriptor points
+// at its lowest address even though frame slots run toward lower addresses.
+function inline_array_view(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    slot: UnsignedWord, mode: UnsignedWord, offset: UnsignedWord, ty: UnsignedWord, owner: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    let width = record_field_words(&state, ty)
+    let lowest = if width == 0 { 0 } else { offset + width - 1 }
+    let base = if record_reference(owner) { referent_type(owner) } else { owner }
+    let follows = base != 0 and proof_inline_owner_array(&state, base) == ty and offset == 0
+        and opaque_visible(&state, base)
+    instruction(words, state, PROOF_BORROW_INSTRUCTION, ty, mode / 2, if follows { base } else { 0 })
+    instruction(words, state, 27, slot, mode modulo 2, lowest)
+    instruction(words, state, 3, array_length(&state, ty), 0, 0)
+}
+
+// The low bit selects a forwarded reference. The next bit marks an exclusive
+// borrow for loop-head abstraction. Only the low bit reaches lowering.
+function emit_frame_borrow(
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    slot: UnsignedWord, mode: UnsignedWord, offset: UnsignedWord, ty: UnsignedWord,
+) -> () effects { write(words), read(state), write(state) } {
+    instruction(words, state, PROOF_BORROW_INSTRUCTION, ty, mode / 2, 0)
+    instruction(words, state, 27, slot, mode modulo 2, offset)
+}

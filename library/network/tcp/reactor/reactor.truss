@@ -1,0 +1,89 @@
+record ReactorAddress { first: UInt8, second: UInt8, third: UInt8, fourth: UInt8 }
+record ReactorToken { slot: UInt8, generation: UnsignedWord }
+enum AcceptStep { Accepted(UInt8, UnsignedWord), AcceptWouldBlock, AcceptFull, AcceptInterrupted, AcceptFailed(UInt32) }
+enum WaitState { WaitReady, WaitIdle, WaitCancelled, WaitInterrupted, WaitFailed }
+record ReadyBatch {
+    state: WaitState,
+    error: UInt32,
+    listener: Bool,
+    first: UInt8, first_generation: UnsignedWord,
+    second: UInt8, second_generation: UnsignedWord,
+}
+enum ReactorTransfer {
+    Progress(UnsignedWord), Idle, End, WouldBlock, Interrupted, StaleToken, TransferFailed(UInt32),
+}
+enum WakeRequest { WakeRequested, WakeInterrupted, WakeFailed(UInt32) }
+enum InterruptibleWait { WakeObserved, SocketWait(ReadyBatch) }
+
+contract TcpReactor {
+    opaque resource type Reactor
+    opaque resource type Wake
+
+    // An error leaves an inert owner. Port zero requests an available port.
+    function listen_ipv4(address: ReactorAddress, port: UInt16) -> Reactor effects { host_io }
+    function listener_error(reactor: &Reactor) -> UInt32 effects { read(reactor) }
+    function local_port(reactor: &Reactor) -> UInt16 effects { read(reactor) }
+
+    // At most two accepted streams coexist. Accept makes one nonblocking attempt.
+    // Accepted returns one-based slot and generation, with initial read interest.
+    function accept(reactor: &mutable Reactor) -> AcceptStep effects { host_io, read(reactor), write(reactor) }
+
+    function interest(reactor: &mutable Reactor, token: ReactorToken, readable: Bool, writable: Bool) -> Bool
+        effects { read(reactor), write(reactor) }
+
+    // An application waits repeatedly to meet its absolute deadline. An admitted
+    // wait is 0–50 ms. Attach the indicated generation when dispatching a row.
+    // Stream event bits are read=1, write=2, hangup=4, and error=8.
+    function wait(reactor: &Reactor, milliseconds: UInt32, cancelled: Bool) -> ReadyBatch
+        effects { host_io, read(reactor) }
+
+    // Both endpoints are nonblocking and close on exec. Opening a second owner
+    // makes a separate latch. On failure the owner has no active endpoints.
+    function open_wake() -> Wake effects { host_io }
+    function wake_error(wake: &Wake) -> UInt32 effects { read(wake) }
+
+    // A full pipe already holds a request. Interrupted sends may be retried.
+    function request_wake(wake: &Wake) -> WakeRequest effects { host_io, read(wake) }
+
+    // The reactor observes the latch in the same kernel wait as the sockets.
+    // The unique reader records an observed request for the lifetime of its owner.
+    // Cancellation takes precedence over socket readiness.
+    function wait_woken(reactor: &Reactor, wake: &mutable Wake, milliseconds: UInt32) -> InterruptibleWait
+        effects { host_io, read(reactor), read(wake), write(wake) }
+
+    // Retire unused process-local endpoints after a fork. Repeated retirement
+    // has no host effect. Only the process that owns an endpoint can close it.
+    function close_wake_reader(wake: &mutable Wake) -> Bool effects { host_io, read(wake), write(wake) }
+    function close_wake_writer(wake: &mutable Wake) -> Bool effects { host_io, read(wake), write(wake) }
+    function close_wake(wake: Wake) -> Bool effects { host_io }
+
+    function receive(reactor: &Reactor, token: ReactorToken, output: &mutable Slice<UInt8>) -> ReactorTransfer
+        effects { host_io, read(reactor), write(output) }
+        ensures match result {
+            Progress(count) => count > 0 and count <= output.len,
+            Idle => output.len == 0,
+            End => output.len > 0,
+            WouldBlock => true,
+            Interrupted => true,
+            StaleToken => unchanged(output),
+            TransferFailed(_) => true,
+        }
+
+    function send(reactor: &Reactor, token: ReactorToken, input: &Slice<UInt8>) -> ReactorTransfer
+        effects { host_io, read(reactor), read(input) }
+        ensures match result {
+            Progress(count) => count > 0 and count <= input.len,
+            Idle => input.len == 0,
+            End => false,
+            WouldBlock => true,
+            Interrupted => true,
+            StaleToken => true,
+            TransferFailed(_) => true,
+        }
+
+    // A matching retirement always invalidates the token and attempts one close.
+    // Stale tokens cannot signal, transfer through, or retire a replacement stream.
+    function retire(reactor: &mutable Reactor, token: ReactorToken) -> Bool
+        effects { host_io, read(reactor), write(reactor) }
+    function close(reactor: Reactor) -> Bool effects { host_io }
+}

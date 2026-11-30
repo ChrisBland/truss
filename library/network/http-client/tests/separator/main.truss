@@ -1,0 +1,235 @@
+const BODY_SIZE: UInt8 = 3
+const BODY_DONE: UInt8 = 0
+const BODY_CLOSE: UInt8 = 2
+const BODY_CR: UInt8 = 5
+const BODY_LF: UInt8 = 6
+const BODY_LIMIT: UInt8 = 8
+const BODY_INVALID: UInt8 = 9
+const BODY_TRUNCATED: UInt8 = 10
+
+function prove_separator_limit(cursor: &mutable C.ClientBodyCursor) -> C.ClientBodyStep
+    imports C = HttpClient effects { write(cursor) }
+    ensures result.consumed == 0 and result.payload == 0
+        and cursor.body_left == old(cursor.body_left) and cursor.framing_left == old(cursor.framing_left)
+        and cursor.phase == BODY_LIMIT and result.line_copied == false
+    terminates
+{
+    cursor.phase = BODY_LIMIT
+    C.ClientBodyStep { status: ClientBodyLimit, consumed: 0, payload: 0, line_copied: false }
+}
+
+function prove_separator_cr(cursor: &mutable C.ClientBodyCursor, byte: UInt8) -> C.ClientBodyStep
+    imports C = HttpClient effects { read(cursor), write(cursor) }
+    requires cursor.phase == BODY_CR and cursor.framing_left > 0
+    ensures to_natural(cursor.framing_left) + to_natural(result.consumed) == to_natural(old(cursor.framing_left))
+        and (if byte == '\r' { result.consumed == 1 and cursor.phase == BODY_LF }
+            else { result.consumed == 0 and cursor.phase == BODY_INVALID })
+    terminates
+{
+    if cursor.framing_left == 0 { return prove_separator_limit(cursor) }
+    let is_cr = cursor.phase == BODY_CR
+    let expected: UInt8 = if is_cr { '\r' } else { '\n' }
+    if byte != expected {
+        cursor.phase = BODY_INVALID
+        return C.ClientBodyStep { status: ClientBodyMalformed, consumed: 0, payload: 0, line_copied: false }
+    }
+    cursor.framing_left = cursor.framing_left - 1
+    cursor.phase = if is_cr { BODY_LF } else { BODY_SIZE }
+    C.ClientBodyStep { status: ClientBodyProgress, consumed: 1, payload: 0, line_copied: false }
+}
+
+function prove_separator_lf(cursor: &mutable C.ClientBodyCursor, byte: UInt8) -> C.ClientBodyStep
+    imports C = HttpClient effects { read(cursor), write(cursor) }
+    requires cursor.phase == BODY_LF and cursor.framing_left > 0
+    ensures to_natural(cursor.framing_left) + to_natural(result.consumed) == to_natural(old(cursor.framing_left))
+        and (if byte == '\n' { result.consumed == 1 and cursor.phase == BODY_SIZE }
+            else { result.consumed == 0 and cursor.phase == BODY_INVALID })
+    terminates
+{
+    if cursor.framing_left == 0 { return prove_separator_limit(cursor) }
+    let is_cr = cursor.phase == BODY_CR
+    let expected: UInt8 = if is_cr { '\r' } else { '\n' }
+    if byte != expected {
+        cursor.phase = BODY_INVALID
+        return C.ClientBodyStep { status: ClientBodyMalformed, consumed: 0, payload: 0, line_copied: false }
+    }
+    cursor.framing_left = cursor.framing_left - 1
+    cursor.phase = if is_cr { BODY_LF } else { BODY_SIZE }
+    C.ClientBodyStep { status: ClientBodyProgress, consumed: 1, payload: 0, line_copied: false }
+}
+
+function prove_separator_empty(cursor: &mutable C.ClientBodyCursor, eof: Bool) -> C.ClientBodyStep
+    imports C = HttpClient effects { read(cursor), write(cursor) }
+    requires cursor.phase == BODY_CR or cursor.phase == BODY_LF
+    ensures result.consumed == 0 and result.payload == 0 and result.line_copied == false
+        and cursor.body_left == old(cursor.body_left) and cursor.framing_left == old(cursor.framing_left)
+        and (if eof { cursor.phase == BODY_TRUNCATED } else { cursor.phase == old(cursor.phase) })
+    terminates
+{
+    if eof == false { return C.ClientBodyStep { status: ClientBodyWaiting, consumed: 0, payload: 0, line_copied: false } }
+    if cursor.phase == BODY_CLOSE {
+        cursor.phase = BODY_DONE
+        return C.ClientBodyStep { status: ClientBodyFinished, consumed: 0, payload: 0, line_copied: false }
+    }
+    cursor.phase = BODY_TRUNCATED
+    C.ClientBodyStep { status: ClientBodyTruncated, consumed: 0, payload: 0, line_copied: false }
+}
+
+function separator_byte_at(input: &Slice<UInt8>, at: UnsignedWord) -> UInt8
+    effects { read(input) }
+    requires at < input.len
+    ensures result == input[at]
+    terminates
+{
+    input[at]
+}
+
+function byte_across_cut(input: &Slice<UInt8>, at: UnsignedWord, cut: UnsignedWord) -> UInt8
+    effects { read(input) }
+    requires at < input.len and cut <= input.len
+    ensures result == input[at]
+    terminates
+{
+    if at < cut { return separator_byte_at(&input[0..cut], at) }
+    separator_byte_at(&input[cut..input.len], at - cut)
+}
+
+record SeparatorExtent { consumed: UnsignedWord, phase: UInt8 }
+
+function prove_separator_extent(input: &Slice<UInt8>, origin: UnsignedWord, cut: UnsignedWord) -> SeparatorExtent
+    effects { read(input) }
+    requires origin <= input.len and cut <= input.len
+    ensures result.consumed <= 2 and result.consumed <= input.len - origin
+        and same_bytes(input, origin + result.consumed, old(input), origin + result.consumed,
+            input.len - origin - result.consumed)
+    and (if result.phase == BODY_SIZE {
+        result.consumed == 2 and input[origin] == '\r' and input[origin + 1] == '\n'
+    } else {
+        if result.phase == BODY_INVALID {
+            result.consumed < input.len - origin
+                and (if result.consumed == 0 { input[origin] != '\r' } else {
+                    result.consumed == 1 and input[origin] == '\r' and input[origin + 1] != '\n'
+                })
+        } else {
+            result.consumed == input.len - origin
+                and ((result.phase == BODY_CR and result.consumed == 0)
+                        or (result.phase == BODY_LF and result.consumed == 1 and input[origin] == '\r'))
+        }
+    })
+    terminates
+{
+    if origin == input.len { return SeparatorExtent { consumed: 0, phase: BODY_CR } }
+    if byte_across_cut(input, origin, cut) != '\r' { return SeparatorExtent { consumed: 0, phase: BODY_INVALID } }
+    if origin + 1 == input.len { return SeparatorExtent { consumed: 1, phase: BODY_LF } }
+    if byte_across_cut(input, origin + 1, cut) != '\n' { return SeparatorExtent { consumed: 1, phase: BODY_INVALID } }
+    SeparatorExtent { consumed: 2, phase: BODY_SIZE }
+}
+
+function check_proof_steps() -> UInt8 imports C = HttpClient {
+    let mutable cursor = C.ClientBodyCursor {
+        phase: BODY_CR, remaining: 0, body_left: 128, framing_left: 2, line_used: 0, line_match: 0,
+    }
+    let cr = prove_separator_cr(&mutable cursor, '\r')
+    if cr.consumed != 1 or cursor.phase != BODY_LF or cursor.framing_left == 0 { return 2 }
+    let paused = prove_separator_empty(&mutable cursor, false)
+    if paused.consumed != 0 or cursor.phase != BODY_LF or cursor.framing_left == 0 { return 4 }
+    let lf = prove_separator_lf(&mutable cursor, '\n')
+    if lf.consumed == 1 and cursor.phase == BODY_SIZE and cursor.framing_left == 0 { 0 } else { 3 }
+}
+
+function begin_chunk_separator() -> C.ClientBodyCursor imports C = HttpClient {
+    let response = C.parse_response(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", ClientGet)
+    let mutable cursor = C.begin_body(response, 1, 128)
+    let mutable line: [UInt8; 8] = [165; 8]
+    let size = C.step_body(&mutable cursor, &mutable line[0..8], &"1\r\nx", false)
+    if size.status != ClientBodyProgress or size.consumed != 3 { return cursor }
+    C.step_body(&mutable cursor, &mutable line[0..8], &"x", false);
+    cursor
+}
+
+function check_malformed() -> UInt8 imports C = HttpClient {
+    let expected = prove_separator_extent(&"skip\r!tail", 4, 5)
+    let mutable cursor = begin_chunk_separator()
+    if cursor.phase != BODY_CR { return 5 }
+    let start = cursor.framing_left
+    let mutable line: [UInt8; 8] = [165; 8]
+    let first = C.step_body(&mutable cursor, &mutable line[0..8], &"\r!tail", false)
+    if first.consumed != 1 or cursor.phase != BODY_LF { return 6 }
+    let paused = C.step_body(&mutable cursor, &mutable line[0..8], &"", false)
+    if paused.status != ClientBodyWaiting or paused.consumed != 0 or cursor.phase != BODY_LF { return 7 }
+    let second = C.step_body(&mutable cursor, &mutable line[0..8], &"!tail", false)
+    if first.consumed + second.consumed != expected.consumed or cursor.phase != expected.phase
+        or second.status != ClientBodyMalformed or second.consumed != 0
+        or cursor.framing_left + 1 != start { return 1 }
+    0
+}
+
+function check_sticky() -> UInt8 imports C = HttpClient {
+    let mutable cursor = begin_chunk_separator()
+    let mutable line: [UInt8; 8] = [165; 8]
+    let bad = C.step_body(&mutable cursor, &mutable line[0..8], &"!next", false)
+    let retry = C.step_body(&mutable cursor, &mutable line[0..8], &"\r\n0\r\n\r\n", false)
+    if bad.status != ClientBodyMalformed or bad.consumed != 0 or retry.status != ClientBodyMalformed
+        or retry.consumed != 0 or cursor.phase != BODY_INVALID or line[0] != 165 { return 8 }
+    0
+}
+
+function check_valid() -> UInt8 imports C = HttpClient {
+    let mutable cursor = begin_chunk_separator()
+    let initial = cursor.framing_left
+    let mutable line: [UInt8; 8] = [165; 8]
+    let first = C.step_body(&mutable cursor, &mutable line[0..8], &"\r\nnext", false)
+    let second = C.step_body(&mutable cursor, &mutable line[0..8], &"\nnext", false)
+    if first.status != ClientBodyProgress or first.consumed != 1 or second.status != ClientBodyProgress
+        or second.consumed != 1 or cursor.phase != BODY_SIZE or cursor.framing_left + 2 != initial
+        or line[0] != 165 { return 11 }
+    0
+}
+
+function check_cuts() -> UInt8 {
+    let input = "skip\r\nnext"
+    let mutable cut: UnsignedWord = 0
+    while cut <= 10 invariant cut <= 11 {
+        let extent = prove_separator_extent(&input, 4, cut)
+        if extent.consumed != 2 or extent.phase != BODY_SIZE { return 12 }
+        cut = cut + 1
+    }
+    0
+}
+
+function check_limit() -> UInt8 imports C = HttpClient {
+    let mutable cursor = C.ClientBodyCursor {
+        phase: BODY_CR, remaining: 0, body_left: 0, framing_left: 1, line_used: 0, line_match: 0,
+    }
+    let mutable line: [UInt8; 8] = [165; 8]
+    let first = C.step_body(&mutable cursor, &mutable line[0..8], &"\r", false)
+    let last = C.step_body(&mutable cursor, &mutable line[0..8], &"\nnext", false)
+    if first.consumed != 1 or last.status != ClientBodyLimit or last.consumed != 0
+        or cursor.phase != BODY_LIMIT or cursor.framing_left != 0 or line[0] != 165 { return 9 }
+    0
+}
+
+function check_eof() -> UInt8 imports C = HttpClient {
+    let mutable cursor = begin_chunk_separator()
+    let mutable line: [UInt8; 8] = [165; 8]
+    C.step_body(&mutable cursor, &mutable line[0..8], &"\r", false);
+    let last = C.step_body(&mutable cursor, &mutable line[0..8], &"", true)
+    if last.status != ClientBodyTruncated or last.consumed != 0 or cursor.phase != BODY_TRUNCATED { return 10 }
+    0
+}
+
+function main() -> UInt8 {
+    let checked_steps = check_proof_steps()
+    if checked_steps != 0 { return checked_steps }
+    let malformed = check_malformed()
+    if malformed != 0 { return malformed }
+    let sticky = check_sticky()
+    if sticky != 0 { return sticky }
+    let valid = check_valid()
+    if valid != 0 { return valid }
+    let cuts = check_cuts()
+    if cuts != 0 { return cuts }
+    let limit = check_limit()
+    if limit != 0 { return limit }
+    check_eof()
+}

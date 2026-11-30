@@ -1,0 +1,119 @@
+const FIXED_GZIP: UInt8 = 0
+const FIXED_ZLIB: UInt8 = 1
+const FIXED_FRAME_HEADER: UInt8 = 0
+const FIXED_FRAME_BODY: UInt8 = 1
+const FIXED_FRAME_FINAL: UInt8 = 2
+const FIXED_FRAME_SIZE_MODULUS: UnsignedWord = 4294967296
+
+enum FixedContainer { GzipFrame, ZlibFrame }
+
+record FixedFrameWindow {
+    first: UnsignedWord, last: UnsignedWord, tail_used: UnsignedWord, tail_byte: UInt8,
+    format: UInt8, phase: UInt8, checksum: UInt32, size: UnsignedWord,
+}
+
+enum FixedFrameStage {
+    FixedFrameStaged(UnsignedWord), FixedFramePending, FixedFrameNoSpace, FixedFrameEmptyInput, FixedFrameInvalid,
+}
+
+contract DeflateFixedContainerWriter {
+    function begin(container: FixedContainer) -> FixedFrameWindow
+        ensures result.first == 0 and result.last == 0 and result.tail_used == 0 and result.tail_byte == 0
+            and result.phase == FIXED_FRAME_HEADER and result.size == 0
+            and (if result.format == FIXED_GZIP { result.checksum == 0 } else {
+                result.format == FIXED_ZLIB and result.checksum == 1
+            })
+        terminates
+
+    function stage_header(window: &mutable FixedFrameWindow, pending: &mutable Slice<UInt8>) -> FixedFrameStage
+        effects { read(window), write(window), write(pending) }
+        ensures match result {
+            FixedFrameStaged(count) => count == 0 and old(window.phase) == FIXED_FRAME_HEADER
+                and old(window.first) == old(window.last) and window.phase == FIXED_FRAME_BODY
+                and window.first == 0 and window.last <= pending.len and window.size == 0
+                and window.format == old(window.format) and window.tail_used == 0 and window.tail_byte == 0
+                and same_bytes(pending, window.last, old(pending), window.last, pending.len - window.last)
+                and (if window.format == FIXED_GZIP {
+                    window.last == 10 and window.checksum == 0 and pending[0] == 31 and pending[1] == 139
+                        and pending[2] == 8 and pending[3] == 0 and pending[4] == 0 and pending[5] == 0
+                        and pending[6] == 0 and pending[7] == 0 and pending[8] == 0 and pending[9] == 255
+                } else {
+                    window.format == FIXED_ZLIB and window.last == 2
+                        and window.checksum == 1 and pending[0] == 120 and pending[1] == 1
+                }),
+            FixedFramePending => unchanged(window) and unchanged(pending)
+                and window.first < window.last and window.last <= pending.len,
+            FixedFrameNoSpace => unchanged(window) and unchanged(pending),
+            FixedFrameEmptyInput => false,
+            FixedFrameInvalid => unchanged(window) and unchanged(pending),
+        }
+        terminates
+
+    // The accepted prefix is added to the running checksum and size exactly
+    // once at staging. Output acknowledgment advances only the pending cursor.
+    function stage_input(input: &Slice<UInt8>, window: &mutable FixedFrameWindow, scratch: &mutable Slice<UInt8>,
+        pending: &mutable Slice<UInt8>) -> FixedFrameStage
+        effects { read(input), read(window), write(window), read(scratch), write(scratch), write(pending) }
+        ensures match result {
+            FixedFrameStaged(count) => count > 0 and count <= input.len and count <= 65535
+                and old(window.phase) == FIXED_FRAME_BODY and old(window.first) == old(window.last)
+                and window.format <= FIXED_ZLIB and window.format == old(window.format)
+                and window.phase == FIXED_FRAME_BODY and window.first == 0 and window.last > 0
+                and window.last <= pending.len and window.last <= scratch.len and window.tail_used < 8
+                and same_bytes(pending, 0, scratch, 0, window.last)
+                and same_bytes(pending, window.last, old(pending), window.last, pending.len - window.last)
+                and old(window.size) < FIXED_FRAME_SIZE_MODULUS and window.size < FIXED_FRAME_SIZE_MODULUS
+                and (if old(window.size) + count < FIXED_FRAME_SIZE_MODULUS {
+                    window.size == old(window.size) + count
+                } else { window.size == old(window.size) + count - FIXED_FRAME_SIZE_MODULUS }),
+            FixedFramePending => unchanged(window) and unchanged(scratch) and unchanged(pending)
+                and window.first < window.last and window.last <= pending.len,
+            FixedFrameNoSpace => unchanged(window) and unchanged(pending),
+            FixedFrameEmptyInput => input.len == 0 and unchanged(window) and unchanged(scratch) and unchanged(pending),
+            FixedFrameInvalid => unchanged(window) and unchanged(scratch) and unchanged(pending),
+        }
+        terminates
+
+    // Stage the last raw block and its matching trailer in one pending window.
+    function finish(window: &mutable FixedFrameWindow, scratch: &mutable Slice<UInt8>, pending: &mutable Slice<UInt8>)
+        -> FixedFrameStage effects { read(window), write(window), read(scratch), write(scratch), write(pending) }
+        ensures match result {
+            FixedFrameStaged(count) => count == 0 and old(window.phase) == FIXED_FRAME_BODY
+                and old(window.first) == old(window.last) and window.phase == FIXED_FRAME_FINAL
+                and window.first == 0 and window.last <= pending.len and window.tail_used == 0 and window.tail_byte == 0
+                and window.format <= FIXED_ZLIB and window.format == old(window.format)
+                and window.checksum == old(window.checksum) and window.size == old(window.size)
+                and same_bytes(pending, window.last, old(pending), window.last, pending.len - window.last)
+                and (if window.format == FIXED_GZIP {
+                    10 <= window.last and window.last <= 11 and window.last - 8 <= scratch.len
+                } else {
+                    6 <= window.last and window.last <= 7 and window.last - 4 <= scratch.len
+                }),
+            FixedFramePending => unchanged(window) and unchanged(scratch) and unchanged(pending)
+                and window.first < window.last and window.last <= pending.len,
+            FixedFrameNoSpace => unchanged(window) and unchanged(pending),
+            FixedFrameEmptyInput => false,
+            FixedFrameInvalid => unchanged(window) and unchanged(scratch) and unchanged(pending),
+        }
+        terminates
+
+    function commit_output(window: &mutable FixedFrameWindow, capacity: UnsignedWord, offered_end: UnsignedWord,
+        status: UInt8, count: UnsignedWord, error: UInt32) -> Bool
+        effects { read(window), write(window) }
+        ensures if result {
+            old(window.first) <= offered_end and offered_end <= old(window.last) and old(window.last) <= capacity
+                and status != 1 and window.last == old(window.last) and window.phase == old(window.phase)
+                and window.format == old(window.format) and window.checksum == old(window.checksum)
+                and window.size == old(window.size) and window.tail_used == old(window.tail_used)
+                and window.tail_byte == old(window.tail_byte)
+                and (if status == 0 {
+                    0 < count and window.first == old(window.first) + count and window.first <= offered_end
+                } else { count == 0 and unchanged(window) })
+        } else { unchanged(window) }
+        terminates
+
+    function complete(window: &FixedFrameWindow) -> Bool
+        effects { read(window) }
+        ensures result == (window.phase == FIXED_FRAME_FINAL and window.first == window.last)
+        terminates
+}

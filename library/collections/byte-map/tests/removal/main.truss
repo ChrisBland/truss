@@ -1,0 +1,220 @@
+function contains(rows: &Slice<M.ByteRow>, arena: &Slice<UInt8>, key: &Slice<UInt8>, value: UInt64)
+    -> Bool imports M = ByteMap effects { read(rows), read(arena), read(key) } terminates
+{
+    match M.lookup(rows, arena, key) {
+        Some(hit) => hit.value == value,
+        None => false,
+    }
+}
+
+function absent(rows: &Slice<M.ByteRow>, arena: &Slice<UInt8>, key: &Slice<UInt8>)
+    -> Bool imports M = ByteMap effects { read(rows), read(arena), read(key) } terminates
+{
+    match M.lookup(rows, arena, key) { Some(_) => false, None => true }
+}
+
+function prefix(rows: &Slice<M.ByteRow>, arena: &Slice<UInt8>, count: UInt64) -> Bool
+    imports M = ByteMap effects { read(rows), read(arena) } terminates
+{
+    if rows.len != count { return false }
+    if count > 0 and contains(rows, arena, &"", 5) == false { return false }
+    if count > 1 and contains(rows, arena, &"a", 6) == false { return false }
+    if count > 2 and contains(rows, arena, &"aXa", 7) == false { return false }
+    true
+}
+
+function insert(
+    rows: Storage<M.ByteRow>, arena: Storage<UInt8>, key: &Slice<UInt8>, value: UInt64, code: UInt8,
+) -> Result<M.ByteTable, UInt8> imports M = ByteMap effects { host_io, read(key) }
+{
+    let count = rows.len
+    match M.put(rows, arena, key, value) {
+        Inserted(table, _, _) => Success(table),
+        Replaced(table, _) => { M.close(table); Error(30) },
+        PutFailed(table, error) => {
+            let original_rows = table.rows
+            let original_arena = table.arena
+            let ok = if code == 32 {
+                retained(&original_rows, &original_arena, 1, 4)
+            } else {
+                prefix(&original_rows, &original_arena, count)
+            }
+            M.close(M.ByteTable { rows: original_rows, arena: original_arena })
+            Error(if ok and error == OutOfMemory { code } else { 31 })
+        },
+    }
+}
+
+function unchanged(
+    rows: Storage<M.ByteRow>, arena: Storage<UInt8>,
+) -> Result<M.ByteTable, UInt8> imports M = ByteMap effects { host_io }
+{
+    match M.remove(rows, arena, &"aZa") {
+        Absent(table) => {
+            proof {
+                assert same_elements(table.rows, old(rows))
+                assert same_allocation(table.rows, old(rows))
+                assert same_elements(table.arena, old(arena))
+                assert same_allocation(table.arena, old(arena))
+            }
+            Success(table)
+        },
+        Removed(table, _) => { M.close(table); Error(33) },
+    }
+}
+
+function remove(
+    rows: Storage<M.ByteRow>, arena: Storage<UInt8>, key: &Slice<UInt8>,
+    index: UInt64, offset: UInt64, value: UInt64,
+) -> Result<M.ByteTable, UInt8> imports M = ByteMap effects { host_io, read(key) }
+{
+    match M.remove(rows, arena, key) {
+        Removed(table, hit) => {
+            proof {
+                assert same_elements(table.arena, old(arena))
+                assert same_allocation(table.rows, old(rows))
+                assert same_allocation(table.arena, old(arena))
+                assert exists(at, old(rows.len), old(rows[at].value) == hit.value, hit.index)
+            }
+            if hit.index == index and hit.offset == offset and hit.value == value { Success(table) }
+            else { M.close(table); Error(34) }
+        },
+        Absent(table) => { M.close(table); Error(35) },
+    }
+}
+
+function retained(rows: &Slice<M.ByteRow>, arena: &Slice<UInt8>, offset: UInt64, length: UInt64)
+    -> Bool imports M = ByteMap effects { read(rows), read(arena) } terminates
+{
+    if rows.len != 3 or arena.len != length { return false }
+    if rows[2].offset != offset or rows[2].length != 3 or rows[2].value != 8 { return false }
+    contains(rows, arena, &"", 5) and contains(rows, arena, &"a", 6)
+        and contains(rows, arena, &"aYa", 8) and absent(rows, arena, &"aXa")
+        and absent(rows, arena, &"aZa")
+}
+
+function pack(
+    rows: Storage<M.ByteRow>, arena: Storage<UInt8>,
+) -> Result<M.ByteTable, UInt8> imports M = ByteMap effects { host_io }
+{
+    let before = retained(&rows, &arena, 4, 7)
+    if before == false {
+        M.close(M.ByteTable { rows: rows, arena: arena })
+        return Error(36)
+    }
+    match M.compact(rows, arena) {
+        Compacted(table, reclaimed) => {
+            proof {
+                assert table.rows.len == old(rows.len)
+                assert table.rows.capacity == table.rows.len
+                assert table.arena.capacity == table.arena.len
+                assert reclaimed == old(arena.len) - table.arena.len
+            }
+            let new_rows = table.rows
+            let new_arena = table.arena
+            if reclaimed == 3 and retained(&new_rows, &new_arena, 1, 4) {
+                Success(M.ByteTable { rows: new_rows, arena: new_arena })
+            } else {
+                M.close(M.ByteTable { rows: new_rows, arena: new_arena })
+                Error(37)
+            }
+        },
+        CompactRejected(table, reason) => {
+            proof {
+                assert same_elements(table.rows, old(rows))
+                assert same_elements(table.arena, old(arena))
+                assert same_allocation(table.rows, old(rows))
+                assert same_allocation(table.arena, old(arena))
+            }
+            let original_rows = table.rows
+            let original_arena = table.arena
+            let still_live = retained(&original_rows, &original_arena, 4, 7)
+            M.close(M.ByteTable { rows: original_rows, arena: original_arena })
+            match reason {
+                WorkspaceFailure(error) => Error(if still_live and error == OutOfMemory { 14 } else { 38 }),
+                InvalidSpans => Error(39),
+            }
+        },
+    }
+}
+
+function empty_arena(table: M.ByteTable) -> Result<(), UInt8> imports M = ByteMap effects { host_io } {
+    match M.compact(table.rows, table.arena) {
+        Compacted(ready, reclaimed) => {
+            let rows = ready.rows
+            let arena = ready.arena
+            let empty = rows.len == 0 and rows.capacity == 0 and arena.len == 0 and arena.capacity == 0
+            M.close(M.ByteTable { rows: rows, arena: arena })
+            if empty and reclaimed == 7 { Success(()) } else { Error(40) }
+        },
+        CompactRejected(original, _) => { M.close(original); Error(41) },
+    }
+}
+
+function reject_spans(
+    rows: Storage<M.ByteRow>, arena: Storage<UInt8>,
+) -> Result<M.ByteTable, UInt8> imports M = ByteMap effects { host_io }
+{
+    match M.compact(rows, arena) {
+        Compacted(table, _) => { M.close(table); Error(42) },
+        CompactRejected(table, reason) => {
+            proof {
+                assert same_elements(table.rows, old(rows))
+                assert same_elements(table.arena, old(arena))
+            }
+            match reason {
+                InvalidSpans => Success(table),
+                WorkspaceFailure(_) => { M.close(table); Error(43) },
+            }
+        },
+    }
+}
+
+function invalid_spans() -> Result<(), UInt8> imports M = ByteMap effects { host_io } {
+    let mutable rows = match allocate<M.ByteRow>(2) {
+        Success(owner) => owner,
+        Error(_) => { return Error(45) },
+    }
+    let mutable arena = match allocate<UInt8>(1) {
+        Success(owner) => owner,
+        Error(_) => { release_storage(rows); return Error(46) },
+    }
+    let first = initialize_next(rows, M.ByteRow { offset: 0, length: 1, hash: 0, value: 7 })
+    let second = initialize_next(rows, M.ByteRow { offset: 0, length: 1, hash: 0, value: 8 })
+    let byte = initialize_next(arena, UInt8(97))
+    proof { assert first and second and byte }
+    let original = try reject_spans(rows, arena)
+    let mutable row_owner = original.rows
+    let byte_owner = original.arena
+    if row_owner.len != 2 or byte_owner.len != 1 {
+        M.close(M.ByteTable { rows: row_owner, arena: byte_owner })
+        return Error(47)
+    }
+    row_owner[0] = M.ByteRow { offset: 2, length: 1, hash: 0, value: 7 }
+    let returned = try reject_spans(row_owner, byte_owner)
+    M.close(returned)
+    Success(())
+}
+
+function run() -> Result<(), UInt8> imports M = ByteMap effects { host_io } {
+    let empty = match M.empty() { Success(table) => table, Error(_) => { return Error(1) } }
+    let first = try insert(empty.rows, empty.arena, &"", 5, 10)
+    let second = try insert(first.rows, first.arena, &"a", 6, 11)
+    let third = try insert(second.rows, second.arena, &"aXa", 7, 12)
+    let fourth = try insert(third.rows, third.arena, &"aYa", 8, 13)
+    let before = try unchanged(fourth.rows, fourth.arena)
+    let key = "zaXaz"
+    let deleted = try remove(before.rows, before.arena, &key[1..4], 2, 1, 7)
+    let packed = try pack(deleted.rows, deleted.arena)
+    let reinserted = try insert(packed.rows, packed.arena, &"aXa", 17, 32)
+    let again = try remove(reinserted.rows, reinserted.arena, &"aXa", 3, 4, 17)
+    let two = try remove(again.rows, again.arena, &"aYa", 2, 1, 8)
+    let one = try remove(two.rows, two.arena, &"a", 1, 0, 6)
+    let cleared = try remove(one.rows, one.arena, &"", 0, 0, 5)
+    try empty_arena(cleared)
+    invalid_spans()
+}
+
+function main() -> UInt8 effects { host_io } {
+    match run() { Success(_) => 0, Error(code) => code }
+}

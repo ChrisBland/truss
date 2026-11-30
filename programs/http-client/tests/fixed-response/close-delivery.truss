@@ -1,0 +1,90 @@
+const ClosedOutputFailure: UInt8 = 7
+
+record CloseDelivery {
+    delivered: UnsignedWord, committed: UnsignedWord, status: UInt8,
+}
+
+function close_delivery_by_offers(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    request: FixedDeliveryRequest, report: UInt8) -> CloseDelivery
+    effects { read(output), write(output), read(wire), read(widths) }
+    requires request.origin <= wire.len and wire.len - request.origin <= output.len
+    requires report <= FailedReport
+    ensures result.committed <= result.delivered and result.delivered <= request.declared
+        and result.delivered <= wire.len - request.origin and result.delivered <= request.acceptance
+        and (if result.status == ClosedOutputFailure {
+            result.delivered == request.acceptance and result.delivered < request.declared
+                and result.delivered < wire.len - request.origin
+        } else {
+            result.delivered == result.committed
+                and (if result.status == FixedLimit {
+                    result.delivered == request.declared and result.delivered < wire.len - request.origin
+                } else {
+                    result.delivered == wire.len - request.origin
+                        and (if report == EofReport { result.status == FixedComplete }
+                            else { if report == TimeoutReport { result.status == FixedTimedOut }
+                                else { result.status == FixedNetworkFailure } })
+                })
+        })
+    and same_bytes(output, 0, wire, request.origin, result.delivered)
+    and same_bytes(output, result.delivered, old(output), result.delivered, output.len - result.delivered)
+    terminates
+{
+    let part = fixed_delivery_by_offers(output, wire, widths, request)
+    let status = if part.output_failed { ClosedOutputFailure }
+        else if part.delivered < wire.len - request.origin { FixedLimit }
+        else if report == EofReport { FixedComplete }
+        else if report == TimeoutReport { FixedTimedOut }
+        else { FixedNetworkFailure }
+    CloseDelivery { delivered: part.delivered, committed: part.committed, status: status }
+}
+
+function compare_close_delivery() -> Bool {
+    let full = "headABCDEF"
+    let limited = "headABCD"
+    let mutable output: [UInt8; 8] = [142; 8]
+    let widths: [UnsignedWord; 3] = [2, 3, 7]
+    let request = FixedDeliveryRequest { origin: 4, declared: 4, acceptance: 8 }
+    let limit = close_delivery_by_offers(&mutable output, &full, &widths, request, EofReport)
+    if limit.status != FixedLimit or limit.committed != 4 or limit.delivered != 4 or output[4] != 142 { return false }
+    let done = close_delivery_by_offers(&mutable output, &limited, &widths, request, EofReport)
+    if done.status != FixedComplete or done.committed != 4 or done.delivered != 4 { return false }
+    let timed_out = close_delivery_by_offers(&mutable output, &limited, &widths, request, TimeoutReport)
+    if timed_out.status != FixedTimedOut or timed_out.delivered != 4 { return false }
+    let failed = close_delivery_by_offers(&mutable output, &limited, &widths, request, FailedReport)
+    if failed.status != FixedNetworkFailure or failed.delivered != 4 { return false }
+    if output[0] != 'A' or output[1] != 'B' or output[2] != 'C' or output[3] != 'D' or output[4] != 142 { return false }
+    let short = close_delivery_by_offers(&mutable output, &full, &widths,
+        FixedDeliveryRequest { origin: 4, declared: 4, acceptance: 3 }, TimeoutReport)
+    if short.status != ClosedOutputFailure or short.delivered != 3 or short.committed != 2 { return false }
+    let zero = close_delivery_by_offers(&mutable output, &limited, &widths,
+        FixedDeliveryRequest { origin: 4, declared: 0, acceptance: 8 }, EofReport)
+    zero.status == FixedLimit and zero.delivered == 0 and zero.committed == 0
+}
+
+function compare_close_native_case(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    limit: UnsignedWord, report: UInt8, expected: UInt8) -> Bool imports X = Bytes
+    effects { read(wire), read(widths) }
+{
+    if wire.len > 64 or report > FailedReport { return false }
+    let mutable proved: [UInt8; 64] = [142; 64]
+    let mutable native: [UInt8; 64] = [142; 64]
+    let head = first_head_in_window(wire, 64, report)
+    if head.status != FixedComplete { return false }
+    let a = close_delivery_by_offers(&mutable proved, wire, widths,
+        FixedDeliveryRequest { origin: head.end, declared: limit, acceptance: 64 }, report)
+    let b = read_native_body(&mutable native, wire, widths, 8, 64, limit, report, true)
+    a.status == expected and b.status == expected and b.head_end == head.end
+        and a.delivered == b.delivered and b.end == head.end + a.committed
+        and X.matching_prefix(&proved, 0, &native) == native.len
+}
+
+function compare_close_native_cases() -> Bool {
+    let full = "HTTP/1.0 200 OK\r\n\r\nABCDEF"
+    let exact = "HTTP/1.0 200 OK\r\n\r\nABCD"
+    let widths: [UnsignedWord; 5] = [1, 2, 3, 4, 5]
+    compare_close_native_case(&full, &widths, 4, EofReport, FixedLimit)
+        and compare_close_native_case(&exact, &widths, 4, EofReport, FixedComplete)
+        and compare_close_native_case(&exact, &widths, 4, TimeoutReport, FixedTimedOut)
+        and compare_close_native_case(&exact, &widths, 4, FailedReport, FixedNetworkFailure)
+        and compare_close_native_case(&exact, &widths, 0, EofReport, FixedLimit)
+}

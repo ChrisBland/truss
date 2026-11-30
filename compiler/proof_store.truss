@@ -1,0 +1,470 @@
+// Copyright Bret Taylor
+
+// Whole-program receipts use a growable workspace. Individual certificates
+// and wire chunks retain the existing bounded replay rules.
+const PROOF_CACHE_ENTRY_CAPACITY: UnsignedWord =
+PROOF_CACHE_ENTRY_HEADER + 4 + 37 * LINEAR_MAX_STEPS
+const PROOF_CACHE_SMALL_ENTRY_BYTES: UnsignedWord = 4096
+const PROOF_STORE_COUNT: UnsignedWord = PROOF_ENGINE_CACHE_START + 1
+const PROOF_STORE_BYTES: UnsignedWord = PROOF_ENGINE_CACHE_START + 2
+const PROOF_STORE_REUSED: UnsignedWord = PROOF_ENGINE_CACHE_START + 3
+const PROOF_STORE_NEXT: UnsignedWord = PROOF_ENGINE_CACHE_START + 4
+const PROOF_STORE_EXHAUSTED: UnsignedWord = PROOF_ENGINE_CACHE_START + 5
+const PROOF_STORE_INDEX: UnsignedWord = PROOF_ENGINE_CACHE_START + 6
+const PROOF_STORE_INDEX_CAPACITY: UnsignedWord = PROOF_ENGINE_CACHE_START + 7
+const PROOF_STORE_HASH: UnsignedWord = PROOF_ENGINE_CACHE_START + 8
+const PROOF_STORE_HASH_CAPACITY: UnsignedWord = PROOF_ENGINE_CACHE_START + 9
+const PROOF_STORE_DATA: UnsignedWord = PROOF_ENGINE_CACHE_START + 10
+const PROOF_STORE_DATA_CAPACITY: UnsignedWord = PROOF_ENGINE_CACHE_START + 11
+const PROOF_STORE_CANDIDATE_BASE: UnsignedWord = PROOF_ENGINE_CACHE_START + 12
+const PROOF_STORE_CANDIDATE_CAPACITY: UnsignedWord = PROOF_ENGINE_CACHE_START + 13
+const PROOF_STORE_BYTE_CAPACITY: UnsignedWord = PROOF_ENGINE_CACHE_START + 14
+const PROOF_CACHE_BUNDLE_HEADER: UnsignedWord = 16
+const PROOF_STORE_UNUSED_SEED: UnsignedWord = 9223372036854775808
+
+record ProofStoreLookup { index: UnsignedWord, exact: Bool }
+record ProofStoreChunk { end: UnsignedWord, bytes: UnsignedWord, steps: UnsignedWord }
+
+function proof_engine_words(candidates: UnsignedWord, bytes: UnsignedWord) -> UnsignedWord {
+    let proof_work = if bytes != 0 { PROOF_CACHE_WORK_WORDS } else { 0 }
+    let maximum = WORKSPACE_MAX_WORDS - proof_work
+    if bytes > STORAGE_MAP_LIMIT or candidates > (maximum - PROOF_ENGINE_WORDS) / 2 { return 0 }
+    let entries = bytes / (PROOF_CACHE_ENTRY_HEADER + 5)
+    let prefix = PROOF_ENGINE_WORDS + 2 * candidates
+    if entries > (maximum - prefix) / 3 { return 0 }
+    let data = prefix + 3 * entries
+    let words = (bytes + 7) / 8
+    if words > maximum - data or entries > maximum - data - words { return 0 }
+    data + words + entries + proof_work
+}
+
+function proof_engine_layout(engine: &mutable Slice<UnsignedWord>, candidates: UnsignedWord, bytes: UnsignedWord)
+    -> Bool effects { read(engine), write(engine) } {
+    let needed = proof_engine_words(candidates, bytes)
+    if needed == 0 or engine.len < needed { return false }
+    let entries = bytes / (PROOF_CACHE_ENTRY_HEADER + 5)
+    let index = PROOF_ENGINE_WORDS + 2 * candidates
+    engine[PROOF_STORE_CANDIDATE_BASE] = PROOF_ENGINE_WORDS
+    engine[PROOF_STORE_CANDIDATE_CAPACITY] = candidates
+    engine[PROOF_STORE_INDEX] = index
+    engine[PROOF_STORE_INDEX_CAPACITY] = entries
+    engine[PROOF_STORE_HASH] = index + entries
+    engine[PROOF_STORE_HASH_CAPACITY] = 2 * entries
+    engine[PROOF_STORE_DATA] = index + 3 * entries
+    engine[PROOF_STORE_DATA_CAPACITY] = (bytes + 7) / 8 + entries
+    engine[PROOF_STORE_BYTE_CAPACITY] = bytes
+    true
+}
+
+function proof_store_key_order(engine: &Slice<UnsignedWord>, at: UnsignedWord, key: &Slice<UInt8>)
+    -> UnsignedWord effects { read(engine), read(key) } {
+    let mutable byte: UnsignedWord = 0
+    while byte < 32 {
+        let left = shift_right(engine[at + byte / 8], 8 * (byte modulo 8)) modulo 256
+        let right = UnsignedWord(key[byte])
+        if left < right { return 1 }
+        if left > right { return 2 }
+        byte = byte + 1
+    }
+    0
+}
+
+function proof_store_entry_order(engine: &Slice<UnsignedWord>, left: UnsignedWord, right: UnsignedWord)
+    -> UnsignedWord effects { read(engine) } {
+    let mutable byte: UnsignedWord = 0
+    while byte < 32 {
+        let a = shift_right(engine[left + byte / 8], 8 * (byte modulo 8)) modulo 256
+        let b = shift_right(engine[right + byte / 8], 8 * (byte modulo 8)) modulo 256
+        if a < b { return 1 }
+        if a > b { return 2 }
+        byte = byte + 1
+    }
+    0
+}
+
+function proof_store_hash(key: &Slice<UInt8>) -> UnsignedWord effects { read(key) } {
+    let mutable hash: UnsignedWord = 14695981039346656037
+    let mutable byte: UnsignedWord = 0
+    while byte < 32 {
+        hash = wrapping_multiply(bitwise_xor(hash, UnsignedWord(key[byte])), 1099511628211)
+        byte = byte + 1
+    }
+    hash
+}
+
+// A bucket contains the stable offset of an entry, independent of its position
+// in the vector later sorted for deterministic publication.
+function proof_store_lookup(engine: &Slice<UnsignedWord>, key: &Slice<UInt8>)
+    -> ProofStoreLookup effects { read(engine), read(key) } {
+    let capacity = engine[PROOF_STORE_HASH_CAPACITY]
+    if capacity == 0 { return ProofStoreLookup { index: 0, exact: false } }
+    let mutable index = proof_store_hash(key) modulo capacity
+    let mutable examined: UnsignedWord = 0
+    while examined < capacity {
+        let at = engine[engine[PROOF_STORE_HASH] + index]
+        if at == 0 { return ProofStoreLookup { index: index, exact: false } }
+        if proof_store_key_order(engine, at, key) == 0 {
+            return ProofStoreLookup { index: index, exact: true }
+        }
+        index = if index + 1 == capacity { 0 } else { index + 1 }
+        examined = examined + 1
+    }
+    ProofStoreLookup { index: capacity, exact: false }
+}
+
+function proof_store_copy_in(engine: &mutable Slice<UnsignedWord>, at: UnsignedWord, entry: &Slice<UInt8>)
+    -> () effects { write(engine), read(entry) } {
+    let mutable cursor: UnsignedWord = 0
+    while cursor < entry.len {
+        let remaining = entry.len - cursor
+        let width = if remaining < 8 { remaining } else { 8 }
+        engine[at + cursor / 8] = proof_cache_read_word(entry, cursor, width)
+        cursor = cursor + width
+    }
+}
+
+function proof_store_copy_out(engine: &Slice<UnsignedWord>, at: UnsignedWord, output: &mutable Slice<UInt8>)
+    -> () effects { read(engine), write(output) } {
+    let mutable cursor: UnsignedWord = 0
+    while cursor < output.len {
+        let remaining = output.len - cursor
+        let width = if remaining < 8 { remaining } else { 8 }
+        proof_cache_write_word(output, cursor, width, engine[at + cursor / 8])
+        cursor = cursor + width
+    }
+}
+
+function proof_store_valid_entry(entry: &Slice<UInt8>) -> Bool effects { read(entry) } {
+    if entry.len < PROOF_CACHE_ENTRY_HEADER + 5 or entry.len > PROOF_CACHE_ENTRY_CAPACITY { return false }
+    let steps = proof_cache_read_word(entry, PROOF_CACHE_ENTRY_HEADER, 4)
+    proof_cache_read_word(entry, 32, 4) == entry.len - PROOF_CACHE_ENTRY_HEADER
+        and steps > 0 and steps <= LINEAR_MAX_STEPS
+}
+
+function proof_store_insert(engine: &mutable Slice<UnsignedWord>, entry: &Slice<UInt8>, bucket: UnsignedWord)
+    -> Bool effects { read(engine), write(engine), read(entry) } {
+    if proof_store_valid_entry(entry) == false { return false }
+    let count = engine[PROOF_STORE_COUNT]
+    let bytes = engine[PROOF_STORE_BYTES]
+    let next = engine[PROOF_STORE_NEXT]
+    let words = (entry.len + 7) / 8
+    if count >= engine[PROOF_STORE_INDEX_CAPACITY] or bucket >= engine[PROOF_STORE_HASH_CAPACITY]
+        or bytes > engine[PROOF_STORE_BYTE_CAPACITY] or entry.len > engine[PROOF_STORE_BYTE_CAPACITY] - bytes
+        or next > engine[PROOF_STORE_DATA_CAPACITY] or words > engine[PROOF_STORE_DATA_CAPACITY] - next
+    { return false }
+    let slot = engine[PROOF_STORE_HASH] + bucket
+    if engine[slot] != 0 { return false }
+    let at = engine[PROOF_STORE_DATA] + next
+    proof_store_copy_in(engine, at, entry)
+    engine[engine[PROOF_STORE_INDEX] + count] = at
+    engine[slot] = at
+    engine[PROOF_STORE_COUNT] = count + 1
+    engine[PROOF_STORE_BYTES] = bytes + entry.len
+    engine[PROOF_STORE_NEXT] = next + words
+    true
+}
+
+function proof_store_entry_length(engine: &Slice<UnsignedWord>, at: UnsignedWord)
+    -> UnsignedWord effects { read(engine) } {
+    PROOF_CACHE_ENTRY_HEADER + engine[at + 4] modulo 4294967296
+}
+
+function proof_store_import_chunk(
+    input: &Slice<UInt8>, engine: &mutable Slice<UnsignedWord>,
+)
+    -> Bool effects { read(input), read(engine), write(engine) } {
+    let key: [UInt8; 32] = [0; 32]
+    let checked = proof_cache_inspect(input, input.len, &key)
+    if checked.status == 2 { return false }
+    let mutable cursor = PROOF_CACHE_HEADER
+    let mutable index: UnsignedWord = 0
+    while index < checked.entries {
+        let range = proof_cache_decode_entry(input, input.len, cursor)
+        if range.valid == false { return false }
+        let end = range.start + range.length
+        let count = engine[PROOF_STORE_COUNT]
+        if count != 0 {
+            let previous = engine[engine[PROOF_STORE_INDEX] + count - 1]
+            if proof_store_key_order(&engine, previous, &input[cursor..end]) != 1 { return false }
+        }
+        let found = proof_store_lookup(&engine, &input[cursor..end])
+        if found.exact or proof_store_insert(engine, &input[cursor..end], found.index) == false { return false }
+        cursor = end
+        index = index + 1
+    }
+    cursor == input.len
+}
+
+function proof_engine_cache_import(
+    input: &Slice<UInt8>, mode: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+)
+    -> Bool effects { read(input), read(engine), write(engine) } {
+    if proof_engine_cache_init(engine, mode) == false { return false }
+    if mode != PROOF_ENGINE_CACHE_REPLAY_ONLY and mode != PROOF_ENGINE_CACHE_SEEDED
+        and mode != PROOF_ENGINE_CACHE_SEEDED_CHECK { return true }
+    if proof_store_import_receipt(input, engine) == false { return false }
+    if mode != PROOF_ENGINE_CACHE_REPLAY_ONLY { proof_store_mark_seeds(engine, 0) }
+    true
+}
+
+function proof_engine_cache_init(engine: &mutable Slice<UnsignedWord>, mode: UnsignedWord)
+    -> Bool effects { read(engine), write(engine) } {
+    if engine.len < PROOF_ENGINE_WORDS
+        or mode > PROOF_ENGINE_CACHE_SEEDED and mode != PROOF_ENGINE_CACHE_SEEDED_CHECK { return false }
+    engine[PROOF_ENGINE_CACHE_START] = mode
+    engine[PROOF_STORE_COUNT] = 0
+    engine[PROOF_STORE_BYTES] = PROOF_CACHE_HEADER
+    engine[PROOF_STORE_REUSED] = 0
+    engine[PROOF_STORE_NEXT] = 0
+    engine[PROOF_STORE_EXHAUSTED] = 0
+    true
+}
+
+function proof_store_import_receipt(
+    input: &Slice<UInt8>, engine: &mutable Slice<UnsignedWord>,
+)
+    -> Bool effects { read(input), read(engine), write(engine) } {
+    let wire_version = proof_cache_version(input)
+    if wire_version == 1 { return proof_store_import_chunk(input, engine) }
+    if wire_version != 2 or input.len < PROOF_CACHE_BUNDLE_HEADER { return false }
+    let chunks = proof_cache_read_word(input, 8, 8)
+    if chunks == 0 or chunks > (input.len - PROOF_CACHE_BUNDLE_HEADER) / (8 + PROOF_CACHE_HEADER) { return false }
+    let mutable cursor = PROOF_CACHE_BUNDLE_HEADER
+    let mutable chunk: UnsignedWord = 0
+    while chunk < chunks {
+        if cursor > input.len or input.len - cursor < 8 { return false }
+        let length = proof_cache_read_word(input, cursor, 8)
+        cursor = cursor + 8
+        if length < PROOF_CACHE_HEADER or length > input.len - cursor { return false }
+        let before = engine[PROOF_STORE_COUNT]
+        if proof_store_import_chunk(&input[cursor..cursor + length], engine) == false
+            or engine[PROOF_STORE_COUNT] == before { return false }
+        cursor = cursor + length
+        chunk = chunk + 1
+    }
+    cursor == input.len
+}
+
+// The high bit is unused by the bounded step count in the packed entry.
+// A candidate earns its place in the published receipt when the ordinary
+// checker asks for its key and checks its arithmetic.
+function proof_store_mark_seeds(engine: &mutable Slice<UnsignedWord>, first: UnsignedWord)
+    -> () effects { read(engine), write(engine) } {
+    let base = engine[PROOF_STORE_INDEX]
+    let count = engine[PROOF_STORE_COUNT]
+    let mutable index = first
+    while index < count {
+        let meta = engine[base + index] + 4
+        engine[meta] = bitwise_or(engine[meta], PROOF_STORE_UNUSED_SEED)
+        index = index + 1
+    }
+}
+
+function proof_store_observe_seed(engine: &mutable Slice<UnsignedWord>, bucket: UnsignedWord)
+    -> () effects { read(engine), write(engine) } {
+    let meta = engine[engine[PROOF_STORE_HASH] + bucket] + 4
+    if engine[meta] >= PROOF_STORE_UNUSED_SEED {
+        engine[meta] = engine[meta] - PROOF_STORE_UNUSED_SEED
+        engine[PROOF_STORE_REUSED] = engine[PROOF_STORE_REUSED] + 1
+    }
+}
+
+function proof_store_retain_observed(engine: &mutable Slice<UnsignedWord>)
+    -> () effects { read(engine), write(engine) } {
+    let base = engine[PROOF_STORE_INDEX]
+    let count = engine[PROOF_STORE_COUNT]
+    let mutable first: UnsignedWord = 0
+    let mutable retained: UnsignedWord = 0
+    while first < count {
+        let entry = engine[base + first]
+        if engine[entry + 4] < PROOF_STORE_UNUSED_SEED {
+            engine[base + retained] = entry
+            retained = retained + 1
+        };
+        first = first + 1
+    }
+    engine[PROOF_STORE_COUNT] = retained
+}
+
+function proof_store_sift(engine: &mutable Slice<UnsignedWord>, root: UnsignedWord, end: UnsignedWord)
+    -> () effects { read(engine), write(engine) } {
+    let base = engine[PROOF_STORE_INDEX]
+    let mutable parent = root
+    while parent < end / 2 {
+        let mutable child = 2 * parent + 1
+        if child + 1 < end and proof_store_entry_order(&engine, engine[base + child], engine[base + child + 1]) == 1 {
+            child = child + 1
+        }
+        if proof_store_entry_order(&engine, engine[base + parent], engine[base + child]) != 1 { return }
+        let previous = engine[base + parent]
+        engine[base + parent] = engine[base + child]
+        engine[base + child] = previous
+        parent = child
+    }
+}
+
+function proof_store_sort(engine: &mutable Slice<UnsignedWord>) -> () effects { read(engine), write(engine) } {
+    let count = engine[PROOF_STORE_COUNT]
+    let base = engine[PROOF_STORE_INDEX]
+    let mutable parent = count / 2
+    while parent != 0 {
+        parent = parent - 1
+        proof_store_sift(engine, parent, count)
+    }
+    let mutable end = count
+    while end > 1 {
+        end = end - 1
+        let previous = engine[base]
+        engine[base] = engine[base + end]
+        engine[base + end] = previous
+        proof_store_sift(engine, 0, end)
+    }
+}
+
+function proof_store_chunk(engine: &Slice<UnsignedWord>, first: UnsignedWord) -> ProofStoreChunk
+    effects { read(engine) } {
+    let count = engine[PROOF_STORE_COUNT]
+    let mutable index = first
+    let mutable bytes = PROOF_CACHE_HEADER
+    let mutable steps: UnsignedWord = 0
+    while index < count and index - first < PROOF_CACHE_MAX_ENTRIES {
+        let entry = engine[engine[PROOF_STORE_INDEX] + index]
+        let length = proof_store_entry_length(engine, entry)
+        let added_steps = engine[entry + 4] / 4294967296
+        if length > PROOF_CACHE_MAX_BYTES - bytes or added_steps > PROOF_CACHE_MAX_TOTAL_STEPS - steps {
+            return ProofStoreChunk { end: index, bytes: bytes, steps: steps }
+        }
+        bytes = bytes + length
+        steps = steps + added_steps
+        index = index + 1
+    }
+    ProofStoreChunk { end: index, bytes: bytes, steps: steps }
+}
+
+function proof_store_write_chunk(engine: &Slice<UnsignedWord>, first: UnsignedWord, chunk: &ProofStoreChunk,
+    output: &mutable Slice<UInt8>,
+) -> Bool effects { read(engine), read(chunk), write(output) } {
+    if output.len != chunk.bytes or proof_cache_initialize(output) == 0 { return false }
+    proof_cache_write_word(output, 8, 4, chunk.end - first)
+    let mutable cursor = PROOF_CACHE_HEADER
+    let mutable index = first
+    while index < chunk.end {
+        let entry = engine[engine[PROOF_STORE_INDEX] + index]
+        let length = proof_store_entry_length(engine, entry)
+        if length > output.len - cursor { return false }
+        proof_store_copy_out(engine, entry, &mutable output[cursor..cursor + length])
+        cursor = cursor + length
+        index = index + 1
+    }
+    cursor == output.len
+}
+
+function proof_engine_cache_export(engine: &mutable Slice<UnsignedWord>, output: &mutable Slice<UInt8>)
+    -> UnsignedWord effects { read(engine), write(engine), write(output) } {
+    if engine[PROOF_STORE_EXHAUSTED] != 0 { return 0 }
+    proof_store_sort(engine)
+    let count = engine[PROOF_STORE_COUNT]
+    let first = proof_store_chunk(&engine, 0)
+    if first.end == count {
+        if first.bytes > output.len { engine[PROOF_STORE_EXHAUSTED] = 1; return 0 }
+        if proof_store_write_chunk(&engine, 0, &first, &mutable output[0..first.bytes]) { return first.bytes }
+        return 0
+    }
+    let mutable chunks: UnsignedWord = 0
+    let mutable used = PROOF_CACHE_BUNDLE_HEADER
+    let mutable index: UnsignedWord = 0
+    while index < count {
+        let chunk = proof_store_chunk(&engine, index)
+        if chunk.end == index or used > output.len or output.len - used < 8
+            or chunk.bytes > output.len - used - 8 {
+            engine[PROOF_STORE_EXHAUSTED] = 1
+            return 0
+        }
+        used = used + 8 + chunk.bytes
+        index = chunk.end
+        chunks = chunks + 1
+    }
+    if proof_cache_initialize(output) == 0 { return 0 }
+    output[5] = 2
+    proof_cache_write_word(output, 8, 8, chunks)
+    let mutable cursor = PROOF_CACHE_BUNDLE_HEADER
+    index = 0
+    while index < count {
+        let chunk = proof_store_chunk(&engine, index)
+        proof_cache_write_word(output, cursor, 8, chunk.bytes)
+        cursor = cursor + 8
+        if proof_store_write_chunk(&engine, index, &chunk, &mutable output[cursor..cursor + chunk.bytes]) == false { return 0 }
+        cursor = cursor + chunk.bytes
+        index = chunk.end
+    }
+    if cursor == used { used } else { 0 }
+}
+
+// Replay only the requested entry. Import validates every chunk and its key
+// boundaries before the table is made available to obligation lookup.
+function proof_store_replay(matrix: &Slice<UnsignedWord>, order: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    engine: &Slice<UnsignedWord>, index: UnsignedWord,
+) -> Bool effects { read(matrix), read(order), read(engine) } {
+    if index >= engine[PROOF_STORE_HASH_CAPACITY] { return false }
+    let at = engine[engine[PROOF_STORE_HASH] + index]
+    if at == 0 { return false }
+    let length = proof_store_entry_length(engine, at)
+    if length > PROOF_CACHE_ENTRY_CAPACITY { return false }
+    if length <= PROOF_CACHE_SMALL_ENTRY_BYTES {
+        let mutable bytes: [UInt8; PROOF_CACHE_SMALL_ENTRY_BYTES] = [0; PROOF_CACHE_SMALL_ENTRY_BYTES]
+        return proof_store_replay_entry(matrix, order, symbols, engine, at, &mutable bytes[0..length])
+    }
+    let mutable bytes: [UInt8; PROOF_CACHE_ENTRY_CAPACITY] = [0; PROOF_CACHE_ENTRY_CAPACITY]
+    proof_store_replay_entry(matrix, order, symbols, engine, at, &mutable bytes[0..length])
+}
+
+function proof_store_replay_entry(matrix: &Slice<UnsignedWord>, order: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    engine: &Slice<UnsignedWord>, at: UnsignedWord, bytes: &mutable Slice<UInt8>,
+) -> Bool effects { read(matrix), read(order), read(engine), read(bytes), write(bytes) } {
+    proof_store_copy_out(engine, at, bytes)
+    let packed = engine[at + 4]
+    let steps = bitwise_and(packed, PROOF_STORE_UNUSED_SEED - 1) / 4294967296
+    if packed >= PROOF_STORE_UNUSED_SEED {
+        // Reconstruct the wire count while the seed remains unobserved.
+        proof_cache_write_word(bytes, PROOF_CACHE_ENTRY_HEADER, 4, steps)
+    }
+    let entry = ProofCacheEntry {
+        offset: 0, length: bytes.len - PROOF_CACHE_ENTRY_HEADER, steps: steps,
+        entries: 1, total_steps: steps, status: 1,
+    }
+    proof_cache_verify_entry(matrix, order, symbols, &bytes, &entry)
+}
+
+const PROOF_CACHE_SMALL_COLLECT_BYTES: UnsignedWord = 16384
+
+// Zero means no wire entry could be derived, one means retained evidence or
+// retryable capacity exhaustion, and two means rejected serialization.
+function proof_store_collect(matrix: &Slice<UnsignedWord>, order: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    digest: &Slice<UInt8>, engine: &mutable Slice<UnsignedWord>, index: UnsignedWord,
+) -> UInt8 effects { read(matrix), read(order), read(digest), read(engine), write(engine) } {
+    if digest.len != 32 { return 0 }
+    let mutable certificate: [UnsignedWord; LINEAR_CERTIFICATE_WORDS] = [0; LINEAR_CERTIFICATE_WORDS]
+    let derivation = proof_cache_derive_canonical(matrix, order, symbols, &mutable certificate)
+    if derivation.status != 1 { return 0 }
+    let maximum_bytes = PROOF_CACHE_ENTRY_HEADER + 4 + 37 * derivation.steps
+    if maximum_bytes <= PROOF_CACHE_SMALL_COLLECT_BYTES {
+        let mutable entry: [UInt8; PROOF_CACHE_SMALL_COLLECT_BYTES] = [0; PROOF_CACHE_SMALL_COLLECT_BYTES]
+        return proof_store_collect_certificate(matrix, order, symbols, digest, &certificate, engine, index, &mutable entry)
+    }
+    let mutable entry: [UInt8; PROOF_CACHE_ENTRY_CAPACITY] = [0; PROOF_CACHE_ENTRY_CAPACITY]
+    proof_store_collect_certificate(matrix, order, symbols, digest, &certificate, engine, index, &mutable entry)
+}
+
+function proof_store_collect_certificate(
+    matrix: &Slice<UnsignedWord>, order: &Slice<UnsignedWord>, symbols: UnsignedWord, digest: &Slice<UInt8>,
+    certificate: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>, index: UnsignedWord, entry: &mutable Slice<UInt8>,
+) -> UInt8 effects { read(matrix), read(order), read(digest), read(certificate), read(engine), write(engine), read(entry), write(entry) } {
+    let length = match proof_cache_encode_canonical(matrix, order, symbols, digest, certificate, entry) {
+        Verified(size) => size,
+        Rejected => { return 2 },
+        Unavailable => { return 0 },
+    }
+    if proof_store_valid_entry(&entry[0..length]) == false { return 2 }
+    if proof_store_insert(engine, &entry[0..length], index) == false { engine[PROOF_STORE_EXHAUSTED] = 1 }
+    1
+}

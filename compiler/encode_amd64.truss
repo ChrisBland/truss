@@ -1,0 +1,333 @@
+// Copyright Bret Taylor
+
+// Lower the checked, proof-erased native operation stream to a Linux amd64 ELF.
+// Private local calls and audited host thunks use separate calling conventions.
+record Amd64ProgramSize {
+    code: UnsignedWord,
+    entries: UnsignedWord,
+    function_slots: UnsignedWord,
+    calls: UnsignedWord,
+    label_slots: UnsignedWord,
+    branches: UnsignedWord,
+}
+
+function amd64_profile_slots(profile: UnsignedWord) -> UnsignedWord {
+    if native_elf_tls_profile(profile) { return AMD64_TLS_SLOTS }
+    if profile != 0 { return AMD64_SQLITE_EXTENDED_SLOTS }
+    AMD64_HOST_SLOTS
+}
+
+function amd64_measure(words: &Slice<UnsignedWord>, length: UnsignedWord) -> Amd64ProgramSize effects { read(words) } {
+    let mutable hosts: [UInt8; AMD64_HOST_SLOTS] = [0; AMD64_HOST_SLOTS]
+    amd64_measure_host(words, length, &mutable hosts, 0)
+}
+
+function amd64_measure_host(words: &Slice<UnsignedWord>, length: UnsignedWord, hosts: &mutable Slice<UInt8>, profile: UnsignedWord)
+    -> Amd64ProgramSize effects { read(words), write(hosts) } {
+    let invalid = Amd64ProgramSize { code: 0, entries: 0, function_slots: 0, calls: 0, label_slots: 0, branches: 0 }
+    let slots = amd64_profile_slots(profile)
+    if hosts.len != slots or length == 0 or length > words.len or length modulo 4 != 0 or words[0] != 1 {
+        return invalid
+    }
+    let mutable no_output: [UInt8; 1] = [0]
+    let mutable no_calls: [Amd64ElfCall; 1] = [Amd64ElfCall { offset: 0, target: 0 }]
+    let mutable out = Amd64Encoder { position: 0, writing: false, exhausted: false }
+    let mutable entries: UnsignedWord = 0
+    let mutable function_slots: UnsignedWord = 0
+    let mutable calls: UnsignedWord = 0
+    let mutable label_slots: UnsignedWord = 0
+    let mutable branches: UnsignedWord = 0
+    let mutable locals: UnsignedWord = 0
+    let mutable previous: UnsignedWord = 0
+    let mutable at: UnsignedWord = 0
+    while at < length {
+        let operation = words[at]
+        let first = words[at + 1]
+        let second = words[at + 2]
+        let third = words[at + 3]
+        if operation == 1 {
+            if at != 0 and previous != 2 and previous != 13 { return invalid }
+            if at != 0 and words[at - 4] == 7 { amd64_put(&mutable no_output, &mutable out, 2, AMD64_UD2) }
+            entries = entries + 1
+            locals = second
+        }
+        if operation == 10 { calls = calls + 1 }
+        if operation == 1 or operation == 10 {
+            if first >= AMD64_ELF_MAX_TEXT { return invalid }
+            if first >= function_slots { function_slots = first + 1 }
+        }
+        if operation == 7 or operation == 8 or operation == 9 or operation == 14 {
+            if first >= AMD64_ELF_MAX_TEXT { return invalid }
+            if first >= label_slots { label_slots = first + 1 }
+            if operation != 7 { branches = branches + 1 }
+        }
+        if amd64_host_record(operation) {
+            let host = amd64_host_site(words, at, profile)
+            if host.slot == 0 { return invalid }
+            hosts[host.slot] = 1
+            amd64_emit_host(&mutable no_output, &mutable out, &host, operation, first, second, third);
+            if out.exhausted { return invalid }
+            calls = calls + 1
+        } else if amd64_concurrency_operation(operation) {
+            // Managed native profiles use libc and have their own host ABI.
+            if profile != 0 or valid_native_operand(operation, first, second, third, locals) == false { return invalid }
+            let mutable sites = Amd64ConcurrencyCalls { functions: 0, next: 0 }
+            let operands = Amd64ConcurrencyOperands { operation: operation, first: first, second: second, third: third }
+            amd64_concurrency_emit(&mutable no_output, &mutable out, &mutable no_calls, &mutable sites, hosts, &operands)
+            calls = calls + sites.next
+        } else if amd64_emit_record(&mutable no_output, &mutable out, operation, first, second, third, locals) == false {
+            return invalid
+        }
+        if operation != 7 { previous = operation }
+        at = at + 4
+    }
+    if previous != 2 and previous != 13 { return invalid }
+    if words[length - 4] == 7 { amd64_put(&mutable no_output, &mutable out, 2, AMD64_UD2) }
+    if out.exhausted { return invalid }
+    Amd64ProgramSize { code: out.position, entries: entries, function_slots: function_slots,
+        calls: calls, label_slots: label_slots, branches: branches }
+
+}
+
+function workspace_amd64_calls(count: UnsignedWord) -> Result<Storage<Amd64ElfCall>, AllocationError>
+    imports Vector = Vec effects { host_io } {
+    let mutable calls = try Vector.with_capacity<Amd64ElfCall>(count)
+    while calls.len < count {
+        if initialize_next(calls, Amd64ElfCall { offset: 0, target: 0 }) == false {
+            release_storage(calls)
+            return Error(AllocationError.SizeOverflow)
+        }
+    }
+    Success(calls)
+}
+
+function amd64_encode(
+    words: &Slice<UnsignedWord>, code: &mutable Slice<UInt8>, entries: &mutable Slice<UnsignedWord>,
+    functions: &mutable Slice<UnsignedWord>, calls: &mutable Slice<Amd64ElfCall>,
+    labels: &mutable Slice<UnsignedWord>, branches: &mutable Slice<UnsignedWord>, host_starts: &Slice<UnsignedWord>,
+) -> Bool effects { read(words), write(code), write(entries), read(functions), write(functions),
+    read(calls), write(calls), read(labels), write(labels), read(branches), write(branches), read(host_starts) } {
+    // Called only after amd64_measure accepted this same operation stream.
+    let profile = if host_starts.len == AMD64_HOST_SLOTS { 0 } else { host_starts[0] }
+    let mutable no_hosts: [UInt8; 1] = [0]
+    let mutable at: UnsignedWord = 0
+    let mutable out = Amd64Encoder { position: 0, writing: true, exhausted: false }
+    let mutable entry: UnsignedWord = 0
+    let mutable sites = Amd64ConcurrencyCalls { functions: functions.len, next: 0 }
+    let mutable branch: UnsignedWord = 0
+    let mutable locals: UnsignedWord = 0
+    while at < words.len {
+        let operation = words[at]
+        let first = words[at + 1]
+        let second = words[at + 2]
+        let third = words[at + 3]
+        if operation == 1 {
+            // A terminal label can arise when both arms returned. Give it a
+            // trap destination inside its function rather than the next entry.
+            if at != 0 and words[at - 4] == 7 { amd64_put(code, &mutable out, 2, AMD64_UD2) }
+            if functions[first] != 0 { return false }
+            // Reserve zero for a wire function ID with no emitted definition.
+            functions[first] = out.position + 1
+            entries[entry] = out.position
+            entry = entry + 1
+            locals = second
+        }
+        if operation == 7 {
+            if labels[first] != 0 { return false }
+            labels[first] = out.position + 1
+        }
+        if operation == 8 or operation == 9 or operation == 14 {
+            branches[branch] = out.position + amd64_branch_displacement(operation)
+            branches[branch + 1] = first
+            branch = branch + 2
+        }
+        if operation == 10 {
+            let site = amd64_call(code, &mutable out, second, third)
+            calls[sites.next] = Amd64ElfCall { offset: site, target: first }
+            sites.next = sites.next + 1
+        } else if amd64_host_record(operation) {
+            let host = amd64_host_site(words, at, profile)
+            if host.slot == 0 or host_starts[host.slot] == FILE_FAILURE { return false }
+            let site = amd64_emit_host(code, &mutable out, &host, operation, first, second, third)
+            calls[sites.next] = Amd64ElfCall { offset: site, target: functions.len + host.slot }
+            sites.next = sites.next + 1
+        } else if amd64_concurrency_operation(operation) {
+            if amd64_concurrency_callback_operation(operation) and first >= functions.len { return false }
+            let operands = Amd64ConcurrencyOperands { operation: operation, first: first, second: second, third: third }
+            amd64_concurrency_emit(code, &mutable out, calls, &mutable sites, &mutable no_hosts, &operands)
+        } else if amd64_emit_record(code, &mutable out, operation, first, second, third, locals) == false { return false }
+        at = at + 4
+    }
+    if words[words.len - 4] == 7 { amd64_put(code, &mutable out, 2, AMD64_UD2) }
+    if out.exhausted or out.position != code.len or sites.next != calls.len
+        or branch != branches.len or functions[0] == 0 { return false }
+    if amd64_append_host_entries(entries, entry, code.len, host_starts, profile != 0) == false { return false }
+    let mutable call: UnsignedWord = 0
+    while call < calls.len {
+        let pending = calls[call]
+        let mutable address: UnsignedWord = 0
+        if pending.target < functions.len {
+            let target = functions[pending.target]
+            if target == 0 { return false }
+            address = target - 1
+        } else {
+            let offset = host_starts[pending.target - functions.len]
+            if offset == FILE_FAILURE { return false }
+            address = code.len + offset
+        }
+        calls[call] = Amd64ElfCall { offset: pending.offset, target: address }
+        call = call + 1
+    }
+    branch = 0
+    while branch < branches.len {
+        let site = branches[branch]
+        let target = labels[branches[branch + 1]]
+        if target == 0 or target - 1 >= code.len or site + 4 > code.len { return false }
+        elf_put(code, site, 4, amd64_elf_rel32(site + 4, target - 1))
+        branch = branch + 2
+    }
+    true
+}
+
+// Dynamic GOT destinations are ordered by symbol index, while logical
+// host slots are ordered by source binding. Append an ordered entry table.
+function amd64_append_host_entries(entries: &mutable Slice<UnsignedWord>, first: UnsignedWord,
+    code_bytes: UnsignedWord, starts: &Slice<UnsignedWord>, sort: Bool,
+) -> Bool effects { write(entries), read(starts) } {
+    let mutable entry = first
+    if sort == false {
+        let mutable position: UnsignedWord = 1
+        while position < starts.len {
+            let slot = amd64_host_link_slot(position)
+            if starts[slot] != FILE_FAILURE {
+                if entry == entries.len { return false }
+                entries[entry] = code_bytes + starts[slot]
+                entry = entry + 1
+            };
+            position = position + 1
+        }
+        return entry == entries.len
+    }
+    let mutable lower: UnsignedWord = 0
+    while entry < entries.len {
+        let mutable closest = FILE_FAILURE
+        let mutable slot: UnsignedWord = 1
+        while slot < starts.len {
+            let at = starts[slot]
+            if at >= lower and at < closest { closest = at };
+            slot = slot + 1
+        }
+        if closest == FILE_FAILURE { return false }
+        entries[entry] = code_bytes + closest
+        entry = entry + 1
+        lower = closest + 1
+    }
+    true
+}
+
+function amd64_build_error(message: &Slice<UInt8>) -> BuiltExecutable
+    imports Memory = Memory effects { host_io, read(message), write_stderr } {
+    compiler_error_text(message)
+    BuiltExecutable { image: Memory.reserve(0), length: 0 }
+}
+
+function amd64_unsupported_core() -> UInt8 effects { write_stderr } {
+    compiler_error_text(&"truss: unsupported checked core operation or ABI for Linux amd64\n")
+    5
+}
+
+function build_sized_amd64(words: &Slice<UnsignedWord>, length: UnsignedWord) -> BuiltExecutable
+    imports Memory = Memory effects { host_io, read(words), write_stderr } {
+    build_sized_amd64_profile(words, length, 0, &"")
+}
+
+function build_sized_amd64_profile(words: &Slice<UnsignedWord>, length: UnsignedWord,
+    profile: UnsignedWord, pins: &Slice<UInt8>,
+) -> BuiltExecutable imports Memory = Memory effects { host_io, read(words), read(pins), write_stderr } {
+    let slots = amd64_profile_slots(profile)
+    let mutable used: [UInt8; AMD64_SQLITE_EXTENDED_SLOTS] = [0; AMD64_SQLITE_EXTENDED_SLOTS]
+    let size = amd64_measure_host(words, length, &mutable used[0..slots], profile)
+    if size.code == 0 {
+        amd64_unsupported_core();
+        return BuiltExecutable { image: Memory.reserve(0), length: 0 }
+    }
+    let mutable host_starts: [UnsignedWord; AMD64_SQLITE_EXTENDED_SLOTS] = [0; AMD64_SQLITE_EXTENDED_SLOTS]
+    let thunk_bytes = if native_elf_tls_profile(profile) {
+        amd64_tls_plan(&used[0..slots], &mutable host_starts[0..slots], profile)
+    } else if profile != 0 {
+        amd64_sqlite_plan(&used[0..slots], &mutable host_starts[0..slots], profile)
+    } else { amd64_host_plan(&used[0..slots], &mutable host_starts[0..slots]) }
+    let capture_stack = amd64_host_capture_stack(&used[0..AMD64_HOST_SLOTS])
+    let capacity = if thunk_bytes == FILE_FAILURE { 0 }
+        else if native_elf_tls_profile(profile) {
+            let data = amd64_tls_data(size.code, thunk_bytes)
+            if data == 0 { 0 } else { data + ELF_DYNAMIC_PROBE_PAGE }
+        }
+        else if profile == NATIVE_ELF_SQLITE_CANDIDATE { ELF_DYNAMIC_PROBE_BYTES }
+        else if amd64_sqlite_symbol_count(profile) > 1 {
+            let data = amd64_sqlite_scoped_data(size.code, thunk_bytes)
+            if data == 0 { 0 } else { data + ELF_DYNAMIC_PROBE_PAGE }
+        }
+        else { amd64_elf_image_size(size.code, thunk_bytes, capture_stack) }
+    if capacity == 0 { return amd64_build_error(&"truss: invalid Linux amd64 host layout\n") }
+    let mutable entry_count = size.entries
+    let mutable slot: UnsignedWord = 1
+    while slot < slots {
+        if host_starts[slot] != FILE_FAILURE { entry_count = entry_count + 1 }
+        slot = slot + 1
+    }
+    let mutable code = Memory.reserve(size.code)
+    defer Memory.release(code)
+    if code.len != size.code { return amd64_build_error(&"truss: could not allocate Linux amd64 code\n") }
+    let mutable entries = match workspace_words(entry_count) {
+        Success(owner) => owner,
+        Error(_) => { return amd64_build_error(&"truss: could not allocate Linux amd64 entries\n") },
+    }
+    defer release_storage(entries)
+    let mutable functions = match workspace_words(size.function_slots) {
+        Success(owner) => owner,
+        Error(_) => { return amd64_build_error(&"truss: could not allocate Linux amd64 function offsets\n") },
+    }
+    defer release_storage(functions)
+    let mutable calls = match workspace_amd64_calls(size.calls) {
+        Success(owner) => owner,
+        Error(_) => { return amd64_build_error(&"truss: could not allocate Linux amd64 call sites\n") },
+    }
+    defer release_storage(calls)
+    let mutable labels = match workspace_words(size.label_slots) {
+        Success(owner) => owner,
+        Error(_) => { return amd64_build_error(&"truss: could not allocate Linux amd64 labels\n") },
+    }
+    defer release_storage(labels)
+    let mutable branches = match workspace_words(2 * size.branches) {
+        Success(owner) => owner,
+        Error(_) => { return amd64_build_error(&"truss: could not allocate Linux amd64 branches\n") },
+    }
+    defer release_storage(branches)
+    if amd64_encode(&words[0..length], &mutable code, &mutable entries, &mutable functions, &mutable calls,
+        &mutable labels, &mutable branches, &host_starts[0..slots]) == false {
+        return amd64_build_error(&"truss: unresolved Linux amd64 function or branch target\n")
+    }
+    let mutable image = Memory.reserve(capacity)
+    if image.len != capacity { return BuiltExecutable { image: image, length: 0 } }
+    if profile != 0 {
+        let written = if native_elf_tls_profile(profile) {
+            elf_write_amd64_tls(&code, functions[0] - 1, &entries, &calls, &used[0..slots], pins, &mutable image, profile)
+        } else if profile == NATIVE_ELF_SQLITE_CANDIDATE {
+            elf_write_amd64_sqlite_probe(&code, functions[0] - 1, &entries, &calls,
+                &used[0..AMD64_HOST_SLOTS], pins, &mutable image)
+        } else {
+            elf_write_amd64_sqlite_scoped(&code, functions[0] - 1, &entries, &calls,
+                &used[0..slots], pins, &mutable image, profile)
+        }
+        return BuiltExecutable { image: image, length: written }
+    };
+    let mutable thunks = Memory.reserve(thunk_bytes)
+    defer Memory.release(thunks)
+    if thunks.len != thunk_bytes or amd64_host_write(&used[0..slots], &mutable thunks) != thunk_bytes {
+        return BuiltExecutable { image: image, length: 0 }
+    }
+    let written = amd64_elf_link(&code, functions[0] - 1, &thunks, capture_stack, &entries, &calls, &mutable image)
+    let verified = written == capacity and amd64_host_finalize_identity(&used[0..slots], &mutable image, written)
+    BuiltExecutable { image: image, length: if verified { written } else { 0 } }
+}

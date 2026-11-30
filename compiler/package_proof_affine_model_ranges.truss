@@ -1,0 +1,620 @@
+// Copyright Bret Taylor
+
+// Pointwise consequences of the affine interpreter's checked retained
+// ranges. These observations use the same logical epoch as model facts.
+record PackageModelRange {
+    origin: UnsignedWord, epoch: UnsignedWord, element: UnsignedWord,
+    start: UnsignedWord, length: UnsignedWord,
+}
+record PackageModelLane { view: UnsignedWord, selection: UnsignedWord }
+
+function package_model_get(world: &Slice<UnsignedWord>, frame: UnsignedWord, value: UnsignedWord)
+    -> ScopedLemmaNode effects { read(world) } {
+    let empty = ScopedLemmaNode { kind: 0, a: 0, b: 0, c: 0 }
+    if package_model_token(value) == false or value - PACKAGE_MODEL_TOKEN > world[frame + PACKAGE_MODEL_COUNT] { return empty }
+    let row = package_model_row(frame, value - PACKAGE_MODEL_TOKEN)
+    ScopedLemmaNode { kind: world[row], a: world[row + 1], b: world[row + 2], c: world[row + 3] }
+}
+
+function package_model_at_most(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, low: UnsignedWord, high: UnsignedWord) -> Bool
+    effects { read(rows), write(rows), read(world) } {
+    if low == 0 or high == 0 { return false }
+    let bound = package_affine_new_row(rows, symbols, high, low, true, proof_integer(0), false)
+    bound != 0 and package_affine_window_bound(rows, symbols, world, frame, bound)
+}
+
+// A runtime range rejection can use subtraction while the model uses
+// an equivalent sum. Check a retained premise and its residual separately.
+function package_model_readonly_implied(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, goal: UnsignedWord)
+    -> Bool effects { read(rows), write(rows), read(world) } {
+    if goal == 0 { return false }
+    let count = world[frame + 2]
+    let mutable i: UnsignedWord = 0
+    let checkpoint = rows[PACKAGE_AFFINE_COUNT]
+    while i < count {
+        let known = world[frame + PACKAGE_AFFINE_FACTS + i]
+        let remaining = package_affine_new_row(rows, symbols, goal, known, true, proof_integer(0), false)
+        let valid = remaining != 0 and (package_affine_implied(&rows, symbols, world, frame, remaining)
+                or package_affine_nonnegative_sum(&rows, symbols, world, frame, remaining))
+        rows[PACKAGE_AFFINE_COUNT] = checkpoint
+        if valid { return true }
+        i = i + 1
+    }
+    false
+}
+
+function package_model_affine_value(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, value: UnsignedWord, depth: UnsignedWord) -> UnsignedWord
+    effects { read(rows), write(rows), read(world) } {
+    if depth >= SCOPED_LEMMA_DEPTH { return 0 }
+    let node = package_model_get(world, frame, value)
+    if node.kind == PACKAGE_MODEL_VALUE { return node.a }
+    if node.kind == PROOF_LOGIC_SEQUENCE_LENGTH {
+        return package_model_range(rows, symbols, world, frame, node.a, depth + 1).length
+    }
+    if node.kind == PROOF_LOGIC_TYPED_TERM {
+        if portable_store_word(node.c) == false { return 0 }
+        let natural = package_model_affine_value(rows, symbols, world, frame, node.a, depth + 1)
+        let zero = package_affine_literal(rows, symbols, 0)
+        let upper = package_affine_literal(rows, symbols, proof_maximum(node.c))
+        if package_model_at_most(rows, symbols, world, frame, zero, natural)
+            and package_model_at_most(rows, symbols, world, frame, natural, upper) { return natural }
+        return 0
+    }
+    if node.kind == PROOF_LOGIC_SEQUENCE_READ and node.c >= PROOF_RECORD_FIELD_STRIDE {
+        return package_model_selected_record_cell(rows, symbols, world, frame, &node, depth + 1)
+    }
+    if node.kind == PROOF_LOGIC_SEQUENCE_READ and portable_store_word(node.c)
+        and (node.c != 8 and world[PACKAGE_AFFINE_WORD_ENTRY] != 0 or world[PACKAGE_AFFINE_READONLY_MODEL] != 0) {
+        return package_model_selected_word_cell(rows, symbols, world, frame, &node, depth + 1)
+    }
+    if node.kind == PROOF_LOGIC_WORD_REMAINDER
+        and (world[PACKAGE_AFFINE_WORD_ENTRY] != 0 or world[PACKAGE_AFFINE_READONLY_MODEL] != 0) {
+        let numerator = package_model_affine_value(rows, symbols, world, frame, node.a, depth + 1)
+        let divisor = package_model_affine_value(rows, symbols, world, frame, node.b, depth + 1)
+        let request = PackageAffineDivision { numerator: numerator, divisor: divisor, ty: node.c, modulo_result: true }
+        return package_affine_observed_remainder(rows, symbols, world, frame, &request, node.a)
+    }
+    if node.kind != 20 and node.kind != 21 { return 0 }
+    let left = package_model_affine_value(rows, symbols, world, frame, node.a, depth + 1)
+    let right = package_model_affine_value(rows, symbols, world, frame, node.b, depth + 1)
+    if left == 0 or right == 0 { return 0 }
+    package_affine_new_row(rows, symbols, left, right, node.kind == 21, proof_integer(0), false)
+}
+
+function package_model_range(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, sequence: UnsignedWord, depth: UnsignedWord) -> PackageModelRange
+    effects { read(rows), write(rows), read(world) } {
+    let invalid = PackageModelRange { origin: FILE_FAILURE, epoch: 0, element: 0, start: 0, length: 0 }
+    if depth >= SCOPED_LEMMA_DEPTH { return invalid }
+    let node = package_model_get(world, frame, sequence)
+    if node.kind == PROOF_LOGIC_SEQUENCE_VIEW {
+        let source = package_model_get(world, frame, node.a)
+        if source.kind != PACKAGE_MODEL_BACKING { return invalid }
+        let start = if node.b == 0 { package_affine_literal(rows, symbols, 0) } else { node.b }
+        return PackageModelRange { origin: source.a, epoch: source.b, element: source.c, start: start, length: node.c }
+    }
+    if node.kind != PROOF_LOGIC_SEQUENCE_SLICE { return invalid }
+    let source = package_model_range(rows, symbols, world, frame, node.a, depth + 1)
+    if source.length == 0 { return invalid }
+    let first = package_model_affine_value(rows, symbols, world, frame, node.b, depth + 1)
+    let end = package_model_affine_value(rows, symbols, world, frame, node.c, depth + 1)
+    let zero = package_affine_literal(rows, symbols, 0)
+    if package_model_at_most(rows, symbols, world, frame, zero, first) == false
+        or package_model_at_most(rows, symbols, world, frame, first, end) == false
+        or package_model_at_most(rows, symbols, world, frame, end, source.length) == false { return invalid }
+    let start = package_affine_new_row(rows, symbols, source.start, first, false, proof_integer(0), false)
+    let extent = package_affine_new_row(rows, symbols, end, first, true, proof_integer(0), false)
+    if start == 0 or extent == 0 { return invalid }
+    PackageModelRange { origin: source.origin, epoch: source.epoch, element: source.element, start: start, length: extent }
+}
+
+function package_model_window_origin(world: &Slice<UnsignedWord>, frame: UnsignedWord, range: &PackageModelRange)
+    -> UnsignedWord effects { read(world), read(range) } {
+    if range.origin >= PACKAGE_AFFINE_LOCAL_LIMIT { return FILE_FAILURE }
+    let current = world[frame + PACKAGE_MODEL_EPOCHS + range.origin]
+    if range.epoch == current { return range.origin }
+    if range.epoch == 0 and world[frame + PACKAGE_AFFINE_CALL_RETURN] == 0 {
+        return range.origin + PACKAGE_AFFINE_LOCAL_LIMIT
+    }
+    FILE_FAILURE
+}
+
+function package_model_ranges_agree(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, left: &PackageModelRange, right: &PackageModelRange,
+    count: UnsignedWord) -> Bool effects { read(rows), write(rows), read(world), read(left), read(right) } {
+    if count == 0 or left.element != right.element or left.origin >= PACKAGE_AFFINE_LOCAL_LIMIT
+        or right.origin >= PACKAGE_AFFINE_LOCAL_LIMIT { return false }
+    let zero = package_affine_literal(rows, symbols, 0)
+    if package_model_at_most(rows, symbols, world, frame, zero, count) == false
+        or package_model_at_most(rows, symbols, world, frame, count, left.length) == false
+        or package_model_at_most(rows, symbols, world, frame, count, right.length) == false { return false }
+    package_model_contents_agree(rows, symbols, world, frame, left, right, count)
+}
+
+function package_model_contents_agree(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, left: &PackageModelRange, right: &PackageModelRange,
+    count: UnsignedWord) -> Bool effects { read(rows), write(rows), read(world), read(left), read(right) } {
+    if count == 0 or left.element != right.element or left.origin >= PACKAGE_AFFINE_LOCAL_LIMIT
+        or right.origin >= PACKAGE_AFFINE_LOCAL_LIMIT { return false }
+    if left.origin == right.origin and package_affine_exact_equality(rows, symbols, world, frame, left.start, right.start) {
+        if left.epoch == right.epoch { return true }
+        if native_record_type(left.element) and ((left.epoch == 0 and right.epoch == 1) or (left.epoch == 1 and right.epoch == 0))
+            and world[frame + PACKAGE_MODEL_EPOCHS + left.origin] == 1 {
+            let changed = frame + PACKAGE_AFFINE_ABSTRACT_WRITE
+            if world[changed] != left.origin + 1 { return false }
+            let write = PackageAffineWriteRange { origin: left.origin, offset: world[changed + 1],
+                count: package_affine_literal(rows, symbols, 1) }
+            return package_affine_disjoint_range(rows, symbols, world, frame, &write, left.start, count)
+        }
+    }
+    if left.element != 8 { return false }
+    let a = package_model_window_origin(world, frame, left)
+    let b = package_model_window_origin(world, frame, right)
+    if a == FILE_FAILURE or b == FILE_FAILURE { return false }
+    let wanted = PackageAffineWindow { left_origin: a, left_offset: left.start,
+        right_origin: b, right_offset: right.start, count: count }
+    package_affine_window_known(rows, symbols, world, frame, &wanted)
+        or package_affine_composed_window(rows, symbols, world, frame, &wanted)
+        or package_affine_storage_contained_window(rows, symbols, world, frame, &wanted)
+}
+
+function package_model_scoped_point_slice(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, node: &ScopedLemmaNode)
+    -> PackageModelRange effects { read(rows), write(rows), read(world), read(node) } {
+    let invalid = PackageModelRange { origin: FILE_FAILURE, epoch: 0, element: 0, start: 0, length: 0 }
+    let view = package_model_range(rows, symbols, world, frame, node.a, 0)
+    if view.origin >= PACKAGE_AFFINE_LOCAL_LIMIT or native_record_type(view.element) == false
+        or world[package_affine_record_slice_meta(view.origin)] != view.element
+        or node.c < PROOF_RECORD_FIELD_STRIDE { return invalid }
+    let field = node.c / PROOF_RECORD_FIELD_STRIDE - 1
+    if field >= record_storage_width(view.element)
+        or world[package_affine_record_slice_meta(view.origin) + 1 + field] != node.c modulo PROOF_RECORD_FIELD_STRIDE {
+        return invalid
+    }
+    let index = package_model_affine_value(rows, symbols, world, frame, node.b, 0)
+    let zero = package_affine_literal(rows, symbols, 0)
+    let next = package_affine_new_row(rows, symbols, index, 0, false, proof_integer(1), false)
+    if index == 0 or next == 0 or package_model_at_most(rows, symbols, world, frame, zero, index) == false
+        or package_model_at_most(rows, symbols, world, frame, next, view.length) == false { return invalid }
+    let start = package_affine_new_row(rows, symbols, view.start, index, false, proof_integer(0), false)
+    PackageModelRange { origin: view.origin, epoch: view.epoch, element: view.element, start: start, length: 0 }
+}
+
+function package_model_scoped_point_equality(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, left: UnsignedWord, right: UnsignedWord)
+    -> Bool effects { read(rows), write(rows), read(world) } {
+    let a = package_model_get(world, frame, left)
+    let b = package_model_get(world, frame, right)
+    if a.kind != PROOF_LOGIC_SEQUENCE_READ or b.kind != a.kind or a.c != b.c { return false }
+    let first = package_model_scoped_point_slice(rows, symbols, world, frame, &a)
+    let second = package_model_scoped_point_slice(rows, symbols, world, frame, &b)
+    let size = package_affine_literal(rows, symbols, 1)
+    first.start != 0 and second.start != 0 and package_model_contents_agree(rows, symbols, world, frame, &first, &second, size)
+}
+
+function package_model_point_lane(world: &Slice<UnsignedWord>, frame: UnsignedWord, operand: UnsignedWord)
+    -> PackageModelLane effects { read(world) } {
+    let node = package_model_get(world, frame, operand)
+    let at = package_model_get(world, frame, node.b)
+    if node.kind != PROOF_LOGIC_SEQUENCE_READ or at.kind != PROOF_QUANTIFIED_INDEX or at.a != 0 {
+        return PackageModelLane { view: 0, selection: 0 }
+    }
+    PackageModelLane { view: node.a, selection: node.c }
+}
+
+function package_model_pointwise(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, value: UnsignedWord, count: UnsignedWord,
+    depth: UnsignedWord) -> Bool effects { read(rows), write(rows), read(world) } {
+    if depth >= SCOPED_LEMMA_DEPTH { return false }
+    let node = package_model_get(world, frame, value)
+    if node.kind == 40 {
+        return package_model_pointwise(rows, symbols, world, frame, node.a, count, depth + 1)
+            and package_model_pointwise(rows, symbols, world, frame, node.b, count, depth + 1)
+    }
+    if node.kind != 30 { return false }
+    let first = package_model_point_lane(world, frame, node.a)
+    let second = package_model_point_lane(world, frame, node.b)
+    if first.view == 0 or second.view == 0 or first.selection != second.selection { return false }
+    let left = package_model_range(rows, symbols, world, frame, first.view, depth + 1)
+    let right = package_model_range(rows, symbols, world, frame, second.view, depth + 1)
+    package_model_ranges_agree(rows, symbols, world, frame, &left, &right, count)
+}
+
+function package_model_range_consequence(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, value: UnsignedWord)
+    -> Bool effects { read(rows), write(rows), read(world) } {
+    let node = package_model_get(world, frame, value)
+    if node.kind == PROOF_LOGIC_SEQUENCE_EQUAL {
+        let left = package_model_range(rows, symbols, world, frame, node.a, 0)
+        let right = package_model_range(rows, symbols, world, frame, node.b, 0)
+        if left.length == 0 or right.length == 0 { return false }
+        return package_affine_exact_equality(rows, symbols, world, frame, left.length, right.length)
+            and package_model_ranges_agree(rows, symbols, world, frame, &left, &right, left.length)
+    }
+    if node.kind != PROOF_LOGIC_FORALL { return false }
+    let count = package_model_affine_value(rows, symbols, world, frame, node.a, 0)
+    let inner = package_model_get(world, frame, node.b)
+    let body = if inner.kind == PROOF_IF {
+        let guard = package_model_get(world, frame, inner.a)
+        let otherwise = package_model_get(world, frame, inner.c)
+        let coordinate = package_model_get(world, frame, guard.a)
+        if guard.kind != 32 or coordinate.kind != PROOF_QUANTIFIED_INDEX or coordinate.a != 0
+            or otherwise.kind != PROOF_TRUTH or otherwise.a != 1
+            or package_model_affine_value(rows, symbols, world, frame, guard.b, 0) == 0 { return false }
+        inner.b
+    } else { node.b }
+    package_model_pointwise(rows, symbols, world, frame, body, count, 0)
+}
+
+// Use an actual read observation or the exact checked single-cell write.
+// Typed/nested fields are selected by their nominal storage ordinal.
+function package_model_selected_word_cell(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, read: &ScopedLemmaNode, depth: UnsignedWord)
+    -> UnsignedWord effects { read(rows), write(rows), read(world), read(read) } {
+    if depth >= SCOPED_LEMMA_DEPTH { return 0 }
+    let view = package_model_range(rows, symbols, world, frame, read.a, depth + 1)
+    if view.origin >= PACKAGE_AFFINE_LOCAL_LIMIT or view.element != read.c { return 0 }
+    let readonly = world[PACKAGE_AFFINE_READONLY_MODEL] != 0 and view.epoch == 0
+        and world[frame + PACKAGE_MODEL_EPOCHS + view.origin] == 0
+        and package_affine_view_type(world, frame, view.origin) == read.c
+    if readonly == false and world[PACKAGE_AFFINE_WORD_ENTRY] != view.origin + 1 { return 0 }
+    let origin = package_model_window_origin(world, frame, &view)
+    let offset = package_model_affine_value(rows, symbols, world, frame, read.b, depth + 1)
+    if origin == FILE_FAILURE or offset == 0 { return 0 }
+    let zero = package_affine_literal(rows, symbols, 0)
+    if readonly and origin == view.origin
+        and package_model_equal_rows(&rows, symbols, view.start, zero)
+        and package_model_equal_rows(&rows, symbols, view.length, world[PACKAGE_AFFINE_ENTRY_LOCALS + origin + 1]) {
+        return package_affine_prefix_observation(rows, symbols, world, frame, origin, offset)
+    }
+    let next = package_affine_new_row(rows, symbols, offset, 0, false, proof_integer(1), false)
+    if package_model_at_most(rows, symbols, world, frame, zero, offset) == false
+        or package_model_at_most(rows, symbols, world, frame, next, view.length) == false { return 0 }
+    let index = package_affine_new_row(rows, symbols, view.start, offset, false, proof_integer(0), false)
+    if index == 0 { return 0 }
+    if readonly { return package_affine_prefix_observation(rows, symbols, world, frame, origin, index) }
+    package_affine_known_read(world, frame, origin, index)
+}
+
+function package_model_selected_record_cell(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, read: &ScopedLemmaNode, depth: UnsignedWord)
+    -> UnsignedWord effects { read(rows), write(rows), read(world), read(read) } {
+    if depth >= SCOPED_LEMMA_DEPTH { return 0 }
+    let view = package_model_range(rows, symbols, world, frame, read.a, depth + 1)
+    if view.origin >= PACKAGE_AFFINE_LOCAL_LIMIT or native_record_type(view.element) == false
+        or world[package_affine_record_slice_meta(view.origin)] != view.element { return 0 }
+    let field = read.c / PROOF_RECORD_FIELD_STRIDE - 1
+    let width = read.c modulo PROOF_RECORD_FIELD_STRIDE
+    if field >= record_storage_width(view.element)
+        or world[package_affine_record_slice_meta(view.origin) + 1 + field] != width { return 0 }
+    let offset = package_model_affine_value(rows, symbols, world, frame, read.b, depth + 1)
+    if offset == 0 { return 0 }
+    let zero = package_affine_literal(rows, symbols, 0)
+    let next = package_affine_new_row(rows, symbols, offset, 0, false, proof_integer(1), false)
+    if package_model_at_most(rows, symbols, world, frame, zero, offset) == false
+        or package_model_at_most(rows, symbols, world, frame, next, view.length) == false { return 0 }
+    let index = package_affine_new_row(rows, symbols, view.start, offset, false, proof_integer(0), false)
+    if index == 0 { return 0 }
+    let epoch = world[frame + PACKAGE_MODEL_EPOCHS + view.origin]
+    if view.epoch != 0 and view.epoch != epoch { return 0 }
+    if view.epoch != 0 {
+        let stored = frame + PACKAGE_AFFINE_ABSTRACT_WRITE
+        if world[stored] != view.origin + 1 { return 0 }
+        if package_affine_exact_equality(rows, symbols, world, frame, world[stored + 1], index) {
+            return world[stored + 2 + field]
+        }
+        if package_affine_exact_disequality(rows, symbols, world, frame, world[stored + 1], index) == false { return 0 }
+    };
+    let lane = package_affine_record_field_origin(view.origin, field)
+    if world[PACKAGE_AFFINE_READONLY_MODEL] != 0 and view.epoch == 0 and epoch == 0
+        and package_affine_view_type(world, frame, view.origin) == PACKAGE_AFFINE_RECORD_SEQUENCE {
+        let observed = package_affine_prefix_observation(rows, symbols, world, frame, lane, index)
+        if observed == 0 or observed > symbols { return observed }
+        let mutable earlier: UnsignedWord = 1
+        while earlier < observed {
+            if package_affine_exact_equality(rows, symbols, world, frame, observed, earlier) { return earlier }
+            earlier = earlier + 1
+        }
+        return observed
+    }
+    if world[PACKAGE_AFFINE_SCOPED_OWNER] != 0 {
+        return package_affine_prefix_observation(rows, symbols, world, frame, lane, index)
+    }
+    package_affine_known_read(world, frame, lane, index)
+}
+
+// A typed subview carries all of its ordinary affine definedness
+// obligations before the equality check can use the backing range.
+function package_model_defined_range(rows: &mutable Slice<UnsignedWord>, world: &Slice<UnsignedWord>,
+    request: &PackageModelProof, leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>)
+    -> PackageModelRange effects { read(rows), write(rows), read(world), read(request),
+        read(leaves), write(leaves), read(roots), write(roots) } {
+    let invalid = PackageModelRange { origin: FILE_FAILURE, epoch: 0, element: 0, start: 0, length: 0 }
+    if request.depth >= SCOPED_LEMMA_DEPTH { return invalid }
+    let frame = request.frame
+    let symbols = request.symbols
+    let node = package_model_get(world, frame, request.value)
+    if node.kind == PROOF_LOGIC_SEQUENCE_VIEW {
+        return package_model_range(rows, symbols, world, frame, request.value, request.depth)
+    }
+    if node.kind != PROOF_LOGIC_SEQUENCE_SLICE { return invalid }
+    let base = PackageModelProof { symbols: symbols, frame: frame, value: node.a, depth: request.depth + 1 }
+    let source = package_model_defined_range(rows, world, &base, leaves, roots)
+    if source.length == 0 { return invalid }
+    let first = package_model_affine_value(rows, symbols, world, frame, node.b, 0)
+    let end = package_model_affine_value(rows, symbols, world, frame, node.c, 0)
+    if first == 0 or end == 0 { return invalid }
+    let length = package_affine_new_row(rows, symbols, end, first, true, proof_integer(0), false)
+    let limit = package_affine_new_row(rows, symbols, source.length, end, true, proof_integer(0), false)
+    if package_affine_goal(&rows, world, frame, first, leaves, roots) == false
+        or package_affine_goal(&rows, world, frame, length, leaves, roots) == false
+        or package_affine_goal(&rows, world, frame, limit, leaves, roots) == false { return invalid }
+    let offset = package_affine_new_row(rows, symbols, source.start, first, false, proof_integer(0), false)
+    if offset == 0 or length == 0 { return invalid }
+    PackageModelRange { origin: source.origin, epoch: source.epoch, element: source.element, start: offset, length: length }
+}
+
+function package_model_sequence_equality(rows: &mutable Slice<UnsignedWord>, world: &Slice<UnsignedWord>,
+    request: &PackageModelProof, leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(rows), write(rows), read(world), read(request),
+        read(leaves), write(leaves), read(roots), write(roots) } {
+    let frame = request.frame
+    let symbols = request.symbols
+    let node = package_model_get(world, frame, request.value)
+    if node.kind != PROOF_LOGIC_SEQUENCE_EQUAL { return false }
+    let a = PackageModelProof { symbols: symbols, frame: frame, value: node.a, depth: request.depth + 1 }
+    let b = PackageModelProof { symbols: symbols, frame: frame, value: node.b, depth: request.depth + 1 }
+    let left = package_model_defined_range(rows, world, &a, leaves, roots)
+    let right = package_model_defined_range(rows, world, &b, leaves, roots)
+    if left.length == 0 or right.length == 0 { return false }
+    let forward = package_affine_new_row(rows, symbols, left.length, right.length, true, proof_integer(0), false)
+    let reverse = package_affine_new_row(rows, symbols, right.length, left.length, true, proof_integer(0), false)
+    package_affine_goal(&rows, world, frame, forward, leaves, roots)
+        and package_affine_goal(&rows, world, frame, reverse, leaves, roots)
+        and package_model_contents_agree(rows, symbols, world, frame, &left, &right, left.length)
+}
+
+function package_model_row_field_retained(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, requested: UnsignedWord,
+    prior: UnsignedWord, count: UnsignedWord) -> Bool effects { read(rows), write(rows), read(world) } {
+    let first = package_model_get(world, frame, requested)
+    let second = package_model_get(world, frame, prior)
+    if first.kind != PROOF_LOGIC_SEQUENCE_READ or second.kind != first.kind
+        or first.b != second.b or first.c != second.c { return false }
+    let target = package_model_range(rows, symbols, world, frame, first.a, 0)
+    let source = package_model_range(rows, symbols, world, frame, second.a, 0)
+    if target.origin >= PACKAGE_AFFINE_LOCAL_LIMIT or target.origin != source.origin
+        or target.element != source.element or package_affine_exact_equality(rows, symbols, world, frame, target.start, source.start) == false
+        or package_model_at_most(rows, symbols, world, frame, count, target.length) == false {
+        return false
+    }
+    if target.epoch == source.epoch { return true }
+    if source.epoch == FILE_FAILURE or target.epoch != source.epoch + 1
+        or world[frame + PACKAGE_MODEL_EPOCHS + target.origin] != target.epoch { return false }
+    let changed = frame + PACKAGE_AFFINE_ABSTRACT_WRITE
+    if world[changed] != target.origin + 1 { return false }
+    let write = PackageAffineWriteRange { origin: target.origin, offset: world[changed + 1],
+        count: package_affine_literal(rows, symbols, 1) }
+    package_affine_disjoint_range(rows, symbols, world, frame, &write, target.start, count)
+}
+
+function package_model_row_prefix_covers(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, goal: &ScopedLemmaNode, count: UnsignedWord)
+    -> Bool effects { read(rows), write(rows), read(world), read(goal) } {
+    let zero = package_affine_literal(rows, symbols, 0)
+    if count == 0 or zero == 0 { return false }
+    if package_affine_exact_equality(rows, symbols, world, frame, count, zero) { return true }
+    let wanted = package_model_get(world, frame, goal.b)
+    let facts = world[frame + PACKAGE_MODEL_FACT_COUNT]
+    let mutable slot: UnsignedWord = 0
+    while slot < facts {
+        let fact = package_model_get(world, frame, world[frame + PACKAGE_MODEL_FACTS + slot])
+        if fact.kind == PACKAGE_MODEL_ROW_PREFIX {
+            let available = package_model_affine_value(rows, symbols, world, frame, fact.a, 0)
+            let proven = package_model_get(world, frame, fact.b)
+            if available != 0 and wanted.kind == proven.kind
+                and package_model_at_most(rows, symbols, world, frame, count, available)
+            {
+                if wanted.kind == 30
+                    and package_model_row_field_retained(rows, symbols, world, frame, wanted.a, proven.a, count)
+                    and package_model_row_field_retained(rows, symbols, world, frame, wanted.b, proven.b, count) { return true }
+                if wanted.kind == PACKAGE_MODEL_ROW_BYTES
+                    and package_model_row_window_retained(rows, symbols, world, frame, wanted.a, proven.a, count)
+                    and package_model_row_window_retained(rows, symbols, world, frame, wanted.b, proven.b, count)
+                    and package_model_row_field_retained(rows, symbols, world, frame, wanted.c, proven.c, count) { return true }
+            }
+        };
+        slot = slot + 1
+    }
+    false
+}
+
+function package_model_row_value(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, value: UnsignedWord, index: UnsignedWord)
+    -> UnsignedWord effects { read(rows), write(rows), read(world) } {
+    let read = package_model_get(world, frame, value)
+    if read.kind != PROOF_LOGIC_SEQUENCE_READ or read.c < PROOF_RECORD_FIELD_STRIDE { return 0 }
+    let view = package_model_range(rows, symbols, world, frame, read.a, 0)
+    if view.origin >= PACKAGE_AFFINE_LOCAL_LIMIT or native_record_type(view.element) == false
+        or world[package_affine_record_slice_meta(view.origin)] != view.element { return 0 }
+    let field = read.c / PROOF_RECORD_FIELD_STRIDE - 1
+    let width = read.c modulo PROOF_RECORD_FIELD_STRIDE
+    if field >= record_storage_width(view.element)
+        or world[package_affine_record_slice_meta(view.origin) + 1 + field] != width { return 0 }
+    let zero = package_affine_literal(rows, symbols, 0)
+    let next = package_affine_new_row(rows, symbols, index, 0, false, proof_integer(1), false)
+    if package_model_at_most(rows, symbols, world, frame, zero, index) == false
+        or package_model_at_most(rows, symbols, world, frame, next, view.length) == false { return 0 }
+    let absolute = package_affine_new_row(rows, symbols, view.start, index, false, proof_integer(0), false)
+    if absolute == 0 or view.epoch != world[frame + PACKAGE_MODEL_EPOCHS + view.origin] { return 0 }
+    let stored = frame + PACKAGE_AFFINE_ABSTRACT_WRITE
+    if world[stored] == view.origin + 1 {
+        if package_affine_exact_equality(rows, symbols, world, frame, world[stored + 1], absolute) {
+            return world[stored + 2 + field]
+        }
+        if package_affine_exact_disequality(rows, symbols, world, frame, world[stored + 1], absolute) == false { return 0 }
+    };
+    let lane = package_affine_record_field_origin(view.origin, field)
+    package_affine_known_read(world, frame, lane, absolute)
+}
+
+function package_model_row_prefix_holds(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, goal: &ScopedLemmaNode)
+    -> Bool effects { read(rows), write(rows), read(world), read(goal) } {
+    let count = package_model_affine_value(rows, symbols, world, frame, goal.a, 0)
+    if count == 0 { return false }
+    if package_model_row_prefix_covers(rows, symbols, world, frame, goal, count) { return true }
+    let last = package_affine_new_row(rows, symbols, count, 0, false, proof_integer_negate(proof_integer(1)), false)
+    if last == 0 or package_model_row_prefix_covers(rows, symbols, world, frame, goal, last) == false { return false }
+    let wanted = package_model_get(world, frame, goal.b)
+    if wanted.kind == PACKAGE_MODEL_ROW_BYTES { return package_model_row_same_bytes(rows, symbols, world, frame, &wanted, last) }
+    if wanted.kind != 30 { return false }
+    let first = package_model_row_value(rows, symbols, world, frame, wanted.a, last)
+    let second = package_model_row_value(rows, symbols, world, frame, wanted.b, last)
+    first != 0 and second != 0 and package_affine_exact_equality(rows, symbols, world, frame, first, second)
+}
+
+function package_model_row_window_retained(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, requested: UnsignedWord, prior: UnsignedWord, count: UnsignedWord)
+    -> Bool effects { read(rows), write(rows), read(world) } {
+    let first = package_model_get(world, frame, requested)
+    let second = package_model_get(world, frame, prior)
+    if first.kind != PACKAGE_MODEL_ROW_WINDOW or second.kind != first.kind
+        or package_model_row_field_retained(rows, symbols, world, frame, first.c, second.c, count) == false { return false }
+    let target = package_model_range(rows, symbols, world, frame, first.a, 0)
+    let source = package_model_range(rows, symbols, world, frame, second.a, 0)
+    let extent = package_model_affine_value(rows, symbols, world, frame, first.b, 0)
+    let before = package_model_affine_value(rows, symbols, world, frame, second.b, 0)
+    extent != 0 and before != 0 and target.element == 8 and source.element == 8
+        and target.origin < PACKAGE_AFFINE_LOCAL_LIMIT and target.origin == source.origin
+        and target.epoch == source.epoch and package_affine_exact_equality(rows, symbols, world, frame, target.start, source.start)
+        and package_model_at_most(rows, symbols, world, frame, before, extent)
+        and package_model_at_most(rows, symbols, world, frame, extent, target.length)
+}
+
+function package_model_row_byte_point(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, operand: UnsignedWord, index: UnsignedWord, length: UnsignedWord)
+    -> PackagePatternSpan effects { read(rows), write(rows), read(world) } {
+    let failure = PackagePatternSpan { origin: FILE_FAILURE, start: 0, count: 0 }
+    let node = package_model_get(world, frame, operand)
+    if node.kind != PACKAGE_MODEL_ROW_WINDOW { return failure }
+    let view = package_model_range(rows, symbols, world, frame, node.a, 0)
+    if view.origin >= PACKAGE_AFFINE_LOCAL_LIMIT or view.element != 8
+        or view.epoch != world[frame + PACKAGE_MODEL_EPOCHS + view.origin] { return failure }
+    let at = package_model_row_value(rows, symbols, world, frame, node.c, index)
+    let extent = package_model_affine_value(rows, symbols, world, frame, node.b, 0)
+    if at == 0 or extent == 0 { return failure }
+    let end = package_affine_new_row(rows, symbols, at, length, false, proof_integer(0), false)
+    let start = package_affine_new_row(rows, symbols, view.start, at, false, proof_integer(0), false)
+    let zero = package_affine_literal(rows, symbols, 0)
+    if end == 0 or start == 0 or package_model_at_most(rows, symbols, world, frame, zero, at) == false
+        or package_model_at_most(rows, symbols, world, frame, end, extent) == false
+        or package_model_at_most(rows, symbols, world, frame, extent, view.length) == false { return failure }
+    PackagePatternSpan { origin: view.origin, start: start, count: length }
+}
+
+function package_model_row_same_bytes(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, goal: &ScopedLemmaNode, index: UnsignedWord)
+    -> Bool effects { read(rows), write(rows), read(world), read(goal) } {
+    let length = package_model_row_value(rows, symbols, world, frame, goal.c, index)
+    if length == 0 { return false }
+    let left = package_model_row_byte_point(rows, symbols, world, frame, goal.a, index, length)
+    let right = package_model_row_byte_point(rows, symbols, world, frame, goal.b, index, length)
+    if left.origin >= PACKAGE_AFFINE_LOCAL_LIMIT or right.origin >= PACKAGE_AFFINE_LOCAL_LIMIT { return false }
+    let window = PackageAffineWindow { left_origin: left.origin, left_offset: left.start,
+        right_origin: right.origin, right_offset: right.start, count: length }
+    package_affine_window_known(rows, symbols, world, frame, &window)
+        or package_affine_composed_window(rows, symbols, world, frame, &window)
+}
+
+function package_model_retain_row_window(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, value: UnsignedWord)
+    -> UnsignedWord effects { read(rows), write(rows), read(world), write(world) } {
+    let node = package_model_get(&world, frame, value)
+    if node.kind != PACKAGE_MODEL_ROW_WINDOW { return 0 }
+    let range = package_model_range(rows, symbols, &world, frame, node.a, 0)
+    if range.element != 8 or range.origin >= PACKAGE_AFFINE_LOCAL_LIMIT { return 0 }
+    let current = world[frame + PACKAGE_MODEL_EPOCHS + range.origin]
+    let before = world[frame + PACKAGE_MODEL_CALL_EPOCHS + range.origin]
+    if range.epoch == current or range.epoch != before { return value }
+    let extent = package_model_affine_value(rows, symbols, &world, frame, node.b, 0)
+    if extent == 0 { return 0 }
+    let span = PackagePatternSpan { origin: range.origin, start: range.start, count: extent }
+    if package_affine_call_preserves_range(rows, symbols, &world, frame, &span) == false { return value }
+    let backing = ScopedLemmaNode { kind: PACKAGE_MODEL_BACKING, a: range.origin, b: current, c: range.element }
+    let identity = package_model_intern(&rows, symbols, world, frame, &backing)
+    if identity == 0 { return 0 }
+    let view = ScopedLemmaNode { kind: PROOF_LOGIC_SEQUENCE_VIEW, a: identity, b: range.start, c: range.length }
+    let current_view = package_model_intern(&rows, symbols, world, frame, &view)
+    if current_view == 0 { return 0 }
+    let refreshed = ScopedLemmaNode { kind: node.kind, a: current_view, b: node.b, c: node.c }
+    package_model_intern(&rows, symbols, world, frame, &refreshed)
+}
+
+function package_model_restore_row_frames(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord)
+    -> Bool effects { read(rows), write(rows), read(world), write(world) } {
+    if world[frame + PACKAGE_AFFINE_CALL_FRAME_COUNT] == 0 { return true }
+    let count = world[frame + PACKAGE_MODEL_FACT_COUNT]
+    let mutable index: UnsignedWord = 0
+    while index < count {
+        let slot = frame + PACKAGE_MODEL_FACTS + index
+        let fact = package_model_get(&world, frame, world[slot])
+        if fact.kind == PACKAGE_MODEL_ROW_PREFIX {
+            let body = package_model_get(&world, frame, fact.b)
+            if body.kind == PACKAGE_MODEL_ROW_BYTES {
+                let left = package_model_retain_row_window(rows, symbols, world, frame, body.a)
+                let right = package_model_retain_row_window(rows, symbols, world, frame, body.b)
+                if left == 0 or right == 0 { return false }
+                if left != body.a or right != body.b {
+                    let translated = ScopedLemmaNode { kind: body.kind, a: left, b: right, c: body.c }
+                    let term = package_model_intern(&rows, symbols, world, frame, &translated)
+                    if term == 0 { return false }
+                    let observation = ScopedLemmaNode { kind: fact.kind, a: fact.a, b: term, c: fact.c }
+                    let updated = package_model_intern(&rows, symbols, world, frame, &observation)
+                    if updated == 0 { return false }
+                    world[slot] = updated
+                };
+            };
+        };
+        index = index + 1
+    }
+    true
+}
+
+// Transfer a retained scalar prefix into the same one-binder typed model.
+function package_model_scoped_record_prefix(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, formula: &ScopedLemmaNode)
+    -> Bool effects { read(rows), write(rows), read(world), read(formula) } {
+    let clause = package_model_get(world, frame, formula.b)
+    if clause.kind != 31 { return false }
+    let left = package_model_get(world, frame, clause.a)
+    let first_is_read = left.kind == PROOF_LOGIC_SEQUENCE_READ
+    let read = if first_is_read { left } else { package_model_get(world, frame, clause.b) }
+    if read.kind != PROOF_LOGIC_SEQUENCE_READ or read.c < PROOF_RECORD_FIELD_STRIDE { return false }
+    let index = package_model_get(world, frame, read.b)
+    if index.kind != PROOF_QUANTIFIED_INDEX or index.a != 0 { return false }
+    let view = package_model_range(rows, symbols, world, frame, read.a, 0)
+    if view.origin >= PACKAGE_AFFINE_LOCAL_LIMIT or view.epoch != 0 or native_record_type(view.element) == false { return false }
+    let field = read.c / PROOF_RECORD_FIELD_STRIDE - 1
+    let meta = package_affine_record_slice_meta(view.origin)
+    if world[meta] != view.element or field >= record_storage_width(view.element)
+        or world[meta + 1 + field] != read.c modulo PROOF_RECORD_FIELD_STRIDE { return false }
+    let bound = package_model_affine_value(rows, symbols, world, frame, formula.a, 0)
+    let key = package_model_affine_value(rows, symbols, world, frame, if first_is_read { clause.b } else { clause.a }, 0)
+    let zero = package_affine_literal(rows, symbols, 0)
+    if bound == 0 or key == 0 or zero == 0 or view.start == 0
+        or package_model_at_most(rows, symbols, world, frame, zero, bound) == false
+        or package_model_at_most(rows, symbols, world, frame, bound, view.length) == false { return false }
+    let field_origin = package_affine_record_field_origin(view.origin, field)
+    let entry = PackageAffinePrefix { origin: field_origin + PACKAGE_AFFINE_ENTRY_RECORD_PREFIX,
+        key: key, count: bound, comparison: 31, offset: view.start, writable: false }
+    if package_affine_prefix_known(rows, symbols, world, frame, &entry, false) { return true }
+    if world[frame + PACKAGE_MODEL_EPOCHS + view.origin] != 0 { return false }
+    let current = PackageAffinePrefix { origin: field_origin, key: key, count: bound,
+        comparison: 31, offset: view.start, writable: false }
+    package_affine_prefix_known(rows, symbols, world, frame, &current, true)
+}

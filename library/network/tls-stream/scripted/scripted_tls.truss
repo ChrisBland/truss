@@ -1,0 +1,166 @@
+implementation ScriptedTlsStream of TlsStream {
+    representation Handshake {
+        deadline: UInt64, attempted: Bool, authenticated: Bool, failed: Bool,
+        outcome: UInt8, truncated: Bool, alpn: TlsAlpn, acceptance: TlsAcceptStatus,
+    }
+    representation Listener { port: UInt16, pending: Bool, alpn: TlsAlpn }
+    representation ChannelSession { received: UnsignedWord, truncated: Bool, open: Bool, alpn: TlsAlpn }
+
+    const PEER_OK: UInt8 = 0
+    const PEER_VERSION: UInt8 = 1
+    const PEER_IDENTITY: UInt8 = 2
+    const PEER_TRUST: UInt8 = 3
+    const PEER_ALPN: UInt8 = 4
+    const PEER_CLOSED: UInt8 = 5
+    const PEER_INVALID: UInt8 = 6
+    const PEER_FAILED: UInt8 = 7
+
+    private function equal_text(input: &Slice<UInt8>, expected: &Slice<UInt8>) -> Bool imports B = Bytes
+        effects { read(input), read(expected) } terminates
+    {
+        input.len == expected.len and B.starts_with(input, 0, expected)
+    }
+
+    private function script_outcome(endpoint: &Slice<UInt8>, identity: &Slice<UInt8>, local_anchors: &Slice<UInt8>,
+        alpn: TlsAlpn) -> UInt8 effects { read(endpoint), read(identity), read(local_anchors) } terminates
+    {
+        if equal_text(endpoint, &"fixture-close") { return PEER_CLOSED }
+        if equal_text(endpoint, &"fixture-v12") { return PEER_VERSION }
+        if equal_text(endpoint, &"fixture-v13") == false and equal_text(endpoint, &"fixture-truncated") == false {
+            return PEER_FAILED
+        }
+        if equal_text(identity, &"fixture.local") == false { return PEER_IDENTITY }
+        if equal_text(local_anchors, &"fixture-root") == false { return PEER_TRUST }
+        if alpn == TlsHttpOne { return PEER_ALPN }
+        PEER_OK
+    }
+
+    function listen(endpoint: &Slice<UInt8>, port: UInt16, certificate: &Slice<UInt8>,
+        private_key: &Slice<UInt8>, policy: TlsPolicy, alpn: TlsAlpn) -> Listener
+    {
+        let valid = equal_text(endpoint, &"fixture-v13") and equal_text(certificate, &"fixture-chain")
+            and equal_text(private_key, &"fixture-key")
+        if valid == false { return Listener { port: 0, pending: false, alpn: alpn } }
+        let assigned = if port == 0 { UInt16(443) } else { port }
+        Listener { port: assigned, pending: true, alpn: alpn }
+    }
+
+    function listener_port(listener: &Listener) -> UInt16 { listener.port }
+
+    function close_listener(listener: Listener) -> () { consume(listener); }
+
+    function accept(listener: &mutable Listener, deadline: UInt64) -> Handshake {
+        let acceptance = if listener.port == 0 or deadline == 0 { AcceptFailed }
+            else if listener.pending { AcceptStarted }
+            else { AcceptPending }
+        let outcome = if acceptance == AcceptStarted { PEER_OK } else { PEER_FAILED }
+        if acceptance == AcceptStarted { listener.pending = false }
+        Handshake { deadline: deadline, attempted: false, authenticated: false, failed: false, outcome: outcome,
+            truncated: false, alpn: listener.alpn, acceptance: acceptance }
+    }
+
+    function accept_status(handshake: &Handshake) -> TlsAcceptStatus { handshake.acceptance }
+
+    function start_client(endpoint: &Slice<UInt8>, port: UInt16, identity: &Slice<UInt8>,
+        local_anchors: &Slice<UInt8>, policy: TlsPolicy, alpn: TlsAlpn, deadline: UInt64) -> Handshake
+    {
+        let outcome = if port == 0 or identity.len == 0 or local_anchors.len == 0 {
+            PEER_INVALID
+        } else {
+            script_outcome(endpoint, identity, local_anchors, alpn)
+        }
+        Handshake { deadline: deadline, attempted: false, authenticated: false, failed: false, outcome: outcome,
+            truncated: equal_text(endpoint, &"fixture-truncated"), alpn: alpn, acceptance: AcceptFailed }
+    }
+
+    function advance(handshake: &mutable Handshake, now: UInt64, deadline: UInt64) -> TlsHandshakeState {
+        if now >= deadline {
+            handshake.failed = true
+            handshake.authenticated = false
+            return TlsHandshakeTimedOut
+        }
+        if deadline != handshake.deadline or handshake.failed {
+            handshake.failed = true
+            handshake.authenticated = false
+            return TlsHandshakeFailed
+        }
+        if handshake.attempted == false { handshake.attempted = true; return TlsPending(TlsRead) }
+        let outcome = handshake.outcome
+        if outcome == PEER_OK {
+            handshake.authenticated = true
+            return TlsAuthenticated
+        }
+        handshake.failed = true
+        if outcome == PEER_VERSION { return TlsVersionRejected }
+        if outcome == PEER_IDENTITY { return TlsIdentityRejected }
+        if outcome == PEER_TRUST { return TlsTrustRejected }
+        if outcome == PEER_ALPN { return TlsAlpnRejected }
+        if outcome == PEER_CLOSED { return TlsHandshakeClosed }
+        if outcome == PEER_INVALID { return TlsInvalidConfiguration }
+        TlsHandshakeFailed
+    }
+
+    function wait_handshake(handshake: &Handshake, direction: TlsDirection, milliseconds: UInt32) -> TlsReadiness {
+        if milliseconds > 50 or handshake.failed { return TlsWaitFailed }
+        if handshake.attempted == false or direction == TlsWrite { return TlsWaitTimeout }
+        TlsReady(TlsEvents { socket_read: true, socket_write: false, plaintext: false, terminal: false })
+    }
+
+    function wait(channel: &ChannelSession, interest: TlsInterest, milliseconds: UInt32) -> TlsReadiness {
+        if milliseconds > 50 or channel.open == false { return TlsWaitFailed }
+        if interest.socket_read == false and interest.socket_write == false and interest.plaintext == false {
+            return TlsWaitFailed
+        }
+        let plaintext = interest.plaintext and channel.received < 4
+        if interest.socket_read or interest.socket_write or plaintext {
+            return TlsReady(TlsEvents { socket_read: interest.socket_read, socket_write: interest.socket_write,
+                plaintext: plaintext, terminal: false })
+        }
+        TlsWaitTimeout
+    }
+
+    function finish(handshake: Handshake) -> ChannelSession {
+        let admitted = handshake.authenticated
+        let protocol = if admitted { handshake.alpn } else { TlsNoAlpn }
+        let truncated = handshake.truncated
+        consume(handshake);
+        ChannelSession { received: 0, truncated: truncated, open: admitted, alpn: protocol }
+    }
+
+    function channel_state(channel: &ChannelSession) -> TlsChannelState {
+        if channel.open { TlsChannelAuthenticated } else { TlsChannelClosed }
+    }
+
+    function application_protocol(channel: &ChannelSession) -> TlsAlpn { channel.alpn }
+
+    function send(channel: &mutable ChannelSession, input: &Slice<UInt8>, now: UInt64, deadline: UInt64) -> TlsTransfer {
+        if now >= deadline { return TlsTransferTimedOut }
+        if channel.open == false { return TlsClosed }
+        if input.len == 0 { return TlsIdle }
+        let count: UnsignedWord = if input.len < 3 { input.len } else { 3 }
+        TlsProgress(count)
+    }
+
+    function receive(channel: &mutable ChannelSession, output: &mutable Slice<UInt8>, now: UInt64, deadline: UInt64)
+        -> TlsTransfer imports B = Bytes
+    {
+        if now >= deadline { return TlsTransferTimedOut }
+        if channel.open == false { return TlsClosed }
+        if output.len == 0 { return TlsIdle }
+        let message = "pong"
+        let at = channel.received
+        if at >= message.len {
+            channel.open = false
+            return if channel.truncated { TlsTruncated } else { TlsClosed }
+        }
+        let remaining = message.len - at
+        let count = if output.len < remaining { output.len } else { remaining }
+        proof { assert same_bytes(output, count, old(output), count, output.len - count) }
+        B.copy(&mutable output[0..count], 0, &message, at, count);
+        channel.received = at + count
+        TlsProgress(count)
+    }
+
+    function close_handshake(handshake: Handshake) -> () { consume(handshake); }
+    function close(channel: ChannelSession) -> () { consume(channel); }
+}

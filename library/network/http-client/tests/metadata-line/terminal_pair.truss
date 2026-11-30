@@ -1,0 +1,231 @@
+// Compare schedules after the same admitted data prefix. They compute
+// separate boundaries and the parser reads their proved common span.
+const TERMINAL_WAITING: UInt8 = 0
+const TERMINAL_TRUNCATED: UInt8 = 1
+const TERMINAL_MALFORMED: UInt8 = 2
+const BODY_TERMINAL_COMPLETE: UInt8 = 4
+const BODY_TERMINAL_UNADMITTED: UInt8 = 5
+const METADATA_FIELD: UInt8 = 6
+const METADATA_ZERO: UInt8 = 7
+
+record MetadataPair { one: UnsignedWord, other: UnsignedWord, reason: UInt8 }
+
+function select_metadata(input: &Slice<UInt8>, left: &Slice<UnsignedWord>,
+    right: &Slice<UnsignedWord>, eof: Bool) -> MetadataPair
+    effects { read(input), read(left), read(right) }
+    ensures result.one <= input.len and result.one == result.other
+        and result.reason <= BODY_TERMINAL_UNADMITTED
+        and (if result.reason == COMPLETED_TRAILER_LINE { result.one > 0 } else { true })
+    terminates
+{
+    let lf = find_line_lf(input)
+    if lf == 0 {
+        if lf_free(input, input.len) == false {
+            return MetadataPair { one: 0, other: 0, reason: BODY_TERMINAL_UNADMITTED }
+        }
+        let one = consume_incomplete_trailer(input, left)
+        let other = consume_incomplete_trailer(input, right)
+        let reason: UInt8 = if eof { TERMINAL_TRUNCATED } else { TERMINAL_WAITING }
+        return MetadataPair { one: one, other: other, reason: reason }
+    }
+    if lf >= input.len or input[lf - 1] != '\r' or input[lf] != '\n' or lf_free(input, lf) == false {
+        return MetadataPair { one: 0, other: 0, reason: BODY_TERMINAL_UNADMITTED }
+    }
+    let one = exact_schedule(input, lf, left)
+    let other = exact_schedule(input, lf, right)
+    MetadataPair { one: one, other: other, reason: COMPLETED_TRAILER_LINE }
+}
+
+function classify_size_terminal(input: &Slice<UInt8>, line: MetadataPair) -> MetadataPair
+    imports H = Http effects { read(input) }
+    requires line.one <= input.len and line.one == line.other
+    requires line.reason <= BODY_TERMINAL_UNADMITTED
+    ensures result.one <= input.len and result.one == result.other
+    terminates
+{
+    if line.reason != COMPLETED_TRAILER_LINE { return line }
+    let kind = H.parse_chunk_head(&input[0..line.one]).kind
+    if kind == MalformedChunk { return MetadataPair { one: line.one, other: line.other, reason: TERMINAL_MALFORMED } }
+    if kind == LastChunk { return MetadataPair { one: line.one, other: line.other, reason: METADATA_ZERO } }
+    MetadataPair { one: 0, other: 0, reason: BODY_TERMINAL_UNADMITTED }
+}
+
+function classify_trailer_terminal(input: &Slice<UInt8>, line: MetadataPair) -> MetadataPair
+    imports H = Http effects { read(input) }
+    requires line.one <= input.len and line.one == line.other
+    requires line.reason <= BODY_TERMINAL_UNADMITTED
+    requires if line.reason == COMPLETED_TRAILER_LINE { line.one > 0 } else { true }
+    ensures result.one <= input.len and result.one == result.other
+        and (if result.reason == METADATA_FIELD { result.one > 0 } else { true })
+    terminates
+{
+    if line.reason != COMPLETED_TRAILER_LINE { return line }
+    let kind = H.parse_trailer_line(&input[0..line.one])
+    if kind == MalformedTrailer { return MetadataPair { one: line.one, other: line.other, reason: TERMINAL_MALFORMED } }
+    if kind == TrailerField { return MetadataPair { one: line.one, other: line.other, reason: METADATA_FIELD } }
+    MetadataPair { one: line.one, other: line.other, reason: BODY_TERMINAL_COMPLETE }
+}
+
+function trailer_terminal(input: &Slice<UInt8>, first: UnsignedWord, second: UnsignedWord,
+    left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>, eof: Bool) -> MetadataPair
+    effects { read(input), read(left), read(right) }
+    requires first <= input.len and first == second
+    ensures result.one <= input.len and result.one == result.other
+    terminates
+{
+    let mutable one = first
+    let mutable other = second
+    while one < input.len
+        invariant first <= one and one <= input.len and one == other
+        decreases to_natural(input.len) - to_natural(one)
+    {
+        let line = select_metadata(&input[one..input.len], left, right, eof)
+        let next = classify_trailer_terminal(&input[one..input.len], line)
+        let one_end = one + next.one
+        let other_end = other + next.other
+        if next.reason != METADATA_FIELD {
+            return MetadataPair { one: one_end, other: other_end, reason: next.reason }
+        }
+        one = one_end
+        other = other_end
+    }
+    let reason: UInt8 = if eof { TERMINAL_TRUNCATED } else { TERMINAL_WAITING }
+    MetadataPair { one: one, other: other, reason: reason }
+}
+
+function terminal_after_prefix(input: &Slice<UInt8>, start: UnsignedWord, left: &Slice<UnsignedWord>,
+    right: &Slice<UnsignedWord>, eof: Bool) -> MetadataPair
+    effects { read(input), read(left), read(right) }
+    requires start <= input.len
+    ensures result.one <= input.len and result.one == result.other
+    terminates
+{
+    let line = select_metadata(&input[start..input.len], left, right, eof)
+    let size = classify_size_terminal(&input[start..input.len], line)
+    let one = start + size.one
+    let other = start + size.other
+    if size.reason == METADATA_ZERO { return trailer_terminal(input, one, other, left, right, eof) }
+    MetadataPair { one: one, other: other, reason: size.reason }
+}
+
+record PairedTerminal {
+    one_consumed: UnsignedWord, other_consumed: UnsignedWord, delivered: UnsignedWord,
+    one_status: UInt8, other_status: UInt8,
+}
+
+function paired_body_terminal(
+    output: &mutable Slice<UInt8>, other: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+    left: &Slice<UnsignedWord>, right: &Slice<UnsignedWord>, eof: Bool,
+) -> PairedTerminal effects { read(output), write(output), read(other), write(other),
+    read(input), read(left), read(right) }
+    ensures result.one_consumed <= input.len and result.one_consumed == result.other_consumed
+        and result.delivered <= output.len and result.delivered <= other.len
+        and result.one_status == result.other_status
+        and same_bytes(output, 0, other, 0, result.delivered)
+        and same_bytes(input, result.one_consumed, old(input), result.one_consumed,
+            input.len - result.one_consumed)
+    terminates
+{
+    let prefix = paired_body(output, other, input, left, right)
+    if prefix.done {
+        return PairedTerminal { one_consumed: prefix.consumed, other_consumed: prefix.consumed,
+            delivered: prefix.delivered, one_status: BODY_TERMINAL_COMPLETE, other_status: BODY_TERMINAL_COMPLETE }
+    }
+    let terminal = terminal_after_prefix(input, prefix.consumed, left, right, eof)
+    PairedTerminal { one_consumed: terminal.one, other_consumed: terminal.other,
+        delivered: prefix.delivered, one_status: terminal.reason, other_status: terminal.reason }
+}
+
+const TERMINAL_ADVANCE: UInt8 = 8
+
+function observe_terminal_step(cursor: &mutable C.ClientBodyCursor, line: &mutable Slice<UInt8>,
+    input: &Slice<UInt8>, eof: Bool) -> TrailerOutcome imports C = HttpClient
+    effects { read(cursor), write(cursor), read(line), write(line), read(input) }
+    ensures result.consumed <= input.len
+    terminates
+{
+    let step = C.step_body(cursor, line, input, eof)
+    let reason: UInt8 = match step.status {
+        ClientBodyWaiting => TERMINAL_WAITING,
+        ClientBodyTruncated => TERMINAL_TRUNCATED,
+        ClientBodyMalformed => TERMINAL_MALFORMED,
+        ClientBodyFinished => BODY_TERMINAL_COMPLETE,
+        ClientBodyLimit => BODY_TERMINAL_UNADMITTED,
+        ClientBodyProgress => TERMINAL_ADVANCE,
+        ClientBodyData => TERMINAL_ADVANCE,
+    }
+    TrailerOutcome { consumed: step.consumed, reason: reason }
+}
+
+function observe_body_terminal(input: &Slice<UInt8>, widths: &Slice<UnsignedWord>, eof: Bool)
+    -> TrailerOutcome imports C = HttpClient effects { read(input), read(widths) }
+{
+    let response = read_head(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let mutable cursor = C.begin_body(response, 8, 64)
+    let mutable line: [UInt8; 64] = [165; 64]
+    let mutable consumed: UnsignedWord = 0
+    let mutable i: UnsignedWord = 0
+    while consumed < input.len {
+        let stop = if i < widths.len { bound_offer(consumed, input.len, widths[i]) } else { input.len }
+        if i < widths.len { i = i + 1 };
+        if stop > input.len { return TrailerOutcome { consumed: consumed, reason: BODY_TERMINAL_UNADMITTED } }
+        while consumed < stop {
+            let next = observe_terminal_step(&mutable cursor, &mutable line[0..64], &input[consumed..stop], false)
+            consumed = consumed + next.consumed
+            if next.reason != TERMINAL_ADVANCE {
+                return TrailerOutcome { consumed: consumed, reason: next.reason }
+            }
+            if next.consumed == 0 { return TrailerOutcome { consumed: consumed, reason: BODY_TERMINAL_UNADMITTED } }
+        }
+    }
+    let final = observe_terminal_step(&mutable cursor, &mutable line[0..64], &"", eof)
+    if final.consumed != 0 { return TrailerOutcome { consumed: consumed, reason: BODY_TERMINAL_UNADMITTED } }
+    TrailerOutcome { consumed: consumed, reason: final.reason }
+}
+
+function check_native_terminal_pair(
+    input: &Slice<UInt8>, widths: &Slice<UnsignedWord>, at: UnsignedWord, reason: UInt8, eof: Bool,
+) -> Bool effects { read(input), read(widths) }
+{
+    let mutable left: [UInt8; 8] = [165; 8]
+    let mutable right: [UInt8; 8] = [25; 8]
+    let model = paired_body_terminal(&mutable left[0..8], &mutable right[0..8], input,
+        &widths[0..0], widths, eof)
+    let status = observe_body_terminal(input, widths, eof)
+    if model.one_consumed != at or model.other_consumed != at or status.consumed != at { return false }
+    if model.one_status != reason or model.other_status != reason or status.reason != reason { return false }
+    let mutable wire_output: [UInt8; 8] = [170; 8]
+    let actual = actual_body(&mutable wire_output[0..8], input, widths)
+    actual.consumed == at and actual.delivered == 2 and model.delivered == 2
+        and left[0] == 'a' and left[1] == 'b' and left[2] == 165
+        and right[0] == 'a' and right[1] == 'b' and right[2] == 25
+        and wire_output[0] == 'a' and wire_output[1] == 'b' and wire_output[2] == 170
+}
+
+function compare_terminal_partitions(input: &Slice<UInt8>, at: UnsignedWord, reason: UInt8,
+    eof: Bool) -> Bool effects { read(input) }
+{
+    if input.len >= 64 { return false }
+    let mutable first: UnsignedWord = 0
+    while first <= input.len {
+        let mutable second = first
+        while second <= input.len {
+            let widths: [UnsignedWord; 2] = [first, second - first]
+            if check_native_terminal_pair(input, &widths[0..2], at, reason, eof) == false { return false }
+            second = second + 1
+        }
+        first = first + 1
+    }
+    true
+}
+
+function check_actual_terminal_pairs() -> UInt8 {
+    if compare_terminal_partitions(&"2\r\nab\r\nZ\r\nnext", 10, TERMINAL_MALFORMED, true) == false { return 50 }
+    if compare_terminal_partitions(&"2\r\nab\r\n3\r", 9, TERMINAL_WAITING, false) == false { return 51 }
+    if compare_terminal_partitions(&"2\r\nab\r\n3\r", 9, TERMINAL_TRUNCATED, true) == false { return 52 }
+    if compare_terminal_partitions(&"2\r\nab\r\n0\r\nX:a\r\nContent-Length: 0\r\nnext",
+        34, TERMINAL_MALFORMED, false) == false { return 53 }
+    if compare_terminal_partitions(&"2\r\nab\r\n0\r\nX:a\r\nY:b\r", 19, TERMINAL_WAITING, false) == false { return 54 }
+    if compare_terminal_partitions(&"2\r\nab\r\n0\r\nX:a\r\nY:b\r", 19, TERMINAL_TRUNCATED, true) == false { return 55 }
+    0
+}

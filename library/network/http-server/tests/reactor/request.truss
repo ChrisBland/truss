@@ -1,0 +1,185 @@
+const SEND_QUANTUM: UnsignedWord = 16
+const CHUNK_LINE_LIMIT: UnsignedWord = 96
+const CHUNK_FRAMING_LIMIT: UnsignedWord = 256
+const CHUNK_STORAGE_CAPACITY: UnsignedWord = CHUNK_LINE_LIMIT + BODY_LIMIT
+
+record ChunkProgress { keep_alive: Bool, decoded: UnsignedWord }
+enum PeerPayload {
+    NoPayload, ChunkedInput(ChunkProgress), StaticOutput(StaticSpan),
+    StreamFixed(ChunkProgress), StreamChunks(ChunkProgress),
+}
+
+record Peer<Decoder> {
+    slot: UInt8, generation: UnsignedWord,
+    used: UnsignedWord, sent: UnsignedWord, pending: UnsignedWord, keep_alive: Bool,
+    payload: PeerPayload, decoder: Decoder,
+}
+
+function peer_state(slot: UInt8, generation: UnsignedWord) -> Peer<C.ChunkRequestCursor> imports C = HttpChunkedBody {
+    Peer { slot: slot, generation: generation, used: 0, sent: 0, pending: 0, keep_alive: false,
+        payload: NoPayload, decoder: C.begin(BODY_LIMIT, CHUNK_FRAMING_LIMIT) }
+}
+
+enum HttpAction { HttpContinue, HttpRetire, HttpCancel }
+
+function request_action(success: Bool) -> HttpAction {
+    if success { HttpContinue } else { HttpRetire }
+}
+
+// Feed the existing request queue from one peer's buffered bytes. An empty
+// stop target leaves ordinary routing in effect.
+function prepare_request(peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>,
+    output: &mutable Slice<UInt8>, chunk_storage: &mutable Slice<UInt8>,
+    stop_target: &Slice<UInt8>) -> HttpAction imports D = HttpDispatch, C = HttpChunkedBody
+    effects { read(peer), write(peer), read(input), write(input), write(output),
+        read(chunk_storage), write(chunk_storage), read(stop_target) }
+{
+    if peer.used > input.len or peer.pending != 0 { return HttpRetire }
+    match peer.payload {
+        ChunkedInput(progress) => { return request_action(decode_chunks(peer, input, output, chunk_storage, progress)) },
+        StaticOutput(_) => { return HttpRetire },
+        StreamFixed(_) => { return HttpContinue },
+        StreamChunks(_) => { return HttpContinue },
+        NoPayload => {},
+    }
+    match stream_head(peer, input, output) {
+        Some(action) => { return action },
+        None => {},
+    }
+    match D.inspect(&input[0..peer.used], HEAD_LIMIT, BODY_LIMIT) {
+        DispatchWaitingHead => HttpContinue,
+        DispatchWaitingBody(_, _) => HttpContinue,
+        DispatchRejected(status, _) => {
+            if status == 501 { return request_action(start_chunks(peer, input, output, chunk_storage)) }
+            request_action(reject_peer(peer, input, output, status))
+        },
+        DispatchReady(request) => {
+            if stop_target.len != 0 and request.method == 1 and request.path_start <= request.path_end
+                and request.path_end <= peer.used
+            {
+                if target_is(&input[request.path_start..request.path_end], stop_target) { return HttpCancel }
+            }
+            let prepared = plan_reply(&request, &input[0..peer.used], output)
+            request_action(queue(peer, input, output.len, &prepared, request.body_end))
+        },
+    }
+}
+
+function consume_input(peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>, consumed: UnsignedWord)
+    -> Bool imports C = HttpChunkedBody effects { read(peer), write(peer), read(input), write(input) } {
+    if consumed > peer.used or retain_suffix(input, consumed, peer.used) == false { return false }
+    peer.used = peer.used - consumed
+    true
+}
+
+function reject_peer(peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>,
+    output: &mutable Slice<UInt8>, status: UInt16) -> Bool imports C = HttpChunkedBody
+    effects { read(peer), write(peer), read(input), write(input), write(output) } {
+    let prepared = reply(output, status, false, &"", false)
+    queue(peer, input, output.len, &prepared, 0)
+}
+
+function start_chunks(peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>,
+    output: &mutable Slice<UInt8>, chunk_storage: &mutable Slice<UInt8>)
+    -> Bool imports C = HttpChunkedBody, H = Http, S = HttpServer
+    effects { read(peer), write(peer), read(input), write(input), write(output), read(chunk_storage), write(chunk_storage) } {
+    if peer.used > input.len { return false }
+    let amount = if peer.used < HEAD_LIMIT { peer.used } else { HEAD_LIMIT }
+    let end = H.framing_head_end(&input[0..amount])
+    if end == 0 or end > amount { return reject_peer(peer, input, output, 501) }
+    let plan = S.inspect_head(&input[0..end], HEAD_LIMIT, BODY_LIMIT)
+    if plan.status != 0 or plan.chunked == false { return reject_peer(peer, input, output, 501) }
+    if plan.minor != 1 { return reject_peer(peer, input, output, 505) }
+    if plan.expect_continue { return reject_peer(peer, input, output, 417) }
+    if plan.path_start > plan.path_end or plan.path_end > end { return false }
+    if plan.method != 2 or plan.asterisk { return reject_peer(peer, input, output, 405) }
+    let route = reactor_route(plan.method, &input[plan.path_start..plan.path_end])
+    if route.handler != HANDLER_ECHO { return reject_peer(peer, input, output, 405) }
+    let progress = ChunkProgress { keep_alive: plan.keep_alive, decoded: 0 }
+    peer.decoder = C.begin(BODY_LIMIT, CHUNK_FRAMING_LIMIT)
+    if consume_input(peer, input, end) == false { return false }
+    decode_chunks(peer, input, output, chunk_storage, progress)
+}
+
+function decode_chunks(peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>,
+    output: &mutable Slice<UInt8>, chunk_storage: &mutable Slice<UInt8>, prior: ChunkProgress)
+    -> Bool imports C = HttpChunkedBody, B = Bytes
+    effects { read(peer), write(peer), read(input), write(input), write(output), read(chunk_storage), write(chunk_storage) } {
+    let used = peer.used
+    if used > input.len or chunk_storage.len < CHUNK_STORAGE_CAPACITY { return false }
+    let mutable at: UnsignedWord = 0
+    let mutable decoded = prior.decoded
+    while at < used invariant at <= used {
+        let step = C.step(&mutable peer.decoder, &mutable chunk_storage[0..CHUNK_LINE_LIMIT], &input[at..used], false)
+        if step.consumed > used - at or step.payload > step.consumed { return false }
+        if step.payload > 0 {
+            if decoded > BODY_LIMIT or step.payload > BODY_LIMIT - decoded { return false }
+            let copied = B.copy(&mutable chunk_storage[CHUNK_LINE_LIMIT..CHUNK_STORAGE_CAPACITY], decoded,
+                &input, at, step.payload)
+            if copied.ok == false { return false }
+            decoded = copied.next
+        }
+        at = at + step.consumed
+        match step.status {
+            ChunkComplete => {
+                if decoded > BODY_LIMIT { return false }
+                let prepared = reply(output, 200, prior.keep_alive,
+                    &chunk_storage[CHUNK_LINE_LIMIT..CHUNK_LINE_LIMIT + decoded], false)
+                return queue(peer, input, output.len, &prepared, at)
+            },
+            ChunkMalformed => { return reject_peer(peer, input, output, 400) },
+            ChunkTruncated => { return reject_peer(peer, input, output, 400) },
+            ChunkLimit => { return reject_peer(peer, input, output, 413) },
+            ChunkWaiting => {}, ChunkFraming => {}, ChunkPayload => {},
+        };
+        if step.consumed == 0 { return false }
+    }
+    peer.payload = ChunkedInput(ChunkProgress { keep_alive: prior.keep_alive, decoded: decoded })
+    consume_input(peer, input, at)
+}
+
+function queue(peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>, capacity: UnsignedWord,
+    prepared: &Reply, consumed: UnsignedWord)
+    -> Bool imports C = HttpChunkedBody effects { read(peer), write(peer), read(input), write(input), read(prepared) } {
+    if prepared.wire_length == 0 or prepared.wire_length > capacity { return false }
+    if prepared.keep_alive {
+        if consume_input(peer, input, consumed) == false { return false }
+    } else { peer.used = 0 }
+    peer.sent = 0
+    peer.pending = prepared.wire_length
+    peer.keep_alive = prepared.keep_alive
+    peer.payload = if prepared.body.next < prepared.body.end { StaticOutput(prepared.body) } else { NoPayload }
+    true
+}
+
+function complete_output(peer: &mutable Peer<C.ChunkRequestCursor>, input: &mutable Slice<UInt8>,
+    output: &mutable Slice<UInt8>, chunk_storage: &mutable Slice<UInt8>, file: &R.File,
+    stop_target: &Slice<UInt8>) -> HttpAction imports C = HttpChunkedBody, R = RootedDirectories
+    effects { host_io, read(peer), write(peer), read(input), write(input), read(output), write(output),
+        read(chunk_storage), write(chunk_storage), read(file), read(stop_target) }
+    requires peer.sent == peer.pending and peer.pending > 0
+{
+    match peer.payload {
+        StaticOutput(span) => {
+            if span.next >= span.end { return HttpRetire }
+            match read_static_chunk(file, span, output) {
+                StaticBytes(chunk) => {
+                    peer.sent = 0
+                    peer.pending = chunk.count
+                    peer.payload = StaticOutput(StaticSpan { next: chunk.next, end: span.end })
+                    HttpContinue
+                },
+                StaticReadFailed => HttpRetire,
+            }
+        },
+        ChunkedInput(_) => HttpRetire,
+        StreamFixed(_) => HttpRetire,
+        StreamChunks(_) => HttpRetire,
+        NoPayload => {
+            if peer.keep_alive == false { return HttpRetire }
+            peer.sent = 0
+            peer.pending = 0
+            prepare_request(peer, input, output, chunk_storage, stop_target)
+        },
+    }
+}

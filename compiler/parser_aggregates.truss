@@ -1,0 +1,310 @@
+// Copyright Bret Taylor
+
+// Aggregate expressions share the parser's heap continuation stack. Captures,
+// partial-owner state, and literal field sets remain live across child frames.
+
+function pm_borrow_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let frame = pm_frame(&state)
+    let action = state[frame + PM_ACTION]
+    if action == PM_BORROW_LITERAL {
+        let array = pm_result(&state)
+        if array_type(array) == false { return 0 }
+        let ty = slice_code(sequence_element(&state, array), false)
+        if state[PARSER_HAS_RETURNED_VIEWS] != 0 { set_view_origin(state, 0, 0, 0, VIEW_FROM_PLACE) }
+        return pm_finish(state, ty)
+    }
+    if action == PM_BORROW_START {
+        if pm_result(&state) != 64 or accept(tokens, state, 262) == false {
+            return parse_error_at(state, 7, state[frame + PM_BORROW_START_TOKEN])
+        }
+        state[PARSER_EXPECTED_TYPE] = 64
+        state[PARSER_PRECEDENCE] = 0
+        return pm_child(state, PM_EXPR, PM_BORROW_END)
+    }
+    if action == PM_BORROW_END {
+        if pm_result(&state) != 64 or accept(tokens, state, ']') == false {
+            return parse_error_at(state, 7, state[frame + PM_BORROW_START_TOKEN])
+        }
+        state[state[frame + PM_BORROW_CAPTURE_SLOT]] = state[frame + PM_BORROW_PREVIOUS_CAPTURE]
+        let element = state[frame + PM_BORROW_ELEMENT_TYPE]
+        instruction(words, state, if aggregate_type(element) { RECORD_SLICE_VIEW } else { 38 }, element, 0, 0)
+        if state[PARSER_HAS_RETURNED_VIEWS] != 0 {
+            set_view_origin(state, state[frame + PM_BORROW_ORIGIN_LOCAL], state[frame + PM_BORROW_ORIGIN_OFFSET],
+                state[frame + PM_BORROW_ORIGIN_WIDTH], VIEW_FROM_PLACE)
+        }
+        return pm_finish(state, slice_code(element, state[frame + PM_BORROW_MUTABLE] != 0))
+    }
+    if action != PM_BORROW { return 0 }
+    let changeable = token_is(input, tokens, state[PARSER_CURSOR], &"mutable")
+    if changeable { state[PARSER_CURSOR] = state[PARSER_CURSOR] + 1 }
+    let expected = state[PARSER_EXPECTED_TYPE]
+    let kind = current_token(tokens, &state)
+    if kind == 3 or kind == '[' {
+        if changeable { return 0 }
+        if slice_type(expected) and mutable_borrow(expected) == false { state[PARSER_EXPECTED_TYPE] = expected }
+        return pm_child(state, PM_PRIMARY, PM_BORROW_LITERAL)
+    }
+    let at = state[PARSER_CURSOR]
+    let place = record_place(input, tokens, &state, at, state[PARSER_TOKEN_COUNT])
+    if place.local == 0 { return parse_error_at(state, 6, at) }
+    let row = local_record(&state, place.local - 1)
+    let root_type = state[row + 1]
+    let slot = state[row + 2]
+    let ty = place.ty
+    let owning = owning_record(&state, root_type)
+    let record_ty = if record_reference(root_type) { referent_type(root_type) } else { root_type }
+    let storage_field = storage_type(ty) and resource_has_storage(&state, record_ty)
+    let resource_field = ty != record_ty and nominal_resource_type(&state, ty)
+    if storage_field and changeable { return parse_error_at(state, 29, at) }
+    if owning and owned_type(&state, ty) and (resource_field == false and storage_field == false
+            and (ty != record_ty or resource_has_owned_fields(&state, record_ty) == false)) {
+        return parse_error_at(state, 29, at)
+    }
+    if resource_field and record_reference(root_type)
+        and (read_allowed(&state, place.local - 1) == false or changeable and write_allowed(&state, place.local - 1) == false) {
+        return parse_error_at(state, SOURCE_UNDECLARED_EFFECT, at)
+    }
+    if storage_field and record_reference(root_type) and read_allowed(&state, place.local - 1) == false {
+        return parse_error_at(state, SOURCE_UNDECLARED_EFFECT, at)
+    }
+    if storage_type(ty) and heap_owned_element(&state, storage_element(ty)) { return parse_error_at(state, 35, at) }
+    state[PARSER_CURSOR] = place.after
+    if owning {
+        owned_place_instruction(words, state, OWNED_USE_INSTRUCTION, ty, slot + place.offset, at)
+    } else {
+        owned_instruction(words, state, OWNED_USE_INSTRUCTION, root_type, slot, at)
+    };
+    if aggregate_type(ty) and enum_type(&state, ty) == false {
+        let mutability = state[row + 3] != 0 or mutable_borrow(root_type)
+        if changeable and mutability == false { return parse_error_at(state, 8, at) }
+        let reference = if record_reference(root_type) { 1 } else { 0 }
+        let mode = reference + (if changeable { 2 } else { 0 })
+        emit_frame_borrow(words, state, slot, mode, place.offset, ty)
+        return pm_finish(state, reference_code(ty, changeable))
+    }
+    let region = ty == BYTE_REGION_TYPE or storage_type(ty)
+    if (sequence_type(ty) == false or changeable and slice_type(ty) and mutable_borrow(ty) == false) and region == false {
+        return parse_error_at(state, 8, at)
+    }
+    let reference = record_reference(root_type)
+    let inline = array_type(ty) and (aggregate_type(root_type) or reference)
+    if inline {
+        let writable = if reference { mutable_borrow(root_type) } else { state[row + 3] != 0 }
+        if changeable and writable == false { return parse_error_at(state, 8, at) }
+        let mode = (if reference { 1 } else { 0 }) + (if changeable { 2 } else { 0 })
+        inline_array_view(words, state, slot, mode, place.offset, ty, root_type)
+    } else {
+        if changeable and (array_type(ty) or region) and state[row + 3] == 0 { return parse_error_at(state, 8, at) }
+        if storage_field and reference {
+            instruction(words, state, 4, slot, 0, 0)
+            instruction(words, state, 28, place.offset, 0, 0)
+            instruction(words, state, 4, slot, 0, 0)
+            instruction(words, state, 28, place.offset + 1, 0, 0)
+        } else {
+            let field_slot = if storage_field { slot + place.offset } else { slot }
+            load_value(words, state, field_slot, if storage_type(ty) { BYTE_REGION_TYPE } else { ty })
+        }
+    };
+    let element = if storage_type(ty) { storage_element(ty) }
+        else if region { 8 } else { sequence_element(&state, ty) }
+    let width = if inline or storage_field { record_field_words(&state, ty) } else { 1 }
+    if accept(tokens, state, '[') {
+        let captured = state[PARSER_CAPTURE_OFFSET] + place.local - 1
+        state[frame + PM_BORROW_MUTABLE] = if changeable { 1 } else { 0 }
+        state[frame + PM_BORROW_START_TOKEN] = at
+        state[frame + PM_BORROW_ELEMENT_TYPE] = element
+        state[frame + PM_BORROW_CAPTURE_SLOT] = captured
+        state[frame + PM_BORROW_PREVIOUS_CAPTURE] = state[captured]
+        state[frame + PM_BORROW_ORIGIN_LOCAL] = place.local
+        state[frame + PM_BORROW_ORIGIN_OFFSET] = place.offset
+        state[frame + PM_BORROW_ORIGIN_WIDTH] = width
+        state[captured] = 1
+        state[PARSER_EXPECTED_TYPE] = 64
+        state[PARSER_PRECEDENCE] = 0
+        return pm_child(state, PM_EXPR, PM_BORROW_START)
+    }
+    if state[PARSER_HAS_RETURNED_VIEWS] != 0 {
+        set_view_origin(state, place.local, place.offset, width, VIEW_FROM_PLACE)
+    }
+    pm_finish(state, slice_code(element, changeable))
+}
+
+function pm_array_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let frame = pm_frame(&state)
+    let action = state[frame + PM_ACTION]
+    if action == PM_ARRAY {
+        let hint = state[PARSER_EXPECTED_TYPE]
+        let element = if sequence_type(hint) { sequence_element(&state, hint) } else { 8 }
+        if accept(tokens, state, ']') {
+            let ty = allocate_array(words, state, 25, 0, element)
+            return pm_finish(state, ty)
+        }
+        state[frame + PM_ARRAY_ELEMENT_TYPE] = element
+        state[frame + PM_ARRAY_COUNT] = 0
+        state[PARSER_EXPECTED_TYPE] = element
+        state[PARSER_PRECEDENCE] = 0
+        return pm_child(state, PM_EXPR, PM_ARRAY_VALUE)
+    }
+    if action != PM_ARRAY_VALUE { return 0 }
+    let element = state[frame + PM_ARRAY_ELEMENT_TYPE]
+    if pm_result(&state) != element { return 0 }
+    let count = state[frame + PM_ARRAY_COUNT] + 1
+    state[frame + PM_ARRAY_COUNT] = count
+    if count == 1 and accept(tokens, state, ';') {
+        let length = parse_length(input, tokens, state)
+        if length.ty == 0 or accept(tokens, state, ']') == false { return 0 }
+        let ty = allocate_array(words, state, 16, length.value, element)
+        return pm_finish(state, ty)
+    }
+    if accept(tokens, state, ',') and current_token(tokens, &state) != ']' {
+        state[PARSER_EXPECTED_TYPE] = element
+        state[PARSER_PRECEDENCE] = 0
+        return pm_child(state, PM_EXPR, PM_ARRAY_VALUE)
+    }
+    if accept(tokens, state, ']') == false { return 0 }
+    let ty = allocate_array(words, state, 25, count, element)
+    pm_finish(state, ty)
+}
+
+function pm_record_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let frame = pm_frame(&state)
+    let action = state[frame + PM_ACTION]
+    if action == PM_RECORD {
+        let name = state[PARSER_CURSOR] - 1
+        let qualified = name >= 2 and token_kind(tokens, state[PARSER_TOKEN_COUNT], name - 1) == '.'
+        let named = if qualified { associated_layout(input, tokens, &state, name - 2, name) }
+            else { find_layout(input, tokens, &state, name) }
+        if named == 0 { return parse_error_at(state, 6, name) }
+        let mutable id = named - 1
+        if qualified and opaque_layout_flag(state[state[PARSER_LAYOUT_FLAGS_OFFSET] + id]) { return parse_error_at(state, 19, name) }
+        if generic_record_arity(&state, aggregate_layout(&state, id)) != 0 {
+            let expected = state[PARSER_EXPECTED_TYPE]
+            if aggregate_type(expected) == false or enum_type(&state, expected) { return parse_error_at(state, 24, name) }
+            id = aggregate_id(expected)
+            if state[aggregate_layout(&state, id) + GENERIC_RECORD_TEMPLATE] != named { return parse_error_at(state, 24, name) }
+        }
+        let row = aggregate_layout(&state, id)
+        if state[row + 6] != 0 { return parse_error_at(state, 12, name) }
+        let width = state[row + 3]
+        let ty = aggregate_code(id, width)
+        let scratch = temporary_slots(state, width)
+        if scratch == 0 { return parse_error(state, 10) }
+        if accept(tokens, state, '{') == false { return parse_error(state, 5) }
+        let seen = parser_allocate_scratch(state, state[row + 5])
+        if seen == 0 { return 0 }
+        state[frame + PM_RECORD_VALUE_TYPE] = ty
+        state[frame + PM_RECORD_LAYOUT_ROW] = row
+        state[frame + PM_RECORD_TEMPORARY_SLOT] = scratch - 1
+        state[frame + PM_RECORD_SEEN_FIELDS] = seen
+        state[frame + PM_RECORD_FIELD_COUNT] = 0
+        state[frame + PM_RECORD_INITIALIZED_WORDS] = 0
+        state[frame + PM_RECORD_PREVIOUS_PENDING_OWNER] = state[PARSER_PENDING_OWNER]
+        return pm_tail(state, PM_RECORD_NEXT)
+    }
+    if action == PM_RECORD_VALUE {
+        let field = state[frame + PM_RECORD_FIELD_ROW]
+        let expected = state[field + 1]
+        if pm_result(&state) != expected { return parse_error(state, 7) }
+        if release_required_type(&state, expected) { state[PARSER_PENDING_OWNER] = 1 }
+        let slot = state[frame + PM_RECORD_TEMPORARY_SLOT] + state[field + 2]
+        let width = record_field_words(&state, expected)
+        if array_type(expected) {
+            instruction(words, state, INLINE_ARRAY_COPY, slot, inline_array_bytes(&state, expected), width)
+        } else { store_value(words, state, slot, expected) };
+        state[frame + PM_RECORD_INITIALIZED_WORDS] = state[frame + PM_RECORD_INITIALIZED_WORDS] + width
+        if accept(tokens, state, ',') == false and current_token(tokens, &state) != '}' { return parse_error(state, 5) }
+        return pm_tail(state, PM_RECORD_NEXT)
+    }
+    if action != PM_RECORD_NEXT { return 0 }
+    let row = state[frame + PM_RECORD_LAYOUT_ROW]
+    if current_token(tokens, &state) == '}' {
+        if state[frame + PM_RECORD_FIELD_COUNT] != state[row + 5] or accept(tokens, state, '}') == false { return parse_error(state, 12) }
+        state[PARSER_PENDING_OWNER] = state[frame + PM_RECORD_PREVIOUS_PENDING_OWNER]
+        if state[frame + PM_RECORD_INITIALIZED_WORDS] == 0 {
+            instruction(words, state, 3, 0, 0, 0)
+            instruction(words, state, 5, state[frame + PM_RECORD_TEMPORARY_SLOT], 0, 0)
+        }
+        let ty = state[frame + PM_RECORD_VALUE_TYPE]
+        load_value(words, state, state[frame + PM_RECORD_TEMPORARY_SLOT], ty)
+        return pm_finish(state, ty)
+    }
+    let name = state[PARSER_CURSOR]
+    let field = find_record_field(input, tokens, &state, state[frame + PM_RECORD_VALUE_TYPE], name)
+    if field == 0 { return parse_error_at(state, 6, name) }
+    let index = (field - row - LAYOUT_HEADER_WORDS) / 3
+    let seen = state[frame + PM_RECORD_SEEN_FIELDS]
+    if state[seen + index] != 0 or accept(tokens, state, 1) == false or accept(tokens, state, ':') == false {
+        return parse_error_at(state, 12, name)
+    }
+    state[seen + index] = 1
+    state[frame + PM_RECORD_FIELD_COUNT] = state[frame + PM_RECORD_FIELD_COUNT] + 1
+    state[frame + PM_RECORD_FIELD_ROW] = field
+    state[PARSER_EXPECTED_TYPE] = state[field + 1]
+    state[PARSER_PRECEDENCE] = 0
+    pm_child(state, PM_EXPR, PM_RECORD_VALUE)
+}
+
+function pm_variant_step(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    words: &mutable Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let frame = pm_frame(&state)
+    let action = state[frame + PM_ACTION]
+    if action == PM_VARIANT {
+        let variant = state[PARSER_VARIANT_ROW]
+        let opened = state[PARSER_VARIANT_OPENED] != 0
+        let id = parser_variant_owner(&state, variant)
+        let row = aggregate_layout(&state, id)
+        let count = state[variant + 1]
+        if count != 0 and opened == false { return parse_error(state, 7) }
+        instruction(words, state, 3, (variant - row - LAYOUT_HEADER_WORDS) / LAYOUT_VARIANT_WORDS, 0, 0)
+        state[frame + PM_VARIANT_LAYOUT_ROW] = variant
+        state[frame + PM_VARIANT_OPENED] = if opened { 1 } else { 0 }
+        state[frame + PM_VARIANT_OWNER_ID] = id
+        state[frame + PM_VARIANT_OWNER_ROW] = row
+        state[frame + PM_VARIANT_FIELD_COUNT] = count
+        state[frame + PM_VARIANT_FIELD_CURSOR] = 0
+        state[frame + PM_VARIANT_INITIALIZED_WORDS] = 1
+        state[frame + PM_VARIANT_PREVIOUS_PENDING_OWNER] = state[PARSER_PENDING_OWNER]
+        return pm_tail(state, PM_VARIANT_NEXT)
+    }
+    if action == PM_VARIANT_VALUE {
+        let index = state[frame + PM_VARIANT_FIELD_CURSOR]
+        let ty = state[state[frame + PM_VARIANT_LAYOUT_ROW] + 2 + index]
+        if pm_result(&state) != ty { return parse_error(state, 7) }
+        if release_required_type(&state, ty) { state[PARSER_PENDING_OWNER] = 1 }
+        state[frame + PM_VARIANT_INITIALIZED_WORDS] = state[frame + PM_VARIANT_INITIALIZED_WORDS] + value_words(ty)
+        state[frame + PM_VARIANT_FIELD_CURSOR] = index + 1
+        if index + 1 < state[frame + PM_VARIANT_FIELD_COUNT] and accept(tokens, state, ',') == false { return parse_error(state, 5) }
+        return pm_tail(state, PM_VARIANT_NEXT)
+    }
+    if action != PM_VARIANT_NEXT { return 0 }
+    let index = state[frame + PM_VARIANT_FIELD_CURSOR]
+    let count = state[frame + PM_VARIANT_FIELD_COUNT]
+    if index < count {
+        state[PARSER_EXPECTED_TYPE] = state[state[frame + PM_VARIANT_LAYOUT_ROW] + 2 + index]
+        state[PARSER_PRECEDENCE] = 0
+        return pm_child(state, PM_EXPR, PM_VARIANT_VALUE)
+    }
+    if state[frame + PM_VARIANT_OPENED] != 0 {
+        if count != 0 { accept(tokens, state, ','); }
+        if accept(tokens, state, ')') == false { return parse_error(state, 5) }
+    }
+    state[PARSER_PENDING_OWNER] = state[frame + PM_VARIANT_PREVIOUS_PENDING_OWNER]
+    let mutable width = state[frame + PM_VARIANT_INITIALIZED_WORDS]
+    let row = state[frame + PM_VARIANT_OWNER_ROW]
+    while width < state[row + 3] {
+        instruction(words, state, 3, 0, 0, 0)
+        width = width + 1
+    }
+    pm_finish(state, aggregate_code(state[frame + PM_VARIANT_OWNER_ID], width))
+}

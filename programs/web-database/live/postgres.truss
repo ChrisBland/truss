@@ -1,0 +1,83 @@
+function postgres_read_counter(connection: DB.Connection) -> Result<CounterRead<DB.Connection>, UInt16>
+    imports DB = Sql effects { host_io }
+{
+    let sql = "SELECT COALESCE((SELECT value FROM truss_live_counter WHERE id = 1), 0)::int8"
+    let active = match applied(DB.begin(connection), false, false) {
+        Success(owner) => owner,
+        Error(_) => { return Error(500) },
+    }
+    let read = match read_counter_query(active, &sql) {
+        Success(result) => result,
+        Error(_) => { return Error(500) },
+    }
+    let value = read.value
+    match commit_counter(read.connection) {
+        Success(owner) => {
+            proof { assert DB.idle(owner) and DB.autocommit(owner) }
+            Success(CounterRead { connection: owner, value: value })
+        },
+        Error(_) => Error(500),
+    }
+}
+
+function postgres_counter_matches(row: &DB.Connection, replacement: Int64) -> Bool
+    imports DB = Sql effects { read(row) }
+    requires DB.row_ready(row)
+{
+    match DB.column(row, 0) {
+        SqlColumnInteger(value) => value == replacement,
+        SqlColumnMissing => false, SqlColumnNull => false,
+        SqlColumnText(_) => false, SqlColumnBlob(_) => false,
+    }
+}
+
+function postgres_bind_counter(active: DB.Connection, replacement: Int64) -> Result<DB.Connection, UInt16>
+    imports DB = Sql effects { host_io }
+{
+    let sql = "INSERT INTO truss_live_counter VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value RETURNING value::int8"
+    let statement = try applied(DB.prepare(active, &sql), true, false)
+    applied(DB.bind_scalar(statement, 0, SqlInteger(replacement)), true, true)
+}
+
+function postgres_confirm_counter(bound: DB.Connection, replacement: Int64) -> Result<DB.Connection, UInt16>
+    imports DB = Sql effects { host_io }
+{
+    let row = try expected_row(bound)
+    if postgres_counter_matches(&row, replacement) == false { return Error(abort_counter(row, true, true)) }
+    let done = try expected_done(row, true)
+    applied(DB.finish(done), true, true)
+}
+
+function postgres_update_counter(connection: DB.Connection, replacement: Int64) -> Result<CounterRead<DB.Connection>, UInt16>
+    imports DB = Sql effects { host_io }
+{
+    if replacement < 0 { DB.close(connection); return Error(500) }
+    let active = match applied(DB.begin(connection), false, false) {
+        Success(owner) => owner,
+        Error(_) => { return Error(500) },
+    }
+    let bound = match postgres_bind_counter(active, replacement) {
+        Success(owner) => owner,
+        Error(_) => { return Error(500) },
+    }
+    let pending = match postgres_confirm_counter(bound, replacement) {
+        Success(owner) => owner,
+        Error(_) => { return Error(500) },
+    }
+    match commit_counter(pending) {
+        Success(owner) => {
+            proof { assert DB.idle(owner) and DB.autocommit(owner) }
+            Success(CounterRead { connection: owner, value: UInt64(replacement) })
+        },
+        Error(status) => Error(if status == 503 { 503 } else { 500 }),
+    }
+}
+
+function postgres_counter(connection: DB.Connection, replacement: Option<Int64>) -> Result<CounterRead<DB.Connection>, UInt16>
+    imports DB = Sql effects { host_io }
+{
+    match replacement {
+        Some(counter) => postgres_update_counter(connection, counter),
+        None => postgres_read_counter(connection),
+    }
+}

@@ -1,0 +1,249 @@
+// Copyright Bret Taylor
+
+// The fixed socket projections match the Rust-linked host verifier. The word
+// tables carry the documented instructions, with explicit Mach-O import IDs
+// at external calls. Local callback addresses and branches stay in the table.
+
+function tls_socket_host_signature(binding: UnsignedWord) -> HostSignature {
+    if binding == HOST_TLS_SOCKET_ALLOCATE { return host_signature(1, 64, 32, 0, 0, 0, 0) }
+    if binding == HOST_TLS_SOCKET_RELEASE { return host_signature(1, 1, 64, 0, 0, 0, 0) }
+    if binding == HOST_SSL_ATTACH_SOCKET { return host_signature(2, 32, 64, 64, 0, 0, 0) }
+    if binding == HOST_SSL_RECEIVE { return host_signature(3, 64, 64, 64, HOST_EXCLUSIVE_BYTES, 0, 32) }
+    if binding == HOST_SSL_SEND { return host_signature(3, 64, 64, 64, HOST_SHARED_BYTES, 0, 16) }
+    host_signature(2, 64, 64, 64, 0, 0, 0)
+}
+
+function tls_socket_binding_id(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, at: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(tokens) }
+{
+    if external_symbol(input, tokens, at, &"tls_socket_allocate") { return HOST_TLS_SOCKET_ALLOCATE }
+    if external_symbol(input, tokens, at, &"tls_socket_release") { return HOST_TLS_SOCKET_RELEASE }
+    if external_symbol(input, tokens, at, &"ssl_attach_socket") { return HOST_SSL_ATTACH_SOCKET }
+    if external_symbol(input, tokens, at, &"ssl_handshake_step") { return HOST_SSL_HANDSHAKE }
+    if external_symbol(input, tokens, at, &"ssl_receive_step") { return HOST_SSL_RECEIVE }
+    if external_symbol(input, tokens, at, &"ssl_send_step") { return HOST_SSL_SEND }
+    if external_symbol(input, tokens, at, &"ssl_close_step") { return HOST_SSL_CLOSE }
+    0
+}
+
+function emit_tls_socket_binding(binding: UnsignedWord) -> () effects { write_stdout } {
+    if binding == HOST_TLS_SOCKET_ALLOCATE {
+        emit_assembly_text(&"    str x0, [sp, #-16]!\n    movz x0, #8\n    bl _malloc\n    ldr x9, [sp], #16\n    cbz x0, 1f\n")
+        emit_assembly_text(&"    str x9, [x0]\n1:\n")
+    } else if binding == HOST_TLS_SOCKET_RELEASE {
+        emit_assembly_text(&"    bl _free\n")
+    } else if binding == HOST_SSL_ATTACH_SOCKET {
+        emit_assembly_text(&"// Install two exact code pointers on a private Secure Transport context.\n    sub sp, sp, #16\n    str x0, [sp]\n    str x1, [sp, #8]\n    adr x1, 2f\n")
+        emit_assembly_text(&"    adr x2, 3f\n    bl _SSLSetIOFuncs\n    cbnz w0, 1f\n    ldr x0, [sp]\n    ldr x1, [sp, #8]\n")
+        emit_assembly_text(&"    bl _SSLSetConnection\n1:\n    add sp, sp, #16\n    cbz xzr, 12f\n\n")
+        emit_assembly_text(&"2:  // SSLReadFunc\n    movz x3, #0\n    movz x4, #1\n    cbz xzr, 4f\n3:  // SSLWriteFunc\n")
+        emit_assembly_text(&"    movz x3, #8, lsl #16  // Darwin MSG_NOSIGNAL\n    movz x4, #4\n\n4:  // Callback entry. x2 points to the requested byte count and result.\n    stp x29, x30, [sp, #-16]!\n")
+        emit_assembly_text(&"    mov x29, sp\n    sub sp, sp, #32\n    str x0, [sp]\n    str x2, [sp, #8]\n    str x4, [sp, #16]\n")
+        emit_assembly_text(&"    ldr x2, [x2]\n    str x2, [sp, #24]\n    cbz x2, 10f\n    ldr w0, [x0]\n    cmp x4, #1\n")
+        emit_assembly_text(&"    b.ne 5f\n    bl _recv\n    cbz xzr, 6f\n5:\n    bl _send\n")
+        emit_assembly_text(&"6:\n    cmp x0, #0\n    b.lt 7f\n    cbz x0, 9f\n    ldr x9, [sp, #24]\n")
+        emit_assembly_text(&"    cmp x0, x9\n    b.hi 9f\n    ldr x10, [sp, #8]\n    str x0, [x10]\n    b.eq 10f\n")
+        emit_assembly_text(&"    cbz xzr, 8f\n7:\n    bl ___error\n    ldr w9, [x0]\n    cmp w9, #4  // EINTR\n")
+        emit_assembly_text(&"    b.eq 11f\n    cmp w9, #35 // EAGAIN\n    b.eq 11f\n9:\n    ldr x10, [sp, #8]\n")
+        emit_assembly_text(&"    str xzr, [x10]\n    movz x0, #55730 // errSSLClosedAbort\n    movk x0, #65535, lsl #16\n    ldr x9, [sp]\n    str wzr, [x9, #4]\n")
+        emit_assembly_text(&"    add sp, sp, #32\n    ldp x29, x30, [sp], #16\n    ret\n10:\n    movz x0, #0\n")
+        emit_assembly_text(&"    ldr x9, [sp]\n    str wzr, [x9, #4]\n    add sp, sp, #32\n    ldp x29, x30, [sp], #16\n    ret\n")
+        emit_assembly_text(&"11:\n    ldr x10, [sp, #8]\n    str xzr, [x10]\n    // A short nonnegative transfer already stored its nonzero count above.\n8:\n")
+        emit_assembly_text(&"    movz x0, #55733 // errSSLWouldBlock\n    movk x0, #65535, lsl #16\n    ldr x9, [sp]\n    ldr w10, [sp, #16]\n    str w10, [x9, #4]\n")
+        emit_assembly_text(&"    add sp, sp, #32\n    ldp x29, x30, [sp], #16\n    ret\n12:\n    mov w0, w0\n")
+    } else if binding == HOST_SSL_RECEIVE or binding == HOST_SSL_SEND {
+        emit_assembly_text(&"// The layout is context, private socket state, byte pointer, byte length.\n    str wzr, [x1, #4]\n    sub sp, sp, #16\n    str x1, [sp]\n    str xzr, [sp, #8]\n")
+        emit_assembly_text(&"    mov x1, x2\n    movz x9, #16384\n    cmp x3, x9\n    csel x2, x3, x9, ls\n    add x3, sp, #8\n")
+        if binding == HOST_SSL_RECEIVE {
+            emit_assembly_text(&"    bl _SSLRead\n")
+        } else { emit_assembly_text(&"    bl _SSLWrite\n") };
+        emit_assembly_text(&"// Pack OSStatus [0,32), byte count [32,48), and poll interest [48,64).\n    ldr x9, [sp]\n    ldr x10, [sp, #8]\n    add sp, sp, #16\n    ldr w9, [x9, #4]\n")
+        emit_assembly_text(&"    mov w0, w0\n    movz x11, #32\n    lslv x10, x10, x11\n    orr x0, x0, x10\n    movz x11, #48\n")
+        emit_assembly_text(&"    lslv x9, x9, x11\n    orr x0, x0, x9\n")
+    } else {
+        emit_assembly_text(&"    str x1, [sp, #-16]!\n    str wzr, [x1, #4]\n")
+        if binding == HOST_SSL_HANDSHAKE {
+            emit_assembly_text(&"    bl _SSLHandshake\n")
+        } else { emit_assembly_text(&"    bl _SSLClose\n") };
+        emit_assembly_text(&"    ldr x9, [sp], #16\n    ldr w9, [x9, #4]\n    mov w0, w0\n    movz x10, #32\n    lslv x9, x9, x10\n")
+        emit_assembly_text(&"    orr x0, x0, x9\n")
+    };
+}
+
+function a64_tls_socket_binding(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    relocations: &mutable Slice<UnsignedWord>, binding: UnsignedWord,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    if binding == HOST_TLS_SOCKET_ALLOCATE {
+        a64_tls_socket_allocate(code, state, relocations)
+    } else if binding == HOST_TLS_SOCKET_RELEASE {
+        a64_external_call(code, state, relocations, MACHO_TLS_SOCKET_FREE)
+    } else if binding == HOST_SSL_ATTACH_SOCKET {
+        a64_tls_socket_attach(code, state, relocations)
+    } else if binding == HOST_SSL_RECEIVE or binding == HOST_SSL_SEND {
+        let target = if binding == HOST_SSL_RECEIVE { MACHO_SSL_READ } else { MACHO_SSL_WRITE }
+        a64_tls_socket_transfer(code, state, relocations, target)
+    } else {
+        let target = if binding == HOST_SSL_HANDSHAKE { MACHO_SSL_HANDSHAKE } else { MACHO_SSL_CLOSE }
+        a64_tls_socket_timed(code, state, relocations, target)
+    };
+}
+
+function a64_tls_socket_words(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    relocations: &mutable Slice<UnsignedWord>, words: &Slice<UnsignedWord>,
+) -> () effects { write(code), read(state), write(state), write(relocations), read(words) } {
+    let mutable at: UnsignedWord = 0
+    while at < words.len {
+        let word = words[at]
+        if word <= MACHO_IMPORT_COUNT { a64_external_call(code, state, relocations, word) }
+        else { a64_write(code, state, word) };
+        at = at + 1
+    }
+}
+
+function a64_tls_socket_allocate(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    relocations: &mutable Slice<UnsignedWord>,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    let words: [UnsignedWord; 6] = [
+        4162785248, // str x0, [sp, #-16]!
+        3531604224, // movz x0, #8
+        MACHO_TLS_SOCKET_MALLOC, // bl _malloc
+        4165011433, // ldr x9, [sp], #16
+        3019898944, // cbz x0, 1f
+        4177526793, // str x9, [x0]
+    ]
+    a64_tls_socket_words(code, state, relocations, &words)
+}
+
+function a64_tls_socket_attach(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    relocations: &mutable Slice<UnsignedWord>,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    let words: [UnsignedWord; 74] = [
+        3506455551, // sub sp, sp, #16
+        4177527776, // str x0, [sp]
+        4177528801, // str x1, [sp, #8]
+        268435745, // adr x1, 2f
+        268435810, // adr x2, 3f
+        MACHO_SSL_SET_IO_FUNCS, // bl _SSLSetIOFuncs
+        889192576, // cbnz w0, 1f
+        4181722080, // ldr x0, [sp]
+        4181723105, // ldr x1, [sp, #8]
+        MACHO_SSL_SET_CONNECTION, // bl _SSLSetConnection
+        2432713727, // add sp, sp, #16
+        3019900895, // cbz xzr, 12f
+        3531603971, // movz x3, #0
+        3531604004, // movz x4, #1
+        3019899007, // cbz xzr, 4f
+        3533701379, // movz x3, #8, lsl #16
+        3531604100, // movz x4, #4
+        2847898621, // stp x29, x30, [sp, #-16]!
+        2432697341, // mov x29, sp
+        3506471935, // sub sp, sp, #32
+        4177527776, // str x0, [sp]
+        4177528802, // str x2, [sp, #8]
+        4177529828, // str x4, [sp, #16]
+        4181721154, // ldr x2, [x2]
+        4177530850, // str x2, [sp, #24]
+        3019899906, // cbz x2, 10f
+        3107979264, // ldr w0, [x0]
+        4043310239, // cmp x4, #1
+        1409286241, // b.ne 5f
+        HOST_RECV, // bl _recv
+        3019898975, // cbz xzr, 6f
+        HOST_SEND, // bl _send
+        4043309087, // cmp x0, #0
+        1409286443, // b.lt 7f
+        3019899328, // cbz x0, 9f
+        4181725161, // ldr x9, [sp, #24]
+        3943235615, // cmp x0, x9
+        1409286504, // b.hi 9f
+        4181723114, // ldr x10, [sp, #8]
+        4177527104, // str x0, [x10]
+        1409286688, // b.eq 10f
+        3019899679, // cbz xzr, 8f
+        HOST_ERRNO, // bl ___error
+        3107979273, // ldr w9, [x0]
+        1895829823, // cmp w9, #4
+        1409286720, // b.eq 11f
+        1895861567, // cmp w9, #35
+        1409286656, // b.eq 11f
+        4181723114, // ldr x10, [sp, #8]
+        4177527135, // str xzr, [x10]
+        3533387328, // movz x0, #55730
+        4072669152, // movk x0, #65535, lsl #16
+        4181722089, // ldr x9, [sp]
+        3103786303, // str wzr, [x9, #4]
+        2432730111, // add sp, sp, #32
+        2831252477, // ldp x29, x30, [sp], #16
+        3596551104, // ret
+        3531603968, // movz x0, #0
+        4181722089, // ldr x9, [sp]
+        3103786303, // str wzr, [x9, #4]
+        2432730111, // add sp, sp, #32
+        2831252477, // ldp x29, x30, [sp], #16
+        3596551104, // ret
+        4181723114, // ldr x10, [sp, #8]
+        4177527135, // str xzr, [x10]
+        3533387424, // movz x0, #55733
+        4072669152, // movk x0, #65535, lsl #16
+        4181722089, // ldr x9, [sp]
+        3107984362, // ldr w10, [sp, #16]
+        3103786282, // str w10, [x9, #4]
+        2432730111, // add sp, sp, #32
+        2831252477, // ldp x29, x30, [sp], #16
+        3596551104, // ret
+        704644064, // mov w0, w0
+    ]
+    a64_tls_socket_words(code, state, relocations, &words)
+}
+
+function a64_tls_socket_transfer(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    relocations: &mutable Slice<UnsignedWord>, target: UnsignedWord,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    let words: [UnsignedWord; 21] = [
+        3103786047, // str wzr, [x1, #4]
+        3506455551, // sub sp, sp, #16
+        4177527777, // str x1, [sp]
+        4177528831, // str xzr, [sp, #8]
+        2852258785, // mov x1, x2
+        3532128265, // movz x9, #16384
+        3943235711, // cmp x3, x9
+        2592706658, // csel x2, x3, x9, ls
+        2432705507, // add x3, sp, #8
+        target, // bl _SSLRead
+        4181722089, // ldr x9, [sp]
+        4181723114, // ldr x10, [sp, #8]
+        2432713727, // add sp, sp, #16
+        3107980585, // ldr w9, [x9, #4]
+        704644064, // mov w0, w0
+        3531605003, // movz x11, #32
+        2597003594, // lslv x10, x10, x11
+        2852782080, // orr x0, x0, x10
+        3531605515, // movz x11, #48
+        2597003561, // lslv x9, x9, x11
+        2852716544, // orr x0, x0, x9
+    ]
+    a64_tls_socket_words(code, state, relocations, &words)
+}
+
+function a64_tls_socket_timed(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    relocations: &mutable Slice<UnsignedWord>, target: UnsignedWord,
+) -> () effects { write(code), read(state), write(state), write(relocations) } {
+    let words: [UnsignedWord; 9] = [
+        4162785249, // str x1, [sp, #-16]!
+        3103786047, // str wzr, [x1, #4]
+        target, // bl _SSLHandshake
+        4165011433, // ldr x9, [sp], #16
+        3107980585, // ldr w9, [x9, #4]
+        704644064, // mov w0, w0
+        3531605002, // movz x10, #32
+        2596938025, // lslv x9, x9, x10
+        2852716544, // orr x0, x0, x9
+    ]
+    a64_tls_socket_words(code, state, relocations, &words)
+}

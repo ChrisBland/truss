@@ -1,0 +1,138 @@
+enum FormatStatus { Written, Invalid, Limit, NoSpace }
+
+function status(outcome: L.LogResult) -> FormatStatus imports L = StructuredLog effects {} {
+    match outcome {
+        LogWritten(_) => Written,
+        LogInvalid => Invalid,
+        LogLimit => Limit,
+        LogNoSpace(_) => NoSpace,
+    }
+}
+
+function exact(style: L.LogFormat, level: L.LogLevel, message: &Slice<UInt8>, data: &Slice<UInt8>,
+    fields: &Slice<UInt64>, expected: &Slice<UInt8>) -> Bool
+    imports L = StructuredLog, J = Json, B = Bytes
+    effects { read(message), read(data), read(fields), read(expected) }
+{
+    let mutable output: [UInt8; 256] = [90; 256]
+    let count = match L.format(style, level, message, data, fields, &mutable output) {
+        LogWritten(written) => written,
+        LogNoSpace(_) => { return false },
+        LogLimit => { return false },
+        LogInvalid => { return false },
+    }
+    if count != expected.len or count >= output.len or output[count] != 90 { return false }
+    if B.starts_with(&output, 0, expected) == false { return false }
+    match style {
+        LogJson => {
+            let mutable stack: [UInt8; 4] = [0; 4]
+            J.validate(&output[0..count], &mutable stack).valid
+        },
+        LogText => true,
+    }
+}
+
+function write_first_fields(fields: &mutable Slice<UInt64>) -> () imports L = StructuredLog
+    effects { write(fields) } requires fields.len == 18
+{
+    L.store_field(&mutable fields[0..6],
+        L.string_field(L.LogSpan { start: 0, end: 1 }, L.LogSpan { start: 3, end: 6 }));
+    L.store_field(&mutable fields[6..12],
+        L.signed_field(L.LogSpan { start: 6, end: 7 }, -9223372036854775807 - 1));
+    L.store_field(&mutable fields[12..18],
+        L.unsigned_field(L.LogSpan { start: 7, end: 8 }, 18446744073709551615));
+}
+
+function write_remaining_fields(fields: &mutable Slice<UInt64>) -> () imports L = StructuredLog
+    effects { write(fields) } requires fields.len == 18
+{
+    L.store_field(&mutable fields[0..6], L.boolean_field(L.LogSpan { start: 1, end: 3 }, true));
+    L.store_field(&mutable fields[6..12], L.null_field(L.LogSpan { start: 0, end: 1 }));
+    L.store_field(&mutable fields[12..18],
+        L.string_field(L.LogSpan { start: 8, end: 8 }, L.LogSpan { start: 0, end: 0 }));
+}
+
+function typed_record() -> Bool imports L = StructuredLog effects {} {
+    let message = "open\n\"\\é🍎"
+    let data = "zk=a\0bny"
+    let mutable fields: [UInt64; 36] = [0; 36]
+    write_first_fields(&mutable fields[0..18]);
+    write_remaining_fields(&mutable fields[18..36]);
+    exact(LogText, LogWarn, &message, &data, &fields,
+        &"level=warn msg=\"open\\u000a\\\"\\\\é🍎\" \"z\"=\"a\\u0000b\" \"n\"=-9223372036854775808 \"y\"=18446744073709551615 \"k=\"=true \"z\"=null \"\"=\"\"\n")
+        and exact(LogJson, LogWarn, &message, &data, &fields,
+            &"{\"level\":\"warn\",\"msg\":\"open\\u000a\\\"\\\\é🍎\",\"fields\":[[\"z\",\"a\\u0000b\"],[\"n\",-9223372036854775808],[\"y\",18446744073709551615],[\"k=\",true],[\"z\",null],[\"\",\"\"]]}\n")
+}
+
+function empty_records() -> Bool imports L = StructuredLog effects {} {
+    let fields: [UInt64; 0] = []
+    exact(LogJson, LogDebug, &"", &"", &fields, &"{\"level\":\"debug\",\"msg\":\"\",\"fields\":[]}\n")
+        and exact(LogText, LogInfo, &"", &"", &fields, &"level=info msg=\"\"\n")
+        and exact(LogText, LogError, &"", &"", &fields, &"level=error msg=\"\"\n")
+}
+
+function fails_atomically(style: L.LogFormat, message: &Slice<UInt8>, data: &Slice<UInt8>,
+    fields: &Slice<UInt64>, capacity: UnsignedWord, expected: FormatStatus) -> Bool
+    imports L = StructuredLog, B = Bytes effects { read(message), read(data), read(fields) }
+{
+    let mutable output: [UInt8; 18] = [55; 18]
+    if capacity > output.len { return false }
+    let result = L.format(style, LogInfo, message, data, fields, &mutable output[0..capacity])
+    let original: [UInt8; 18] = [55; 18]
+    status(result) == expected and B.starts_with(&output, 0, &original)
+}
+
+function rejects_invalid() -> Bool imports L = StructuredLog effects {} {
+    let empty: [UInt64; 0] = []
+    let malformed: [UInt8; 2] = [192, 128]
+    let mutable fields: [UInt64; 12] = [0; 12]
+    L.store_field(&mutable fields[0..6], L.boolean_field(L.LogSpan { start: 0, end: 1 }, false));
+    L.store_field(&mutable fields[6..12],
+        L.string_field(L.LogSpan { start: 0, end: 1 }, L.LogSpan { start: 1, end: 3 }));
+    fails_atomically(LogText, &malformed, &"", &empty, 18, Invalid)
+        and fails_atomically(LogJson, &"", &"x", &fields, 18, Invalid)
+        and fails_atomically(LogJson, &"", &"x", &fields[0..7], 18, Invalid)
+}
+
+function rejects_limits() -> Bool imports L = StructuredLog effects {} {
+    let empty: [UInt64; 0] = []
+    let oversized: [UInt8; 8192] = [0; 8192]
+    let escaped: [UInt8; 1366] = [0; 1366]
+    let many: [UInt64; 198] = [0; 198]
+    fails_atomically(LogText, &oversized, &"", &empty, 18, Limit)
+        and fails_atomically(LogText, &escaped, &"", &empty, 18, Limit)
+        and fails_atomically(LogJson, &"", &"", &many, 18, Limit)
+        and fails_atomically(LogText, &"", &"", &empty, 17, NoSpace)
+}
+
+function needed_capacity() -> Bool imports L = StructuredLog effects {} {
+    let empty: [UInt64; 0] = []
+    let mutable output: [UInt8; 17] = [0; 17]
+    match L.format(LogText, LogInfo, &"", &"", &empty, &mutable output) {
+        LogNoSpace(required) => required == 18,
+        LogWritten(_) => false,
+        LogLimit => false,
+        LogInvalid => false,
+    }
+}
+
+function exact_capacity() -> Bool imports L = StructuredLog effects {} {
+    let empty: [UInt64; 0] = []
+    let mutable output: [UInt8; 8193] = [55; 8193]
+    let message: [UInt8; 8174] = [65; 8174]
+    match L.format(LogText, LogInfo, &message, &"", &empty, &mutable output[0..8192]) {
+        LogWritten(count) => count == 8192 and output[8191] == 10 and output[8192] == 55,
+        LogNoSpace(_) => false,
+        LogLimit => false,
+        LogInvalid => false,
+    }
+}
+
+function main() -> UInt8 {
+    if typed_record() == false { return 1 }
+    if empty_records() == false { return 2 }
+    if rejects_invalid() == false { return 3 }
+    if rejects_limits() == false { return 4 }
+    if needed_capacity() == false or exact_capacity() == false { return 5 }
+    0
+}

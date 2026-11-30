@@ -1,0 +1,874 @@
+// Copyright Bret Taylor
+
+// Wire-compatible affine certificate cache for the Rust bootstrap format.
+const PROOF_CACHE_MAX_BYTES: UnsignedWord = 4194304
+const PROOF_CACHE_MAX_ENTRIES: UnsignedWord = 32768
+const PROOF_CACHE_MAX_TOTAL_STEPS: UnsignedWord = 1048576
+const PROOF_CACHE_HEADER: UnsignedWord = 12
+const PROOF_CACHE_ENTRY_HEADER: UnsignedWord = 36
+const PROOF_CACHE_KEY_BUFFER: UnsignedWord = 4096
+const PROOF_CACHE_MATRIX_WORDS: UnsignedWord = (LINEAR_ROWS + 1) * LINEAR_ROW_WORDS
+const PROOF_CACHE_ORDER_WORDS: UnsignedWord = LINEAR_ROWS + 1
+const PROOF_CACHE_TERM_START: UnsignedWord = PROOF_CACHE_ORDER_WORDS + 1
+const PROOF_CACHE_ROW_KEY_WORDS: UnsignedWord = PROOF_CACHE_TERM_START + PROOF_CACHE_ORDER_WORDS * LINEAR_SYMBOLS
+const PROOF_CACHE_WORK_WORDS: UnsignedWord = PROOF_CACHE_MATRIX_WORDS + PROOF_CACHE_ROW_KEY_WORDS
+
+// The second version is an outer sequence of ordinary version-one chunks.
+// Its framing does not add an inference to the certificate checker.
+function proof_cache_version(input: &Slice<UInt8>) -> UnsignedWord effects { read(input) } {
+    if input.len < 8 { return 0 }
+    let magic = "TRAFP"
+    let mutable index: UnsignedWord = 0
+    while index < magic.len {
+        if input[index] != magic[index] { return 0 }
+        index = index + 1
+    }
+    if input[6] != 0 or input[7] != 0 { return 0 }
+    if input[5] == 1 or input[5] == 2 { UnsignedWord(input[5]) } else { 0 }
+}
+
+record ProofCacheEntry {
+    offset: UnsignedWord,
+    length: UnsignedWord,
+    steps: UnsignedWord,
+    entries: UnsignedWord,
+    total_steps: UnsignedWord,
+    status: UInt8,
+}
+
+record ProofCacheRange {
+    start: UnsignedWord,
+    length: UnsignedWord,
+    valid: Bool,
+}
+
+record ProofCacheStep {
+    width: UnsignedWord,
+    tag: UInt8,
+    left: UnsignedWord,
+    right: UnsignedWord,
+}
+
+enum ProofCacheWrite {
+    Unavailable,
+    Rejected,
+    Verified(UnsignedWord),
+}
+
+function proof_cache_read_u16(input: &Slice<UInt8>, start: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+    requires start + 2 <= input.len
+    ensures result <= 65535
+    terminates
+{
+    UnsignedWord(input[start]) + 256 * UnsignedWord(input[start + 1])
+}
+
+function proof_cache_read_u32(input: &Slice<UInt8>, start: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+    requires start + 4 <= input.len
+    ensures result <= 4294967295
+    terminates
+{
+    let low = proof_cache_read_u16(input, start)
+    let high = proof_cache_read_u16(input, start + 2)
+    low + 65536 * high
+}
+
+function proof_cache_decode_entry(
+    input: &Slice<UInt8>, used: UnsignedWord, offset: UnsignedWord,
+) -> ProofCacheRange effects { read(input) }
+    ensures result.valid == false or (result.start == offset + PROOF_CACHE_ENTRY_HEADER
+            and result.start + result.length <= used and used <= input.len)
+    terminates
+{
+    let invalid = ProofCacheRange { start: 0, length: 0, valid: false }
+    if used > input.len or offset > used { return invalid }
+    if used - offset < PROOF_CACHE_ENTRY_HEADER { return invalid }
+    let length = proof_cache_read_u32(input, offset + 32)
+    let start = offset + PROOF_CACHE_ENTRY_HEADER
+    if length > used - start { return invalid }
+    ProofCacheRange { start: start, length: length, valid: true }
+}
+
+function proof_cache_decode_step(
+    input: &Slice<UInt8>, cursor: UnsignedWord, end: UnsignedWord, index: UnsignedWord,
+) -> ProofCacheStep effects { read(input) }
+    ensures result.width == 0 or (cursor + result.width <= end and end <= input.len
+            and (result.tag != 2 or (result.width == 37 and result.left < index and result.right < index)))
+    terminates
+{
+    let invalid = ProofCacheStep { width: 0, tag: 0, left: 0, right: 0 }
+    if end > input.len or cursor >= end { return invalid }
+    let tag = input[cursor]
+    if tag == 0 {
+        if end - cursor < 3 { return invalid }
+        let premise = proof_cache_read_u16(input, cursor + 1)
+        if premise >= LINEAR_ROWS { return invalid }
+        return ProofCacheStep { width: 3, tag: 0, left: premise, right: 0 }
+    }
+    if tag == 1 {
+        return ProofCacheStep { width: 1, tag: 1, left: 0, right: 0 }
+    }
+    if tag != 2 or end - cursor < 37 { return invalid }
+    let left = proof_cache_read_u16(input, cursor + 1)
+    let right = proof_cache_read_u16(input, cursor + 3)
+    if left >= index or right >= index { return invalid }
+    ProofCacheStep { width: 37, tag: 2, left: left, right: right }
+}
+
+function proof_cache_read_word(input: &Slice<UInt8>, start: UnsignedWord, bytes: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+{
+    let mutable value: UnsignedWord = 0
+    let mutable remaining = bytes
+    while remaining > 0 {
+        remaining = remaining - 1
+        value = value * 256 + UnsignedWord(input[start + remaining])
+    }
+    value
+}
+
+function proof_cache_write_word(
+    output: &mutable Slice<UInt8>, start: UnsignedWord, bytes: UnsignedWord, value: UnsignedWord,
+) -> () effects { write(output) } {
+    let mutable remaining = value
+    let mutable index: UnsignedWord = 0
+    while index < bytes {
+        output[start + index] = UInt8(remaining modulo 256)
+        remaining = remaining / 256
+        index = index + 1
+    }
+}
+
+function proof_cache_copy_bytes(
+    output: &mutable Slice<UInt8>, start: UnsignedWord, input: &Slice<UInt8>, count: UnsignedWord,
+) -> () effects { write(output), read(input) } {
+    let mutable index: UnsignedWord = 0
+    while index < count {
+        output[start + index] = input[index]
+        index = index + 1
+    }
+}
+
+function proof_cache_key_order(
+    left: &Slice<UInt8>, first: UnsignedWord, right: &Slice<UInt8>, second: UnsignedWord,
+) -> UnsignedWord effects { read(left), read(right) } {
+    let mutable index: UnsignedWord = 0
+    while index < 32 {
+        let a = left[first + index]
+        let b = right[second + index]
+        if a < b { return 1 }
+        if a > b { return 2 }
+        index = index + 1
+    }
+    0
+}
+
+function proof_cache_coefficient_order(rows: &Slice<UnsignedWord>, left: UnsignedWord, right: UnsignedWord)
+    -> UnsignedWord effects { read(rows) } {
+    let a = bitwise_xor(rows[left + 1], PROOF_SIGN_BIT)
+    let b = bitwise_xor(rows[right + 1], PROOF_SIGN_BIT)
+    if a < b { return 1 }
+    if a > b { return 2 }
+    let left_low = rows[left]
+    let right_low = rows[right]
+    if left_low < right_low { return 1 }
+    if left_low > right_low { return 2 }
+    0
+}
+
+// Match the Rust ordering by signed constant and then sparse (id, value) pairs.
+function proof_cache_row_order(
+    rows: &Slice<UnsignedWord>, keys: &Slice<UnsignedWord>, left: UnsignedWord, right: UnsignedWord,
+) -> UnsignedWord effects { read(rows), read(keys) } {
+    let left_base = left * LINEAR_ROW_WORDS
+    let right_base = right * LINEAR_ROW_WORDS
+    let constant = proof_cache_coefficient_order(rows, left_base, right_base)
+    if constant != 0 { return constant }
+    let mutable a = keys[left]
+    let mutable b = keys[right]
+    let a_end = keys[left + 1]
+    let b_end = keys[right + 1]
+    while a < a_end and b < b_end {
+        let a_column = keys[a]
+        let b_column = keys[b]
+        if a_column < b_column { return 1 }
+        if b_column < a_column { return 2 }
+        let order = proof_cache_coefficient_order(rows, left_base + a_column, right_base + b_column)
+        if order != 0 { return order }
+        a = a + 1
+        b = b + 1
+    }
+    if a < a_end { 2 } else if b < b_end { 1 } else { 0 }
+}
+
+// The key table starts with term offsets, followed by the nonzero column
+// positions in each row. Normalization divides those coefficients exactly,
+// preserving their positions.
+function proof_cache_copy_indexed_row(
+    matrix: &mutable Slice<UnsignedWord>, row: UnsignedWord, input: &Slice<UnsignedWord>,
+    source: UnsignedWord, symbols: UnsignedWord, keys: &mutable Slice<UnsignedWord>,
+) -> () effects { write(matrix), read(input), read(keys), write(keys) } {
+    let base = row * LINEAR_ROW_WORDS
+    let input_at = source * LINEAR_ROW_WORDS
+    matrix[base] = input[input_at]
+    matrix[base + 1] = input[input_at + 1]
+    let end = 2 * (symbols + 1)
+    let mutable column: UnsignedWord = 2
+    let mutable next = keys[row]
+    while column < end {
+        let low = input[input_at + column]
+        let high = input[input_at + column + 1]
+        matrix[base + column] = low
+        matrix[base + column + 1] = high
+        if low != 0 or high != 0 {
+            keys[next] = column
+            next = next + 1
+        }
+        column = column + 2
+    }
+    keys[row + 1] = next
+}
+
+// The key table lists exactly the nonzero variable columns. Omitting zero
+// coefficients preserves the common divisor and leaves the sparse key intact.
+function proof_cache_normalize_indexed_row(
+    matrix: &mutable Slice<UnsignedWord>, keys: &Slice<UnsignedWord>, row: UnsignedWord,
+) -> Bool effects { read(matrix), write(matrix), read(keys) } {
+    let begin = keys[row]
+    let end = keys[row + 1]
+    let mutable divisor = proof_integer(0)
+    let mutable term = begin
+    while term < end and (divisor.low != 1 or divisor.high != 0) {
+        let column = keys[term] / 2
+        divisor = proof_magnitude_gcd(divisor, proof_magnitude(linear_coefficient(&matrix, row, column)))
+        term = term + 1
+    }
+    if proof_integer_zero(divisor) or proof_integer_negative(divisor)
+        or divisor.low == 1 and divisor.high == 0 { return true }
+
+    let constant = proof_integer_floor_divide(linear_coefficient(&matrix, row, 0), divisor)
+    if linear_set_coefficient(matrix, row, 0, constant) == false { return false }
+    term = begin
+    while term < end {
+        let column = keys[term] / 2
+        let value = proof_integer_floor_divide(linear_coefficient(&matrix, row, column), divisor)
+        if linear_set_coefficient(matrix, row, column, value) == false { return false }
+        term = term + 1
+    }
+    true
+}
+
+function proof_cache_index_rows(
+    premises: &Slice<UnsignedWord>, count: UnsignedWord, goal: &Slice<UnsignedWord>,
+    symbols: UnsignedWord, matrix: &mutable Slice<UnsignedWord>,
+    keys: &mutable Slice<UnsignedWord>, order: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(premises), read(goal), read(matrix), write(matrix), read(keys), write(keys),
+    read(order), write(order) } {
+    let failure = LINEAR_ROWS + 1
+    if linear_valid_input(premises, count, goal, symbols) == false
+        or matrix.len < PROOF_CACHE_MATRIX_WORDS or keys.len < PROOF_CACHE_ROW_KEY_WORDS
+        or order.len <= count
+    { return failure }
+    keys[0] = PROOF_CACHE_TERM_START
+    let mutable unique: UnsignedWord = 0
+    let mutable index: UnsignedWord = 0
+    while index < count {
+        proof_cache_copy_indexed_row(matrix, index, premises, index, symbols, keys)
+        if proof_cache_normalize_indexed_row(matrix, &keys, index) == false { return failure }
+        let mutable lower: UnsignedWord = 0
+        let mutable upper = unique
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if proof_cache_row_order(&matrix, &keys, order[middle], index) == 1 {
+                lower = middle + 1
+            } else { upper = middle }
+        }
+        if lower == unique or proof_cache_row_order(&matrix, &keys, order[lower], index) != 0 {
+            let mutable row = unique
+            while row > lower {
+                order[row] = order[row - 1]
+                row = row - 1
+            }
+            order[lower] = index
+            unique = unique + 1
+        }
+        index = index + 1
+    }
+    proof_cache_copy_indexed_row(matrix, count, goal, 0, symbols, keys)
+    if proof_cache_normalize_indexed_row(matrix, &keys, count) == false { return failure }
+    order[unique] = count
+    unique
+}
+
+function proof_cache_key_row(
+    matrix: &Slice<UnsignedWord>, keys: &Slice<UnsignedWord>, row: UnsignedWord,
+    bytes: &mutable Slice<UInt8>, start: UnsignedWord,
+) -> UnsignedWord effects { read(matrix), read(keys), write(bytes) } {
+    let base = row * LINEAR_ROW_WORDS
+    let mutable term = keys[row]
+    let end = keys[row + 1]
+    proof_cache_write_word(bytes, start, 8, matrix[base])
+    proof_cache_write_word(bytes, start + 8, 8, matrix[base + 1])
+    proof_cache_write_word(bytes, start + 16, 2, end - term)
+    let mutable cursor = start + 18
+    while term < end {
+        let column = keys[term]
+        proof_cache_write_word(bytes, cursor, 8, column / 2 - 1)
+        proof_cache_write_word(bytes, cursor + 8, 8, matrix[base + column])
+        proof_cache_write_word(bytes, cursor + 16, 8, matrix[base + column + 1])
+        cursor = cursor + 24
+        term = term + 1
+    }
+    cursor
+}
+
+// Version 2 assigns one byte to small signed coefficients and preserves every
+// bit of wider values after its escape. A column ID fits in one byte.
+function proof_cache_compact_coefficient(
+    bytes: &mutable Slice<UInt8>, cursor: UnsignedWord, low: UnsignedWord, high: UnsignedWord,
+) -> UnsignedWord effects { write(bytes) } {
+    if high == 0 and low < 64 {
+        bytes[cursor] = UInt8(low)
+        return cursor + 1
+    }
+    if high == 18446744073709551615 and low >= 18446744073709551553 {
+        bytes[cursor] = UInt8(18446744073709551615 - low + 64)
+        return cursor + 1
+    }
+    bytes[cursor] = 128
+    proof_cache_write_word(bytes, cursor + 1, 8, low)
+    proof_cache_write_word(bytes, cursor + 9, 8, high)
+    cursor + 17
+}
+
+function proof_cache_compact_row(
+    matrix: &Slice<UnsignedWord>, keys: &Slice<UnsignedWord>, row: UnsignedWord,
+    bytes: &mutable Slice<UInt8>, start: UnsignedWord,
+) -> UnsignedWord effects { read(matrix), read(keys), write(bytes) } {
+    let base = row * LINEAR_ROW_WORDS
+    let mutable term = keys[row]
+    let end = keys[row + 1]
+    bytes[start] = UInt8(end - term)
+    let mutable cursor = proof_cache_compact_coefficient(bytes, start + 1, matrix[base], matrix[base + 1])
+    while term < end {
+        let column = keys[term]
+        bytes[cursor] = UInt8(column / 2 - 1)
+        cursor = proof_cache_compact_coefficient(bytes, cursor + 1, matrix[base + column], matrix[base + column + 1])
+        term = term + 1
+    }
+    cursor
+}
+
+function proof_cache_key(
+    matrix: &Slice<UnsignedWord>, keys: &Slice<UnsignedWord>, order: &Slice<UnsignedWord>,
+    digest: &mutable Slice<UInt8>, compact: Bool,
+) -> Bool imports Hash = Sha256 effects { read(matrix), read(keys), read(order), write(digest) } {
+    if order.len == 0 or order.len > PROOF_CACHE_ORDER_WORDS or digest.len < 32 { return false }
+    let mutable workspace: [UInt8; 104] = [0; 104]
+    if Hash.begin(&mutable workspace) == false { return false }
+    // Stream the sorted key without moving dense rows. Both digests select
+    // candidate certificates, which must replay against these exact rows.
+    let mutable bytes: [UInt8; PROOF_CACHE_KEY_BUFFER] = [0; PROOF_CACHE_KEY_BUFFER]
+    let mutable cursor = if compact {
+        let domain: [UInt8; 7] = [84, 82, 65, 70, 75, 2, 0]
+        proof_cache_copy_bytes(&mutable bytes, 0, &domain, domain.len)
+        proof_cache_write_word(&mutable bytes, domain.len, 2, order.len - 1)
+        domain.len + 2
+    } else {
+        let domain = "truss-affine-inequality-obligation-v1\0"
+        proof_cache_copy_bytes(&mutable bytes, 0, &domain, domain.len)
+        proof_cache_write_word(&mutable bytes, domain.len, 4, order.len - 1)
+        domain.len + 4
+    }
+    let term_bytes = if compact { 18 } else { 24 }
+    let mutable index: UnsignedWord = 0
+    while index < order.len {
+        let row = order[index]
+        let row_bytes = 18 + term_bytes * (keys[row + 1] - keys[row])
+        if row_bytes > bytes.len - cursor {
+            if Hash.update(&mutable workspace, &bytes[0..cursor]) == false { return false }
+            cursor = 0
+        }
+        cursor = if compact { proof_cache_compact_row(matrix, keys, row, &mutable bytes, cursor) }
+        else { proof_cache_key_row(matrix, keys, row, &mutable bytes, cursor) }
+        index = index + 1
+    }
+    if Hash.update(&mutable workspace, &bytes[0..cursor]) == false { return false }
+    Hash.finish(&workspace, digest)
+}
+
+function proof_cache_positive_weight(input: &Slice<UInt8>, start: UnsignedWord)
+    -> Bool effects { read(input) }
+{
+    let high = proof_cache_read_word(input, start + 8, 8)
+    high < PROOF_SIGN_BIT and (high != 0 or proof_cache_read_word(input, start, 8) != 0)
+}
+
+function proof_cache_scan_steps(
+    input: &Slice<UInt8>, start: UnsignedWord, length: UnsignedWord,
+    references: &mutable Slice<UInt32>, track: Bool,
+) -> UnsignedWord effects { read(input), read(references), write(references) } {
+    if length < 5 or start > input.len or length > input.len - start { return 0 }
+    let steps = proof_cache_read_word(input, start, 4)
+    if steps == 0 or steps > LINEAR_MAX_STEPS or steps > length - 4
+        or track and steps > references.len
+    { return 0 }
+    let end = start + length
+    let mutable cursor = start + 4
+    let mutable index: UnsignedWord = 0
+    while index < steps {
+        let step = proof_cache_decode_step(input, cursor, end, index)
+        if step.width == 0 { return 0 }
+        if step.tag == 2 {
+            if proof_cache_positive_weight(input, cursor + 5) == false
+                or proof_cache_positive_weight(input, cursor + 21) == false
+            { return 0 }
+            if track {
+                references[step.left] = references[step.left] + 1
+                references[step.right] = references[step.right] + 1
+            }
+        }
+        cursor = cursor + step.width
+        index = index + 1
+    }
+    if cursor == end { steps } else { 0 }
+}
+
+function proof_cache_invalid() -> ProofCacheEntry {
+    ProofCacheEntry { offset: 0, length: 0, steps: 0, entries: 0, total_steps: 0, status: 2 }
+}
+
+function proof_cache_inspect(
+    cache: &Slice<UInt8>, used: UnsignedWord, key: &Slice<UInt8>,
+) -> ProofCacheEntry effects { read(cache), read(key) } {
+    let invalid = proof_cache_invalid()
+    if used < PROOF_CACHE_HEADER or used > cache.len or used > PROOF_CACHE_MAX_BYTES or key.len < 32 {
+        return invalid
+    }
+    let magic = "TRAFP"
+    let mutable byte: UnsignedWord = 0
+    while byte < magic.len {
+        if cache[byte] != magic[byte] { return invalid }
+        byte = byte + 1
+    }
+    if cache[5] != 1 or cache[6] != 0 or cache[7] != 0 { return invalid }
+    let entries = proof_cache_read_word(cache, 8, 4)
+    if entries > PROOF_CACHE_MAX_ENTRIES or entries > (used - PROOF_CACHE_HEADER) / PROOF_CACHE_ENTRY_HEADER {
+        return invalid
+    }
+    let mutable result = ProofCacheEntry {
+        offset: used, length: 0, steps: 0, entries: entries, total_steps: 0, status: 0,
+    }
+    let mutable unused: [UInt32; 1] = [0]
+    let mutable cursor = PROOF_CACHE_HEADER
+    let mutable previous: UnsignedWord = 0
+    let mutable entry: UnsignedWord = 0
+    while entry < entries {
+        let range = proof_cache_decode_entry(cache, used, cursor)
+        if range.valid == false { return invalid }
+        if previous != 0 and proof_cache_key_order(cache, previous, cache, cursor) != 1 { return invalid }
+        let length = range.length
+        let certificate = range.start
+        let steps = proof_cache_scan_steps(cache, certificate, length, &mutable unused, false)
+        if steps == 0 or steps > PROOF_CACHE_MAX_TOTAL_STEPS - result.total_steps { return invalid }
+        result.total_steps = result.total_steps + steps
+
+        let order = proof_cache_key_order(key, 0, cache, cursor)
+        if order == 0 {
+            result.offset = cursor
+            result.length = length
+            result.steps = steps
+            result.status = 1
+        } else if order == 1 and result.offset == used {
+            result.offset = cursor
+        };
+        previous = cursor
+        cursor = certificate + length
+        entry = entry + 1
+    }
+    if cursor == used { result } else { invalid }
+}
+
+enum ProofReplayScratch {
+    ReplayAccepted,
+    ReplayRejected,
+    ReplayScratchFull,
+}
+
+function proof_cache_verify_entry(
+    matrix: &Slice<UnsignedWord>, order: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    cache: &Slice<UInt8>, entry: &ProofCacheEntry,
+) -> Bool effects { read(matrix), read(order), read(cache), read(entry) } {
+    if order.len == 0 or order.len > PROOF_CACHE_ORDER_WORDS { return false }
+    // A typical certificate uses only a few dozen live rows. Start with a
+    // compact arena and use the full bounds when the certificate requires it.
+    if entry.steps <= LINEAR_SMALL_REPLAY_STEPS {
+        let mutable references: [UInt32; LINEAR_SMALL_REPLAY_STEPS] = [0; LINEAR_SMALL_REPLAY_STEPS]
+        let mutable rows: [UnsignedWord; LINEAR_SMALL_REPLAY_WORDS] = [0; LINEAR_SMALL_REPLAY_WORDS]
+        let mutable occupied: [UInt8; LINEAR_SMALL_REPLAY_ROWS] = [0; LINEAR_SMALL_REPLAY_ROWS]
+        match proof_cache_verify_with_scratch(matrix, order, symbols, cache, entry,
+            &mutable references, &mutable rows, &mutable occupied) {
+            ReplayAccepted => { return true },
+            ReplayRejected => { return false },
+            ReplayScratchFull => {},
+        }
+    }
+    let mutable references: [UInt32; LINEAR_MAX_STEPS] = [0; LINEAR_MAX_STEPS]
+    let mutable rows: [UnsignedWord; LINEAR_ROW_IDS] = [0; LINEAR_ROW_IDS]
+    let mutable occupied: [UInt8; LINEAR_ARENA_ROWS] = [0; LINEAR_ARENA_ROWS]
+    match proof_cache_verify_with_scratch(matrix, order, symbols, cache, entry,
+        &mutable references, &mutable rows, &mutable occupied) {
+        ReplayAccepted => true,
+        ReplayRejected => false,
+        ReplayScratchFull => false,
+    }
+}
+
+function proof_cache_verify_with_scratch(
+    matrix: &Slice<UnsignedWord>, order: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    cache: &Slice<UInt8>, entry: &ProofCacheEntry, references: &mutable Slice<UInt32>,
+    rows: &mutable Slice<UnsignedWord>, occupied: &mutable Slice<UInt8>,
+) -> ProofReplayScratch effects { read(matrix), read(order), read(cache), read(entry), read(references),
+    write(references), read(rows), write(rows), read(occupied), write(occupied) }
+{
+    let count = order.len - 1
+    let start = entry.offset + PROOF_CACHE_ENTRY_HEADER
+    let steps = proof_cache_scan_steps(cache, start, entry.length, references, true)
+    if steps == 0 or steps != entry.steps { return ProofReplayScratch.ReplayRejected }
+    let end = start + entry.length
+    let mutable cursor = start + 4
+    let mutable index: UnsignedWord = 0
+    while index < steps {
+        let row = linear_open_replay_row(&occupied)
+        if row == occupied.len { return ProofReplayScratch.ReplayScratchFull }
+        let step = proof_cache_decode_step(cache, cursor, end, index)
+        if step.width == 0 { return ProofReplayScratch.ReplayRejected }
+        if step.tag == 0 {
+            let premise = step.left
+            if premise >= count { return ProofReplayScratch.ReplayRejected }
+            linear_copy_row(rows, row, matrix, order[premise], symbols)
+        } else if step.tag == 1 {
+            linear_copy_row(rows, row, matrix, order[count], symbols)
+            if linear_negate_goal_row(rows, row, symbols) == false { return ProofReplayScratch.ReplayRejected }
+        } else {
+            let left = step.left
+            let right = step.right
+            let left_row = linear_replay_row(&references, left)
+            let right_row = linear_replay_row(&references, right)
+            let weights = LinearWeights {
+                left_low: proof_cache_read_word(cache, cursor + 5, 8),
+                left_high: proof_cache_read_word(cache, cursor + 13, 8),
+                right_low: proof_cache_read_word(cache, cursor + 21, 8),
+                right_high: proof_cache_read_word(cache, cursor + 29, 8),
+                valid: true,
+            }
+            if linear_combine_weighted(rows, row, left_row, right_row, symbols, &weights) == false {
+                return ProofReplayScratch.ReplayRejected
+            }
+            linear_release_reference(occupied, references, left)
+            linear_release_reference(occupied, references, right)
+        };
+        cursor = cursor + step.width
+        if index + 1 == steps {
+            let proved = linear_constant_row(&rows, row, symbols)
+                and proof_integer_negative(linear_coefficient(&rows, row, 0))
+            return if proved { ProofReplayScratch.ReplayAccepted } else { ProofReplayScratch.ReplayRejected }
+        }
+        linear_save_replay_row(occupied, references, index, row)
+        index = index + 1
+    }
+    ProofReplayScratch.ReplayRejected
+}
+
+// Return 0 for a missing entry, 1 for a replayed proof, or 2 for invalid input.
+function proof_cache_replay(
+    premises: &Slice<UnsignedWord>, count: UnsignedWord, goal: &Slice<UnsignedWord>,
+    symbols: UnsignedWord, cache: &Slice<UInt8>,
+) -> UInt8 effects { read(premises), read(goal), read(cache) } {
+    let mutable matrix: [UnsignedWord; PROOF_CACHE_MATRIX_WORDS] = [0; PROOF_CACHE_MATRIX_WORDS]
+    let mutable keys: [UnsignedWord; PROOF_CACHE_ROW_KEY_WORDS] = [0; PROOF_CACHE_ROW_KEY_WORDS]
+    let mutable order: [UnsignedWord; PROOF_CACHE_ORDER_WORDS] = [0; PROOF_CACHE_ORDER_WORDS]
+    let canonical = proof_cache_index_rows(premises, count, goal, symbols, &mutable matrix, &mutable keys, &mutable order)
+    if canonical > LINEAR_ROWS { return 2 }
+    let mutable digest: [UInt8; 32] = [0; 32]
+    if proof_cache_key(&matrix, &keys, &order[0..canonical + 1], &mutable digest, false) == false { return 2 }
+    let entry = proof_cache_inspect(cache, cache.len, &digest)
+    if entry.status != 1 { return entry.status }
+    if proof_cache_verify_entry(&matrix, &order[0..canonical + 1], symbols, cache, &entry) { 1 } else { 2 }
+}
+
+// A single entry is bounded by LINEAR_MAX_STEPS and cannot reach the cache's full byte limit.
+const PROOF_ENCODING_SCRATCH_FULL: UnsignedWord = PROOF_CACHE_MAX_BYTES + 1
+
+function proof_cache_encode_steps(
+    matrix: &Slice<UnsignedWord>, order: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    certificate: &Slice<UnsignedWord>, output: &mutable Slice<UInt8>,
+) -> UnsignedWord effects { read(matrix), read(order), read(certificate), write(output) } {
+    if output.len < PROOF_CACHE_ENTRY_HEADER + 5 or certificate.len == 0 { return 0 }
+    let steps = certificate[0]
+    if steps <= LINEAR_SMALL_REPLAY_STEPS {
+        let mutable references: [UInt32; LINEAR_SMALL_REPLAY_STEPS] = [0; LINEAR_SMALL_REPLAY_STEPS]
+        let mutable rows: [UnsignedWord; LINEAR_SMALL_REPLAY_WORDS] = [0; LINEAR_SMALL_REPLAY_WORDS]
+        let mutable occupied: [UInt8; LINEAR_SMALL_REPLAY_ROWS] = [0; LINEAR_SMALL_REPLAY_ROWS]
+        let encoded = proof_cache_encode_with_scratch(matrix, order, symbols, certificate, output,
+            &mutable references, &mutable rows, &mutable occupied)
+        if encoded != PROOF_ENCODING_SCRATCH_FULL { return encoded }
+    }
+    let mutable references: [UInt32; LINEAR_MAX_STEPS] = [0; LINEAR_MAX_STEPS]
+    let mutable rows: [UnsignedWord; LINEAR_ROW_IDS] = [0; LINEAR_ROW_IDS]
+    let mutable occupied: [UInt8; LINEAR_ARENA_ROWS] = [0; LINEAR_ARENA_ROWS]
+    let encoded = proof_cache_encode_with_scratch(matrix, order, symbols, certificate, output,
+        &mutable references, &mutable rows, &mutable occupied)
+    if encoded == PROOF_ENCODING_SCRATCH_FULL { 0 } else { encoded }
+}
+
+function proof_cache_encode_with_scratch(
+    matrix: &Slice<UnsignedWord>, order: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    certificate: &Slice<UnsignedWord>, output: &mutable Slice<UInt8>,
+    references: &mutable Slice<UInt32>, rows: &mutable Slice<UnsignedWord>, occupied: &mutable Slice<UInt8>,
+) -> UnsignedWord effects { read(matrix), read(order), read(certificate), write(output), read(references), write(references),
+    read(rows), write(rows), read(occupied), write(occupied) }
+{
+    let steps = certificate[0]
+    let count = order.len - 1
+    if linear_replay_count(certificate, steps, count, symbols, references) == false {
+        return 0
+    }
+    proof_cache_write_word(output, PROOF_CACHE_ENTRY_HEADER, 4, steps)
+    let mutable cursor = PROOF_CACHE_ENTRY_HEADER + 4
+    let mutable index: UnsignedWord = 0
+    while index < steps {
+        let row = linear_open_replay_row(&occupied)
+        if row == occupied.len { return PROOF_ENCODING_SCRATCH_FULL }
+        let step = certificate[index + 1]
+        if step < LINEAR_NEGATED_GOAL {
+            if output.len - cursor < 3 { return 0 }
+            linear_copy_row(rows, row, matrix, order[step], symbols)
+            output[cursor] = 0
+            proof_cache_write_word(output, cursor + 1, 2, step)
+            cursor = cursor + 3
+        } else if step == LINEAR_NEGATED_GOAL {
+            if cursor >= output.len { return 0 }
+            linear_copy_row(rows, row, matrix, order[count], symbols)
+            if linear_negate_goal_row(rows, row, symbols) == false { return 0 }
+            output[cursor] = 1
+            cursor = cursor + 1
+        } else {
+            if output.len - cursor < 37 { return 0 }
+            let combination = step - LINEAR_COMBINATION
+            let left = combination modulo LINEAR_STEP_INDEX_RADIX
+            let right = combination / LINEAR_STEP_INDEX_RADIX modulo LINEAR_STEP_INDEX_RADIX
+            let pivot = combination / LINEAR_STEP_PAIR_RADIX + 1
+            let left_row = linear_replay_row(&references, left)
+            let right_row = linear_replay_row(&references, right)
+            let weights = linear_pivot_weights(&rows, left_row, right_row, pivot)
+            if linear_combine_weighted(rows, row, left_row, right_row, symbols, &weights) == false {
+                return 0
+            }
+            output[cursor] = 2
+            proof_cache_write_word(output, cursor + 1, 2, left)
+            proof_cache_write_word(output, cursor + 3, 2, right)
+            proof_cache_write_word(output, cursor + 5, 8, weights.left_low)
+            proof_cache_write_word(output, cursor + 13, 8, weights.left_high)
+            proof_cache_write_word(output, cursor + 21, 8, weights.right_low)
+            proof_cache_write_word(output, cursor + 29, 8, weights.right_high)
+            cursor = cursor + 37
+            linear_release_reference(occupied, references, left)
+            linear_release_reference(occupied, references, right)
+        };
+        if index + 1 == steps {
+            proof_cache_write_word(output, 32, 4, cursor - PROOF_CACHE_ENTRY_HEADER)
+            return cursor
+        }
+        linear_save_replay_row(occupied, references, index, row)
+        index = index + 1
+    }
+    0
+}
+
+// A generated entry must pass the same replay as an imported entry.
+function proof_cache_write_entry(
+    premises: &Slice<UnsignedWord>, count: UnsignedWord, goal: &Slice<UnsignedWord>,
+    symbols: UnsignedWord, output: &mutable Slice<UInt8>,
+) -> ProofCacheWrite effects { read(premises), read(goal), read(output), write(output) } {
+    let mutable matrix: [UnsignedWord; PROOF_CACHE_MATRIX_WORDS] = [0; PROOF_CACHE_MATRIX_WORDS]
+    let mutable keys: [UnsignedWord; PROOF_CACHE_ROW_KEY_WORDS] = [0; PROOF_CACHE_ROW_KEY_WORDS]
+    let mutable order: [UnsignedWord; PROOF_CACHE_ORDER_WORDS] = [0; PROOF_CACHE_ORDER_WORDS]
+    let canonical = proof_cache_index_rows(premises, count, goal, symbols, &mutable matrix, &mutable keys, &mutable order)
+    let mutable digest: [UInt8; 32] = [0; 32]
+    if canonical > LINEAR_ROWS or proof_cache_key(&matrix, &keys, &order[0..canonical + 1], &mutable digest, false) == false {
+        return ProofCacheWrite.Unavailable
+    }
+    proof_cache_write_canonical_entry(&matrix, &order[0..canonical + 1], symbols, &digest, output)
+}
+
+function proof_cache_write_canonical_entry(
+    matrix: &Slice<UnsignedWord>, order: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    digest: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+) -> ProofCacheWrite effects { read(matrix), read(order), read(digest), read(output), write(output) } {
+    if digest.len != 32 or output.len < PROOF_CACHE_ENTRY_HEADER + 5 {
+        return ProofCacheWrite.Unavailable
+    }
+    let mutable certificate: [UnsignedWord; LINEAR_CERTIFICATE_WORDS] = [0; LINEAR_CERTIFICATE_WORDS]
+    let derivation = proof_cache_derive_canonical(matrix, order, symbols, &mutable certificate)
+    if derivation.status != 1 { return ProofCacheWrite.Unavailable }
+    proof_cache_encode_canonical(matrix, order, symbols, digest, &certificate, output)
+}
+
+// Mark the contradiction and its ancestors in reverse step order, then keep
+// those steps in forward order while remapping each pair of parents.
+function proof_cache_compact_with_map(
+    certificate: &mutable Slice<UnsignedWord>, steps: UnsignedWord, remap: &mutable Slice<UInt16>,
+) -> UnsignedWord effects { read(certificate), write(certificate), read(remap), write(remap) } {
+    remap[steps - 1] = 1
+    let mutable remaining = steps
+    while remaining != 0 {
+        remaining = remaining - 1
+        let step = certificate[remaining + 1]
+        if remap[remaining] != 0 and step >= LINEAR_COMBINATION {
+            let combination = step - LINEAR_COMBINATION
+            let left = combination modulo LINEAR_STEP_INDEX_RADIX
+            let right = combination / LINEAR_STEP_INDEX_RADIX modulo LINEAR_STEP_INDEX_RADIX
+            if left >= remaining or right >= remaining { return 0 }
+            remap[left] = 1
+            remap[right] = 1
+        }
+    }
+
+    let mutable index: UnsignedWord = 0
+    let mutable retained: UnsignedWord = 0
+    while index < steps {
+        if remap[index] != 0 {
+            let step = certificate[index + 1]
+            let mapped = if step >= LINEAR_COMBINATION {
+                let combination = step - LINEAR_COMBINATION
+                let left = combination modulo LINEAR_STEP_INDEX_RADIX
+                let right = combination / LINEAR_STEP_INDEX_RADIX modulo LINEAR_STEP_INDEX_RADIX
+                let pivot = combination / LINEAR_STEP_PAIR_RADIX
+                LINEAR_COMBINATION + UnsignedWord(remap[left]) - 1
+                    + LINEAR_STEP_INDEX_RADIX * (UnsignedWord(remap[right]) - 1)
+                    + LINEAR_STEP_PAIR_RADIX * pivot
+            } else { step }
+            retained = retained + 1
+            remap[index] = UInt16(retained)
+            certificate[retained] = mapped
+        }
+        index = index + 1
+    }
+    certificate[0] = retained
+    retained
+}
+
+function proof_cache_compact_derivation(
+    certificate: &mutable Slice<UnsignedWord>, steps: UnsignedWord,
+) -> UnsignedWord effects { read(certificate), write(certificate) } {
+    if steps == 0 or steps >= certificate.len or steps > LINEAR_MAX_STEPS { return 0 }
+    if steps <= LINEAR_SMALL_REPLAY_STEPS {
+        let mutable remap: [UInt16; LINEAR_SMALL_REPLAY_STEPS] = [0; LINEAR_SMALL_REPLAY_STEPS]
+        return proof_cache_compact_with_map(certificate, steps, &mutable remap)
+    }
+    let mutable remap: [UInt16; LINEAR_MAX_STEPS] = [0; LINEAR_MAX_STEPS]
+    proof_cache_compact_with_map(certificate, steps, &mutable remap)
+}
+
+function proof_cache_derive_canonical(
+    matrix: &Slice<UnsignedWord>, order: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    certificate: &mutable Slice<UnsignedWord>,
+) -> LinearDerivation effects { read(matrix), read(order), read(certificate), write(certificate) } {
+    if order.len == 0 or order.len > PROOF_CACHE_ORDER_WORDS or symbols > LINEAR_SYMBOLS {
+        return LinearDerivation { steps: 0, status: 2 }
+    }
+    let count = order.len - 1
+    let goal = order[count]
+    if goal >= matrix.len / LINEAR_ROW_WORDS { return LinearDerivation { steps: 0, status: 2 } }
+    if linear_constant_row(matrix, goal, symbols)
+        and proof_integer_negative(linear_coefficient(matrix, goal, 0)) == false
+    { return LinearDerivation { steps: 0, status: 0 } }
+
+    let goal_at = goal * LINEAR_ROW_WORDS
+    // Canonicalization initialized the active coefficients and sorted the
+    // row indices. Derivation reads only active columns.
+    let derivation = linear_derive_active_rows(matrix, count, &matrix[goal_at..goal_at + LINEAR_ROW_WORDS],
+        symbols, certificate, order)
+    if derivation.status != 1 or derivation.steps == 1 { return derivation }
+    let steps = proof_cache_compact_derivation(certificate, derivation.steps)
+    LinearDerivation { steps: steps, status: if steps == 0 { 2 } else { 1 } }
+}
+
+function proof_cache_encode_canonical(
+    matrix: &Slice<UnsignedWord>, order: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    digest: &Slice<UInt8>, certificate: &Slice<UnsignedWord>, output: &mutable Slice<UInt8>,
+) -> ProofCacheWrite effects { read(matrix), read(order), read(digest), read(certificate), read(output), write(output) } {
+    let length = proof_cache_encode_steps(matrix, order, symbols, certificate, output)
+    if length == 0 { return ProofCacheWrite.Unavailable }
+
+    let range = proof_cache_decode_entry(&output, length, 0)
+    if range.valid == false or range.start + range.length != length { return ProofCacheWrite.Rejected }
+    let steps = certificate[0]
+    let entry = ProofCacheEntry {
+        offset: 0, length: range.length, steps: steps, entries: 1, total_steps: steps, status: 1,
+    }
+    if proof_cache_verify_entry(matrix, order, symbols, &output[0..length], &entry) == false {
+        return ProofCacheWrite.Rejected
+    }
+
+    proof_cache_copy_bytes(output, 0, digest, 32)
+    Verified(length)
+}
+
+function proof_cache_initialize(output: &mutable Slice<UInt8>) -> UnsignedWord
+    effects { write(output) }
+{
+    if output.len < PROOF_CACHE_HEADER { return 0 }
+    proof_cache_copy_bytes(output, 0, &"TRAFP", 5)
+    output[5] = 1
+    proof_cache_write_word(output, 6, 6, 0)
+    PROOF_CACHE_HEADER
+}
+
+// Insert or replace an entry while preserving the ordered cache format.
+// On failure the existing bytes stay intact.
+function proof_cache_insert(
+    output: &mutable Slice<UInt8>, used: UnsignedWord, entry: &Slice<UInt8>, length: UnsignedWord,
+) -> UnsignedWord effects { read(output), write(output), read(entry) } {
+    let range = proof_cache_decode_entry(entry, length, 0)
+    if range.valid == false or range.start + range.length != length { return 0 }
+    let mutable unused: [UInt32; 1] = [0]
+    let steps = proof_cache_scan_steps(entry, range.start, range.length, &mutable unused, false)
+    if steps == 0 { return 0 }
+    let match_entry = proof_cache_inspect(&output, used, entry)
+    if match_entry.status == 2 { return 0 }
+    let mutable entries = match_entry.entries
+    let mutable previous: UnsignedWord = 0
+    if match_entry.status == 0 {
+        entries = entries + 1
+    } else {
+        previous = PROOF_CACHE_ENTRY_HEADER + match_entry.length
+    };
+    let retained = used - previous
+    if entries > PROOF_CACHE_MAX_ENTRIES or length > output.len - retained
+        or length > PROOF_CACHE_MAX_BYTES - retained
+        or steps > PROOF_CACHE_MAX_TOTAL_STEPS - (match_entry.total_steps - match_entry.steps)
+    { return 0 }
+
+    let old_tail = match_entry.offset + previous
+    let new_tail = match_entry.offset + length
+    if new_tail > old_tail {
+        let mutable cursor = used
+        while cursor > old_tail {
+            cursor = cursor - 1
+            output[new_tail + cursor - old_tail] = output[cursor]
+        }
+    } else if new_tail < old_tail {
+        let mutable cursor = old_tail
+        while cursor < used {
+            output[new_tail + cursor - old_tail] = output[cursor]
+            cursor = cursor + 1
+        }
+    };
+    proof_cache_copy_bytes(output, match_entry.offset, entry, length)
+    proof_cache_write_word(output, 8, 4, entries)
+    retained + length
+}

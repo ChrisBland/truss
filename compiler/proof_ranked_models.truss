@@ -1,0 +1,458 @@
+// Copyright Bret Taylor
+
+// Ranked declarations are checked like erased proof lemmas. Applications
+// have an opaque value until a checked assertion opens one defining step.
+const PROOF_RANKED_HEADER_BASE: UnsignedWord = 11529215046068469760
+const PROOF_RANKED_INTEGER: UnsignedWord = 18446744073709551612
+const PROOF_RANKED_TERM_BINDING: UnsignedWord = 18446744073709551611
+const PROOF_RANKED_APPLICATION: UnsignedWord = 276
+const PROOF_RANKED_ARGUMENT: UnsignedWord = 277
+const PROOF_RANKED_PREMISE: UnsignedWord = 278
+const PROOF_RANKED_UNFOLD: UnsignedWord = 279
+const PROOF_RANKED_DEFINITION: UnsignedWord = 280
+
+record RankedModelClauses { requirement: UnsignedWord, measure: UnsignedWord }
+
+function proof_ranked_model(state: &Slice<UnsignedWord>, model: UnsignedWord) -> Bool effects { read(state) } {
+    let header = proof_node_row(state, state[model + 3])
+    state[header] >= PROOF_RANKED_HEADER_BASE
+}
+
+function proof_ranked_header(state: &Slice<UnsignedWord>, model: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    let header = proof_node_row(state, state[model + 3])
+    proof_node_row(state, state[header] - PROOF_RANKED_HEADER_BASE)
+}
+
+function parse_ranked_model_clauses(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> RankedModelClauses effects { read(input), read(tokens), read(state), write(state) } {
+    let invalid = RankedModelClauses { requirement: 0, measure: 0 }
+    let mutable requirement: UnsignedWord = 0
+    let prior = state[PARSER_RANKED_MODEL_HEADER]
+    state[PARSER_RANKED_MODEL_HEADER] = 1
+    while token_is(input, tokens, state[0], &"requires") {
+        state[0] = state[0] + 1
+        let premise = parse_proof_expression(input, tokens, state, 0)
+        if premise.node == 0 or (premise.sort != 2 and premise.sort != PROOF_BYTES_SORT)
+            or proof_contains_quantifier(&state, premise.node, 0) {
+            state[PARSER_RANKED_MODEL_HEADER] = prior
+            return invalid
+        }
+        requirement = proof_conjoin(state, requirement, premise.node)
+        if requirement == 0 {
+            state[PARSER_RANKED_MODEL_HEADER] = prior
+            return invalid
+        }
+    }
+    if token_is(input, tokens, state[0], &"decreases") == false {
+        state[PARSER_RANKED_MODEL_HEADER] = prior
+        return invalid
+    }
+    state[0] = state[0] + 1
+    let measure = parse_proof_expression(input, tokens, state, 0)
+    state[PARSER_RANKED_MODEL_HEADER] = prior
+    if measure.node == 0 or measure.sort != 1 or accept(tokens, state, '{') == false { return invalid }
+    RankedModelClauses { requirement: requirement, measure: measure.node }
+}
+
+function bind_ranked_model_actuals(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    row: UnsignedWord, header: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '(') == false { return 0 }
+    let mutable formal = state[header + 2]
+    let mutable at = row + 5
+    let mutable list: UnsignedWord = 0
+    while formal != 0 {
+        let parameter = proof_node_row(&state, formal)
+        let expected = state[parameter + 2]
+        let sequence = state[parameter + 3] != 0
+        let argument = parse_proof_expression(input, tokens, state, 0)
+        if argument.node == 0 { return 0 }
+        if sequence {
+            if argument.sort != PROOF_LOGIC_SEQUENCE_SORT
+                or proof_logic_sequence_type(&state, argument.node) != slice_element(expected) { return 0 }
+        } else if argument.sort != 1 or integer_type(expected) == false or signed_integer_type(expected) {
+            return 0
+        };
+        list = add_proof_node(state, PROOF_RANKED_ARGUMENT, argument.node, list, expected)
+        if list == 0 { return 0 }
+        state[at] = state[parameter + 1]
+        state[at + 1] = if sequence { PROOF_MODEL_SEQUENCE_TYPE } else { PROOF_RANKED_TERM_BINDING }
+        state[at + 2] = argument.node
+        state[at + 3] = if sequence { 2 } else { 3 }
+        at = at + 4
+        formal = state[parameter]
+        if formal != 0 and accept(tokens, state, ',') == false { return 0 }
+    }
+    if state[header + 3] != 0 { accept(tokens, state, ','); }
+    if accept(tokens, state, ')') == false { return 0 }
+    if state[header + 3] == 0 { return add_proof_node(state, PROOF_RANKED_ARGUMENT, 0, 0, 0) }
+    list
+}
+
+function parse_ranked_application(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    model: UnsignedWord, unfold: Bool,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if state[PARSER_RANKED_MODEL_HEADER] != 0 { return proof_invalid(state) }
+    let header = proof_node_row(&state, state[model + 3])
+    let metadata = proof_ranked_header(&state, model)
+    let row = parser_allocate_scratch(state, 5 + 4 * state[header + 3])
+    if row == 0 { return proof_invalid(state) }
+    let arguments = bind_ranked_model_actuals(input, tokens, state, row, header)
+    if arguments == 0 {
+        parser_release_scratch(state, row);
+        return proof_invalid(state)
+    }
+    state[row] = model
+    state[row + 1] = state[PARSER_PROOF_MODEL_SCOPE]
+    state[row + 2] = state[PARSER_PROOF_BINDER_COUNT]
+    state[row + 3] = state[header + 3]
+    state[row + 4] = state[0]
+    state[PARSER_PROOF_MODEL_SCOPE] = row
+    state[0] = state[metadata]
+    let clauses = parse_ranked_model_clauses(input, tokens, state)
+    let body = if unfold and clauses.measure != 0 { parse_proof_expression(input, tokens, state, 0) }
+        else { ParsedProof { node: 0, sort: 0 } }
+    let valid = clauses.measure != 0
+        and (unfold == false or body.node != 0 and body.sort == 1 and state[0] == state[header + 1])
+    leave_proof_model(state, row);
+    if valid == false { return proof_invalid(state) }
+    let premise = add_proof_node(state, PROOF_RANKED_PREMISE, clauses.requirement, clauses.measure, state[metadata + 1])
+    if premise == 0 { return proof_invalid(state) }
+    let application = add_proof_node(state, PROOF_RANKED_APPLICATION, model, arguments, premise)
+    if application == 0 { return proof_invalid(state) }
+    if unfold {
+        if accept(tokens, state, ')') == false { return proof_invalid(state) }
+        return ParsedProof {
+            node: add_proof_node(state, PROOF_RANKED_UNFOLD, application, body.node, state[metadata + 1]),
+            sort: PROOF_BYTES_SORT,
+        }
+    }
+    ParsedProof { node: application, sort: 1 }
+}
+
+function parse_ranked_unfold(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let name = state[0]
+    if identifier_token(input, tokens, name) == false or accept(tokens, state, 1) == false { return proof_invalid(state) }
+    let qualified = current_token(tokens, &state) == '.'
+    let model = find_called_model(input, tokens, state, name, qualified)
+    if model == 0 or proof_ranked_model(&state, model) == false { return proof_invalid(state) }
+    parse_ranked_application(input, tokens, state, model, true)
+}
+
+function compile_ranked_definition(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, words: &mutable Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, model: UnsignedWord, id: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), write(words), read(state), write(state) } {
+    let header = proof_node_row(&state, state[model + 3])
+    let row = proof_function_row(&state, id)
+    let scope = enter_proof_model(input, tokens, state, model, true)
+    if scope == 0 { return false }
+    let clauses = parse_ranked_model_clauses(input, tokens, state)
+    let body = if clauses.measure != 0 { parse_proof_expression(input, tokens, state, 0) }
+        else { ParsedProof { node: 0, sort: 0 } }
+    let valid = body.node != 0 and body.sort == 1 and state[0] == state[header + 1]
+    leave_proof_model(state, scope);
+    if valid == false { parse_error_at(state, 11, state[model + 2]); return false }
+    let definition = add_proof_node(state, PROOF_RANKED_DEFINITION, model, clauses.measure, body.node)
+    if definition == 0 { return false }
+    instruction(words, state, PROOF_ASSERT_INSTRUCTION, definition, state[model + 2], state[header + 1])
+    instruction(words, state, 2, 0, 0, 0)
+    state[row] = clauses.requirement
+    state[row + 7] = state[2]
+    state[13] == 0
+}
+
+const PROOF_RANKED_VALUE_CAPACITY: UnsignedWord = 96
+const PROOF_RANKED_VALUE_WORDS: UnsignedWord = 2 + 2 * PROOF_MODEL_MAX_PARAMETERS
+
+function proof_ranked_directive(operation: UnsignedWord) -> Bool {
+    operation == PROOF_RANKED_UNFOLD or operation == PROOF_RANKED_DEFINITION
+}
+
+function proof_ranked_term_node(operation: UnsignedWord) -> Bool {
+    operation == PROOF_RANKED_APPLICATION or operation == PROOF_RANKED_ARGUMENT or operation == PROOF_RANKED_PREMISE
+}
+
+function proof_ranked_leaf_predicate(
+    node: UnsignedWord, binders: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, depth: UnsignedWord,
+) -> UnsignedWord effects { read(binders), read(flow), read(engine), write(engine) } {
+    if node == 0 or depth >= 96 { return 0 }
+    let row = proof_logic_row(node)
+    let kind = engine[row]
+    if kind == PROOF_TRUTH { return proof_predicate_constant(engine[row + 1] != 0, engine) }
+    if kind == 40 or kind == 41 {
+        let left = proof_ranked_leaf_predicate(engine[row + 1], binders, flow, engine, depth + 1)
+        let right = proof_ranked_leaf_predicate(engine[row + 2], binders, flow, engine, depth + 1)
+        return proof_predicate_combine(kind, left, right, engine)
+    }
+    if kind < 30 or kind > 35 { return 0 }
+    let left = proof_logic_term(engine[row + 1], binders, flow, engine, depth + 1)
+    let right = proof_logic_term(engine[row + 2], binders, flow, engine, depth + 1)
+    proof_logic_comparison(kind, left, right, flow, engine)
+}
+
+function proof_ranked_result_type(
+    value: UnsignedWord, ty: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    proof_value_term_valid(value, &engine) and (ty == PROOF_RANKED_INTEGER
+            or proof_logic_fits_width(value, ty, flow, engine))
+}
+
+function proof_ranked_value_key(
+    arguments: UnsignedWord, binders: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, key: &mutable Slice<UnsignedWord>, depth: UnsignedWord, normalize_bytes: Bool,
+) -> Bool effects { read(binders), read(flow), read(engine), write(engine), read(key), write(key) } {
+    let mutable argument = arguments
+    let mutable at: UnsignedWord = 2
+    while argument != 0 {
+        if at + 1 >= key.len { return false }
+        let row = proof_logic_row(argument)
+        if engine[row] != PROOF_RANKED_ARGUMENT { return false }
+        let ty = engine[row + 3]
+        let expression = engine[row + 1]
+        if ty == 0 { return at == 2 and expression == 0 and engine[row + 2] == 0 }
+        if slice_type(ty) {
+            let length = proof_logic_sequence_length(expression, binders, flow, engine, depth + 1)
+            if proof_ranked_result_type(length, 64, flow, engine) == false { return false }
+            let closed = proof_logic_substitute_bindings(expression, binders, engine)
+            if closed == 0 { return false }
+            let normalized = if normalize_bytes and slice_element(ty) == 8 {
+                let window = proof_logic_sequence_window(expression, binders, flow, engine, depth + 1)
+                if window.root == 0 { closed }
+                else { proof_compat_fnv_sequence(window.root, window.index, length, engine) }
+            } else { closed }
+            if normalized == 0 { return false }
+            key[at] = normalized
+        } else {
+            let value = proof_logic_term(expression, binders, flow, engine, depth + 1)
+            if proof_ranked_result_type(value, ty, flow, engine) == false { return false }
+            key[at] = value
+        };
+        key[at + 1] = ty
+        at = at + 2
+        argument = engine[row + 2]
+    }
+    true
+}
+
+function proof_ranked_values_match(
+    key: &Slice<UnsignedWord>, row: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+    congruence: Bool, depth: UnsignedWord,
+) -> Bool effects { read(key), read(flow), read(engine), write(engine) } {
+    if engine[row] != key[0] { return false }
+    let mutable at: UnsignedWord = 2
+    while at + 1 < key.len {
+        let ty = key[at + 1]
+        if engine[row + at + 1] != ty { return false }
+        if ty == 0 { return true }
+        if slice_type(ty) {
+            if engine[row + at] != key[at]
+                and (congruence == false or proof_logic_sequence_known(engine[row + at], key[at], flow, engine) == false) {
+                return false
+            }
+        } else if proof_term_same(engine[row + at], key[at], &engine) == false {
+            if congruence == false or proof_integer_operation_operand_equal_at(engine[row + at], key[at], flow, engine, depth) == false {
+                return false
+            }
+        };
+        at = at + 2
+    }
+    true
+}
+
+function proof_ranked_value_origin(value: UnsignedWord, engine: &Slice<UnsignedWord>) -> UnsignedWord effects { read(engine) } {
+    if value == 0 or engine.len <= PROOF_RANKED_APPLICATIONS { return 0 }
+    let count = engine[PROOF_RANKED_APPLICATIONS]
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let row = PROOF_RANKED_APPLICATIONS + 1 + i * PROOF_RANKED_VALUE_WORDS
+        if engine[row + 1] == value { return row }
+        i = i + 1
+    }
+    0
+}
+
+function proof_ranked_values_equal(
+    left: UnsignedWord, right: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    if depth >= 32 { return false }
+    let first = proof_ranked_value_origin(left, &engine)
+    let second = proof_ranked_value_origin(right, &engine)
+    if first == 0 or second == 0 { return false }
+    if first == second { return true }
+    let mutable key: [UnsignedWord; PROOF_RANKED_VALUE_WORDS] = [0; PROOF_RANKED_VALUE_WORDS]
+    proof_copy_flow(&mutable key, &engine[first..first + PROOF_RANKED_VALUE_WORDS]);
+    proof_ranked_values_match(&key, second, flow, engine, true, depth + 1)
+}
+
+function proof_ranked_aliased_equality(
+    left: UnsignedWord, right: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    let origin = proof_ranked_value_origin(right, &engine)
+    if origin == 0 { return false }
+    let count = engine[PROOF_RANKED_APPLICATIONS]
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let row = PROOF_RANKED_APPLICATIONS + 1 + i * PROOF_RANKED_VALUE_WORDS
+        let candidate = engine[row + 1]
+        if row != origin and engine[row] == engine[origin]
+            and proof_bytes_compare(30, left, candidate, flow, engine)
+            and proof_ranked_values_equal(candidate, right, flow, engine, 0) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Two executable results can each be equated to a ranked application.
+function proof_ranked_results_equal(
+    left: UnsignedWord, right: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    let count = engine[PROOF_RANKED_APPLICATIONS]
+    let mutable first: UnsignedWord = 0
+    while first < count {
+        let a = PROOF_RANKED_APPLICATIONS + 1 + first * PROOF_RANKED_VALUE_WORDS
+        let x = engine[a + 1]
+        if proof_bytes_compare(30, left, x, flow, engine) {
+            let mutable second: UnsignedWord = 0
+            while second < count {
+                let b = PROOF_RANKED_APPLICATIONS + 1 + second * PROOF_RANKED_VALUE_WORDS
+                let y = engine[b + 1]
+                if engine[a] == engine[b] and proof_bytes_compare(30, right, y, flow, engine)
+                    and proof_ranked_values_equal(x, y, flow, engine, 0) { return true }
+                second = second + 1
+            }
+        }
+        first = first + 1
+    }
+    false
+}
+
+function proof_ranked_fresh_value(ty: UnsignedWord, engine: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(engine), write(engine) } {
+    if ty != PROOF_RANKED_INTEGER { return proof_term_symbol(ty, engine) }
+    let positive = proof_term_natural_symbol(engine)
+    let negative = proof_term_natural_symbol(engine)
+    proof_term_arithmetic(21, positive, negative, engine)
+}
+
+function proof_ranked_model_value(
+    model: UnsignedWord, arguments: UnsignedWord, premise: UnsignedWord, binders: &Slice<UnsignedWord>,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>, depth: UnsignedWord,
+) -> UnsignedWord effects { read(binders), read(flow), read(engine), write(engine) } {
+    if depth >= 96 { return 0 }
+    let row = proof_logic_row(premise)
+    if engine[row] != PROOF_RANKED_PREMISE { return 0 }
+    let requirement = engine[row + 1]
+    if requirement != 0 {
+        let predicate = proof_ranked_leaf_predicate(requirement, binders, flow, engine, depth + 1)
+        if proof_establish(flow, predicate, true, engine) == false { return 0 }
+    }
+    let active = engine[PROOF_RANKED_ACTIVE_MODEL]
+    if active != 0 {
+        if active != model { return 0 }
+        let measure = proof_logic_term(engine[row + 2], binders, flow, engine, depth + 1)
+        let zero = proof_term_constant(0, engine)
+        if proof_bytes_compare(35, measure, zero, flow, engine) == false
+            or proof_bytes_compare(32, measure, engine[PROOF_RANKED_ACTIVE_MEASURE], flow, engine) == false { return 0 }
+    }
+    let mutable key: [UnsignedWord; PROOF_RANKED_VALUE_WORDS] = [0; PROOF_RANKED_VALUE_WORDS]
+    key[0] = model
+    if proof_ranked_value_key(arguments, binders, flow, engine, &mutable key, depth + 1, model == PROOF_COMPAT_FNV_MODEL) == false { return 0 }
+    // Path-local congruence can prove equality later. Exact keys keep
+    // previously recorded affine equations attached to the same values.
+    let used = engine[PROOF_RANKED_APPLICATIONS]
+    let mutable i: UnsignedWord = 0
+    while i < used {
+        let entry = PROOF_RANKED_APPLICATIONS + 1 + i * PROOF_RANKED_VALUE_WORDS
+        if proof_ranked_values_match(&key, entry, flow, engine, false, 0) { return engine[entry + 1] }
+        i = i + 1
+    }
+    if used >= PROOF_RANKED_VALUE_CAPACITY { return proof_budget_exhausted(engine) }
+    let value = proof_ranked_fresh_value(engine[row + 3], engine)
+    if value == 0 { return 0 }
+    key[1] = value
+    let entry = PROOF_RANKED_APPLICATIONS + 1 + used * PROOF_RANKED_VALUE_WORDS
+    proof_copy_flow(&mutable engine[entry..entry + PROOF_RANKED_VALUE_WORDS], &key);
+    engine[PROOF_RANKED_APPLICATIONS] = used + 1
+    value
+}
+
+function proof_ranked_body(
+    node: UnsignedWord, target: UnsignedWord, ty: UnsignedWord, guard: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>, depth: UnsignedWord,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    if node == 0 or depth >= 96 { return false }
+    let saved = flow[3]
+    if guard != 0 and proof_establish(&flow, guard, false, engine) { return true }
+    if guard != 0 and proof_logic_fact(flow, guard, true) == false { return false }
+    let binders: [UnsignedWord; PROOF_LOGIC_BINDER_LIMIT] = [0; PROOF_LOGIC_BINDER_LIMIT]
+    let row = proof_logic_row(node)
+    if engine[row] == PROOF_IF_INTEGER {
+        let condition = proof_logic_predicate(engine[row + 1], &binders, flow, engine, depth + 1)
+        flow[3] = saved
+        if condition == 0 { return false }
+        let inverse = proof_predicate_negate(condition, engine)
+        let yes = if guard == 0 { condition } else { proof_predicate_combine(40, guard, condition, engine) }
+        let no = if guard == 0 { inverse } else { proof_predicate_combine(40, guard, inverse, engine) }
+        return yes != 0 and no != 0
+            and proof_ranked_body(engine[row + 2], target, ty, yes, flow, engine, depth + 1)
+            and proof_ranked_body(engine[row + 3], target, ty, no, flow, engine, depth + 1)
+    }
+    let value = proof_logic_term(node, &binders, &flow, engine, depth + 1)
+    let valid = proof_ranked_result_type(value, ty, &flow, engine)
+    flow[3] = saved
+    if valid == false or target == 0 { return valid }
+    let equality = proof_compare(30, target, value, engine)
+    let implication = if guard == 0 { equality } else {
+        proof_predicate_combine(41, proof_predicate_negate(guard, engine), equality, engine)
+    }
+    proof_logic_fact(flow, implication, true)
+}
+
+function proof_ranked_directive_check(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord, publish: Bool,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let binders: [UnsignedWord; PROOF_LOGIC_BINDER_LIMIT] = [0; PROOF_LOGIC_BINDER_LIMIT]
+    if parser[row] == PROOF_RANKED_DEFINITION {
+        let model = parser[row + 1]
+        let metadata = proof_ranked_header(parser, model)
+        let measure = proof_logic_close(parser[row + 2], &binders[0..0], parser, &flow, engine)
+        let value = proof_logic_term(measure, &binders, &flow, engine, 0)
+        let zero = proof_term_constant(0, engine)
+        if proof_bytes_compare(35, value, zero, &flow, engine) == false { return false }
+        let body = proof_logic_close(parser[row + 3], &binders[0..0], parser, &flow, engine)
+        engine[PROOF_RANKED_ACTIVE_MODEL] = model
+        engine[PROOF_RANKED_ACTIVE_MEASURE] = value
+        let checked = proof_ranked_body(body, 0, parser[metadata + 1], 0, flow, engine, 0)
+        engine[PROOF_RANKED_ACTIVE_MODEL] = 0
+        engine[PROOF_RANKED_ACTIVE_MEASURE] = 0
+        return checked
+    }
+    proof_ranked_unfold_scoped(row, parser, flow, engine, &binders[0..0], guard, publish)
+}
+
+function proof_ranked_unfold_scoped(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, bindings: &Slice<UnsignedWord>, guard: UnsignedWord, publish: Bool,
+) -> Bool effects { host_io, read(bindings), read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let empty: [UnsignedWord; 1] = [0]
+    let saved = flow[3]
+    if guard != 0 and proof_establish(&flow, guard, false, engine) { return true }
+    if guard != 0 and proof_logic_fact(flow, guard, true) == false { return false }
+    let application = proof_logic_close(parser[row + 1], bindings, parser, &flow, engine)
+    let value = proof_logic_term(application, &empty[0..0], &flow, engine, 0)
+    let body = proof_logic_close(parser[row + 2], bindings, parser, &flow, engine)
+    flow[3] = saved
+    if value == 0 or body == 0 { return false }
+    let target = if publish { value } else { 0 }
+    proof_ranked_body(body, target, parser[row + 3], guard, flow, engine, 0)
+}

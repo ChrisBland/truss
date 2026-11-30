@@ -1,0 +1,162 @@
+function read_plan(peer: &Peer, input: &Slice<UInt8>) -> F.FrameReadTurn imports F = HttpTwoFrameTurn
+    effects { read(peer), read(input) }
+{
+    let prefix: UnsignedWord = if peer.phase == Framed { 0 } else { PREFACE_BYTES }
+    if peer.used > input.len or prefix > input.len { return FrameReadRejected }
+    if peer.used < prefix { return FrameReadMore(prefix) }
+    match F.read_turn(&input[prefix..peer.used], input.len - prefix, MAX_FRAME) {
+        FrameReadMore(end) => {
+            if end > input.len - prefix { return FrameReadRejected }
+            FrameReadMore(prefix + end)
+        },
+        FrameReadReady(end) => {
+            if end > input.len - prefix { return FrameReadRejected }
+            FrameReadReady(prefix + end)
+        },
+        FrameReadRejected => FrameReadRejected,
+    }
+}
+
+function incomplete_frame(peer: &Peer, input: &Slice<UInt8>) -> Bool imports F = HttpTwoFrameTurn
+    effects { read(peer), read(input) }
+{
+    if peer.generation == 0 or peer.phase != Framed or peer.used == 0 { return false }
+    match read_plan(peer, input) {
+        FrameReadMore(_) => true,
+        FrameReadReady(_) => false,
+        FrameReadRejected => false,
+    }
+}
+
+function authenticated(reactor: &mutable T.Reactor, peer: &mutable Peer,
+    output: &mutable Slice<UInt8>) -> Turn imports T = TlsReactor
+    effects { host_io, read(reactor), write(reactor), read(peer), write(peer), write(output) }
+{
+    match T.advance(reactor, peer.slot, peer.generation, clock()) {
+        TlsPending(_) => ContinuePeer,
+        TlsAuthenticated => {
+            peer.phase = Preface
+            queue_control(peer, output, 4, 0, 0, &[0, 3, 0, 0, 0, 2])
+        },
+        TlsVersionRejected => RetirePeer,
+        TlsIdentityRejected => RetirePeer,
+        TlsTrustRejected => RetirePeer,
+        TlsAlpnRejected => RetirePeer,
+        TlsInvalidConfiguration => RetirePeer,
+        TlsHandshakeFailed => RetirePeer,
+        TlsHandshakeTimedOut => RetirePeer,
+        TlsHandshakeClosed => RetirePeer,
+    }
+}
+
+function immediate(peer: &Peer) -> Bool effects { read(peer) } {
+    peer.generation != 0 and peer.queued != 0 and peer.blocked == false
+}
+
+function transmit(reactor: &mutable T.Reactor, peer: &mutable Peer, slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>, output: &Slice<UInt8>) -> Turn
+    imports T = TlsReactor, F = HttpTwoFrameTurn, O = HttpTwoServerSend, R = HttpTwoServerReceive
+    effects { host_io, read(reactor), write(reactor), read(peer), write(peer), read(slots), write(slots), read(output) }
+{
+    let end = match F.write_turn(peer.sent, peer.queued, output.len, SEND_BYTES) {
+        FrameWriteOffer(extent) => extent,
+        FrameWriteIdle => { return ContinuePeer },
+        FrameWriteRejected => { return RetirePeer },
+    }
+    let start = peer.sent
+    if start >= end or end > output.len { return RetirePeer }
+    match T.send(reactor, peer.slot, peer.generation, &output[start..end], clock()) {
+        TlsProgress(count) => {
+            let progressed = F.commit(start, end, count)
+            if progressed.advanced == false { return RetirePeer }
+            peer.sent = progressed.next
+            peer.blocked = false
+            if peer.sent == peer.queued {
+                if commit_response(peer, slots) == false { return RetirePeer }
+                peer.sent = 0
+                peer.queued = 0
+                if peer.closing { return RetirePeer }
+            }
+            ContinuePeer
+        },
+        TlsWouldBlock(_) => { peer.blocked = true; ContinuePeer },
+        TlsIdle => RetirePeer,
+        TlsTransferTimedOut => RetirePeer,
+        TlsClosed => RetirePeer,
+        TlsTruncated => RetirePeer,
+        TlsTransferIo => RetirePeer,
+    }
+}
+
+enum InputTurn { InputWaiting, InputFailed, InputFrame(UnsignedWord) }
+
+function receive(reactor: &mutable T.Reactor, peer: &mutable Peer, input: &mutable Slice<UInt8>) -> InputTurn
+    imports T = TlsReactor, F = HttpTwoFrameTurn
+    effects { host_io, read(reactor), write(reactor), read(peer), write(peer), read(input), write(input) }
+{
+    let end = match read_plan(&peer, &input[0..input.len]) {
+        FrameReadMore(extent) => extent,
+        FrameReadReady(_) => { return InputFailed },
+        FrameReadRejected => { return InputFailed },
+    }
+    let start = peer.used
+    if start >= end or end > input.len { return InputFailed }
+    match T.receive(reactor, peer.slot, peer.generation, &mutable input[start..end], clock()) {
+        TlsProgress(count) => {
+            let committed = F.commit(start, end, count)
+            if committed.advanced == false { return InputFailed }
+            peer.used = committed.next
+        },
+        TlsWouldBlock(_) => { return InputWaiting },
+        TlsIdle => { return InputFailed },
+        TlsTransferTimedOut => { return InputFailed },
+        TlsClosed => { return InputFailed },
+        TlsTruncated => { return InputFailed },
+        TlsTransferIo => { return InputFailed },
+    }
+    match read_plan(&peer, &input[0..input.len]) {
+        FrameReadMore(_) => InputWaiting,
+        FrameReadRejected => InputFailed,
+        FrameReadReady(extent) => {
+            if extent != peer.used or extent > input.len { return InputFailed }
+            peer.used = 0
+            InputFrame(extent)
+        },
+    }
+}
+
+function ready_input(reactor: &mutable T.Reactor, peer: &mutable Peer, slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>,
+    input: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>) -> InputTurn imports T = TlsReactor, O = HttpTwoServerSend, R = HttpTwoServerReceive
+    effects { host_io, read(reactor), write(reactor), read(peer), write(peer), read(slots), write(slots),
+        read(input), write(input), read(output), write(output) }
+{
+    if peer.phase == Handshake {
+        return if authenticated(reactor, peer, output) == RetirePeer { InputFailed } else { InputWaiting }
+    }
+    if peer.blocked {
+        return if transmit(reactor, peer, slots, &output[0..output.len]) == RetirePeer { InputFailed } else { InputWaiting }
+    }
+    if peer.queued != 0 { return InputWaiting }
+    receive(reactor, peer, input)
+}
+
+function push_output(reactor: &mutable T.Reactor, peer: &mutable Peer, slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>,
+    output: &mutable Slice<UInt8>, source: &D.File, extent: Option<UnsignedWord>) -> Turn
+    imports T = TlsReactor, O = HttpTwoServerSend, R = HttpTwoServerReceive, D = RootedDirectories
+    effects { host_io, read(reactor), write(reactor), read(peer), write(peer), read(slots), write(slots),
+        read(output), write(output), read(source) }
+{
+    if peer.generation == 0 { return ContinuePeer }
+    if immediate(&peer) and transmit(reactor, peer, slots, &output[0..output.len]) == RetirePeer { return RetirePeer }
+    schedule_response(peer, slots, output, source, extent)
+}
+
+function apply_turn(reactor: &mutable T.Reactor, peer: &mutable Peer, action: Turn) -> Bool
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor), read(peer), write(peer) }
+{
+    if action == CancelFixture { return true }
+    if action == RetirePeer {
+        let ignored = T.retire(reactor, peer.slot, peer.generation)
+        peer.generation = 0
+    }
+    false
+}

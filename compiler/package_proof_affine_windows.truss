@@ -1,0 +1,710 @@
+// Copyright Bret Taylor
+
+const PACKAGE_AFFINE_WINDOW: UnsignedWord = 81
+const PACKAGE_AFFINE_CHECKED_WINDOW: UnsignedWord = 1
+const PACKAGE_AFFINE_OLD_VIEW: UnsignedWord = 82
+const PACKAGE_AFFINE_WINDOW_WORDS: UnsignedWord = 5
+const PACKAGE_AFFINE_WINDOW_LIMIT: UnsignedWord = 16
+const PACKAGE_AFFINE_SNAPSHOT_LIMIT: UnsignedWord = 16
+
+record PackageAffineWindow {
+    left_origin: UnsignedWord, left_offset: UnsignedWord, right_origin: UnsignedWord, right_offset: UnsignedWord,
+    count: UnsignedWord,
+}
+
+function package_affine_window_operand(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, node: UnsignedWord, offset: UnsignedWord, first: UnsignedWord, depth: UnsignedWord, typed_storage: Bool)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    if node == 0 or node > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+    let row = proof_node_row(state, node)
+    let slot = state[row + 1]
+    if state[row] == PROOF_BYTES_OPERAND and state[row + 2] == PROOF_CAPTURE_BYTES_MODE {
+        if scope.snapshot or typed_storage or slot >= PROOF_CAPTURE_SLOTS { return 0 }
+        let view = package_affine_instruction(plan, first, PACKAGE_AFFINE_CAPTURE_VIEW, slot)
+        if view == 0 { return 0 }
+        return package_affine_ghost(state, plan, offset, view, depth + 1, scope)
+    };
+    if state[row] != PROOF_BYTES_OPERAND { return 0 }
+    if state[row + 2] == PROOF_INLINE_OWNED or state[row + 2] == PROOF_INLINE_RESULT
+        or state[row + 2] == PROOF_INLINE_BORROWED or state[row + 2] == PROOF_INLINE_BORROWED + 1 {
+        if typed_storage { return 0 }
+        let view = package_affine_inline_operand(state, plan, scope, node, first)
+        if view == 0 { return 0 }
+        return package_affine_ghost(state, plan, offset, view, depth + 1, scope)
+    };
+    if slot >= scope.slots { return 0 }
+    if typed_storage {
+        let lane = state[row + 3]
+        if storage_type(lane) == false or portable_store_word(storage_element(lane)) == false { return 0 }
+    } else if state[row + 3] != 0 { return 0 };
+    if state[row + 2] == PROOF_FILE_IMAGE_MODE {
+        if scope.snapshot { return 0 }
+        let image = package_affine_stable_term(state, plan, scope, first, slot, 2)
+        if image == 0 { return 0 }
+        return package_affine_ghost(state, plan, offset, image, depth + 1, scope)
+    }
+    let mode = state[row + 2]
+    let owner = package_affine_owner_parameter(state, scope.id, slot)
+    let ty = if owner != 0 { owner } else { package_affine_parameter_at_slot(state, scope.id, slot) }
+    let result = state[function_record(scope.id) + 2]
+    let scalar_result = typed_storage and slot == 0 and storage_type(result) and result == state[row + 3]
+    if mode == 2 and (scalar_result or package_affine_storage_output(state, result, slot)) {
+        let base = package_affine_instruction(plan, first, PACKAGE_AFFINE_RESULT, slot)
+        if base == 0 { return 0 }
+        let length = package_affine_instruction(plan, base, PACKAGE_AFFINE_RESULT, slot + 1)
+        if length == 0 { return 0 }
+        return package_affine_ghost(state, plan, offset, length, depth + 1, scope)
+    }
+    let region_result = mode == 2 and slot == 0 and state[function_record(scope.id) + 2] == BYTE_REGION_TYPE
+    let region_entry = mode == 1 and ty == BYTE_REGION_TYPE and scope.slots - slot >= 2
+    if region_result or region_entry {
+        let pair = package_affine_instruction(plan, first, PACKAGE_AFFINE_REGION_WINDOW, if region_result { 0 } else { slot + 1 })
+        if pair == 0 { return 0 }
+        return package_affine_ghost(state, plan, offset, pair, depth + 1, scope)
+    }
+    if mode > 1 or scope.slots - slot < 2 { return 0 }
+    if scope.current and scope.snapshot == false and mode == 0 {
+        // The proof parser checks the sequence type. Replay checks the live
+        // descriptor and its exact byte backing.
+        let pointer = package_affine_instruction(plan, first, 4, slot)
+        if pointer == 0 { return 0 }
+        let length = package_affine_instruction(plan, pointer, 4, slot + 1)
+        if length == 0 { return 0 }
+        return package_affine_ghost(state, plan, offset, length, depth + 1, scope)
+    }
+    if package_affine_slice_element(state, ty) != 8 and package_affine_storage_type(ty) == false
+        and (typed_storage == false or ty != state[row + 3]) { return 0 }
+    let op = if state[row + 2] == 1 or scope.snapshot { PACKAGE_AFFINE_OLD_VIEW } else { PACKAGE_AFFINE_ARGUMENT }
+    let base = package_affine_instruction(plan, first, op, slot + 1)
+    if base == 0 { return 0 }
+    if op == PACKAGE_AFFINE_OLD_VIEW and mutable_borrow(ty) == false and storage_type(ty) == false { plan[first + 2] = 1 }
+    let length = package_affine_instruction(plan, base, PACKAGE_AFFINE_ARGUMENT, slot + 2)
+    if length == 0 { return 0 }
+    package_affine_ghost(state, plan, offset, length, depth + 1, scope)
+}
+
+function package_affine_window_plan(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, parts: UnsignedWord, offset: UnsignedWord, count: UnsignedWord, first: UnsignedWord,
+    depth: UnsignedWord) -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    if parts == 0 or parts > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+    let window = proof_node_row(state, parts)
+    if state[window] != PROOF_BYTES_WINDOW { return 0 }
+    let typed_storage = offset == 0
+    if typed_storage {
+        let left = state[window + 1]
+        let right = state[window + 3]
+        if left == 0 or right == 0 or left > state[PARSER_PROOF_NODE_COUNT]
+            or right > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+        if state[proof_node_row(state, left) + 3] != state[proof_node_row(state, right) + 3] { return 0 }
+    };
+    let source_offset = if typed_storage { state[window + 2] } else { offset }
+    let left = package_affine_window_operand(state, plan, scope, state[window + 1], state[window + 2], first, depth, typed_storage)
+    if left == 0 { return 0 }
+    let right = package_affine_window_operand(state, plan, scope, state[window + 3], source_offset, left, depth, typed_storage)
+    if right == 0 { return 0 }
+    let end = package_affine_ghost(state, plan, count, right, depth + 1, scope)
+    if end == 0 { return 0 }
+    package_affine_instruction(plan, end, PACKAGE_AFFINE_WINDOW, 0)
+}
+
+function package_affine_path_fact(world: &Slice<UnsignedWord>, frame: UnsignedWord, fact: UnsignedWord)
+    -> Bool effects { read(world) } {
+    let mutable i: UnsignedWord = 0
+    while i < world[frame + 2] {
+        if world[frame + PACKAGE_AFFINE_FACTS + i] == fact { return true }
+        i = i + 1
+    }
+    false
+}
+
+function package_affine_exact_equality(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, left: UnsignedWord, right: UnsignedWord)
+    -> Bool effects { read(rows), write(rows), read(world) } {
+    if left == 0 or right == 0 { return false }
+    if left == right { return true }
+    let zero = proof_integer(0)
+    let forward = package_affine_new_row(rows, symbols, left, right, true, zero, false)
+    if forward == 0 or package_affine_path_fact(world, frame, forward) == false { return false }
+    let reverse = package_affine_new_row(rows, symbols, right, left, true, zero, false)
+    reverse != 0 and package_affine_path_fact(world, frame, reverse)
+}
+
+function package_affine_symbol_pair(rows: &Slice<UnsignedWord>, symbols: UnsignedWord, equality: UnsignedWord)
+    -> UnsignedWord effects { read(rows) } {
+    if proof_integer_zero(linear_coefficient(rows, equality, 0)) == false { return 0 }
+    let mutable positive: UnsignedWord = 0
+    let mutable negative: UnsignedWord = 0
+    let mutable cell: UnsignedWord = 1
+    while cell <= symbols {
+        let value = linear_coefficient(rows, equality, cell)
+        if proof_integer_zero(value) == false {
+            if value.high == 0 and value.low == 1 and positive == 0 { positive = cell }
+            else if value.high == PROOF_WORD_MAX and value.low == PROOF_WORD_MAX and negative == 0 { negative = cell }
+            else { return 0 }
+        }
+        cell = cell + 1
+    }
+    if positive == 0 or negative != 0 and positive >= negative { 0 } else { positive * (symbols + 1) + negative }
+}
+
+function package_affine_composed_symbol_equality(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, first: UnsignedWord, second: UnsignedWord)
+    -> Bool effects { read(rows), write(rows), read(world) } {
+    let zero = proof_integer(0)
+    let mutable difference = package_affine_new_row(rows, symbols, first, second, true, zero, false)
+    if difference == 0 or proof_integer_zero(linear_coefficient(&rows, difference, 0)) == false { return false }
+    let mutable turn = symbols
+    while turn != 0 {
+        if linear_constant_row(&rows, difference, symbols) { return true }
+        let mutable fact: UnsignedWord = 0
+        let mutable reduced = false
+        while fact < world[frame + 2] and reduced == false {
+            let equality = world[frame + PACKAGE_AFFINE_FACTS + fact]
+            let choices = package_affine_symbol_pair(&rows, symbols, equality)
+            if choices != 0 {
+                let positive = choices / (symbols + 1)
+                let negative = choices modulo (symbols + 1)
+                let factor = linear_coefficient(&rows, difference, positive)
+                let other = linear_coefficient(&rows, difference, negative)
+                let sum = proof_integer_add(factor, other)
+                if (negative == 0 or sum.valid and proof_integer_zero(sum)) and proof_integer_zero(factor) == false {
+                    let undo = package_affine_new_row(rows, symbols, 0, equality, true, zero, false)
+                    if undo != 0 and package_affine_path_fact(world, frame, undo) {
+                        let weight = package_affine_new_row(rows, symbols, 0, 0, false, factor, false)
+                        let scaled = package_affine_product(rows, symbols, equality, weight)
+                        if weight == 0 or scaled == 0 { return false }
+                        difference = package_affine_new_row(rows, symbols, difference, scaled, true, zero, false)
+                        if difference == 0 { return false }
+                        reduced = true
+                    }
+                }
+            };
+            fact = fact + 1
+        }
+        if reduced == false { return false }
+        turn = turn - 1
+    }
+    linear_constant_row(&rows, difference, symbols)
+}
+
+function package_affine_equal_window_term(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, left: UnsignedWord, right: UnsignedWord, stable: Bool)
+    -> Bool effects { read(rows), write(rows), read(world) } {
+    if package_affine_exact_equality(rows, symbols, world, frame, left, right) { return true }
+    if stable == false or left == 0 or right == 0 { return false }
+    let checkpoint = rows[PACKAGE_AFFINE_COUNT]
+    let result = package_affine_composed_symbol_equality(rows, symbols, world, frame, left, right)
+    rows[PACKAGE_AFFINE_COUNT] = checkpoint
+    result
+}
+
+function package_affine_equal_windows(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, saved: UnsignedWord, wanted: &PackageAffineWindow)
+    -> Bool effects { read(rows), write(rows), read(world), read(wanted) } {
+    let left_type = package_affine_view_type(world, frame, wanted.left_origin)
+    let right_type = package_affine_view_type(world, frame, wanted.right_origin)
+    let stable = package_affine_capture_origin(wanted.left_origin) or package_affine_capture_origin(wanted.right_origin)
+        or wanted.left_origin < PACKAGE_AFFINE_LOCAL_LIMIT and left_type == 8
+        or wanted.right_origin < PACKAGE_AFFINE_LOCAL_LIMIT and right_type == 8
+    let same_order = world[saved] == wanted.left_origin and world[saved + 2] == wanted.right_origin
+        and package_affine_equal_window_term(rows, symbols, world, frame, world[saved + 1], wanted.left_offset, stable)
+        and package_affine_equal_window_term(rows, symbols, world, frame, world[saved + 3], wanted.right_offset, stable)
+    let swapped_order = world[saved] == wanted.right_origin and world[saved + 2] == wanted.left_origin
+        and package_affine_equal_window_term(rows, symbols, world, frame, world[saved + 1], wanted.right_offset, stable)
+        and package_affine_equal_window_term(rows, symbols, world, frame, world[saved + 3], wanted.left_offset, stable)
+    (same_order or swapped_order) and package_affine_equal_window_term(rows, symbols, world, frame, world[saved + 4], wanted.count, stable)
+}
+
+function package_affine_seen_window(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, wanted: &PackageAffineWindow) -> Bool
+    effects { read(rows), write(rows), read(world), read(wanted) } {
+    let mutable i: UnsignedWord = 0
+    while i < world[frame + PACKAGE_AFFINE_WINDOW_COUNT] {
+        let start = frame + PACKAGE_AFFINE_WINDOWS + PACKAGE_AFFINE_WINDOW_WORDS * i
+        if package_affine_equal_windows(rows, symbols, world, frame, start, wanted) { return true }
+        i = i + 1
+    }
+    false
+}
+
+function package_affine_known_read(world: &Slice<UnsignedWord>, frame: UnsignedWord, origin: UnsignedWord, index: UnsignedWord)
+    -> UnsignedWord effects { read(world) } {
+    let mutable i: UnsignedWord = 0
+    while i < world[frame + PACKAGE_AFFINE_READ_COUNT] {
+        let row = frame + PACKAGE_AFFINE_READS + PACKAGE_AFFINE_READ_WORDS * i
+        let prior = package_affine_entry_snapshot(origin)
+        let backing = if prior { origin - PACKAGE_AFFINE_LOCAL_LIMIT } else { origin }
+        if world[row] == backing and world[row + 1] == index {
+            return world[row + (if prior { 3 } else { 2 })]
+        }
+        i = i + 1
+    }
+    0
+}
+
+function package_affine_window_known(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, wanted: &PackageAffineWindow) -> Bool
+    effects { read(rows), write(rows), read(world), read(wanted) } {
+    package_affine_window_prior(rows, symbols, world, frame, wanted)
+        or package_affine_window_observed(rows, symbols, world, frame, wanted)
+}
+
+// A homogeneous extent vanishes when every contributing symbol is zero.
+function package_affine_zero_window_terms(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, extent: UnsignedWord) -> Bool
+    effects { read(rows), write(rows), read(world) } {
+    if extent == 0 or proof_integer_zero(linear_coefficient(&rows, extent, 0)) == false { return false }
+    let checkpoint = rows[PACKAGE_AFFINE_COUNT]
+    let mutable column: UnsignedWord = 1
+    let mutable known = true
+    while column <= symbols and known {
+        if proof_integer_zero(linear_coefficient(&rows, extent, column)) == false {
+            let reverse = package_affine_new_row(rows, symbols, 0, column, true, proof_integer(0), false)
+            known = reverse != 0 and package_affine_path_fact(world, frame, column)
+                and package_affine_path_fact(world, frame, reverse)
+        };
+        column = column + 1
+    }
+    rows[PACKAGE_AFFINE_COUNT] = checkpoint
+    known
+}
+
+function package_affine_window_prior(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, wanted: &PackageAffineWindow) -> Bool
+    effects { read(rows), write(rows), read(world), read(wanted) } {
+    let zero = package_affine_literal(rows, symbols, 0)
+    package_affine_exact_equality(rows, symbols, world, frame, wanted.count, zero)
+        or package_affine_zero_window_terms(rows, symbols, world, frame, wanted.count)
+        or wanted.left_origin == wanted.right_origin
+        and package_affine_exact_equality(rows, symbols, world, frame, wanted.left_offset, wanted.right_offset)
+        or package_affine_snapshot_unchanged(rows, symbols, world, frame, wanted)
+        or package_affine_seen_window(rows, symbols, world, frame, wanted)
+}
+
+function package_affine_window_observed(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, wanted: &PackageAffineWindow) -> Bool
+    effects { read(rows), write(rows), read(world), read(wanted) } {
+    let zero = package_affine_literal(rows, symbols, 0)
+    if (package_affine_entry_snapshot(wanted.left_origin) or package_affine_entry_snapshot(wanted.right_origin))
+        and package_affine_storage_snapshot(world, wanted) == false { return false }
+    let predecessor = package_affine_new_row(rows, symbols, wanted.count, 0, false,
+        proof_integer_negate(proof_integer(1)), false)
+    if predecessor == 0 { return false }
+    let shorter = PackageAffineWindow { left_origin: wanted.left_origin, left_offset: wanted.left_offset,
+        right_origin: wanted.right_origin, right_offset: wanted.right_offset, count: predecessor }
+    if package_affine_exact_equality(rows, symbols, world, frame, predecessor, zero) == false
+        and package_affine_seen_window(rows, symbols, world, frame, &shorter) == false { return false }
+    let left = package_affine_new_row(rows, symbols, wanted.left_offset, predecessor, false, proof_integer(0), false)
+    let right = package_affine_new_row(rows, symbols, wanted.right_offset, predecessor, false, proof_integer(0), false)
+    if left == 0 or right == 0 { return false }
+    let a = package_affine_known_read(world, frame, wanted.left_origin, left)
+    let b = package_affine_known_read(world, frame, wanted.right_origin, right)
+    package_affine_exact_equality(rows, symbols, world, frame, a, b)
+}
+
+function package_affine_record_window(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, window: &PackageAffineWindow)
+    -> Bool effects { read(world), write(world), read(window) } {
+    let count = world[frame + PACKAGE_AFFINE_WINDOW_COUNT]
+    if count >= PACKAGE_AFFINE_WINDOW_LIMIT { return false }
+    let start = frame + PACKAGE_AFFINE_WINDOWS + PACKAGE_AFFINE_WINDOW_WORDS * count
+    world[start] = window.left_origin
+    world[start + 1] = window.left_offset
+    world[start + 2] = window.right_origin
+    world[start + 3] = window.right_offset
+    world[start + 4] = window.count
+    world[frame + PACKAGE_AFFINE_WINDOW_COUNT] = count + 1
+    true
+}
+
+record PackageAffineWindowDecision {
+    valid: Bool, known: Bool, call_entry: Bool, unreachable: Bool, window: PackageAffineWindow,
+}
+
+function package_affine_evaluate_window(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, assumed: Bool, leaves: &mutable Slice<UInt8>, roots: &mutable Slice<UnsignedWord>)
+    -> PackageAffineWindowDecision
+    effects { read(rows), write(rows), read(world), write(world), read(leaves), write(leaves), read(roots), write(roots) } {
+    let count = package_affine_pop(world, frame)
+    let right_offset = package_affine_pop(world, frame)
+    let right_length = package_affine_pop(world, frame)
+    let right_pointer = package_affine_pop(world, frame)
+    let left_offset = package_affine_pop(world, frame)
+    let left_length = package_affine_pop(world, frame)
+    let left_pointer = package_affine_pop(world, frame)
+    let left_view = package_affine_window_view(&world, frame, left_pointer, left_length)
+    let right_view = package_affine_window_view(&world, frame, right_pointer, right_length)
+    let left = left_view.origin
+    let right = right_view.origin
+    let empty = PackageAffineWindow { left_origin: left, left_offset: 0, right_origin: right, right_offset: 0, count: count }
+    let invalid = PackageAffineWindowDecision { unreachable: false, valid: false, known: false, call_entry: false, window: empty }
+    if left == FILE_FAILURE or right == FILE_FAILURE
+        or left_offset == 0 or right_offset == 0 or count == 0
+        or left_offset >= PACKAGE_AFFINE_POINTER_BASE or right_offset >= PACKAGE_AFFINE_POINTER_BASE
+        or count >= PACKAGE_AFFINE_POINTER_BASE { return invalid }
+    let first = package_affine_absolute_index(rows, symbols, left_view.offset, left_offset)
+    let second = package_affine_absolute_index(rows, symbols, right_view.offset, right_offset)
+    if first == 0 or second == 0 { return invalid }
+    let wanted = PackageAffineWindow { left_origin: left, left_offset: first, right_origin: right, right_offset: second, count: count }
+    if package_affine_entry_snapshot(left) or package_affine_entry_snapshot(right) {
+        if left == PACKAGE_AFFINE_FILE_IMAGE or right == PACKAGE_AFFINE_FILE_IMAGE { return invalid }
+        if left modulo PACKAGE_AFFINE_LOCAL_LIMIT != right modulo PACKAGE_AFFINE_LOCAL_LIMIT
+            or package_affine_snapshot_pair(&wanted) and package_affine_storage_snapshot(&world, &wanted) == false
+            and package_affine_exact_equality(rows, symbols, &world, frame, first, second) == false {
+            return invalid
+        }
+    };
+    let mutable call_entry = false
+    if world[frame + PACKAGE_AFFINE_CALL_RETURN] != 0 {
+        let previous = world[frame + PACKAGE_AFFINE_CALL_SNAPSHOT_COUNT]
+        let left_entry = PackageAffineWriteRange { origin: left modulo PACKAGE_AFFINE_LOCAL_LIMIT, offset: first, count: count }
+        let right_entry = PackageAffineWriteRange { origin: right modulo PACKAGE_AFFINE_LOCAL_LIMIT, offset: second, count: count }
+        if package_affine_entry_snapshot(left)
+            and package_affine_snapshot_preserved(rows, symbols, &world, frame, &left_entry, previous, true) == false
+            or package_affine_entry_snapshot(right)
+            and package_affine_snapshot_preserved(rows, symbols, &world, frame, &right_entry, previous, true) == false {
+            if package_affine_snapshot_pair(&wanted) == false
+                or package_affine_exact_equality(rows, symbols, &world, frame, first, second) == false
+                or world[frame + PACKAGE_AFFINE_CALL_BYTE_SAVED] == 0 { return invalid }
+            call_entry = true
+        }
+    }
+    let left_room = package_affine_new_row(rows, symbols, left_length, left_offset, true, proof_integer(0), false)
+    let right_room = package_affine_new_row(rows, symbols, right_length, right_offset, true, proof_integer(0), false)
+    if left_room == 0 or right_room == 0 { return invalid }
+    let left_bound = package_affine_new_row(rows, symbols, left_room, count, true, proof_integer(0), true)
+    let right_bound = package_affine_new_row(rows, symbols, right_room, count, true, proof_integer(0), true)
+    let bounds: [UnsignedWord; 5] = [left_offset, right_offset, count, left_bound, right_bound]
+    let mutable index: UnsignedWord = 0
+    while index < bounds.len {
+        if assumed {
+            if world[frame + PACKAGE_AFFINE_CALL_RETURN] == 0 or call_entry { return invalid }
+            let added = package_affine_path_assume(rows, symbols, world, frame, bounds[index])
+            if added == FILE_FAILURE { return invalid }
+            if added == 0 { return PackageAffineWindowDecision {
+                unreachable: true, valid: true, known: false, call_entry: false, window: wanted,
+            } }
+        } else if package_affine_goal(&rows, &world, frame, bounds[index], leaves, roots) == false { return invalid };
+        index = index + 1
+    }
+    if assumed {
+        let known = package_affine_window_prior(rows, symbols, &world, frame, &wanted)
+        return PackageAffineWindowDecision { unreachable: false, valid: known or package_affine_record_window(world, frame, &wanted),
+            known: true, call_entry: false, window: wanted }
+    }
+    if call_entry {
+        let span = PackagePatternSpan { origin: left modulo PACKAGE_AFFINE_LOCAL_LIMIT, start: first, count: count }
+        return PackageAffineWindowDecision { unreachable: false, valid: true, call_entry: true, window: wanted,
+            known: package_affine_call_preserves_range(rows, symbols, &world, frame, &span) }
+    }
+    if package_affine_window_prior(rows, symbols, &world, frame, &wanted) {
+        return PackageAffineWindowDecision { unreachable: false, valid: true, known: true, call_entry: false, window: wanted }
+    }
+    let observed = package_affine_window_observed(rows, symbols, &world, frame, &wanted)
+        or package_affine_composed_window(rows, symbols, &world, frame, &wanted)
+        or package_affine_storage_contained_window(rows, symbols, &world, frame, &wanted)
+    if observed and package_affine_record_window(world, frame, &wanted) == false { return invalid }
+    PackageAffineWindowDecision { unreachable: false, valid: true, known: observed, call_entry: false, window: wanted }
+}
+
+function package_affine_split_window(plan: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, rows: &mutable Slice<UnsignedWord>, leaves: &mutable Slice<UInt8>,
+    roots: &mutable Slice<UnsignedWord>, depth: UnsignedWord, decision: &PackageAffineWindowDecision)
+    -> Bool effects { read(plan), read(world), write(world), read(rows), write(rows), read(leaves),
+        write(leaves), read(roots), write(roots), read(decision) } {
+    if depth + 1 >= PACKAGE_AFFINE_PATH_DEPTH { return false }
+    let parent = package_affine_frame(depth)
+    let child = package_affine_frame(depth + 1)
+    let one = package_affine_literal(rows, symbols, 1)
+    let zero = package_affine_literal(rows, symbols, 0)
+    package_affine_copy_path(world, parent, child)
+        and (if decision.call_entry { package_affine_keep_call_range(world, child, &decision.window) }
+            else { package_affine_record_window(world, child, &decision.window) })
+        and package_affine_push(world, child, one)
+        and package_affine_run(plan, symbols, world, rows, leaves, roots, depth + 1)
+        and package_affine_copy_path(world, parent, child)
+        and package_affine_push(world, child, zero)
+        and package_affine_run(plan, symbols, world, rows, leaves, roots, depth + 1)
+}
+
+function package_affine_window_at(world: &Slice<UnsignedWord>, frame: UnsignedWord, index: UnsignedWord)
+    -> PackageAffineWindow effects { read(world) } {
+    let at = frame + PACKAGE_AFFINE_WINDOWS + PACKAGE_AFFINE_WINDOW_WORDS * index
+    PackageAffineWindow { left_origin: world[at], left_offset: world[at + 1],
+        right_origin: world[at + 2], right_offset: world[at + 3], count: world[at + 4] }
+}
+
+function package_affine_forget_reads(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, origin: UnsignedWord)
+    -> () effects { read(world), write(world) } {
+    package_affine_forget_initializer(world, frame, origin);
+    let start = frame + PACKAGE_AFFINE_READS
+    let count = world[frame + PACKAGE_AFFINE_READ_COUNT]
+    let mutable kept: UnsignedWord = 0
+    let mutable index: UnsignedWord = 0
+    while index < count {
+        let at = start + PACKAGE_AFFINE_READ_WORDS * index
+        if world[at] != origin or world[at + 3] != 0 {
+            let target = start + PACKAGE_AFFINE_READ_WORDS * kept
+            let keeps_current = world[at] != origin
+            package_affine_copy_read(world, at, target, keeps_current)
+            kept = kept + 1
+        };
+        index = index + 1
+    }
+    world[frame + PACKAGE_AFFINE_READ_COUNT] = kept
+    if origin < PACKAGE_AFFINE_LOCAL_LIMIT { world[frame + PACKAGE_AFFINE_WRITTEN] = 1 };
+}
+
+function package_affine_copy_read(world: &mutable Slice<UnsignedWord>, at: UnsignedWord,
+    target: UnsignedWord, keeps_current: Bool) -> () effects { read(world), write(world) } {
+    world[target] = world[at]
+    world[target + 1] = world[at + 1]
+    world[target + 2] = if keeps_current { world[at + 2] } else { 0 }
+    world[target + 3] = world[at + 3]
+}
+
+function package_affine_proved_disjoint(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, write: &PackageAffineWriteRange,
+    start: UnsignedWord, count: UnsignedWord) -> Bool
+    effects { read(rows), write(rows), read(world), read(write) } {
+    let bounds = package_affine_separation_bounds(rows, symbols, write, start, count)
+    let first = frame + PACKAGE_AFFINE_FACTS
+    let last = first + world[frame + 2]
+    package_affine_covers_goal(&rows, symbols, &world[first..last], bounds.before)
+        or package_affine_covers_goal(&rows, symbols, &world[first..last], bounds.after)
+}
+
+function package_affine_forget_written_reads(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, write: &PackageAffineWriteRange)
+    -> Bool effects { read(rows), write(rows), read(world), write(world), read(write) } {
+    let one = package_affine_literal(rows, symbols, 1)
+    if one == 0 { return false }
+    let start = frame + PACKAGE_AFFINE_READS
+    let count = world[frame + PACKAGE_AFFINE_READ_COUNT]
+    let mutable kept: UnsignedWord = 0
+    let mutable index: UnsignedWord = 0
+    while index < count {
+        let at = start + PACKAGE_AFFINE_READ_WORDS * index
+        let unchanged = world[at] != write.origin
+            or package_affine_proved_disjoint(rows, symbols, &world, frame, write, world[at + 1], one)
+        if unchanged or world[at + 3] != 0 {
+            package_affine_copy_read(world, at, start + PACKAGE_AFFINE_READ_WORDS * kept, unchanged)
+            kept = kept + 1
+        };
+        index = index + 1
+    }
+    world[frame + PACKAGE_AFFINE_READ_COUNT] = kept
+    if write.origin < PACKAGE_AFFINE_LOCAL_LIMIT { world[frame + PACKAGE_AFFINE_WRITTEN] = 1 };
+    true
+}
+
+function package_affine_forget_memory(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, forget_formals: Bool) -> Bool
+    effects { read(rows), write(rows), read(world), write(world) } {
+    if forget_formals {
+        let zero = package_affine_literal(rows, symbols, 0)
+        if zero == 0 { return false }
+        let mutable origin: UnsignedWord = 0
+        while origin < PACKAGE_AFFINE_LOCAL_LIMIT {
+            let kind = world[PACKAGE_AFFINE_SLICE_TYPES + origin]
+            let access = world[PACKAGE_AFFINE_SLICE_ACCESS + origin]
+            if kind >= PACKAGE_AFFINE_MUTABLE_SLICE and access / 2 modulo 2 != 0 {
+                let inline = world[PACKAGE_AFFINE_INLINE_LENGTHS + origin]
+                let length = if inline != 0 { inline } else { world[PACKAGE_AFFINE_ENTRY_LOCALS + origin + 1] }
+                let write = PackageAffineWriteRange { origin: origin, offset: zero, count: length }
+                if package_affine_native_record_backing(&world, frame, origin) {
+                    if package_affine_invalidate_native_records(rows, symbols, world, frame, origin, 0) == false { return false }
+                } else if package_affine_projected_record_backing(&world, frame, origin) {
+                    if package_affine_forget_projected_records(world, frame, origin) == false { return false }
+                } else if length == 0 or package_affine_forget_view(rows, symbols, world, frame, &write) == false { return false }
+            };
+            origin = origin + 1
+        }
+    }
+    let count = world[frame + PACKAGE_AFFINE_VIEW_COUNT]
+    let mutable id: UnsignedWord = 0
+    while id < count {
+        let local = PACKAGE_AFFINE_LITERAL_ORIGIN + id
+        let row = frame + PACKAGE_AFFINE_VIEWS + PACKAGE_AFFINE_VIEW_WORDS * id
+        if world[row] == local and package_affine_forget_origin(world, frame, local) == false { return false }
+        id = id + 1
+    }
+    true
+}
+
+function package_affine_forget_origin(world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, origin: UnsignedWord) -> Bool
+    effects { read(world), write(world) } {
+    package_affine_defer_forget(world, frame, origin)
+    package_affine_region_write(world, frame, origin)
+    if package_pattern_forget_origin(world, frame, origin) == false { return false }
+    package_affine_forget_prefix_origin(world, frame, origin);
+    package_affine_forget_fold_prefix(world, frame, origin);
+    package_affine_forget_history(world, frame, origin);
+    if package_affine_forget_folds(world, frame, origin) == false { return false }
+    package_affine_forget_reads(world, frame, origin)
+    if origin < PACKAGE_AFFINE_LOCAL_LIMIT {
+        package_model_write(world, frame, origin);
+        world[frame + PACKAGE_AFFINE_SNAPSHOT_COUNT] = FILE_FAILURE
+    };
+    let count = world[frame + PACKAGE_AFFINE_WINDOW_COUNT]
+    world[frame + PACKAGE_AFFINE_WINDOW_COUNT] = 0
+    let mutable index: UnsignedWord = 0
+    while index < count {
+        let current = package_affine_window_at(&world, frame, index)
+        if current.left_origin != origin and current.right_origin != origin
+            and package_affine_record_window(world, frame, &current) == false { return false }
+        index = index + 1
+    }
+    true
+}
+
+function package_affine_forget_view(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, write: &PackageAffineWriteRange) -> Bool
+    effects { read(rows), write(rows), read(world), write(world), read(write) } {
+    package_affine_defer_forget(world, frame, write.origin)
+    let tracks_uniform_memory = package_affine_tracks_writable_backing(&world, frame, write.origin)
+    package_affine_forget_history(world, frame, write.origin);
+    package_affine_region_write(world, frame, write.origin)
+    if package_pattern_forget_range(rows, symbols, world, frame, write) == false
+        or package_affine_write_prefixes(rows, symbols, world, frame, write) == false
+        or package_affine_write_fold_prefixes(rows, symbols, world, frame, write) == false { return false }
+    if package_affine_forget_folds(world, frame, write.origin) == false { return false }
+    if tracks_uniform_memory {
+        package_affine_forget_initializer(world, frame, write.origin);
+        if package_affine_forget_written_reads(rows, symbols, world, frame, write) == false { return false }
+    } else {
+        package_affine_forget_reads(world, frame, write.origin);
+    };
+    package_affine_snapshot_store(world, frame, write)
+    let count = world[frame + PACKAGE_AFFINE_WINDOW_COUNT]
+    world[frame + PACKAGE_AFFINE_WINDOW_COUNT] = 0
+    let mutable index: UnsignedWord = 0
+    while index < count {
+        let window = package_affine_window_at(&world, frame, index)
+        let keep_left = window.left_origin != write.origin or if tracks_uniform_memory {
+            package_affine_proved_disjoint(rows, symbols, &world, frame, write, window.left_offset, window.count)
+        } else {
+            package_affine_disjoint_range(rows, symbols, &world, frame, write, window.left_offset, window.count)
+        }
+        let keep_right = window.right_origin != write.origin or if tracks_uniform_memory {
+            package_affine_proved_disjoint(rows, symbols, &world, frame, write, window.right_offset, window.count)
+        } else {
+            package_affine_disjoint_range(rows, symbols, &world, frame, write, window.right_offset, window.count)
+        }
+        if keep_left and keep_right and package_affine_record_window(world, frame, &window) == false { return false }
+        index = index + 1
+    }
+    true
+}
+
+record PackageAffineWrite { origin: UnsignedWord, index: UnsignedWord, value: UnsignedWord }
+
+// Point writes after a frame can combine nonnegative scalar offsets.
+function package_affine_nonnegative_sum(rows: &Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &Slice<UnsignedWord>, frame: UnsignedWord, row: UnsignedWord)
+    -> Bool effects { read(rows), read(world) } {
+    if row == 0 or proof_integer_negative(linear_coefficient(rows, row, 0)) { return false }
+    let mutable column: UnsignedWord = 1
+    let mutable terms: UnsignedWord = 0
+    while column <= symbols {
+        let scale = linear_coefficient(rows, row, column)
+        if proof_integer_zero(scale) == false {
+            if proof_integer_negative(scale) or package_affine_path_fact(world, frame, column) == false { return false }
+            terms = terms + 1
+        };
+        column = column + 1
+    }
+    terms > 1
+}
+
+function package_affine_write_window(rows: &mutable Slice<UnsignedWord>, symbols: UnsignedWord,
+    world: &mutable Slice<UnsignedWord>, frame: UnsignedWord, written: &PackageAffineWrite) -> Bool
+    effects { read(rows), write(rows), read(world), write(world), read(written) } {
+    package_affine_defer_forget(world, frame, written.origin)
+    let origin = written.origin
+    package_affine_forget_history(world, frame, origin);
+    package_affine_forget_initializer(world, frame, origin);
+    package_affine_region_write(world, frame, origin)
+    if package_affine_observe_write(rows, symbols, world, frame, written) == false
+        or package_affine_store_folds(rows, symbols, world, frame, written) == false { return false }
+    let one = package_affine_literal(rows, symbols, 1)
+    if one == 0 { return false }
+    let write = PackageAffineWriteRange { origin: origin, offset: written.index, count: one }
+    if package_pattern_forget_range(rows, symbols, world, frame, &write) == false
+        or package_affine_write_prefixes(rows, symbols, world, frame, &write) == false
+        or package_affine_write_fold_prefixes(rows, symbols, world, frame, &write) == false { return false }
+    package_affine_snapshot_store(world, frame, &write)
+    let count = world[frame + PACKAGE_AFFINE_WINDOW_COUNT]
+    world[frame + PACKAGE_AFFINE_WINDOW_COUNT] = 0
+    let mutable index: UnsignedWord = 0
+    let mutable extended: [UnsignedWord; PACKAGE_AFFINE_WINDOW_LIMIT] = [0; PACKAGE_AFFINE_WINDOW_LIMIT]
+    let zero = proof_integer(0)
+    while index < count {
+        let current = package_affine_window_at(&world, frame, index)
+        let left = current.left_origin == origin
+        let right = current.right_origin == origin
+        if left == false and right == false {
+            if package_affine_record_window(world, frame, &current) == false { return false }
+        } else if package_affine_snapshot_pair(&current) {
+            let start = if left { current.left_offset } else { current.right_offset }
+            let mutable keep = package_affine_disjoint_write(rows, symbols, &world, frame, written.index, start, current.count)
+            if keep == false {
+                let checkpoint = rows[PACKAGE_AFFINE_COUNT]
+                let distance = package_affine_separation_bounds(rows, symbols, &write, start, current.count)
+                keep = package_affine_nonnegative_sum(&rows, symbols, &world, frame, distance.after)
+                rows[PACKAGE_AFFINE_COUNT] = checkpoint
+            };
+            if package_affine_storage_origin(&world, origin) {
+                let end = package_affine_new_row(rows, symbols, start, current.count, false, zero, false)
+                let after = package_affine_new_row(rows, symbols, written.index, end, true, zero, false)
+                let before = package_affine_new_row(rows, symbols, start, written.index, true, proof_integer_negate(proof_integer(1)), false)
+                if end == 0 or after == 0 or before == 0 { return false }
+                keep = keep or package_affine_window_bound(rows, symbols, &world, frame, after)
+                    or package_affine_window_bound(rows, symbols, &world, frame, before)
+                if package_affine_exact_equality(rows, symbols, &world, frame, written.index, end) {
+                    let saved = if left { current.right_offset } else { current.left_offset }
+                    let saved_origin = if left { current.right_origin } else { current.left_origin }
+                    let point = package_affine_new_row(rows, symbols, saved, current.count, false, zero, false)
+                    let observed = package_affine_known_read(&world, frame, saved_origin, point)
+                    if package_affine_exact_equality(rows, symbols, &world, frame, observed, written.value) {
+                        let next = package_affine_new_row(rows, symbols, current.count, 0, false, proof_integer(1), false)
+                        if next == 0 { return false }
+                        extended[world[frame + PACKAGE_AFFINE_WINDOW_COUNT]] = next
+                        keep = true
+                    };
+                };
+            };
+            if keep and package_affine_record_window(world, frame, &current) == false { return false }
+        } else if left != right {
+            let destination = if left { current.left_offset } else { current.right_offset }
+            let source = if left { current.right_offset } else { current.left_offset }
+            let source_origin = if left { current.right_origin } else { current.left_origin }
+            let end = package_affine_new_row(rows, symbols, destination, current.count, false, zero, false)
+            if end == 0 { return false }
+            if package_affine_exact_equality(rows, symbols, &world, frame, written.index, end) {
+                let at = package_affine_new_row(rows, symbols, source, current.count, false, zero, false)
+                if at == 0 { return false }
+                let observed = package_affine_known_read(&world, frame, source_origin, at)
+                let kept = world[frame + PACKAGE_AFFINE_WINDOW_COUNT]
+                if package_affine_exact_equality(rows, symbols, &world, frame, observed, written.value) {
+                    let next = package_affine_new_row(rows, symbols, current.count, 0, false, proof_integer(1), false)
+                    if next == 0 { return false }
+                    extended[kept] = next
+                }
+                if package_affine_record_window(world, frame, &current) == false { return false }
+            }
+        };
+        index = index + 1
+    }
+    let kept = world[frame + PACKAGE_AFFINE_WINDOW_COUNT]
+    index = 0
+    while index < kept {
+        if extended[index] != 0 {
+            let current = package_affine_window_at(&world, frame, index)
+            let longer = PackageAffineWindow { left_origin: current.left_origin, left_offset: current.left_offset,
+                right_origin: current.right_origin, right_offset: current.right_offset, count: extended[index] }
+            if package_affine_record_window(world, frame, &longer) == false { return false }
+        };
+        index = index + 1
+    }
+    true
+}

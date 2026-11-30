@@ -1,0 +1,253 @@
+// Copyright Bret Taylor
+
+// A block digest contract introduces a private operation obligation. Before
+// a provider exists, check only the typed declaration and its window bounds.
+record PackageDigestWindow {
+    slot: UnsignedWord,
+    start: UnsignedWord,
+    extent: UnsignedWord,
+}
+
+function package_digest_parameter(state: &Slice<UnsignedWord>, signature: UnsignedWord, slot: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    let mutable base: UnsignedWord = 0
+    let mutable index: UnsignedWord = 0
+    while index < state[signature + 1] {
+        let ty = state[signature + 8 + index]
+        if slice_type(ty) and slice_element(ty) == 8 and slot == base { return index + 1 }
+        base = base + value_words(ty)
+        index = index + 1
+    }
+    0
+}
+
+function package_digest_term(state: &Slice<UnsignedWord>, signature: UnsignedWord,
+    rows: &mutable Slice<UnsignedWord>, id: UnsignedWord, depth: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(rows), write(rows) } {
+    if id == 0 or depth >= SCOPED_LEMMA_DEPTH { return 0 }
+    let width = state[signature + 1]
+    let row = proof_node_row(state, id)
+    let kind = state[row]
+    if kind == PROOF_LITERAL and state[row + 2] == 0 {
+        return package_affine_literal(rows, width, state[row + 1])
+    }
+    if kind == PROOF_LOCAL and state[row + 2] == 64 and state[row + 1] != 0 {
+        return package_digest_parameter(state, signature, state[row + 1] - 1)
+    }
+    if kind == 20 or kind == 21 {
+        let first = package_digest_term(state, signature, rows, state[row + 1], depth + 1)
+        let second = package_digest_term(state, signature, rows, state[row + 2], depth + 1)
+        if first == 0 or second == 0 { return 0 }
+        return package_affine_new_row(rows, width, first, second, kind == 21, proof_integer(0), false)
+    }
+    0
+}
+
+function package_digest_requirements(state: &Slice<UnsignedWord>, signature: UnsignedWord,
+    rows: &mutable Slice<UnsignedWord>, facts: &mutable Slice<UnsignedWord>, id: UnsignedWord,
+    count: UnsignedWord, depth: UnsignedWord) -> UnsignedWord
+    effects { read(state), read(rows), write(rows), read(facts), write(facts) } {
+    if id == 0 { return count }
+    if depth >= SCOPED_LEMMA_DEPTH { return FILE_FAILURE }
+    let clause = proof_node_row(state, id)
+    let kind = state[clause]
+    if kind == 40 or kind == PROOF_BYTES_AND {
+        let first = package_digest_requirements(state, signature, rows, facts, state[clause + 1], count, depth + 1)
+        if first == FILE_FAILURE { return first }
+        return package_digest_requirements(state, signature, rows, facts, state[clause + 2], first, depth + 1)
+    }
+    if kind != 30 and (kind < 32 or kind > 35) { return count }
+    let left = package_digest_term(state, signature, rows, state[clause + 1], 0)
+    let right = package_digest_term(state, signature, rows, state[clause + 2], 0)
+    if left == 0 or right == 0 { return count }
+    if count >= facts.len { return FILE_FAILURE }
+    let width = state[signature + 1]
+    let reverse = kind == 34 or kind == 35
+    let shift = if kind == 32 or kind == 34 { proof_integer_negate(proof_integer(1)) } else { proof_integer(0) }
+    let first = package_affine_new_row(rows, width, if reverse { left } else { right },
+        if reverse { right } else { left }, true, shift, false)
+    if first == 0 { return FILE_FAILURE }
+    facts[count] = first
+    if kind != 30 { return count + 1 }
+    if count + 1 >= facts.len { return FILE_FAILURE }
+    let second = package_affine_new_row(rows, width, left, right, true, proof_integer(0), false)
+    if second == 0 { return FILE_FAILURE }
+    facts[count + 1] = second
+    count + 2
+}
+
+function package_digest_covers(state: &Slice<UnsignedWord>, id: UnsignedWord, digest: UnsignedWord, depth: UnsignedWord)
+    -> Bool effects { read(state) } {
+    if id == 0 or depth >= SCOPED_LEMMA_DEPTH { return false }
+    if id == digest { return true }
+    let row = proof_node_row(state, id)
+    (state[row] == 40 or state[row] == PROOF_BYTES_AND)
+        and (package_digest_covers(state, state[row + 1], digest, depth + 1)
+                or package_digest_covers(state, state[row + 2], digest, depth + 1))
+}
+
+function package_digest_window(state: &Slice<UnsignedWord>, signature: UnsignedWord,
+    rows: &mutable Slice<UnsignedWord>, id: UnsignedWord, output: Bool) -> PackageDigestWindow
+    effects { read(state), read(rows), write(rows) } {
+    let invalid = PackageDigestWindow { slot: 0, start: 0, extent: 0 }
+    let view = proof_node_row(state, id)
+    let operand = proof_node_row(state, state[view + 1])
+    if state[operand] != PROOF_BYTES_OPERAND or state[operand + 2] != 0 or state[operand + 3] != 0 { return invalid }
+    let slot = package_digest_parameter(state, signature, state[operand + 1])
+    if slot == 0 or mutable_borrow(state[signature + 8 + slot - 1]) != output { return invalid }
+    let access = state[signature + 24 + slot - 1]
+    if access / (if output { 2 } else { 1 }) modulo 2 == 0 { return invalid }
+    let start = package_digest_term(state, signature, rows, state[view + 2], 0)
+    let extent = package_digest_term(state, signature, rows, state[view + 3], 0)
+    PackageDigestWindow { slot: slot, start: start, extent: extent }
+}
+
+function package_digest_window_bounded(rows: &mutable Slice<UnsignedWord>, width: UnsignedWord,
+    facts: &Slice<UnsignedWord>, window: &PackageDigestWindow) -> Bool
+    effects { read(rows), write(rows), read(facts), read(window) } {
+    if window.slot == 0 or window.start == 0 or window.extent == 0 { return false }
+    let end = package_affine_new_row(rows, width, window.start, window.extent, false, proof_integer(0), false)
+    if end == 0 { return false }
+    let remainder = package_affine_new_row(rows, width, window.slot, end, true, proof_integer(0), false)
+    scoped_lemma_direct_row(&rows, width, facts, window.start)
+        and scoped_lemma_direct_row(&rows, width, facts, window.extent)
+        and scoped_lemma_direct_row(&rows, width, facts, remainder)
+}
+
+function package_digest_relation(state: &Slice<UnsignedWord>, function_id: UnsignedWord, digest: UnsignedWord,
+    rows: &mutable Slice<UnsignedWord>) -> Bool effects { read(state), read(rows), write(rows) } {
+    let signature = function_record(function_id)
+    let clauses = proof_function_row(state, function_id)
+    let width = state[signature + 1]
+    if state[signature + 2] != 1 or package_digest_covers(state, state[clauses + 1], digest, 0) == false
+        or scoped_lemma_initialize_rows(rows, width) == false { return false }
+    let mutable known: [UnsignedWord; PACKAGE_AFFINE_PREMISES] = [0; PACKAGE_AFFINE_PREMISES]
+    let mutable count: UnsignedWord = 0
+    let mutable index: UnsignedWord = 0
+    while index < width {
+        let ty = state[signature + 8 + index]
+        if slice_type(ty) and slice_element(ty) == 8 {
+            let length = index + 1
+            let maximum = package_affine_new_row(rows, width, 0, length, true, proof_integer(PROOF_WORD_MAX), false)
+            if maximum == 0 or count + 2 > known.len { return false }
+            known[count] = length
+            known[count + 1] = maximum
+            count = count + 2
+        };
+        index = index + 1
+    }
+    count = package_digest_requirements(state, signature, rows, &mutable known, state[clauses], count, 0)
+    if count == FILE_FAILURE { return false }
+    let row = proof_node_row(state, digest)
+    let windows = proof_node_row(state, state[row + 2])
+    let config = proof_node_row(state, state[windows + 3])
+    let output = package_digest_window(state, signature, rows, state[windows + 1], true)
+    let input = package_digest_window(state, signature, rows, state[windows + 2], false)
+    if output.slot == input.slot or package_digest_window_bounded(rows, width, &known[0..count], &output) == false
+        or package_digest_window_bounded(rows, width, &known[0..count], &input) == false { return false }
+    let expected = package_affine_literal(rows, width, proof_block_digest_width(config, state))
+    let trailer = proof_node_row(state, state[config + 2])
+    let bits = 8 * state[trailer + 2]
+    let maximum = (if bits == 64 { PROOF_WORD_MAX } else { shift_left(1, bits) - 1 }) / state[trailer + 3]
+    let lower = package_affine_new_row(rows, width, output.extent, expected, true, proof_integer(0), false)
+    let upper = package_affine_new_row(rows, width, expected, output.extent, true, proof_integer(0), false)
+    let capacity = package_affine_new_row(rows, width, 0, input.extent, true, proof_integer(maximum), false)
+    expected != 0 and scoped_lemma_direct_row(&rows, width, &known[0..count], lower)
+        and scoped_lemma_direct_row(&rows, width, &known[0..count], upper)
+        and scoped_lemma_direct_row(&rows, width, &known[0..count], capacity)
+}
+
+function package_digest_declarations(state: &Slice<UnsignedWord>, input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>) -> Bool
+    effects { host_io, read(state), read(input), read(tokens) } {
+    let mutable pending = state[PARSER_PROOF_BLOCK_HISTORIES]
+    if pending == 0 { return true }
+    let mutable rows = match workspace_words(PACKAGE_AFFINE_COUNT + 1) {
+        Success(values) => values, Error(_) => { return false },
+    }
+    defer release_storage(rows)
+    while pending != 0 {
+        let link = proof_node_row(state, pending)
+        let row = proof_node_row(state, state[link + 1])
+        let owner = state[link + 3]
+        if state[row] == PROOF_BLOCK_DIGEST {
+            if owner == 0 or owner > state[PARSER_FUNCTION_COUNT] { return false }
+            if scope_replays_root_interface(state, state[function_record(owner - 1) + 7])
+                and (state[row + 3] != PROOF_UNBOUND_BLOCK_DIGEST or owner > state[PARSER_LEMMA_FIRST_FUNCTION]
+                        or package_digest_coherent_slot(state, input, tokens, pending) == false
+                        or package_digest_relation(state, owner - 1, state[link + 1], &mutable rows) == false) { return false }
+        };
+        pending = state[link + 2]
+    }
+    true
+}
+
+function package_digest_config(state: &Slice<UnsignedWord>, row: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    let windows = proof_node_row(state, state[row + 2])
+    proof_node_row(state, state[windows + 3])
+}
+
+function package_digest_coherent_slot(state: &Slice<UnsignedWord>, input: &Slice<UInt8>,
+    tokens: &Slice<UnsignedWord>, pending: UnsignedWord) -> Bool effects { read(state), read(input), read(tokens) } {
+    let link = proof_node_row(state, pending)
+    let row = proof_node_row(state, state[link + 1])
+    let context = state[function_record(state[link + 3] - 1) + 7]
+    let config = package_digest_config(state, row)
+    let mutable other = state[link + 2]
+    while other != 0 {
+        let candidate = proof_node_row(state, other)
+        let view = proof_node_row(state, state[candidate + 1])
+        let owner = state[candidate + 3]
+        if state[view] == PROOF_BLOCK_DIGEST and state[view + 3] == PROOF_UNBOUND_BLOCK_DIGEST
+            and owner != 0 and owner <= state[PARSER_LEMMA_FIRST_FUNCTION]
+            and state[function_record(owner - 1) + 7] == context
+            and same_name(input, tokens, state[row + 1], state[view + 1]) {
+            let shape = package_digest_config(state, view)
+            let seed = proof_node_row(state, state[config + 3])
+            let peer = proof_node_row(state, state[shape + 3])
+            let padding = proof_node_row(state, state[config + 2])
+            let peer_padding = proof_node_row(state, state[shape + 2])
+            if state[config + 1] != state[shape + 1] or state[seed + 2] != state[peer + 2]
+                or state[padding] != state[peer_padding] { return false }
+        };
+        other = state[candidate + 2]
+    }
+    true
+}
+
+function package_digest_owns(state: &Slice<UnsignedWord>, id: UnsignedWord) -> Bool effects { read(state) } {
+    let mutable pending = state[PARSER_PROOF_BLOCK_HISTORIES]
+    while pending != 0 {
+        let link = proof_node_row(state, pending)
+        let row = proof_node_row(state, state[link + 1])
+        if state[row] == PROOF_BLOCK_DIGEST and state[row + 3] == PROOF_UNBOUND_BLOCK_DIGEST
+            and state[link + 3] == id + 1 { return true }
+        pending = state[link + 2]
+    }
+    false
+}
+
+const PACKAGE_DIGEST_SEAL_BYTES: UnsignedWord = 2 * PATH_CAPACITY + 96
+
+function package_digest_subject(identities: &Slice<UInt8>, owner: &Slice<UInt8>, member: &Slice<UInt8>,
+    subject: &mutable Slice<UInt8>, digest: &mutable Slice<UInt8>) -> UnsignedWord
+    effects { host_io, read(identities), read(owner), read(member), write(subject), write(digest) } {
+    if identities.len != 64 or subject.len < PORTABLE_BUNDLE_HEADER
+        or owner.len == 0 or owner.len >= PATH_CAPACITY or member.len == 0 or member.len >= PATH_CAPACITY {
+        return 0
+    }
+    let domain = "truss-package-block-digest-declaration-v1\0"
+    let mutable seal: [UInt8; PACKAGE_DIGEST_SEAL_BYTES] = [0; PACKAGE_DIGEST_SEAL_BYTES]
+    proof_cache_copy_bytes(&mutable seal, 0, &domain, domain.len)
+    proof_cache_copy_bytes(&mutable seal, domain.len, &identities[32..64], 32)
+    let first = domain.len + 32
+    proof_cache_write_word(&mutable seal, first, 4, owner.len)
+    proof_cache_copy_bytes(&mutable seal, first + 4, owner, owner.len)
+    let next = first + 4 + owner.len
+    proof_cache_write_word(&mutable seal, next, 4, member.len)
+    proof_cache_copy_bytes(&mutable seal, next + 4, member, member.len)
+    if sha256(&seal, 0, next + 4 + member.len, digest, 0) == false { return 0 }
+    proof_cache_copy_bytes(subject, 0, &"TRAFAM1\0", 8)
+    proof_cache_copy_bytes(subject, 8, &identities[32..64], 32)
+    proof_cache_write_word(subject, 40, 2, 0)
+    PORTABLE_BUNDLE_HEADER
+}

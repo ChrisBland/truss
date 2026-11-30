@@ -1,0 +1,221 @@
+enum ObservedFrame { FrameUnchanged, FrameWritten(UnsignedWord, UInt8) }
+
+// An arbitrary absolute index observes either one exact write or a preserved byte window.
+function checked_frame_step(input: &Slice<UInt8>, cursor: &mutable J.JsonCursor,
+    stack: &mutable Slice<UInt8>, watched: UnsignedWord)
+    -> Result<ObservedFrame, UnsignedWord> imports J = Json effects { read(input), read(cursor), write(cursor), read(stack), write(stack) }
+    requires 0 < cursor.depth and cursor.depth <= stack.len and cursor.offset <= input.len
+    requires watched < stack.len
+    ensures match result {
+        Success(change) => cursor.depth <= stack.len and old(cursor.offset) < cursor.offset and cursor.offset <= input.len
+            and match change {
+                FrameUnchanged => same_bytes(stack, watched, old(stack), watched, 1)
+                    and (if watched < cursor.depth { watched < old(cursor.depth) } else { true }),
+                FrameWritten(at, frame) => at == watched and stack[at] == frame and 1 <= frame and frame <= 5,
+            },
+        Error(at) => at <= input.len,
+    }
+    terminates
+{
+    let prior_depth = cursor.depth
+    let parent = prior_depth - 1
+    let before_parent = stack[parent]
+    proof { assert before_parent == old(stack[cursor.depth - 1]) }
+    let event = J.next_in_container(input, cursor, stack)
+    let current_depth = cursor.depth
+    if event.start == event.end { return Error(event.end) }
+    if event.closing {
+        proof {
+            assert unchanged(stack)
+            assert same_bytes(stack, watched, old(stack), watched, 1)
+        }
+        return Success(FrameUnchanged)
+    }
+    if watched < parent {
+        proof {
+            assert same_bytes(stack, 0, old(stack), 0, parent)
+            assert same_bytes(stack, watched, old(stack), watched, 1)
+        }
+        return Success(FrameUnchanged)
+    }
+    if watched == parent {
+        if before_parent == 1 or before_parent == 2 {
+            proof { assert stack[parent] == 2 }
+            return Success(FrameWritten(parent, 2))
+        }
+        if before_parent == 4 {
+            proof { assert stack[parent] == 5 }
+            return Success(FrameWritten(parent, 5))
+        }
+        proof { assert stack[parent] == 4 }
+        return Success(FrameWritten(parent, 4))
+    }
+    if watched < current_depth {
+        proof { assert watched == prior_depth and prior_depth < current_depth }
+        if input[event.start] == '[' {
+            proof { assert stack[prior_depth] == 1 }
+            return Success(FrameWritten(prior_depth, 1))
+        }
+        proof { assert input[event.start] == '{' }
+        proof { assert stack[prior_depth] == 3 }
+        return Success(FrameWritten(prior_depth, 3))
+    }
+    proof {
+        assert same_bytes(stack, current_depth, old(stack), current_depth, stack.len - current_depth)
+        assert same_bytes(stack, watched, old(stack), watched, 1)
+    }
+    Success(FrameUnchanged)
+}
+
+function checked_root_step(input: &Slice<UInt8>, cursor: &mutable J.JsonCursor,
+    stack: &mutable Slice<UInt8>, watched: UnsignedWord)
+    -> Result<ObservedFrame, UnsignedWord> imports J = Json effects { read(input), read(cursor), write(cursor), read(stack), write(stack) }
+    requires cursor.depth == 0 and cursor.offset <= input.len
+    requires watched < stack.len
+    ensures match result {
+        Success(change) => cursor.depth <= stack.len and old(cursor.offset) < cursor.offset and cursor.offset <= input.len
+            and match change {
+                FrameUnchanged => same_bytes(stack, watched, old(stack), watched, 1)
+                    and (if watched < cursor.depth { watched < old(cursor.depth) } else { true }),
+                FrameWritten(at, frame) => at == watched and stack[at] == frame and 1 <= frame and frame <= 5,
+            },
+        Error(at) => at <= input.len,
+    }
+    terminates
+{
+    let root_depth = cursor.depth
+    let event = J.next(input, cursor, stack)
+    if event.start == event.end or event.closing { return Error(event.end) }
+    let depth = cursor.depth
+    if depth <= watched {
+        proof {
+            assert same_bytes(stack, depth, old(stack), depth, stack.len - depth)
+            assert same_bytes(stack, watched, old(stack), watched, 1)
+        }
+        return Success(FrameUnchanged)
+    }
+    if depth != 1 or watched != root_depth { return Error(event.end) }
+    proof { assert root_depth < depth }
+    if input[event.start] == '[' {
+        proof { assert stack[root_depth] == 1 }
+        return Success(FrameWritten(root_depth, 1))
+    }
+    proof { assert stack[root_depth] == 3 }
+    Success(FrameWritten(root_depth, 3))
+}
+
+function observe_step(input: &Slice<UInt8>, cursor: &mutable J.JsonCursor,
+    stack: &mutable Slice<UInt8>, watched: UnsignedWord)
+    -> Result<ObservedFrame, UnsignedWord> imports J = Json effects { read(input), read(cursor), write(cursor), read(stack), write(stack) }
+    requires cursor.depth <= stack.len and cursor.offset <= input.len
+    requires watched < stack.len
+    ensures match result {
+        Success(change) => cursor.depth <= stack.len and old(cursor.offset) < cursor.offset and cursor.offset <= input.len
+            and match change {
+                FrameUnchanged => same_bytes(stack, watched, old(stack), watched, 1)
+                    and (if watched < cursor.depth { watched < old(cursor.depth) } else { true }),
+                FrameWritten(at, frame) => at == watched and stack[at] == frame and 1 <= frame and frame <= 5,
+            },
+        Error(at) => at <= input.len,
+    }
+    terminates
+{
+    if cursor.depth == 0 { return checked_root_step(input, cursor, stack, watched) }
+    checked_frame_step(input, cursor, stack, watched)
+}
+
+enum DocumentTrace { CheckedTrace(UnsignedWord, UnsignedWord, UnsignedWord), RejectedTrace }
+
+// From begin, compare one expected frame value per admitted event through the completed root.
+function check_history(input: &Slice<UInt8>, stack: &mutable Slice<UInt8>,
+    watched: UnsignedWord, expected: &Slice<UInt8>) -> DocumentTrace
+    imports J = Json effects { read(input), read(stack), write(stack), read(expected) }
+    requires watched < stack.len and expected.len > 0
+    ensures match result {
+        CheckedTrace(last, tail, end) => last < expected.len and to_natural(last) + 1 == expected.len
+            and calls(observe_step) == expected.len and stack[watched] == expected[last]
+            and end == input.len and J.json_whitespace(input, tail, end),
+        RejectedTrace => true,
+    }
+    terminates
+{
+    let mutable next = J.begin()
+    let mutable count: UnsignedWord = 0
+    let mutable last: UnsignedWord = 0
+    let mutable frame = stack[watched]
+    proof { assert stack[watched] == frame }
+    while count < expected.len
+        invariant count <= expected.len and calls(observe_step) == count
+        invariant next.offset <= input.len and next.depth <= stack.len
+        invariant stack[watched] == frame
+        invariant if watched < next.depth { 1 <= frame and frame <= 5 } else { true }
+        invariant if count > 0 { to_natural(last) + 1 == count and frame == expected[last] } else { true }
+        decreases expected.len - count
+    {
+        let prior_depth = next.depth
+        match observe_step(input, &mutable next, stack, watched) {
+            Error(_) => { return RejectedTrace },
+            Success(change) => {
+                let after = match change {
+                    FrameUnchanged => {
+                        if watched < next.depth {
+                            proof {
+                                assert watched < prior_depth
+                                assert 1 <= frame and frame <= 5
+                            }
+                        }
+                        frame
+                    },
+                    FrameWritten(_, byte) => {
+                        proof { assert 1 <= byte and byte <= 5 }
+                        byte
+                    },
+                }
+                if after != expected[count] or stack[watched] != after { return RejectedTrace }
+                proof {
+                    assert after == expected[count]
+                    assert stack[watched] == after
+                    assert next.offset <= input.len and next.depth <= stack.len
+                    assert if watched < next.depth { 1 <= after and after <= 5 } else { true }
+                }
+                last = count
+                frame = after
+                count = count + 1
+                proof {
+                    assert to_natural(last) + 1 == count
+                    assert stack[watched] == frame
+                    assert frame == expected[last]
+                }
+            },
+        }
+    }
+    proof {
+        assert count == expected.len
+        assert last < expected.len and to_natural(last) + 1 == expected.len
+        assert frame == expected[last]
+        assert stack[watched] == expected[last]
+    }
+    if next.depth != 0 or next.started == false { return RejectedTrace }
+    let tail = next.offset
+    let end = J.whitespace_end(input, tail)
+    if end != input.len { return RejectedTrace }
+    CheckedTrace(last, tail, end)
+}
+
+function main() -> UInt8 {
+    let input = "[[{\"k\":[1]}, [2]]] \t"
+    let mutable stack: [UInt8; 6] = [165; 6]
+    let expected: [UInt8; 13] = [165, 165, 3, 4, 5, 5, 5, 5, 1, 2, 2, 2, 2]
+    match check_history(&input, &mutable stack, 2, &expected) {
+        CheckedTrace(last, tail, end) => { if last != 12 or tail != 18 or end != 20 { return 1 } },
+        RejectedTrace => { return 2 },
+    }
+    if stack[2] != 2 { return 3 }
+    let wrong: [UInt8; 13] = [165, 165, 3, 4, 4, 5, 5, 5, 1, 2, 2, 2, 2]
+    let mutable fresh_stack: [UInt8; 6] = [165; 6]
+    match check_history(&input, &mutable fresh_stack, 2, &wrong) {
+        CheckedTrace(_, _, _) => { return 4 },
+        RejectedTrace => {},
+    }
+    0
+}

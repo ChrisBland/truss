@@ -1,0 +1,133 @@
+function shutdown(reactor: &mutable T.Reactor, stop: UInt64) -> UInt8
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor) }
+{
+    if T.request_wake(reactor) == false { return 6 }
+    let observed = T.wait(reactor, clock(), stop, true)
+    let latched = T.wait(reactor, clock(), stop, true)
+    if observed.status != 2 or observed.listener_ready or latched.status != 2 { return 7 }
+    if status(&"cancelled\n") { 0 } else { 8 }
+}
+
+function run_https_sinks(reactor: &mutable T.Reactor, stop: UInt64, file: &R.File,
+    first_pipe: &P.Endpoints, second_pipe: &P.Endpoints) -> UInt8
+    imports T = TlsReactor, R = RootedDirectories, P = Pipe
+    effects { host_io, read(reactor), write(reactor), read(file), read(first_pipe), read(second_pipe) }
+{
+    let mutable first = peer_state(0, 0)
+    let mutable first_tls = tls_peer()
+    let mutable second = peer_state(1, 0)
+    let mutable second_tls = tls_peer()
+    let mutable first_in: [UInt8; INPUT_CAPACITY] = [0; INPUT_CAPACITY]
+    let mutable second_in: [UInt8; INPUT_CAPACITY] = [0; INPUT_CAPACITY]
+    let mutable first_out: [UInt8; OUTPUT_CAPACITY] = [0; OUTPUT_CAPACITY]
+    let mutable first_chunks: [UInt8; CHUNK_STORAGE_CAPACITY] = [0; CHUNK_STORAGE_CAPACITY]
+    let mutable second_out: [UInt8; OUTPUT_CAPACITY] = [0; OUTPUT_CAPACITY]
+    let mutable second_chunks: [UInt8; CHUNK_STORAGE_CAPACITY] = [0; CHUNK_STORAGE_CAPACITY]
+
+    let mutable first_ingest = empty_ingest()
+    let mutable second_ingest = empty_ingest()
+    while clock() < stop {
+        if first.generation == 0 {
+            if reset_ingest(&mutable first_ingest, first_pipe) == false { return 10 }
+        } else if ingest_work(&first, &first_ingest) {
+            let action = ingest_turn(&mutable first, &mutable first_in, &mutable first_out, &mutable first_chunks,
+                &mutable first_ingest, first_pipe)
+            if apply_action(reactor, &mutable first, action) { return 10 }
+            if first.generation == 0 and reset_ingest(&mutable first_ingest, first_pipe) == false { return 10 }
+        }
+        if second.generation == 0 {
+            if reset_ingest(&mutable second_ingest, second_pipe) == false { return 11 }
+        } else if ingest_work(&second, &second_ingest) {
+            let action = ingest_turn(&mutable second, &mutable second_in, &mutable second_out, &mutable second_chunks,
+                &mutable second_ingest, second_pipe)
+            if apply_action(reactor, &mutable second, action) { return 11 }
+            if second.generation == 0 and reset_ingest(&mutable second_ingest, second_pipe) == false { return 11 }
+        }
+        let now = clock()
+        let first_ready = immediate(&first, &first_tls)
+        let second_ready = immediate(&second, &second_tls)
+        if first_ready {
+            let action = send_turn(reactor, &mutable first, &mutable first_tls, &mutable first_in, &mutable first_out,
+                &mutable first_chunks, file, now)
+            if apply_action(reactor, &mutable first, action) {
+                if waiting_body(&second, &second_in) == false { return 5 }
+                return shutdown(reactor, stop)
+            }
+        }
+        if second_ready {
+            let action = send_turn(reactor, &mutable second, &mutable second_tls, &mutable second_in, &mutable second_out,
+                &mutable second_chunks, file, now)
+            if apply_action(reactor, &mutable second, action) {
+                if waiting_body(&first, &first_in) == false { return 5 }
+                return shutdown(reactor, stop)
+            }
+        }
+
+        let accept_interest = first.generation == 0 or second.generation == 0
+        let next = clock()
+        let work_ready = (first.generation != 0 and ingest_work(&first, &first_ingest))
+            or (second.generation != 0 and ingest_work(&second, &second_ingest))
+        let deadline = if immediate(&first, &first_tls) or immediate(&second, &second_tls) or work_ready { next } else { stop }
+        let batch = T.wait(reactor, next, deadline, accept_interest)
+        if batch.status == 2 or batch.status >= 4 { return 4 }
+        if batch.listener_ready {
+            if first.generation == 0 {
+                first = peer_state(0, T.accept(reactor, 0, stop))
+                first_tls = tls_peer()
+            } else if second.generation == 0 {
+                second = peer_state(1, T.accept(reactor, 1, stop))
+                second_tls = tls_peer()
+            }
+        }
+        let first_step = if ingest_work(&first, &first_ingest) { HttpContinue } else {
+            ready_turn(reactor, &mutable first, &mutable first_tls, &mutable first_in, &mutable first_out,
+                &mutable first_chunks, file, batch)
+        }
+        if apply_action(reactor, &mutable first, first_step) {
+            if waiting_body(&second, &second_in) == false { return 5 }
+            return shutdown(reactor, stop)
+        }
+        let second_step = if ingest_work(&second, &second_ingest) { HttpContinue } else {
+            ready_turn(reactor, &mutable second, &mutable second_tls, &mutable second_in, &mutable second_out,
+                &mutable second_chunks, file, batch)
+        }
+        if apply_action(reactor, &mutable second, second_step) {
+            if waiting_body(&first, &first_in) == false { return 5 }
+            return shutdown(reactor, stop)
+        }
+    }
+    3
+}
+
+function run_https(reactor: &mutable T.Reactor, stop: UInt64, file: &R.File) -> UInt8
+    imports T = TlsReactor, R = RootedDirectories, P = Pipe effects { host_io, read(reactor), write(reactor), read(file) }
+{
+    let first = P.open()
+    let second = P.open()
+    let status: UInt8 = if P.open_error(&first) == 0 and P.open_error(&second) == 0 {
+        run_https_sinks(reactor, stop, file, &first, &second)
+    } else { 10 }
+    let first_closed = P.close(first) == 0
+    let second_closed = P.close(second) == 0
+    if status == 0 and (first_closed == false or second_closed == false) { 10 } else { status }
+}
+
+function serve(endpoint: &Slice<UInt8>, certificate: &Slice<UInt8>, private_key: &Slice<UInt8>, root: &Slice<UInt8>) -> UInt8
+    imports T = TlsReactor, R = RootedDirectories effects { host_io, read(endpoint), read(certificate), read(private_key), read(root) }
+{
+    if target_is(endpoint, &"127.0.0.1") == false and target_is(endpoint, &"::1") == false { return 2 }
+    let start = clock()
+    if start > 18446744043709551615 { return 2 }
+    let directory = R.open_root(root)
+    let file = R.open_file(&directory, &"asset.bin")
+    let parent_closed = R.close(directory)
+    if R.file_error(&file) != 0 or parent_closed != 0 { R.close_file(file); return 9 }
+    let mutable reactor = T.listen(endpoint, 0, certificate, private_key, TlsHttpOne)
+    let port = T.local_port(&reactor)
+    let result: UInt8 = if port == 0 or announce(port) == false { 2 } else {
+        run_https(&mutable reactor, start + 30000000000, &file)
+    }
+    T.close(reactor)
+    let closed = R.close_file(file)
+    if result == 0 and closed != 0 { 9 } else { result }
+}

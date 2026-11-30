@@ -1,0 +1,209 @@
+enum ManifestError { InvalidInput, IoFailure, MemoryExhausted, InconsistentTree }
+
+record EntryRow {
+    offset: UnsignedWord,
+    length: UnsignedWord,
+    first: UnsignedWord,
+    second: UnsignedWord,
+    third: UnsignedWord,
+    fourth: UnsignedWord,
+}
+
+record ScanState { rows: Storage<EntryRow>, paths: ByteRegion }
+
+function discard_scan(state: ScanState) -> () imports M = Memory effects { host_io } {
+    release_storage(state.rows)
+    M.release(state.paths)
+}
+
+function scratch_size(old: UnsignedWord, required: UnsignedWord) -> UnsignedWord {
+    if old <= 4611686018427387903 and old * 2 > required { old * 2 } else { required }
+}
+
+function close_directory(directory: F.Directory) -> () imports F = Files effects { host_io } {
+    F.close_directory(directory);
+}
+
+function hash_reader(file: &F.File, digest: &mutable Slice<UInt8>) -> Bool
+    imports F = Files, H = Sha256, M = Memory
+    effects { host_io, read(file), write(digest) }
+{
+    let expected = match F.regular_length(file) { Regular(size) => size, LengthUnavailable => { return false } }
+    let mutable buffer = M.reserve(65536)
+    defer M.release(buffer)
+    if buffer.len != 65536 { return false }
+    let mutable hash: [UInt8; 104] = [0; 104]
+    if H.begin(&mutable hash) == false { return false }
+    let mutable total: UnsignedWord = 0
+    while true {
+        match F.read(file, &mutable buffer) {
+            Progress(count) => {
+                if count == 0 or count > buffer.len or count > expected - total { return false }
+                if H.update(&mutable hash, &buffer[0..count]) == false { return false }
+                total = total + count
+            },
+            EndOfInput => {
+                if total != expected { return false }
+                let current = match F.regular_length(file) {
+                    Regular(size) => size,
+                    LengthUnavailable => { return false },
+                }
+                return current == expected and H.finish(&hash, digest)
+            },
+            Interrupted => {},
+            Failed(_) => { return false },
+        }
+    }
+    false
+}
+
+function hash_path(file_path: &Slice<UInt8>, digest: &mutable Slice<UInt8>) -> Bool
+    imports F = Files effects { host_io, read(file_path), write(digest) }
+{
+    let file = F.open_read(file_path)
+    let hashed = F.open_error(&file) == 0 and hash_reader(&file, digest)
+    let closed = F.close(file)
+    hashed and closed
+}
+
+function end_of_paths(rows: &Slice<EntryRow>) -> UnsignedWord effects { read(rows) } {
+    if rows.len == 0 { return 0 }
+    let last = rows[rows.len - 1]
+    last.offset + last.length
+}
+
+function failed_scan(state: ScanState, reason: ManifestError) -> Result<ScanState, ManifestError>
+    effects { host_io }
+{
+    discard_scan(state)
+    Error(reason)
+}
+
+function append_path(arena: ByteRegion, used: UnsignedWord, path: &Slice<UInt8>)
+    -> Result<ByteRegion, ManifestError>
+    imports M = Memory, B = Bytes effects { host_io, read(path) }
+{
+    let mutable paths = arena
+    if used > paths.len or used > 9223372036854775807 or path.len > 9223372036854775807 - used {
+        M.release(paths)
+        return Error(MemoryExhausted)
+    }
+    let end = used + path.len
+    if end > paths.len {
+        let want = scratch_size(paths.len, end)
+        paths = M.grow(paths, used, want)
+        if paths.len < end { M.release(paths); return Error(MemoryExhausted) }
+    }
+    if B.copy(&mutable paths, used, path, 0, path.len).ok { return Success(paths) }
+    M.release(paths)
+    Error(InconsistentTree)
+}
+
+function append_digest(table: Storage<EntryRow>, digest: &Slice<UInt8>, offset: UnsignedWord, length: UnsignedWord)
+    -> Result<Storage<EntryRow>, ManifestError>
+    imports V = Vec, O = ByteOrder effects { host_io, read(digest) }
+{
+    let mutable rows = table
+    if digest.len != 32 { release_storage(rows); return Error(InconsistentTree) }
+    if rows.len == rows.capacity {
+        let want = scratch_size(rows.capacity, rows.len + 1)
+        rows = match V.grow<EntryRow>(rows, want) {
+            Success(grown) => grown,
+            Error(failure) => { release_storage(failure.original); return Error(MemoryExhausted) },
+        }
+    }
+    if initialize_next(rows, EntryRow {
+        offset: offset, length: length,
+        first: O.read_big_64(&digest[0..8]), second: O.read_big_64(&digest[8..16]),
+        third: O.read_big_64(&digest[16..24]), fourth: O.read_big_64(&digest[24..32]),
+    }) { return Success(rows) }
+    release_storage(rows)
+    Error(InconsistentTree)
+}
+
+function append_file(state: ScanState, path: &Slice<UInt8>, root_prefix: UnsignedWord)
+    -> Result<ScanState, ManifestError>
+    imports M = Memory effects { host_io, read(path) }
+{
+    if path.len == 0 or root_prefix >= path.len - 1 { return failed_scan(state, InconsistentTree) }
+    let mutable digest: [UInt8; 32] = [0; 32]
+    if hash_path(path, &mutable digest) == false { return failed_scan(state, InconsistentTree) }
+    let rows = state.rows
+    let used = end_of_paths(&rows)
+    let end = path.len - 1
+    let paths = match append_path(state.paths, used, &path[root_prefix..end]) {
+        Success(owner) => owner,
+        Error(reason) => { release_storage(rows); return Error(reason) },
+    }
+    let updated = match append_digest(rows, &digest, used, end - root_prefix) {
+        Success(owner) => owner,
+        Error(reason) => { M.release(paths); return Error(reason) },
+    }
+    Success(ScanState { rows: updated, paths: paths })
+}
+
+function dot_entry(name: &Slice<UInt8>) -> Bool effects { read(name) } {
+    (name.len == 1 and name[0] == '.') or (name.len == 2 and name[0] == '.' and name[1] == '.')
+}
+
+function scan_directory(path: &Slice<UInt8>, root_prefix: UnsignedWord, state: ScanState)
+    -> Result<ScanState, ManifestError>
+    imports F = Files, P = Paths, M = Memory effects { host_io, read(path) }
+{
+    let directory = F.open_directory(path, false)
+    defer close_directory(directory)
+    if F.directory_open(&directory) == false { return failed_scan(state, IoFailure) }
+    let mutable batch = M.reserve(16384)
+    defer M.release(batch)
+    if batch.len != 16384 { return failed_scan(state, MemoryExhausted) }
+    let mutable current = state
+    while true {
+        let received = F.read_directory(&directory, &mutable batch)
+        if received.ok == false { return failed_scan(current, IoFailure) }
+        if received.count == 0 { return Success(current) }
+        let mutable offset: UnsignedWord = 0
+        let mutable remaining = received.count
+        while remaining != 0 {
+            let entry = F.directory_entry(&batch, offset)
+            if entry.bytes == 0 { return failed_scan(current, InconsistentTree) }
+            let name_end = entry.name_offset + entry.name_length
+            if (entry.directory or entry.regular_file) and dot_entry(&batch[entry.name_offset..name_end]) == false {
+                let extent = path.len + entry.name_length + 1
+                let mutable child = M.reserve(extent)
+                defer M.release(child)
+                if child.len != extent { return failed_scan(current, MemoryExhausted) }
+                if P.join(&mutable child, path, &batch, entry.name_offset, entry.name_length) == false {
+                    return failed_scan(current, InconsistentTree)
+                }
+                let measured = P.measure(&child)
+                if measured.valid == false { return failed_scan(current, InconsistentTree) }
+                let child_end = measured.count + 1
+                current = if entry.directory {
+                    try scan_directory(&child[0..child_end], root_prefix, current)
+                } else {
+                    try append_file(current, &child[0..child_end], root_prefix)
+                }
+            }
+            offset = offset + entry.bytes
+            remaining = remaining - 1
+        }
+    }
+    failed_scan(current, IoFailure)
+}
+
+function collect_manifest(root: &Slice<UInt8>) -> Result<ScanState, ManifestError>
+    imports P = Paths, V = Vec, M = Memory effects { host_io, read(root) }
+{
+    let measured = P.measure(root)
+    if measured.valid == false or measured.count == 0 { return Error(InvalidInput) }
+    let root_prefix = if root[measured.count - 1] == '/' { measured.count } else { measured.count + 1 }
+    let rows = match V.with_capacity<EntryRow>(16) {
+        Success(value) => value,
+        Error(_) => { return Error(MemoryExhausted) },
+    }
+    let paths = M.reserve(4096)
+    let acquired = paths.len == 4096
+    let initial = ScanState { rows: rows, paths: paths }
+    if acquired == false { return failed_scan(initial, MemoryExhausted) }
+    scan_directory(&root[0..measured.count + 1], root_prefix, initial)
+}

@@ -1,0 +1,118 @@
+function fill_pipe(port: &N.Port) -> UnsignedWord imports N = NativeStream effects { host_io, read(port) } {
+    let padding: [UInt8; 4096] = [126; 4096]
+    let mutable total: UnsignedWord = 0
+    let mutable rounds: UnsignedWord = 0
+    let mutable offer: UnsignedWord = padding.len
+    while rounds < 2048 invariant rounds <= 2048 and offer > 0 and offer <= padding.len {
+        if total > 4194304 { return 0 }
+        match N.write(port, &padding[0..offer]) {
+            NativeProgress(count) => { total = total + count },
+            NativeWouldBlock => {
+                if offer == 1 { return total }
+                offer = 1
+            },
+            NativeInterrupted => {},
+            NativeFailed(_) => { return 0 }, NativeEnd => { return 0 }, NativeIdle => { return 0 },
+        };
+        rounds = rounds + 1
+    }
+    0
+}
+
+function clear_pipe(port: &N.Port, count: UnsignedWord) -> Bool imports N = NativeStream
+    effects { host_io, read(port) }
+{
+    let mutable scratch: [UInt8; 4096] = [0; 4096]
+    let mutable left = count
+    while left > 0 invariant left <= count decreases left {
+        let offered = if left > scratch.len { scratch.len } else { left }
+        match N.read(port, &mutable scratch[0..offered]) {
+            NativeProgress(taken) => { left = left - taken },
+            NativeEnd => { return false }, NativeIdle => { return false }, NativeInterrupted => { return false },
+            NativeWouldBlock => { return false }, NativeFailed(_) => { return false },
+        };
+    }
+    true
+}
+
+function pending_write(port: &N.Port, scratch: &Slice<UInt8>, window: &mutable R.CsvWriteWindow)
+    -> Bool imports N = NativeStream, R = CsvStream
+    effects { host_io, read(port), read(scratch), read(window), write(window) }
+{
+    let first = window.first
+    if first >= window.last or window.last > scratch.len { return false }
+    let end = first + 1
+    let blocked = report(N.write(port, &scratch[first..end]))
+    if blocked.status != 4 { return false }
+    R.commit_output(window, scratch.len, end, blocked.status, blocked.count, blocked.error) and window.first == first
+}
+
+function deliver_byte(port: &N.Port, scratch: &Slice<UInt8>, window: &mutable R.CsvWriteWindow, expected: UInt8)
+    -> Bool imports N = NativeStream, R = CsvStream
+    effects { host_io, read(port), read(scratch), read(window), write(window) }
+{
+    let first = window.first
+    if first >= window.last or window.last > scratch.len { return false }
+    let end = first + 1
+    let sent = report(N.write(port, &scratch[first..end]))
+    if sent.status != 0 or sent.count != 1 { return false }
+    if R.commit_output(window, scratch.len, end, sent.status, sent.count, sent.error) == false { return false }
+
+    let mutable observed: [UInt8; 1] = [0; 1]
+    match N.read(port, &mutable observed) {
+        NativeProgress(count) => count == 1 and observed[0] == expected,
+        NativeEnd => false, NativeIdle => false, NativeInterrupted => false,
+        NativeWouldBlock => false, NativeFailed(_) => false,
+    }
+}
+
+function deliver_field(port: &N.Port, input: &Slice<UInt8>, expected: &Slice<UInt8>,
+    scratch: &mutable Slice<UInt8>, window: &mutable R.CsvWriteWindow) -> Bool
+    imports N = NativeStream, R = CsvStream
+    effects { host_io, read(port), read(input), read(expected), read(scratch), write(scratch), read(window), write(window) }
+{
+    let mutable delivered: UnsignedWord = 0
+    while delivered < expected.len invariant delivered <= expected.len {
+        match R.fill_output(input, scratch, window) {
+            CsvOutputReady => {},
+            CsvOutputPending => {},
+            CsvOutputComplete => { return false }, CsvOutputInvalid => { return false },
+            CsvOutputTooSmall => { return false },
+        };
+        if deliver_byte(port, &scratch, window, expected[delivered]) == false { return false }
+        delivered = delivered + 1
+    }
+    match R.fill_output(input, scratch, window) {
+        CsvOutputComplete => true,
+        CsvOutputReady => false, CsvOutputPending => false, CsvOutputInvalid => false, CsvOutputTooSmall => false,
+    }
+}
+
+function exercise_writer(port: &N.Port) -> UInt8
+    imports N = NativeStream, R = CsvStream effects { host_io, read(port) }
+{
+    let filled = fill_pipe(port)
+    if filled == 0 { return 21 }
+
+    let input = "a,\"b\nc"
+    let mutable scratch: [UInt8; 3] = [0; 3]
+    let mutable window = R.begin_field(true)
+    match R.fill_output(&input, &mutable scratch, &mutable window) {
+        CsvOutputReady => {},
+        CsvOutputPending => { return 22 }, CsvOutputComplete => { return 22 },
+        CsvOutputTooSmall => { return 22 }, CsvOutputInvalid => { return 22 },
+    };
+    if pending_write(port, &scratch, &mutable window) == false { return 23 }
+    if clear_pipe(port, filled) == false { return 24 }
+    if deliver_field(port, &input, &"\"a,\"\"b\nc\",", &mutable scratch, &mutable window) == false { return 25 }
+    let mutable final_field = R.begin_field(false)
+    if deliver_field(port, &"", &"\"\"\r\n", &mutable scratch, &mutable final_field) == false { return 26 }
+    0
+}
+
+function native_writer() -> UInt8 imports N = NativeStream effects { host_io } {
+    let port = N.open_pipe()
+    let result: UInt8 = if N.open_error(&port) == 0 { exercise_writer(&port) } else { 20 }
+    let closed = N.close(port) == 0
+    if result != 0 { result } else if closed { 0 } else { 27 }
+}

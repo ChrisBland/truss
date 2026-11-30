@@ -1,0 +1,160 @@
+implementation InlineJsonCodec of JsonCodec {
+    const STRING_LIMIT: UnsignedWord = 256
+    const POSITIVE_LIMIT: UInt64 = 9223372036854775807
+    const NEGATIVE_LIMIT: UInt64 = 9223372036854775808
+
+    private function decode_scalar(content: &Slice<UInt8>, at: UnsignedWord) -> J.JsonScalar
+        imports J = Json effects { read(content) }
+        ensures if result.valid {
+            at < result.next and result.next <= content.len
+                and result.scalar <= 1114111 and (result.scalar < 55296 or result.scalar > 57343)
+        } else { result.next == at }
+        terminates
+    {
+        J.next_string_scalar(content, at)
+    }
+
+    private function scan_string(token: &Slice<UInt8>, staged: &mutable Slice<UInt8>) -> JsonStringRead
+        imports F = TextFormat effects { read(token), write(staged) }
+        ensures match result {
+            JsonStringDecoded(count) => token.len >= 2 and count <= staged.len,
+            JsonStringInvalid(offset) => offset <= token.len,
+            JsonStringLimit => true,
+            JsonStringTooSmall(_) => false,
+        }
+        terminates
+    {
+        if token.len < 2 { return JsonStringInvalid(token.len) }
+        if token[0] != 34 { return JsonStringInvalid(0) }
+        let end = token.len - 1
+        if token[end] != 34 { return JsonStringInvalid(end) }
+        let content_size = end - 1
+        let mutable at: UnsignedWord = 0
+        let mutable count: UnsignedWord = 0
+        while at < content_size
+            invariant at <= content_size and count <= staged.len
+            decreases content_size - at
+        {
+            let decoded = decode_scalar(&token[1..end], at)
+            if decoded.valid == false { return JsonStringInvalid(at + 1) }
+            match F.append_scalar(staged, count, decoded.scalar) {
+                TextWritten(next) => { count = next },
+                TextNoSpace => { return JsonStringLimit },
+                TextInvalidCursor => { return JsonStringInvalid(at + 1) },
+                TextInvalidUtf8(_) => { return JsonStringInvalid(at + 1) },
+                TextInvalidScalar => { return JsonStringInvalid(at + 1) },
+            };
+            at = decoded.next
+        }
+        JsonStringDecoded(count)
+    }
+
+    function decode_string(token: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> JsonStringRead
+        imports B = Bytes
+    {
+        let mutable staged: [UInt8; STRING_LIMIT] = [0; STRING_LIMIT]
+        let count = match scan_string(token, &mutable staged) {
+            JsonStringDecoded(size) => size,
+            JsonStringInvalid(at) => { return JsonStringInvalid(at) },
+            JsonStringLimit => { return JsonStringLimit },
+            JsonStringTooSmall(needed) => { return JsonStringTooSmall(needed) },
+        }
+        if count > output.len { return JsonStringTooSmall(count) }
+        proof { assert same_bytes(output, count, old(output), count, output.len - count) }
+        B.copy(&mutable output[0..count], 0, &staged[0..count], 0, count);
+        JsonStringDecoded(count)
+    }
+
+    private record FieldMatch { valid: Bool, index: UnsignedWord }
+
+    private function find_field(decoded: &Slice<UInt8>, names: &Slice<UInt8>, fields: &Slice<JsonFieldSpec>) -> FieldMatch
+        imports B = Bytes effects { read(decoded), read(names), read(fields) }
+        ensures result.index <= fields.len
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        let mutable selected = fields.len
+        while at < fields.len
+            invariant at <= fields.len and selected <= fields.len
+            decreases fields.len - at
+        {
+            let entry = fields[at]
+            if entry.start > entry.end or entry.end > names.len { return FieldMatch { valid: false, index: 0 } }
+            if entry.end - entry.start == decoded.len and B.starts_with(names, entry.start, decoded) {
+                if selected != fields.len { return FieldMatch { valid: false, index: 0 } }
+                selected = at
+            }
+            at = at + 1
+        }
+        FieldMatch { valid: true, index: selected }
+    }
+
+    function claim_key(token: &Slice<UInt8>, names: &Slice<UInt8>, fields: &Slice<JsonFieldSpec>,
+        seen: &mutable Slice<UInt8>) -> JsonFieldClaim
+    {
+        if fields.len != seen.len { return JsonFieldInvalidSchema }
+        let mutable key: [UInt8; STRING_LIMIT] = [0; STRING_LIMIT]
+        let count = match scan_string(token, &mutable key) {
+            JsonStringDecoded(size) => size,
+            JsonStringInvalid(at) => { return JsonFieldInvalidKey(at) },
+            JsonStringLimit => { return JsonFieldKeyLimit },
+            JsonStringTooSmall(_) => { return JsonFieldKeyLimit },
+        }
+        let located = find_field(&key[0..count], names, fields)
+        if located.valid == false { return JsonFieldInvalidSchema }
+        let slot = located.index
+        if slot == fields.len { return JsonFieldUnknown }
+        if seen[slot] == 1 { return JsonFieldDuplicate(slot) }
+        proof {
+            assert same_bytes(seen, 0, old(seen), 0, slot)
+            assert same_bytes(seen, slot + 1, old(seen), slot + 1, seen.len - slot - 1)
+        }
+        seen[slot] = 1
+        JsonFieldClaimed(slot)
+    }
+
+    function finish_record(seen: &Slice<UInt8>) -> JsonRecordCheck imports B = Bytes {
+        match B.find_byte(seen, 0) {
+            Some(slot) => JsonRecordMissing(slot),
+            None => JsonRecordReady,
+        }
+    }
+
+    function read_i64(token: &Slice<UInt8>) -> JsonIntegerRead imports J = Json, N = Numbers {
+        if token.len == 0 { return JsonIntegerInvalid }
+        let extent = J.number_prefix(token, 0)
+        if extent.phase != JsonNumberFound or extent.integer_end != token.len { return JsonIntegerInvalid }
+        let first = extent.integer_start
+        let parsed = N.scan_decimal_prefix(&token[first..token.len])
+        if parsed.overflow { return JsonIntegerOutOfRange }
+        if parsed.consumed != token.len - first { return JsonIntegerInvalid }
+        if token[0] == 45 {
+            if parsed.value > NEGATIVE_LIMIT { return JsonIntegerOutOfRange }
+            if parsed.value == NEGATIVE_LIMIT { return JsonInteger(-9223372036854775808) }
+            JsonInteger(-Int64(parsed.value))
+        } else {
+            if parsed.value > POSITIVE_LIMIT { return JsonIntegerOutOfRange }
+            JsonInteger(Int64(parsed.value))
+        }
+    }
+
+    function read_bool(token: &Slice<UInt8>) -> JsonBooleanRead imports J = Json {
+        if token.len == 0 { return JsonBooleanInvalid }
+        match J.literal_prefix(token, 0) {
+            TrueValue(end) => if end == token.len { JsonBooleanValue(true) } else { JsonBooleanInvalid },
+            FalseValue(end) => if end == token.len { JsonBooleanValue(false) } else { JsonBooleanInvalid },
+            NullValue(_) => JsonBooleanInvalid,
+            InvalidLiteral(_) => JsonBooleanInvalid,
+        }
+    }
+
+    function write_i64(value: Int64, output: &mutable Slice<UInt8>) -> UnsignedWord imports F = TextFormat {
+        match F.append_i64(output, 0, value) {
+            TextWritten(count) => count,
+            TextNoSpace => 0,
+            TextInvalidCursor => 0,
+            TextInvalidUtf8(_) => 0,
+            TextInvalidScalar => 0,
+        }
+    }
+}

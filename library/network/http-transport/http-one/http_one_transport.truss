@@ -1,0 +1,240 @@
+implementation HttpOneTransport of HttpTransport {
+    function write_closing_request(output: &mutable Slice<UInt8>, method: RequestMethod, target: &Slice<UInt8>,
+        authority: &Slice<UInt8>, content_length: UnsignedWord) -> UnsignedWord imports C = HttpClient
+    {
+        if output.len < 2 { return 0 }
+        let native_method: C.ClientMethod = match method {
+            RequestGet => ClientGet,
+            RequestHead => ClientHead,
+            RequestPost => ClientPost,
+            RequestPut => ClientPut,
+            RequestPatch => ClientPatch,
+            RequestDelete => ClientDelete,
+            RequestOptions => ClientOptions,
+        }
+        let prefix = C.write_request_prefix(&mutable output[0..output.len - 2], native_method, target, authority,
+            content_length)
+        if prefix == 0 { return 0 }
+        let tail = C.finish_request_head(&mutable output[prefix..output.len])
+        prefix + tail
+    }
+
+    private function ascii_lower(byte: UInt8) -> UInt8 terminates {
+        if byte >= 'A' and byte <= 'Z' { byte + 32 } else { byte }
+    }
+
+    private function equal_ascii(input: &Slice<UInt8>, expected: &Slice<UInt8>) -> Bool
+        effects { read(input), read(expected) }
+        terminates
+    {
+        if input.len != expected.len { return false }
+        let mutable at: UnsignedWord = 0
+        while at < input.len
+            invariant at <= input.len and input.len == expected.len
+            decreases input.len - at
+        {
+            if ascii_lower(input[at]) != expected[at] { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function whitespace(byte: UInt8) -> Bool terminates { byte == ' ' or byte == '\t' }
+
+    private function comma(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= input.len
+        ensures start <= result and result <= input.len
+        terminates
+    {
+        let mutable at = start
+        while at < input.len and input[at] != ','
+            invariant start <= at and at <= input.len
+            decreases input.len - at
+        { at = at + 1 }
+        at
+    }
+
+    private function trim_start(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= end and end <= input.len
+        ensures start <= result and result <= end
+        terminates
+    {
+        let mutable at = start
+        while at < end and whitespace(input[at])
+            invariant start <= at and at <= end
+            decreases end - at
+        { at = at + 1 }
+        at
+    }
+
+    private function trim_end(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= end and end <= input.len
+        ensures start <= result and result <= end
+        terminates
+    {
+        let mutable at = end
+        while start < at and whitespace(input[at - 1])
+            invariant start <= at and at <= end
+            decreases at - start
+        { at = at - 1 }
+        at
+    }
+
+    // An explicit Connection field permits persistence only for keep-alive.
+    // Close, malformed options, and extensions all retire conservatively.
+    private function permits_persistence(value: &Slice<UInt8>) -> Bool
+        effects { read(value) }
+        terminates
+    {
+        if value.len == 0 { return false }
+        let mutable at: UnsignedWord = 0
+        while at < value.len
+            invariant at <= value.len
+            decreases value.len - at
+        {
+            let delimiter = comma(value, at)
+            let first = trim_start(value, at, delimiter)
+            let end = trim_end(value, first, delimiter)
+            if equal_ascii(&value[first..end], &"keep-alive") == false { return false }
+            if delimiter == value.len { return true }
+            at = delimiter + 1
+        }
+        false
+    }
+
+    private function peer_persistent(input: &Slice<UInt8>, minor: UInt8) -> Bool imports H = Http
+        effects { read(input) }
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        let mutable persistent = minor == 1
+        while at < input.len
+            invariant at <= input.len
+            decreases input.len - at
+        {
+            let field = H.next_header(input, at)
+            if field.next <= at { return false }
+            if field.kind == HeaderEnd { return persistent }
+            if field.kind != HeaderField { return false }
+            if equal_ascii(&input[field.name_start..field.name_end], &"connection") {
+                if permits_persistence(&input[field.value_start..field.value_end]) == false { return false }
+                persistent = true
+            }
+            at = field.next
+        }
+        false
+    }
+
+    private function rejected(outcome: ResponseOutcome, head_bytes: UnsignedWord, status: UInt16, minor: UInt8)
+        -> ResponsePlan
+        ensures result.head_bytes == head_bytes and result.minor == minor
+            and result.reuse_candidate == false and result.length == 0 and result.body_limit == 0
+        terminates
+    {
+        ResponsePlan { outcome: outcome, head_bytes: head_bytes, status: status, minor: minor, framing: NoResponseFraming,
+            length: 0, body_limit: 0, reuse_candidate: false }
+    }
+
+    function inspect_response(input: &Slice<UInt8>, head_only: Bool, request_closes: Bool,
+        max_head: UnsignedWord, max_body: UnsignedWord) -> ResponsePlan imports H = Http
+    {
+        let limit = if input.len < max_head { input.len } else { max_head }
+        let head_bytes = H.framing_head_end(&input[0..limit])
+        if head_bytes == 0 {
+            let outcome: ResponseOutcome = if input.len < max_head { ResponseWaiting } else { ResponseHeadLimit }
+            return rejected(outcome, 0, 0, 0)
+        }
+        inspect_complete(&input[0..head_bytes], head_only, request_closes, max_body)
+    }
+
+    private function inspect_complete(input: &Slice<UInt8>, head_only: Bool, request_closes: Bool,
+        max_body: UnsignedWord) -> ResponsePlan imports C = HttpClient
+        effects { read(input) }
+        ensures result.head_bytes == input.len and result.minor <= 1 and result.length <= max_body
+            and result.body_limit <= max_body
+            and (match result.framing {
+                NoResponseFraming => result.reuse_candidate == false,
+                ResponseNoBody => true,
+                ResponseFixedBody => true,
+                ResponseChunkedBody => true,
+                ResponseCloseBody => result.reuse_candidate == false,
+            })
+        and (if result.reuse_candidate { request_closes == false } else { true })
+        terminates
+    {
+        let head_bytes = input.len
+        let method: C.ClientMethod = if head_only { ClientHead } else { ClientGet }
+        let response = C.parse_response(input, method)
+        if response.kind == ClientMalformedHead or response.kind == ClientUnsupportedHead {
+            return rejected(ResponseInvalid, head_bytes, response.status, response.minor)
+        }
+        if response.kind == ClientInformational {
+            return rejected(ResponseInformational, head_bytes, response.status, response.minor)
+        }
+        let framing: ResponseFraming = match response.kind {
+            ClientNoBody => ResponseNoBody,
+            ClientFixedBody => ResponseFixedBody,
+            ClientChunkedBody => ResponseChunkedBody,
+            ClientCloseBody => ResponseCloseBody,
+            ClientMalformedHead => NoResponseFraming,
+            ClientUnsupportedHead => NoResponseFraming,
+            ClientInformational => NoResponseFraming,
+        }
+        let length = if response.kind == ClientFixedBody { response.length } else { 0 }
+        if length > max_body { return rejected(ResponseBodyLimit, head_bytes, response.status, response.minor) }
+        let reusable = request_closes == false and framing != ResponseCloseBody and framing != NoResponseFraming
+            and peer_persistent(input, response.minor)
+        ResponsePlan { outcome: ResponseReady, head_bytes: head_bytes, status: response.status, minor: response.minor,
+            framing: framing, length: length, body_limit: max_body, reuse_candidate: reusable }
+    }
+
+    function begin_body(plan: &ResponsePlan, max_framing: UnsignedWord) -> ResponseBodyCursor
+        imports C = HttpClient
+    {
+        let kind: C.ClientResponseKind = if plan.outcome != ResponseReady { ClientMalformedHead } else {
+            if plan.framing == ResponseNoBody { ClientNoBody } else {
+                if plan.framing == ResponseFixedBody { ClientFixedBody } else {
+                    if plan.framing == ResponseChunkedBody { ClientChunkedBody } else {
+                        if plan.framing == ResponseCloseBody { ClientCloseBody } else { ClientMalformedHead }
+                    }
+                }
+            }
+        }
+        let response = C.ClientResponse { kind: kind, status: plan.status, minor: plan.minor, length: plan.length }
+        let cursor = C.begin_body(response, plan.body_limit, max_framing)
+        ResponseBodyCursor { phase: cursor.phase, remaining: cursor.remaining, body_left: cursor.body_left,
+            framing_left: cursor.framing_left, line_used: cursor.line_used, line_match: cursor.line_match }
+    }
+
+    function receive_body(cursor: &mutable ResponseBodyCursor, line: &mutable Slice<UInt8>, input: &Slice<UInt8>,
+        eof: Bool) -> ResponseBodyStep imports C = HttpClient
+    {
+        let mutable state = C.ClientBodyCursor { phase: cursor.phase, remaining: cursor.remaining,
+            body_left: cursor.body_left, framing_left: cursor.framing_left, line_used: cursor.line_used,
+            line_match: cursor.line_match }
+        let step = C.step_body(&mutable state, line, input, eof)
+        cursor.phase = state.phase
+        cursor.remaining = state.remaining
+        cursor.body_left = state.body_left
+        cursor.framing_left = state.framing_left
+        cursor.line_used = state.line_used
+        cursor.line_match = state.line_match
+        let outcome: BodyOutcome = match step.status {
+            ClientBodyWaiting => BodyWaiting,
+            ClientBodyProgress => BodyProgress,
+            ClientBodyData => BodyData,
+            ClientBodyFinished => BodyFinished,
+            ClientBodyMalformed => BodyMalformed,
+            ClientBodyTruncated => BodyTruncated,
+            ClientBodyLimit => BodyLimit,
+        }
+        ResponseBodyStep { outcome: outcome, consumed: step.consumed, payload: step.payload }
+    }
+
+    function can_reuse(plan: &ResponsePlan, drained: Bool, connected: Bool, unread: UnsignedWord) -> Bool {
+        plan.reuse_candidate and drained and connected and unread == 0
+    }
+}

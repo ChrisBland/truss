@@ -1,0 +1,185 @@
+// Copyright Bret Taylor
+
+record Submit {
+    sender: Sender<ByteRegion>,
+    accepted: Bool,
+}
+
+function enqueue(sender: Sender<ByteRegion>, seed: UInt8, expect_full: Bool) -> Submit
+    imports Buffers = Memory
+    effects { host_io }
+{
+    let mutable frame = Buffers.reserve(FRAME_SIZE)
+    if frame.len != FRAME_SIZE {
+        Buffers.release(frame)
+        return Submit { sender: sender, accepted: false }
+    }
+    fill_frame(&mutable frame, seed)
+    submit_frame(sender, frame, seed, expect_full)
+}
+
+function submit_frame(sender: Sender<ByteRegion>, frame: ByteRegion, seed: UInt8, expect_full: Bool) -> Submit
+    imports Buffers = Memory
+    effects { host_io }
+{
+    let accepted = match try_send(sender, frame) {
+        Sent => expect_full == false,
+        SendFull(returned) => {
+            proof { assert same_bytes(returned, 0, old(frame), 0, old(frame.len)) }
+            let preserved = matches_frame(&returned, seed, false)
+            Buffers.release(returned)
+            expect_full and preserved
+        },
+        SendClosed(returned) => {
+            proof { assert same_bytes(returned, 0, old(frame), 0, old(frame.len)) }
+            Buffers.release(returned)
+            false
+        },
+    }
+    Submit { sender: sender, accepted: accepted }
+}
+
+function stage_input(sender: Sender<ByteRegion>) -> Submit effects { host_io } {
+    let first = enqueue(sender, FIRST_FRAME_SEED, false)
+    if first.accepted == false { return first }
+    let second = enqueue(first.sender, SECOND_FRAME_SEED, false)
+    if second.accepted == false { return second }
+    enqueue(second.sender, BACKPRESSURE_FRAME_SEED, true)
+}
+
+function release_frame(frame: ByteRegion, seed: UInt8, transformed: Bool) -> Bool
+    imports Buffers = Memory
+    effects { host_io }
+{
+    let valid = matches_frame(&frame, seed, transformed)
+    Buffers.release(frame)
+    valid
+}
+
+// Called after the producer closes. Drain all committed owners before
+// reclaiming the channel allocation.
+function drain(receiver: Receiver<ByteRegion>) -> Bool
+    imports Buffers = Memory
+    effects { host_io }
+{
+    let mutable empty = true
+    while true {
+        match try_receive(receiver) {
+            Received(frame) => { Buffers.release(frame); empty = false },
+            Empty => {},
+            Closed => {
+                let reclaimed = reclaim(receiver)
+                return empty and reclaimed
+            },
+        };
+    }
+    reclaim(receiver)
+}
+
+function reclaim(receiver: Receiver<ByteRegion>) -> Bool effects { host_io } {
+    match try_close_receiver(receiver) {
+        ReceiverClosed => true,
+        ReceiverBusy(retained) => { drain(retained); false },
+    }
+}
+
+function abandon(work: WorkerInput, sender: Sender<ByteRegion>, receiver: Receiver<ByteRegion>) -> ()
+    effects { host_io }
+{
+    close_sender(sender)
+    close_sender(work.output)
+    drain(work.input);
+    drain(receiver);
+}
+
+function verify_output(receiver: Receiver<ByteRegion>, cancelled: Bool) -> Bool effects { host_io } {
+    let output_valid = if cancelled { true } else {
+        match try_receive(receiver) {
+            Received(frame) => release_frame(frame, FIRST_FRAME_SEED, true),
+            Empty => false,
+            Closed => false,
+        }
+    }
+    let output_clean = drain(receiver)
+    output_valid and output_clean
+}
+
+function verify_worker(completed: WorkerExit, cancelled: Bool) -> Bool effects { host_io } {
+    let input_clean = drain(completed.input)
+    let pending_valid = match completed.pending {
+        Some(frame) => {
+            let seed = if cancelled { CANCELLATION_FRAME_SEED } else { SECOND_FRAME_SEED }
+            release_frame(frame, seed, cancelled == false)
+        },
+        None => false,
+    }
+    let status_valid = match completed.status {
+        OutputFull => cancelled == false and completed.forwarded == 1,
+        Cancelled => cancelled and completed.forwarded == 0,
+        Finished => false,
+        OutputClosed => false,
+        InputClosed => false,
+        PollLimit => false,
+    }
+    input_clean and pending_valid and status_valid
+}
+
+function pipeline(cancel: Bool) -> UInt8 effects { host_io } {
+    let incoming = match channel<ByteRegion>(2) {
+        Success(pair) => pair,
+        Error(_) => { return 1 },
+    }
+    let outgoing = match channel<ByteRegion>(1) {
+        Success(pair) => pair,
+        Error(_) => {
+            close_sender(incoming.sender)
+            drain(incoming.receiver);
+            return 2
+        },
+    }
+    let work = WorkerInput { input: incoming.receiver, output: outgoing.sender }
+    let receiver = outgoing.receiver
+    let staged = if cancel {
+        Submit { sender: incoming.sender, accepted: true }
+    } else { stage_input(incoming.sender) }
+    if staged.accepted == false {
+        abandon(work, staged.sender, receiver)
+        return 3
+    }
+    let task = match spawn(process_frames, work) {
+        Success(handle) => handle,
+        Error(returned) => {
+            abandon(returned, staged.sender, receiver)
+            return 4
+        },
+    }
+    let sent = if cancel {
+        request_cancellation(task)
+        // The producer publishes the cancellation request before publishing
+        // this frame. The worker checks cancellation after acquiring frame data.
+        enqueue(staged.sender, CANCELLATION_FRAME_SEED, false)
+    } else { staged }
+    close_sender(sent.sender)
+    let completed = join(task)
+    let worker_valid = verify_worker(completed, cancel)
+    let output_valid = verify_output(receiver, cancel)
+    if sent.accepted == false { return 5 }
+    if worker_valid and output_valid { 0 } else { 6 }
+}
+
+function main() -> UInt8 effects { host_io, write_stdout } {
+    let normal = pipeline(false)
+    if normal != 0 { return normal }
+    let cancelled = pipeline(true)
+    if cancelled != 0 { return 10 + cancelled }
+    announce_success(&"parallel pipeline verified both frames, backpressure, and cancellation\n")
+    0
+}
+
+function announce_success(message: &Slice<UInt8>) -> () effects { read(message), write_stdout } {
+    let mutable at: UnsignedWord = 0
+    while at < message.len {
+        write_byte(message[at])
+        at = at + 1
+    }
+}

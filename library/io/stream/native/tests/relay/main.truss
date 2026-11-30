@@ -1,0 +1,214 @@
+record RelayState { first: UInt64, last: UInt64, delivered: UInt64 }
+enum RelayEvent { Advanced, Ended, Retry, Blocked, RelayFailed }
+
+function report(outcome: N.NativeTransfer) -> S.Transfer imports N = NativeStream, S = Stream {
+    match outcome {
+        NativeProgress(count) => S.report(Progress, count, 0),
+        NativeEnd => S.report(End, 0, 0),
+        NativeIdle => S.report(Idle, 0, 0),
+        NativeInterrupted => S.report(Interrupted, 0, 0),
+        NativeWouldBlock => S.report(WouldBlock, 0, 0),
+        NativeFailed(error) => S.report(Failed, 0, error),
+    }
+}
+
+function event(status: UInt8) -> RelayEvent {
+    if status == 0 { return Advanced }
+    if status == 1 { return Ended }
+    if status == 3 { return Retry }
+    if status == 4 { return Blocked }
+    RelayFailed
+}
+
+function receive_one(source: &N.Port, state: &mutable RelayState, data: &mutable Slice<UInt8>) -> RelayEvent
+    imports N = NativeStream, P = StreamPump effects { host_io, read(source), read(state), write(state), write(data) }
+{
+    let observed = report(N.read(source, data))
+    let received = P.receive(P.PumpWindow { first: state.first, last: state.last },
+        data.len, observed.status, observed.count, observed.error)
+    if received.accepted == false { return RelayFailed }
+    state.first = received.next.first
+    state.last = received.next.last
+    event(observed.status)
+}
+
+function send_one(sink: &N.Port, state: &mutable RelayState, data: &Slice<UInt8>) -> RelayEvent
+    imports N = NativeStream, P = StreamPump effects { host_io, read(sink), read(state), write(state), read(data) }
+{
+    if state.first >= state.last or state.last > data.len { return RelayFailed }
+    let observed = report(N.write(sink, &data[state.first..state.last]))
+    let sent = P.send(P.PumpWindow { first: state.first, last: state.last },
+        state.last, observed.status, observed.count, observed.error)
+    if sent.accepted == false { return RelayFailed }
+    if observed.count > 18446744073709551615 - state.delivered { return RelayFailed }
+    state.first = sent.next.first
+    state.last = sent.next.last
+    state.delivered = state.delivered + observed.count
+    event(observed.status)
+}
+
+function relay_once(source: &N.Port, sink: &N.Port, state: &mutable RelayState, data: &mutable Slice<UInt8>) -> RelayEvent
+    imports N = NativeStream effects { host_io, read(source), read(sink), read(state), write(state), read(data), write(data) }
+{
+    if state.first == state.last { return receive_one(source, state, data) }
+    send_one(sink, state, &data)
+}
+
+function relay_file(source: &N.Port, sink: &N.Port, expected: UInt64) -> UInt8
+    imports N = NativeStream effects { host_io, read(source), read(sink) }
+{
+    let mutable data: [UInt8; 5005] = [66; 5005]
+    let mutable state = RelayState { first: 0, last: 0, delivered: 0 }
+    let mutable attempts: UInt64 = 0
+    while attempts < 64 {
+        attempts = attempts + 1
+        match relay_once(source, sink, &mutable state, &mutable data) {
+            Advanced => {}, Retry => {},
+            Ended => { return if state.delivered == expected { 0 } else { 11 } },
+            Blocked => { return 12 }, RelayFailed => { return 13 },
+        }
+    }
+    14
+}
+
+function relay_pipe(source: &N.Port, sink: &N.Port, pipe: &mutable N.Port, expected: UInt64) -> UInt8
+    imports N = NativeStream effects { host_io, read(source), read(sink), read(pipe), write(pipe) }
+{
+    let mutable incoming: [UInt8; 5005] = [66; 5005]
+    let mutable outgoing: [UInt8; 5005] = [77; 5005]
+    let mutable upstream = RelayState { first: 0, last: 0, delivered: 0 }
+    let mutable downstream = RelayState { first: 0, last: 0, delivered: 0 }
+    if relay_once(&pipe, sink, &mutable downstream, &mutable outgoing) != RelayEvent.Blocked { return 21 }
+    if downstream.first != 0 or downstream.last != 0 or downstream.delivered != 0 or outgoing[0] != 77 { return 22 }
+    let mutable closed = false
+    let mutable attempts: UInt64 = 0
+    while attempts < 64 {
+        attempts = attempts + 1
+        if closed == false {
+            match relay_once(source, &pipe, &mutable upstream, &mutable incoming) {
+                Advanced => {}, Retry => {}, Blocked => {},
+                Ended => {
+                    if upstream.delivered != expected or N.close_writer(pipe) != 0 { return 23 }
+                    if N.writer_open(&pipe) or N.reader_open(&pipe) == false { return 24 }
+                    if N.close_writer(pipe) != 0 { return 25 }
+                    closed = true
+                },
+                RelayFailed => { return 26 },
+            };
+        }
+        match relay_once(&pipe, sink, &mutable downstream, &mutable outgoing) {
+            Advanced => {}, Retry => {}, Blocked => {},
+            Ended => { return if closed and downstream.delivered == expected { 0 } else { 27 } },
+            RelayFailed => { return 28 },
+        }
+    }
+    29
+}
+
+function with_pipe(source: &N.Port, sink: &N.Port, size: UInt64) -> UInt8
+    imports N = NativeStream effects { host_io, read(source), read(sink) }
+{
+    let mutable pipe = N.open_pipe()
+    let result: UInt8 = if N.open_error(&pipe) == 0 {
+        relay_pipe(source, sink, &mutable pipe, size)
+    } else { 31 }
+    let reader_closed = N.close_reader(&mutable pipe)
+    let retired = N.reader_open(&pipe) == false
+    let repeated = N.close_reader(&mutable pipe)
+    let closed = N.close(pipe)
+    if result != 0 { return result }
+    if reader_closed != 0 or repeated != 0 or closed != 0 or retired == false { 32 } else { 0 }
+}
+
+function reserve_name(template: &mutable Slice<UInt8>) -> Bool
+    imports F = Files effects { host_io, read(template), write(template) }
+{
+    let reserved = F.create_temporary(template)
+    let opened = F.open_error(&reserved) == 0
+    let closed = F.close(reserved)
+    if opened == false { return false }
+    F.remove(&template) and closed
+}
+
+function seed(path: &Slice<UInt8>, data: &Slice<UInt8>) -> UInt8
+    imports N = NativeStream effects { host_io, read(path), read(data) }
+{
+    let sink = N.create(path, 384)
+    let opened = N.open_error(&sink) == 0 and N.reader_open(&sink) == false
+    let mutable state = RelayState { first: 0, last: data.len, delivered: 0 }
+    let first = opened and send_one(&sink, &mutable state, data) == RelayEvent.Advanced and state.first == 4096
+    let tail = first and send_one(&sink, &mutable state, data) == RelayEvent.Advanced and state.delivered == data.len
+    let closed = N.close(sink)
+    if tail and closed == 0 { 0 } else { 33 }
+}
+
+function copy_paths(input: &Slice<UInt8>, output: &Slice<UInt8>, size: UInt64, piped: Bool) -> UInt8
+    imports N = NativeStream effects { host_io, read(input), read(output) }
+{
+    let source = N.open_read(input)
+    let sink = N.create(output, 384)
+    let result: UInt8 = if N.open_error(&source) != 0 or N.open_error(&sink) != 0
+        or N.writer_open(&source) or N.reader_open(&sink) {
+        34
+    } else if piped { with_pipe(&source, &sink, size) }
+        else { relay_file(&source, &sink, size) }
+    let source_closed = N.close(source)
+    let sink_closed = N.close(sink)
+    if result != 0 { return result }
+    if source_closed != 0 or sink_closed != 0 { 35 } else { 0 }
+}
+
+function bytes_match(file: &F.File, expected: &Slice<UInt8>) -> Bool
+    imports F = Files effects { host_io, read(file), read(expected) }
+{
+    let mutable data: [UInt8; 5003] = [0; 5003]
+    match F.read_all(file, &mutable data) {
+        Complete(count) => { if count != expected.len or count > data.len { return false } },
+        Limit => { return false }, ReadFailed(_) => { return false },
+    }
+    let mutable offset: UInt64 = 0
+    while offset < expected.len and offset < data.len {
+        if data[offset] != expected[offset] { return false }
+        offset = offset + 1
+    }
+    offset == expected.len
+}
+
+function matches(path: &Slice<UInt8>, payload: &Slice<UInt8>) -> Bool
+    imports F = Files effects { host_io, read(path), read(payload) }
+{
+    let file = F.open_read(path)
+    let ok = F.open_error(&file) == 0 and bytes_match(&file, payload)
+    F.close(file) and ok
+}
+
+function exercise(input: &Slice<UInt8>, ordinary: &Slice<UInt8>, via_pipe: &Slice<UInt8>) -> UInt8
+    effects { host_io, read(input), read(ordinary), read(via_pipe) }
+{
+    let mutable payload: [UInt8; 5003] = [65; 5003]
+    payload[0] = 0
+    payload[4095] = 254
+    payload[4096] = 255
+    payload[5002] = 0
+    let seeded = seed(input, &payload)
+    if seeded != 0 { return seeded }
+    let file_status = copy_paths(input, ordinary, payload.len, false)
+    if file_status != 0 { return file_status }
+    let pipe_status = copy_paths(input, via_pipe, payload.len, true)
+    if pipe_status != 0 { return pipe_status }
+    if matches(ordinary, &payload) and matches(via_pipe, &payload) { 0 } else { 36 }
+}
+
+function main() -> UInt8 imports F = Files effects { host_io } {
+    let mutable input = "/tmp/truss-stream-source-XXXXXX\0"
+    let mutable ordinary = "/tmp/truss-stream-file-XXXXXX\0"
+    let mutable via_pipe = "/tmp/truss-stream-pipe-XXXXXX\0"
+    if reserve_name(&mutable input) == false or reserve_name(&mutable ordinary) == false
+        or reserve_name(&mutable via_pipe) == false { return 1 }
+    let status = exercise(&input, &ordinary, &via_pipe)
+    let input_removed = F.remove(&input)
+    let file_removed = F.remove(&ordinary)
+    let pipe_removed = F.remove(&via_pipe)
+    if status != 0 { return status }
+    if input_removed and file_removed and pipe_removed { 0 } else { 2 }
+}

@@ -1,0 +1,295 @@
+// Copyright Bret Taylor
+
+const SIGNED_INTEGER_BASE: UnsignedWord = 128
+const NATIVE_NEGATE: UnsignedWord = 56
+const NATIVE_REINTERPRET: UnsignedWord = 57
+const NATIVE_WRAPPING_INTEGER: UnsignedWord = 58
+const NATIVE_CHECKED_INTEGER: UnsignedWord = 59
+const ARITHMETIC_OVERFLOW: UnsignedWord = 0
+const ARITHMETIC_DIVISION_BY_ZERO: UnsignedWord = 1
+const ARITHMETIC_CONVERSION_OUT_OF_RANGE: UnsignedWord = 2
+const INTEGER_WORD_MAX: UnsignedWord = 18446744073709551615
+
+const A64_SBFM: UnsignedWord = 2470445056
+const A64_SDIV: UnsignedWord = 2596277248
+const A64_SMULH: UnsignedWord = 2604694528
+const A64_ASRV: UnsignedWord = 2596284416
+const A64_CSEL: UnsignedWord = 2592079872
+const A64_ADDS_IMMEDIATE: UnsignedWord = 2969567232
+
+function integer_type(ty: UnsignedWord) -> Bool { native_width(ty) or signed_integer_type(ty) }
+
+function signed_integer_type(ty: UnsignedWord) -> Bool {
+    ty >= SIGNED_INTEGER_BASE and native_width(ty - SIGNED_INTEGER_BASE)
+}
+
+function integer_bits(ty: UnsignedWord) -> UnsignedWord {
+    if signed_integer_type(ty) { ty - SIGNED_INTEGER_BASE } else { ty }
+}
+
+function integer_sign_bit(bits: UnsignedWord) -> UnsignedWord {
+    if bits == 8 { return 128 }
+    if bits == 16 { return 32768 }
+    if bits == 32 { return 2147483648 }
+    9223372036854775808
+}
+
+function integer_mask(bits: UnsignedWord) -> UnsignedWord {
+    if bits == 8 { return 255 }
+    if bits == 16 { return 65535 }
+    if bits == 32 { return 4294967295 }
+    INTEGER_WORD_MAX
+}
+
+function integer_operation_arity(operation: UnsignedWord) -> UnsignedWord {
+    if operation == 36 or operation == NATIVE_NEGATE { return 1 }
+    2
+}
+
+function valid_integer_intrinsic(mode: UnsignedWord, operation: UnsignedWord, ty: UnsignedWord, source: UnsignedWord)
+    -> Bool
+{
+    if native_width(integer_bits(ty)) == false { return false }
+    if operation == 36 {
+        return mode == NATIVE_CHECKED_INTEGER and native_width(integer_bits(source))
+    }
+    if source != 0 { return false }
+    operation == NATIVE_NEGATE or (operation >= 20
+            and operation <= (if mode == NATIVE_WRAPPING_INTEGER { 22 } else { 24 }))
+}
+
+function a64_sign_extend(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    destination: UnsignedWord, source: UnsignedWord, bits: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    if bits < 64 { a64_write(code, state, a64_immediate(A64_SBFM, destination, source, bits - 1)) }
+}
+
+function a64_checked_signed_range(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, bits: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    if bits < 64 {
+        let sign = integer_sign_bit(bits)
+        a64_move_immediate(code, state, 10, INTEGER_WORD_MAX - sign + 1)
+        a64_write(code, state, a64_three_registers(A64_SUBS, 31, 0, 10))
+        a64_check(code, state, 10)
+        a64_move_immediate(code, state, 10, sign - 1)
+        a64_write(code, state, a64_three_registers(A64_SUBS, 31, 0, 10))
+        a64_check(code, state, 13)
+    }
+}
+
+function a64_canonical_integer(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, bits: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    if bits < 64 { a64_write(code, state, a64_immediate(A64_AND_LOW, 0, 0, bits - 1)) }
+}
+
+function a64_signed_select(
+    destination: UnsignedWord, yes: UnsignedWord, no: UnsignedWord, condition: UnsignedWord,
+) -> UnsignedWord {
+    a64_three_registers(A64_CSEL, destination, yes, no) + 4096 * condition
+}
+
+// x9 is the signed dividend and x0 the signed divisor. Correct the
+// truncating remainder and quotient together using wrapping machine words.
+function a64_signed_divide(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    operation: UnsignedWord, bits: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_write(code, state, A64_CBNZ + 64)
+    a64_write(code, state, A64_BRANCH)
+    if operation == 23 and bits == 64 {
+        a64_move_immediate(code, state, 10, integer_sign_bit(64))
+        a64_write(code, state, a64_three_registers(A64_SUBS, 31, 9, 10))
+        a64_write(code, state, A64_CONDITIONAL + 128 + 1) // Skip the overflow guard unless left == Int64.min.
+        a64_write(code, state, a64_immediate(A64_ADDS_IMMEDIATE, 31, 0, 1))
+        a64_write(code, state, A64_CONDITIONAL + 64 + 1)
+        a64_write(code, state, A64_BRANCH)
+    }
+    a64_write(code, state, a64_three_registers(A64_SDIV, 2, 9, 0))
+    a64_write(code, state, a64_three_registers(A64_MSUB, 3, 2, 0) + 1024 * 9)
+    a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE, 31, 0, 0))
+    if operation == 23 {
+        a64_write(code, state, a64_immediate(A64_ADD_IMMEDIATE, 4, 2, 1))
+        a64_write(code, state, a64_immediate(A64_SUB_IMMEDIATE, 5, 2, 1))
+        a64_write(code, state, a64_signed_select(4, 4, 5, 11))
+    } else {
+        a64_write(code, state, a64_three_registers(A64_SUB, 4, 31, 0))
+        a64_write(code, state, a64_signed_select(4, 4, 0, 11))
+        a64_write(code, state, a64_three_registers(A64_ADD, 4, 3, 4))
+    };
+    a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE, 31, 3, 0))
+    a64_write(code, state, a64_signed_select(0, 4, if operation == 23 { 2 } else { 3 }, 11))
+}
+
+function a64_signed_arithmetic(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    operation: UnsignedWord, bits: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_pop(code, state, 0)
+    a64_sign_extend(code, state, 0, 0, bits)
+    if operation != NATIVE_NEGATE {
+        a64_pop(code, state, 9)
+        a64_sign_extend(code, state, 9, 9, bits)
+    }
+    if operation == 20 or operation == 21 or operation == NATIVE_NEGATE {
+        let opcode = if operation == 20 { A64_ADDS } else { A64_SUBS }
+        let left = if operation == NATIVE_NEGATE { 31 } else { 9 }
+        a64_write(code, state, a64_three_registers(opcode, 0, left, 0))
+        if bits == 64 { a64_check(code, state, 7) }
+    } else if operation == 22 {
+        if bits == 64 { a64_write(code, state, a64_three_registers(A64_SMULH, 10, 9, 0)) }
+        a64_write(code, state, a64_three_registers(A64_MUL, 0, 9, 0))
+        if bits == 64 {
+            a64_write(code, state, a64_immediate(A64_SBFM + 65536 * 63, 11, 0, 63))
+            a64_write(code, state, a64_three_registers(A64_SUBS, 31, 11, 10))
+            a64_check(code, state, 0)
+        }
+    } else { a64_signed_divide(code, state, operation, bits) };
+    a64_checked_signed_range(code, state, bits)
+    a64_canonical_integer(code, state, bits)
+    a64_push(code, state, 0)
+}
+
+function a64_signed_conversion(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, target: UnsignedWord, source: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_pop(code, state, 0)
+    let signed_source = signed_integer_type(source)
+    let signed_target = signed_integer_type(target)
+    let width = integer_bits(target)
+    if signed_source { a64_sign_extend(code, state, 0, 0, integer_bits(source)) }
+    if signed_source != signed_target {
+        // Changing signedness never changes the mathematical value.
+        a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE, 31, 0, 0))
+        a64_check(code, state, 5)
+    }
+    if signed_target { a64_checked_signed_range(code, state, width) }
+    else { a64_fit(code, state, width) };
+    a64_canonical_integer(code, state, width)
+    a64_push(code, state, 0)
+}
+
+function a64_wrapping_registers(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    operation: UnsignedWord, bits: UnsignedWord,
+    destination: UnsignedWord, left: UnsignedWord, right: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    if bits == 32 and operation != 22 {
+        // W arithmetic wraps at 32 bits and clears the upper half of the destination.
+        let opcode = if operation == 20 { A64_ADD_W } else { A64_SUB_W }
+        a64_write(code, state, a64_three_registers(opcode, destination, left, right))
+    } else {
+        let opcode = if operation == 20 { A64_ADD } else if operation == 22 { A64_MUL } else { A64_SUB }
+        a64_write(code, state, a64_three_registers(opcode, destination, left, right))
+        if bits < 64 {
+            a64_write(code, state, a64_immediate(A64_AND_LOW, destination, destination, bits - 1))
+        }
+    };
+}
+
+function a64_wrapping_integer(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    operation: UnsignedWord, ty: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_pop(code, state, 0)
+    if operation != NATIVE_NEGATE { a64_pop(code, state, 9) }
+    let left = if operation == NATIVE_NEGATE { 31 } else { 9 }
+    a64_wrapping_registers(code, state, operation, integer_bits(ty), 0, left, 0)
+    a64_push(code, state, 0)
+}
+
+function a64_signed_trapping_integer(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    operation: UnsignedWord, ty: UnsignedWord, source: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    if operation == 36 { a64_signed_conversion(code, state, ty, source) }
+    else if signed_integer_type(ty) { a64_signed_arithmetic(code, state, operation, integer_bits(ty)) }
+    else if operation == NATIVE_NEGATE {
+        a64_pop(code, state, 0)
+        a64_write(code, state, a64_immediate(A64_SUBS_IMMEDIATE, 31, 0, 0))
+        a64_check(code, state, 0)
+        a64_push(code, state, 0)
+    } else { a64_arithmetic(code, state, operation, ty) };
+}
+
+function a64_arithmetic_failure(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, reason: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    a64_move_immediate(code, state, 1, 1)
+    a64_move_immediate(code, state, 0, reason)
+    a64_push(code, state, 1)
+    a64_push(code, state, 0)
+}
+
+// Trapping operations leave their result in x0 before the final push.
+// Their trap placeholders are rewritten to typed error returns. Every
+// guard runs after taking all operands, so both paths balance the stack.
+function a64_checked_integer(
+    code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    operation: UnsignedWord, ty: UnsignedWord, source: UnsignedWord,
+) -> () effects { write(code), read(state), write(state) } {
+    let mutable body: [UnsignedWord; 64] = [0; 64]
+    let mutable plan = a64_encoder(false)
+    a64_signed_trapping_integer(&mutable body, &mutable plan, operation, ty, source)
+    if plan.exhausted or plan.position == 0 or body[plan.position - 1] != A64_PUSH {
+        state.exhausted = true
+        return
+    }
+    let finish = plan.position - 1
+    let typed_failure = finish + 4
+    let division_failure = typed_failure + 5
+    let mutable zero_guard = operation == 23 or operation == 24
+    let mutable at: UnsignedWord = 0
+    while at < finish {
+        let opcode = body[at]
+        if opcode == A64_BRANCH {
+            let destination = if zero_guard { division_failure } else { typed_failure }
+            a64_write(code, state, A64_CONDITIONAL + 32 * (destination - at) + 14)
+            zero_guard = false
+        } else { a64_write(code, state, opcode) };
+        at = at + 1
+    }
+    a64_move_immediate(code, state, 1, 0)
+    a64_push(code, state, 1)
+    a64_push(code, state, 0)
+    a64_write(code, state, A64_CONDITIONAL + 32 * 10 + 14)
+    let reason = if operation == 36 { ARITHMETIC_CONVERSION_OUT_OF_RANGE } else { ARITHMETIC_OVERFLOW }
+    a64_arithmetic_failure(code, state, reason)
+    a64_write(code, state, A64_CONDITIONAL + 32 * 5 + 14)
+    a64_arithmetic_failure(code, state, ARITHMETIC_DIVISION_BY_ZERO)
+}
+
+// Reuse the binary lowering for signed operations in the assembly diagnostic.
+// Branch placeholders refer to the same trap as the ordinary text emitter.
+function emit_signed_instruction(
+    operation: UnsignedWord, first: UnsignedWord, second: UnsignedWord, third: UnsignedWord,
+)
+    -> () effects { write_stdout }
+{
+    let mutable code: [UnsignedWord; 64] = [0; 64]
+    let mutable encoder = a64_encoder(false)
+    if operation >= 30 and operation <= 35 { a64_compare(&mutable code, &mutable encoder, operation, first) }
+    else if operation == 36 { a64_signed_conversion(&mutable code, &mutable encoder, first, second) }
+    else if operation == NATIVE_CHECKED_INTEGER { a64_checked_integer(&mutable code, &mutable encoder, first, second, third) }
+    else if operation == NATIVE_WRAPPING_INTEGER { a64_wrapping_integer(&mutable code, &mutable encoder, first, second) }
+    else if native_bit_operation(operation) { a64_bit_operation(&mutable code, &mutable encoder, operation, first) }
+    else { a64_signed_arithmetic(&mutable code, &mutable encoder, operation, integer_bits(first)) };
+    emit_encoded_instructions(&code, encoder.position)
+}
+
+function emit_encoded_instructions(code: &Slice<UnsignedWord>, end: UnsignedWord)
+    -> () effects { read(code), write_stdout }
+{
+    let mutable at: UnsignedWord = 0
+    while at < end {
+        if code[at] == A64_BRANCH { emit_assembly_text(&"    b Ltruss_compiled_trap\n") }
+        else {
+            emit_assembly_text(&"    .long ")
+            emit_assembly_number(code[at])
+            write_byte(10)
+        };
+        at = at + 1
+    }
+}

@@ -1,0 +1,227 @@
+implementation InlinePostgresExchange of PostgresExchange {
+    const ERROR_ENVELOPE_VALID: UInt8 = 0
+    const ERROR_ENVELOPE_MALFORMED: UInt8 = 1
+    const ERROR_ENVELOPE_LIMIT: UInt8 = 2
+
+    function begin() -> ExchangeState {
+        ExchangeState { phase: EXCHANGE_AWAIT_PARSE, rows: 0, columns: 0,
+            disposition: ExchangeDisposition.PendingDisposition, transaction: ExchangeTransaction.UnknownTransaction }
+    }
+
+    private function move(prior: &ExchangeState, phase: UInt8,
+        disposition: ExchangeDisposition, transaction: ExchangeTransaction) -> ExchangeState effects { read(prior) }
+        ensures result.phase == phase and result.rows == prior.rows and result.columns == prior.columns
+        terminates
+    {
+        ExchangeState { phase: phase, rows: prior.rows, columns: prior.columns,
+            disposition: disposition, transaction: transaction }
+    }
+
+    private function stopped(prior: &ExchangeState) -> ExchangeState effects { read(prior) }
+        ensures result.phase == EXCHANGE_FAILED and result.rows == prior.rows and result.columns == prior.columns
+        terminates
+    {
+        move(prior, EXCHANGE_FAILED, prior.disposition, prior.transaction)
+    }
+
+    private function check_error(payload: &Slice<UInt8>, limit: UnsignedWord) -> UInt8
+        imports M = PostgresMessages effects { read(payload) }
+        terminates
+    {
+        let mutable at: UnsignedWord = 0
+        while at < payload.len
+            invariant at <= payload.len
+            decreases payload.len - at
+        {
+            match M.error_field(payload, at, limit) {
+                ErrorEnd => { return ERROR_ENVELOPE_VALID },
+                ErrorMalformed => { return ERROR_ENVELOPE_MALFORMED },
+                ErrorValueLimit => { return ERROR_ENVELOPE_LIMIT },
+                ErrorField(field) => { at = field.next },
+            }
+        }
+        ERROR_ENVELOPE_MALFORMED
+    }
+
+    private function command_tag(payload: &Slice<UInt8>) -> Bool imports B = Bytes effects { read(payload) } terminates {
+        if payload.len < 2 { return false }
+        match B.find_byte(payload, 0) {
+            Some(end) => end != 0 and end + 1 == payload.len,
+            None => false,
+        }
+    }
+
+    private function receive_error(prior: &ExchangeState, payload: &Slice<UInt8>, limit: UnsignedWord) -> ExchangeStep
+        effects { read(prior), read(payload) }
+        ensures result.state.rows == prior.rows and result.state.columns == prior.columns
+            and result.state.phase != EXCHANGE_COMPLETE
+        terminates
+    {
+        if prior.phase >= EXCHANGE_AWAIT_ERROR_READY {
+            return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+        }
+        let envelope = check_error(payload, limit)
+        if envelope == ERROR_ENVELOPE_LIMIT {
+            return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeBudgetExceeded }
+        }
+        if envelope != ERROR_ENVELOPE_VALID {
+            return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+        }
+        let recovery = move(prior, EXCHANGE_AWAIT_ERROR_READY, ExchangeDisposition.ErrorDisposition,
+            ExchangeTransaction.UnknownTransaction)
+        return ExchangeStep { state: recovery, event: ExchangeEvent.ExchangeErrorResponse }
+    }
+
+    private function receive_ready(prior: &ExchangeState, payload: &Slice<UInt8>) -> ExchangeStep
+        imports M = PostgresMessages effects { read(prior), read(payload) }
+        ensures result.state.rows == prior.rows and result.state.columns == prior.columns
+            and (if result.state.phase == EXCHANGE_COMPLETE {
+                prior.phase == EXCHANGE_AWAIT_READY or prior.phase == EXCHANGE_AWAIT_ERROR_READY
+            } else { true })
+        terminates
+    {
+        if prior.phase != EXCHANGE_AWAIT_READY and prior.phase != EXCHANGE_AWAIT_ERROR_READY {
+            return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+        }
+        let transaction = match M.ready_status(payload) {
+            ReadyIdle => ExchangeTransaction.IdleTransaction,
+            ReadyInTransaction => ExchangeTransaction.OpenTransaction,
+            ReadyFailedTransaction => ExchangeTransaction.FailedTransaction,
+            InvalidReadyStatus => {
+                return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+            },
+        }
+        let ready = move(prior, EXCHANGE_COMPLETE, prior.disposition, transaction)
+        return ExchangeStep { state: ready, event: ExchangeEvent.ExchangeReadyForQuery }
+    }
+
+    private function receive_description(prior: &ExchangeState, payload: &Slice<UInt8>, limits: &ExchangeLimits) -> ExchangeStep
+        imports D = PostgresDescription effects { read(prior), read(payload), read(limits) }
+        requires prior.columns <= limits.max_columns
+        ensures result.state.rows == prior.rows and result.state.columns <= limits.max_columns
+            and result.state.phase != EXCHANGE_COMPLETE
+        terminates
+    {
+        if prior.phase != EXCHANGE_AWAIT_DESCRIPTION {
+            return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+        }
+        let columns = match D.inspect_row(payload, limits.max_columns, limits.max_name) {
+            RowDescriptionReady(count) => count,
+            MalformedRowDescription => {
+                return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+            },
+            RowDescriptionFieldLimit => {
+                return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeBudgetExceeded }
+            },
+            RowDescriptionNameLimit => {
+                return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeBudgetExceeded }
+            },
+        }
+        return ExchangeStep { state: ExchangeState { phase: EXCHANGE_READING_ROWS, rows: prior.rows,
+            columns: columns, disposition: ExchangeDisposition.PendingDisposition,
+            transaction: ExchangeTransaction.UnknownTransaction }, event: ExchangeEvent.ExchangeRowDescription }
+    }
+
+    private function receive_row(prior: &ExchangeState, payload: &Slice<UInt8>, limits: &ExchangeLimits) -> ExchangeStep
+        imports M = PostgresMessages effects { read(prior), read(payload), read(limits) }
+        requires prior.rows <= limits.max_rows
+        ensures prior.rows <= result.state.rows and result.state.rows <= limits.max_rows
+            and to_natural(result.state.rows) <= to_natural(prior.rows) + 1
+            and result.state.columns == prior.columns and result.state.phase != EXCHANGE_COMPLETE
+        terminates
+    {
+        if prior.phase != EXCHANGE_READING_ROWS {
+            return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+        }
+        if prior.rows >= limits.max_rows {
+            return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeBudgetExceeded }
+        }
+        match M.validate_row(payload, prior.columns, limits.max_value) {
+            RowComplete(extent) => {
+                if extent.columns != prior.columns {
+                    return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+                }
+            },
+            RowBytesExceedLimit => {
+                return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeBudgetExceeded }
+            },
+            RowColumnsExceedLimit => {
+                return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+            },
+            MalformedRow => {
+                return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+            },
+        }
+        return ExchangeStep { state: ExchangeState { phase: EXCHANGE_READING_ROWS, rows: prior.rows + 1,
+            columns: prior.columns, disposition: ExchangeDisposition.PendingDisposition,
+            transaction: ExchangeTransaction.UnknownTransaction }, event: ExchangeEvent.ExchangeDataRow }
+    }
+
+    private function receive_control(prior: &ExchangeState, kind: UInt8, payload: &Slice<UInt8>) -> ExchangeStep
+        effects { read(prior), read(payload) }
+        ensures result.state.rows == prior.rows and result.state.columns == prior.columns
+            and result.state.phase != EXCHANGE_COMPLETE
+        terminates
+    {
+        if kind == '1' {
+            if prior.phase != EXCHANGE_AWAIT_PARSE or payload.len != 0 {
+                return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+            }
+            let awaiting_bind = move(prior, EXCHANGE_AWAIT_BIND, ExchangeDisposition.PendingDisposition,
+                ExchangeTransaction.UnknownTransaction)
+            return ExchangeStep { state: awaiting_bind, event: ExchangeEvent.ExchangeParseComplete }
+        }
+
+        if kind == '2' {
+            if prior.phase != EXCHANGE_AWAIT_BIND or payload.len != 0 {
+                return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+            }
+            let awaiting_description = move(prior, EXCHANGE_AWAIT_DESCRIPTION, ExchangeDisposition.PendingDisposition,
+                ExchangeTransaction.UnknownTransaction)
+            return ExchangeStep { state: awaiting_description, event: ExchangeEvent.ExchangeBindComplete }
+        }
+
+        if kind == 'n' {
+            if prior.phase != EXCHANGE_AWAIT_DESCRIPTION or payload.len != 0 {
+                return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+            }
+            let command = move(prior, EXCHANGE_READING_COMMAND, ExchangeDisposition.PendingDisposition,
+                ExchangeTransaction.UnknownTransaction)
+            return ExchangeStep { state: command, event: ExchangeEvent.ExchangeNoData }
+        }
+
+        if kind == 's' {
+            if prior.phase != EXCHANGE_READING_ROWS or payload.len != 0 or prior.rows == 0 {
+                return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+            }
+            let suspended = move(prior, EXCHANGE_AWAIT_READY, ExchangeDisposition.SuspendedDisposition,
+                ExchangeTransaction.UnknownTransaction)
+            return ExchangeStep { state: suspended, event: ExchangeEvent.ExchangePortalSuspended }
+        }
+
+        if kind == 'I' {
+            if prior.phase != EXCHANGE_READING_COMMAND or payload.len != 0 {
+                return ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+            }
+            let empty = move(prior, EXCHANGE_AWAIT_READY, ExchangeDisposition.EmptyDisposition,
+                ExchangeTransaction.UnknownTransaction)
+            return ExchangeStep { state: empty, event: ExchangeEvent.ExchangeEmptyQuery }
+        }
+
+        if kind == 'C' and (prior.phase == EXCHANGE_READING_ROWS or prior.phase == EXCHANGE_READING_COMMAND)
+            and command_tag(payload) {
+            let command_done = move(prior, EXCHANGE_AWAIT_READY, ExchangeDisposition.CommandDisposition,
+                ExchangeTransaction.UnknownTransaction)
+            return ExchangeStep { state: command_done, event: ExchangeEvent.ExchangeCommandComplete }
+        }
+        ExchangeStep { state: stopped(prior), event: ExchangeEvent.ExchangeRejected }
+    }
+
+    function advance(prior: &ExchangeState, kind: UInt8, payload: &Slice<UInt8>, limits: &ExchangeLimits) -> ExchangeStep {
+        if kind == 'E' { return receive_error(prior, payload, limits.max_error_value) }
+        if kind == 'Z' { return receive_ready(prior, payload) }
+        if kind == 'T' { return receive_description(prior, payload, limits) }
+        if kind == 'D' { return receive_row(prior, payload, limits) }
+        receive_control(prior, kind, payload)
+    }
+}

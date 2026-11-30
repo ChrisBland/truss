@@ -1,0 +1,127 @@
+const OPEN: UInt8 = 0
+const ESCAPED: UInt8 = 1
+const CLOSED: UInt8 = 2
+
+function open_quote_byte(byte: UInt8) -> UInt8
+    ensures if byte == '"' { result == CLOSED } else {
+        if byte == '\\' { result == ESCAPED } else { result == OPEN }
+    }
+    terminates
+{
+    if byte == '"' { return CLOSED }
+    if byte == '\\' { return ESCAPED }
+    OPEN
+}
+
+function escaped_quote_byte(mode: UInt8, byte: UInt8) -> UInt8
+    requires mode == ESCAPED
+    ensures result == OPEN
+    terminates
+{
+    OPEN
+}
+
+function prove_quoted_bytewise(input: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord)
+    -> UnsignedWord effects { read(input) }
+    requires start < end and end <= input.len
+    ensures if result == 0 { true } else {
+        start < result and result <= end and input[result - 1] == '"'
+            and same_bytes(input, result, old(input), result, input.len - result)
+    }
+    terminates
+{
+    let mutable at = start + 1
+    while at < end
+        invariant start < at and at <= end
+        decreases to_natural(end) - to_natural(at)
+    {
+        if input[at] == '"' {
+            let mode = open_quote_byte(input[at])
+            proof { assert mode == CLOSED }
+            return at + 1
+        }
+        if input[at] == '\\' {
+            let mode = open_quote_byte(input[at])
+            proof { assert mode == ESCAPED }
+            if end - at < 2 {
+                proof { assert at + 1 == end }
+                return 0
+            }
+            let first = at + 1
+            let after = escaped_quote_byte(mode, input[first])
+            let model_next = first + 1
+            proof { assert after == OPEN }
+            at = at + 2
+            proof { assert at == model_next }
+        } else {
+            let mode = open_quote_byte(input[at])
+            let model_next = at + 1
+            proof { assert mode == OPEN }
+            at = at + 1
+            proof { assert at == model_next }
+        };
+    }
+    0
+}
+
+function observe(input: &Slice<UInt8>, expected: UnsignedWord) -> Bool effects { read(input) } {
+    if input.len == 0 { return false }
+    prove_quoted_bytewise(input, 0, input.len) == expected
+}
+
+function read_head(input: &Slice<UInt8>) -> C.ClientResponse imports C = HttpClient effects { read(input) } {
+    let mutable head: [UInt8; 64] = [0; 64]
+    let mutable cursor = C.begin_head()
+    let received = C.append_head(&mutable head[0..64], &mutable cursor, input)
+    C.parse_response(&head[0..received.consumed], ClientGet)
+}
+
+const BODY_SIZE: UInt8 = 3
+const BODY_CHUNK: UInt8 = 4
+const BODY_INVALID: UInt8 = 9
+
+function check_offer(wire: &Slice<UInt8>, end: UnsignedWord, cut: UnsignedWord, valid: Bool) -> Bool
+    imports C = HttpClient effects { read(wire) }
+{
+    if cut > wire.len or end >= wire.len or end >= 64 { return false }
+    let response = read_head(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let mutable cursor = C.begin_body(response, 2, 64)
+    let mutable line: [UInt8; 64] = [165; 64]
+    let expected: C.ClientBodyStatus = if valid { ClientBodyProgress } else { ClientBodyMalformed }
+    let first = C.step_body(&mutable cursor, &mutable line[0..64], &wire[0..cut], false)
+    if first.payload != 0 or first.consumed > end { return false }
+    if cut < end {
+        if first.consumed != cut or cursor.phase != BODY_SIZE or cursor.line_used != cut { return false }
+        if cut == 0 {
+            if first.status != ClientBodyWaiting { return false }
+        } else if first.status != ClientBodyProgress { return false };
+        let second = C.step_body(&mutable cursor, &mutable line[0..64], &wire[cut..wire.len], false)
+        if second.payload != 0 or second.consumed != end - cut or second.status != expected { return false }
+    } else if first.consumed != end or first.status != expected { return false };
+    let phase = if valid { BODY_CHUNK } else { BODY_INVALID }
+    let remaining: UnsignedWord = if valid { 2 } else { 0 }
+    cursor.phase == phase and cursor.remaining == remaining and cursor.body_left == 2
+        and cursor.framing_left == 64 - end and cursor.line_used == 0 and cursor.line_match == 0
+        and wire[end] == 'n'
+}
+
+function check_cuts(wire: &Slice<UInt8>, valid: Bool) -> Bool effects { read(wire) } {
+    if wire.len < 5 or wire.len >= 64 { return false }
+    let end = wire.len - 4
+    let mutable cut: UnsignedWord = 0
+    while cut <= wire.len {
+        if check_offer(wire, end, cut, valid) == false { return false }
+        cut = cut + 1
+    }
+    true
+}
+
+function main() -> UInt8 {
+    if observe(&"\"a\\\"part;\\;b\\\\c\";flag", 16) == false { return 1 }
+    if observe(&"\"a\\\"b\\", 0) == false { return 2 }
+    if observe(&"\"a\\\"", 0) == false { return 3 }
+    if check_cuts(&"2;x=\"a\\\"part;\\;b\\\\c\";flag=yes\r\nnext", true) == false { return 4 }
+    if check_cuts(&"2;x=\"a\\\"b\\\r\nnext", false) == false { return 5 }
+    if check_cuts(&"2;x=\"a\\\"\r\nnext", false) == false { return 6 }
+    0
+}

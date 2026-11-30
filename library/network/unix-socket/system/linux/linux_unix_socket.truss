@@ -1,0 +1,489 @@
+implementation LinuxUnixSocket of UnixSocket {
+    const INVALID: UInt32 = 4294967295
+    const GENERATION_LIMIT: UnsignedWord = 18446744073709551615
+    const DESCRIPTOR_LIMIT: UInt32 = 2147483648
+    const WORD_LIMIT: UnsignedWord = 9223372036854775808
+    const ADDRESS_BYTES: UnsignedWord = 106
+    const MAX_PATH: UnsignedWord = 103
+    const CHUNK_BYTES: UnsignedWord = 4096
+    const EINTR: UInt32 = 4
+    const EBADF: UInt32 = 9
+    const EAGAIN: UInt32 = 11
+    const EINPROGRESS: UInt32 = 115
+    const EALREADY: UInt32 = 114
+    const ECONNABORTED: UInt32 = 103
+    const POLLIN: UInt16 = 1
+    const POLLOUT: UInt16 = 4
+    const POLLNVAL: UInt32 = 32
+    const NANOS_PER_MILLISECOND: UnsignedWord = 1000000
+
+    representation Listener { descriptor: UInt32, status: UnixOpen }
+    representation Stream { descriptor: UInt32, status: UnixOpen }
+
+    representation Reactor {
+        listener: UInt32, status: UnixOpen,
+        first_fd: UInt32, first_generation: UnsignedWord, first_interest: UInt16,
+        second_fd: UInt32, second_generation: UnsignedWord, second_interest: UInt16,
+    }
+
+    private record OpenSocket { descriptor: UInt32, status: UnixOpen }
+
+    external function socket() -> UInt32 effects { host_io } = "linux_unix_socket";
+    external function native_bind(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "bind_unix";
+    external function native_connect(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "connect_unix";
+    external function native_listen(fd: UInt32, backlog: UInt32) -> UInt32 effects { host_io } = "listen";
+    external function native_accept(fd: UInt32) -> UInt32 effects { host_io } = "accept";
+    external function pending_error(fd: UInt32, output: &mutable Slice<UInt8>) -> UInt32
+        effects { host_io, write(output) } = "socket_pending_error";
+    external function wait_batch(rows: &mutable Slice<UInt8>, milliseconds: UInt32) -> UInt32
+        effects { host_io, read(rows), write(rows) } = "linux_poll_batch";
+    external function poll_socket(fd: UInt32, events: UInt16, milliseconds: UInt32) -> UInt32
+        effects { host_io } = "socket_poll";
+    external function receive_bytes(fd: UInt32, output: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { host_io, write(output) } = "recv";
+    external function send_bytes(fd: UInt32, input: &Slice<UInt8>) -> UnsignedWord
+        effects { host_io, read(input) } = "send_no_signal";
+    external function stop_sending(fd: UInt32) -> UInt32 effects { host_io } = "socket_shutdown_write";
+    external function close_fd(fd: UInt32) -> UInt32 effects { host_io } = "close";
+
+    private function socket_error(raw: UInt32) -> UInt32 terminates {
+        let distance = INVALID - raw
+        if distance < 4095 { distance + 1 } else { INVALID }
+    }
+
+    private function encode_path(path: &Slice<UInt8>, address: &mutable Slice<UInt8>) -> Bool
+        effects { read(path), write(address) }
+        requires address.len == ADDRESS_BYTES
+        terminates
+    {
+        if path.len == 0 or path.len > MAX_PATH or path[0] != '/' { return false }
+        address[0] = 1
+        address[1] = 0
+        let mutable i: UnsignedWord = 0
+        while i < path.len
+            invariant i <= path.len and path.len <= MAX_PATH and address.len == ADDRESS_BYTES
+            decreases path.len - i
+        {
+            let byte = path[i]
+            if byte == 0 { return false }
+            address[2 + i] = byte
+            i = i + 1
+        }
+        address[2 + i] = 0
+        true
+    }
+
+    private function opened(status: UnixOpen) -> Bool terminates {
+        match status {
+            UnixOpened => true,
+            UnixInvalidPath => false,
+            UnixOpenTimedOut => false,
+            UnixOpenFailed(_) => false,
+        }
+    }
+
+    private function failed_descriptor(status: UnixOpen) -> OpenSocket terminates {
+        OpenSocket { descriptor: INVALID, status: status }
+    }
+
+    private function prepare(fd: UInt32) -> OpenSocket effects { host_io } {
+        if fd >= DESCRIPTOR_LIMIT { return failed_descriptor(UnixOpenFailed(socket_error(fd))) }
+        OpenSocket { descriptor: fd, status: UnixOpened }
+    }
+
+    private function create_listener(path: &Slice<UInt8>) -> OpenSocket effects { host_io, read(path) } {
+        let mutable address: [UInt8; ADDRESS_BYTES] = [0; ADDRESS_BYTES]
+        if encode_path(path, &mutable address) == false { return failed_descriptor(UnixInvalidPath) }
+        let created = prepare(socket())
+        if created.descriptor >= DESCRIPTOR_LIMIT { return created }
+        let bound = native_bind(created.descriptor, &address)
+        let status = if bound == 0 { native_listen(created.descriptor, 32) } else { bound }
+        if status == 0 { return created }
+        let error = socket_error(status)
+        close_fd(created.descriptor);
+        failed_descriptor(UnixOpenFailed(error))
+    }
+
+    function listen(path: &Slice<UInt8>) -> Listener {
+        let result = create_listener(path)
+        Listener { descriptor: result.descriptor, status: result.status }
+    }
+
+    function listener_status(listener: &Listener) -> UnixOpen { listener.status }
+    function stream_status(stream: &Stream) -> UnixOpen { stream.status }
+
+    private function ready(fd: UInt32, events: UInt16, deadline: UnsignedWord) -> UnixOpen
+        imports C = Clock effects { host_io }
+    {
+        while true {
+            let now = match C.monotonic_nanoseconds() {
+                Reading(time) => time,
+                ClockUnavailable => { return UnixOpenFailed(INVALID) },
+            }
+            if now >= deadline { return UnixOpenTimedOut }
+            let remaining = deadline - now
+            let elapsed = (remaining - 1) / NANOS_PER_MILLISECOND
+            let wait: UInt32 = if elapsed >= 100 { 100 } else { UInt32(elapsed + 1) }
+            let polled = poll_socket(fd, events, wait)
+            if polled >= DESCRIPTOR_LIMIT {
+                let error = socket_error(polled)
+                if error != EINTR { return UnixOpenFailed(error) }
+            } else if polled != 0 {
+                if bitwise_and(polled, POLLNVAL) != 0 { return UnixOpenFailed(EBADF) }
+                return before_deadline(deadline)
+            }
+        }
+        UnixOpenFailed(INVALID)
+    }
+
+    private function before_deadline(deadline: UnsignedWord) -> UnixOpen
+        imports C = Clock effects { host_io }
+    {
+        match C.monotonic_nanoseconds() {
+            Reading(now) => if now < deadline { UnixOpened } else { UnixOpenTimedOut },
+            ClockUnavailable => UnixOpenFailed(INVALID),
+        }
+    }
+
+    private function socket_pending(fd: UInt32) -> UInt32 effects { host_io } {
+        let mutable bytes: [UInt8; 4] = [255; 4]
+        let status = pending_error(fd, &mutable bytes)
+        if status >= DESCRIPTOR_LIMIT { return socket_error(status) }
+        if status != 0 { return INVALID }
+        UInt32(bytes[0]) + UInt32(bytes[1]) * 256 + UInt32(bytes[2]) * 65536 + UInt32(bytes[3]) * 16777216
+    }
+
+    private function finish_connect(fd: UInt32, status: UInt32, deadline: UnsignedWord) -> UnixOpen effects { host_io } {
+        if status == 0 { return UnixOpened }
+        let error = socket_error(status)
+        if error != EINPROGRESS and error != EALREADY { return UnixOpenFailed(error) }
+        let waited = ready(fd, POLLOUT, deadline)
+        if opened(waited) == false { return waited }
+        let checked = socket_pending(fd)
+        if checked == 0 { UnixOpened } else { UnixOpenFailed(checked) }
+    }
+
+    private function create_connection(path: &Slice<UInt8>, deadline: UnsignedWord) -> OpenSocket
+        effects { host_io, read(path) }
+    {
+        let mutable address: [UInt8; ADDRESS_BYTES] = [0; ADDRESS_BYTES]
+        if encode_path(path, &mutable address) == false { return failed_descriptor(UnixInvalidPath) }
+        let initial = before_deadline(deadline)
+        if opened(initial) == false { return failed_descriptor(initial) }
+        let created = prepare(socket())
+        if created.descriptor >= DESCRIPTOR_LIMIT { return created }
+        let started = native_connect(created.descriptor, &address)
+        let status = finish_connect(created.descriptor, started, deadline)
+        if opened(status) { return created }
+        close_fd(created.descriptor);
+        failed_descriptor(status)
+    }
+
+    function connect_until(path: &Slice<UInt8>, deadline: UnsignedWord) -> Stream {
+        let created = create_connection(path, deadline)
+        Stream { descriptor: created.descriptor, status: created.status }
+    }
+
+    private function accept_connection(fd: UInt32, deadline: UnsignedWord) -> OpenSocket effects { host_io } {
+        while true {
+            let waiting = ready(fd, POLLIN, deadline)
+            if opened(waiting) == false { return failed_descriptor(waiting) }
+            let accepted = native_accept(fd)
+            if accepted < DESCRIPTOR_LIMIT { return prepare(accepted) }
+            let error = socket_error(accepted)
+            if error != EINTR and error != EAGAIN and error != ECONNABORTED {
+                return failed_descriptor(UnixOpenFailed(error))
+            }
+        }
+        failed_descriptor(UnixOpenFailed(INVALID))
+    }
+
+    function accept_until(listener: &Listener, deadline: UnsignedWord) -> Stream {
+        if listener.descriptor >= DESCRIPTOR_LIMIT {
+            return Stream { descriptor: INVALID, status: listener.status }
+        }
+        let accepted = accept_connection(listener.descriptor, deadline)
+        Stream { descriptor: accepted.descriptor, status: accepted.status }
+    }
+
+    private function transfer_status(status: UnixOpen) -> UnixTransfer
+        ensures match result {
+            UnixTransferred(_) => false,
+            UnixIdle => false,
+            UnixEnd => false,
+            UnixTimedOut => true,
+            UnixTransferFailed(_) => true,
+        }
+        terminates
+    {
+        match status {
+            UnixOpened => UnixTransferFailed(INVALID),
+            UnixInvalidPath => UnixTransferFailed(INVALID),
+            UnixOpenTimedOut => UnixTimedOut,
+            UnixOpenFailed(error) => UnixTransferFailed(error),
+        }
+    }
+
+    private function read_chunk(fd: UInt32, output: &mutable Slice<UInt8>, deadline: UnsignedWord)
+        -> UnixTransfer effects { host_io, write(output) }
+        ensures match result {
+            UnixTransferred(count) => count > 0 and count <= output.len,
+            UnixIdle => false,
+            UnixEnd => true,
+            UnixTimedOut => true,
+            UnixTransferFailed(_) => true,
+        }
+    {
+        while true {
+            let waiting = ready(fd, POLLIN, deadline)
+            if opened(waiting) == false { return transfer_status(waiting) }
+            let raw = receive_bytes(fd, output)
+            if raw < WORD_LIMIT {
+                if raw == 0 { return UnixEnd }
+                if raw > output.len { return UnixTransferFailed(INVALID) }
+                return UnixTransferred(raw)
+            }
+            let error = socket_error(UInt32(raw modulo 4294967296))
+            if error != EINTR and error != EAGAIN { return UnixTransferFailed(error) }
+        }
+        UnixTransferFailed(INVALID)
+    }
+
+    function receive_until(stream: &Stream, output: &mutable Slice<UInt8>, deadline: UnsignedWord)
+        -> UnixTransfer
+    {
+        if stream.descriptor >= DESCRIPTOR_LIMIT { return transfer_status(stream.status) }
+        receive_open(stream.descriptor, output, deadline)
+    }
+
+    private function receive_open(fd: UInt32, output: &mutable Slice<UInt8>, deadline: UnsignedWord)
+        -> UnixTransfer imports B = Bytes effects { host_io, write(output) }
+        ensures match result {
+            UnixTransferred(count) => count > 0 and count <= output.len and count <= 4096
+                and same_bytes(output, count, old(output), count, output.len - count),
+            UnixIdle => output.len == 0 and unchanged(output),
+            UnixEnd => output.len > 0 and unchanged(output),
+            UnixTimedOut => unchanged(output),
+            UnixTransferFailed(_) => unchanged(output),
+        }
+    {
+        if output.len == 0 { return UnixIdle }
+        let mutable scratch: [UInt8; CHUNK_BYTES] = [0; CHUNK_BYTES]
+        let offer = if output.len < scratch.len { output.len } else { scratch.len }
+        let result = read_chunk(fd, &mutable scratch[0..offer], deadline)
+        match result {
+            UnixTransferred(count) => {
+                proof { assert same_bytes(output, count, old(output), count, output.len - count) }
+                B.copy(&mutable output[0..count], 0, &scratch[0..count], 0, count);
+                UnixTransferred(count)
+            },
+            UnixIdle => UnixTransferFailed(INVALID),
+            UnixEnd => UnixEnd,
+            UnixTimedOut => UnixTimedOut,
+            UnixTransferFailed(error) => UnixTransferFailed(error),
+        }
+    }
+
+    function send_until(stream: &Stream, input: &Slice<UInt8>, deadline: UnsignedWord) -> UnixTransfer {
+        if stream.descriptor >= DESCRIPTOR_LIMIT { return transfer_status(stream.status) }
+        send_open(stream.descriptor, input, deadline)
+    }
+
+    private function send_open(fd: UInt32, input: &Slice<UInt8>, deadline: UnsignedWord)
+        -> UnixTransfer effects { host_io, read(input) }
+        ensures match result {
+            UnixTransferred(count) => count > 0 and count <= input.len,
+            UnixIdle => input.len == 0,
+            UnixEnd => false,
+            UnixTimedOut => true,
+            UnixTransferFailed(_) => true,
+        }
+    {
+        if input.len == 0 { return UnixIdle }
+        while true {
+            let waiting = ready(fd, POLLOUT, deadline)
+            if opened(waiting) == false { return transfer_status(waiting) }
+            let raw = send_bytes(fd, input)
+            if raw < WORD_LIMIT {
+                if raw == 0 or raw > input.len { return UnixTransferFailed(INVALID) }
+                return UnixTransferred(raw)
+            }
+            let error = socket_error(UInt32(raw modulo 4294967296))
+            if error != EINTR and error != EAGAIN { return UnixTransferFailed(error) }
+        }
+        UnixTransferFailed(INVALID)
+    }
+
+    function shutdown_write(stream: &Stream) -> Bool {
+        stream.descriptor < DESCRIPTOR_LIMIT and stop_sending(stream.descriptor) == 0
+    }
+
+    function close_listener(listener: Listener) -> Bool {
+        let closed = listener.descriptor >= DESCRIPTOR_LIMIT or close_fd(listener.descriptor) == 0
+        consume(listener);
+        closed
+    }
+
+    function close_stream(stream: Stream) -> Bool {
+        let closed = stream.descriptor >= DESCRIPTOR_LIMIT or close_fd(stream.descriptor) == 0
+        consume(stream);
+        closed
+    }
+
+    function reactor(listener: Listener) -> Reactor {
+        let fd = listener.descriptor
+        let status = listener.status
+        consume(listener);
+        Reactor { listener: fd, status: status,
+            first_fd: INVALID, first_generation: 0, first_interest: 0,
+            second_fd: INVALID, second_generation: 0, second_interest: 0 }
+    }
+
+    function reactor_status(reactor: &Reactor) -> UnixOpen { reactor.status }
+
+    private function free_slot(reactor: &Reactor) -> UInt8 effects { read(reactor) } terminates {
+        if reactor.first_fd == INVALID and reactor.first_generation < GENERATION_LIMIT { return 1 }
+        if reactor.second_fd == INVALID and reactor.second_generation < GENERATION_LIMIT { return 2 }
+        0
+    }
+
+    private function next_token(reactor: &Reactor) -> UnixPollToken
+        imports P = PollSlots effects { read(reactor) }
+    {
+        let index = free_slot(reactor)
+        if index == 0 { return UnixPollToken { slot: 0, generation: 0 } }
+        let generation = if index == 1 { reactor.first_generation } else { reactor.second_generation }
+        let mutable slot = P.PollSlot { index: UInt32(index), generation: generation, active: false }
+        let update = P.register(&mutable slot)
+        if update.accepted { UnixPollToken { slot: index, generation: update.token.generation } }
+        else { UnixPollToken { slot: 0, generation: 0 } }
+    }
+
+    private function install(reactor: &mutable Reactor, token: UnixPollToken, fd: UInt32) -> ()
+        effects { write(reactor) }
+    {
+        if token.slot == 1 {
+            reactor.first_fd = fd
+            reactor.first_generation = token.generation
+            reactor.first_interest = POLLIN
+        } else {
+            reactor.second_fd = fd
+            reactor.second_generation = token.generation
+            reactor.second_interest = POLLIN
+        }
+    }
+
+    function reactor_accept(reactor: &mutable Reactor, deadline: UnsignedWord) -> UnixAccept {
+        if reactor.listener >= DESCRIPTOR_LIMIT { return UnixAcceptFailed(reactor.status) }
+        let token = next_token(&reactor)
+        if token.slot == 0 { return UnixAcceptFull }
+        let accepted = accept_connection(reactor.listener, deadline)
+        if accepted.descriptor >= DESCRIPTOR_LIMIT { return UnixAcceptFailed(accepted.status) }
+        install(reactor, token, accepted.descriptor);
+        UnixRegistered(token)
+    }
+
+    private function token_fd(reactor: &Reactor, token: UnixPollToken) -> UInt32
+        imports P = PollSlots effects { read(reactor) } terminates
+    {
+        if token.slot != 1 and token.slot != 2 { return INVALID }
+        let fd = if token.slot == 1 { reactor.first_fd } else { reactor.second_fd }
+        let generation = if token.slot == 1 { reactor.first_generation } else { reactor.second_generation }
+        let slot = P.PollSlot { index: UInt32(token.slot), generation: generation, active: fd < DESCRIPTOR_LIMIT }
+        let key = P.PollToken { index: UInt32(token.slot), generation: token.generation }
+        if P.accepts(&slot, key) { fd } else { INVALID }
+    }
+
+    function reactor_accepts(reactor: &Reactor, token: UnixPollToken) -> Bool {
+        token_fd(reactor, token) < DESCRIPTOR_LIMIT
+    }
+
+    function reactor_interest(reactor: &mutable Reactor, token: UnixPollToken, readable: Bool, writable: Bool) -> Bool {
+        if token_fd(&reactor, token) >= DESCRIPTOR_LIMIT { return false }
+        let read_events: UInt16 = if readable { POLLIN } else { 0 }
+        let write_events: UInt16 = if writable { POLLOUT } else { 0 }
+        if token.slot == 1 { reactor.first_interest = read_events + write_events }
+        else { reactor.second_interest = read_events + write_events }
+        true
+    }
+
+    private function row(bytes: &mutable Slice<UInt8>, fd: UInt32, events: UInt16) -> ()
+        imports B = ByteOrder effects { write(bytes) } requires bytes.len == 8
+    {
+        B.write_little_32(&mutable bytes[0..4], if events == 0 { INVALID } else { fd })
+        B.write_little_16(&mutable bytes[4..6], events)
+        B.write_little_16(&mutable bytes[6..8], 0)
+    }
+
+    private function poll_flags(raw: UInt8) -> UInt8 terminates {
+        let readable: UInt8 = if bitwise_and(raw, 1) != 0 { 1 } else { 0 }
+        let writable: UInt8 = if bitwise_and(raw, 4) != 0 { 2 } else { 0 }
+        let hung_up: UInt8 = if bitwise_and(raw, 16) != 0 { 4 } else { 0 }
+        let errored: UInt8 = if bitwise_and(raw, 40) != 0 { 8 } else { 0 }
+        readable + writable + hung_up + errored
+    }
+
+    private function idle_batch(status: UnixPollStatus, error: UInt32) -> UnixReadyBatch {
+        UnixReadyBatch { status: status, error: error, listener: 0, first: 0, first_generation: 0,
+            second: 0, second_generation: 0 }
+    }
+
+    function reactor_wait(reactor: &Reactor, milliseconds: UInt32) -> UnixReadyBatch {
+        if reactor.listener >= DESCRIPTOR_LIMIT { return idle_batch(UnixPollFailed, EBADF) }
+        if milliseconds > 50 { return idle_batch(UnixPollFailed, 22) }
+        let mutable rows: [UInt8; 24] = [0; 24]
+        let watching_listener = free_slot(reactor) != 0
+        let first_interest = if reactor.first_fd < DESCRIPTOR_LIMIT { reactor.first_interest } else { 0 }
+        let second_interest = if reactor.second_fd < DESCRIPTOR_LIMIT { reactor.second_interest } else { 0 }
+        row(&mutable rows[0..8], reactor.listener, if watching_listener { POLLIN } else { 0 })
+        row(&mutable rows[8..16], reactor.first_fd, first_interest)
+        row(&mutable rows[16..24], reactor.second_fd, second_interest)
+        let count = wait_batch(&mutable rows, milliseconds)
+        if count == 0 { return idle_batch(UnixPollIdle, 0) }
+        if count >= DESCRIPTOR_LIMIT {
+            let code = socket_error(count)
+            return idle_batch(if code == EINTR { UnixPollInterrupted } else { UnixPollFailed }, code)
+        }
+        if count > 3 { return idle_batch(UnixPollFailed, INVALID) }
+        let first: UInt8 = if first_interest == 0 { 0 } else { poll_flags(rows[14]) }
+        let second: UInt8 = if second_interest == 0 { 0 } else { poll_flags(rows[22]) }
+        let listener: UInt8 = if watching_listener { poll_flags(rows[6]) } else { 0 }
+        UnixReadyBatch { status: UnixPollReady, error: 0, listener: listener,
+            first: first, first_generation: if first == 0 { 0 } else { reactor.first_generation },
+            second: second, second_generation: if second == 0 { 0 } else { reactor.second_generation } }
+    }
+
+    function reactor_receive(reactor: &Reactor, token: UnixPollToken, output: &mutable Slice<UInt8>,
+        deadline: UnsignedWord) -> UnixTransfer
+    {
+        let fd = token_fd(reactor, token)
+        if fd >= DESCRIPTOR_LIMIT { return UnixTransferFailed(EBADF) }
+        receive_open(fd, output, deadline)
+    }
+
+    function reactor_send(reactor: &Reactor, token: UnixPollToken, input: &Slice<UInt8>,
+        deadline: UnsignedWord) -> UnixTransfer
+    {
+        let fd = token_fd(reactor, token)
+        if fd >= DESCRIPTOR_LIMIT { return UnixTransferFailed(EBADF) }
+        send_open(fd, input, deadline)
+    }
+
+    function reactor_retire(reactor: &mutable Reactor, token: UnixPollToken) -> Bool {
+        let fd = token_fd(&reactor, token)
+        if fd >= DESCRIPTOR_LIMIT { return false }
+        if token.slot == 1 { reactor.first_fd = INVALID; reactor.first_interest = 0 }
+        else { reactor.second_fd = INVALID; reactor.second_interest = 0 }
+        close_fd(fd) == 0
+    }
+
+    function reactor_close(reactor: Reactor) -> Bool {
+        let first_closed = reactor.first_fd >= DESCRIPTOR_LIMIT or close_fd(reactor.first_fd) == 0
+        let second_closed = reactor.second_fd >= DESCRIPTOR_LIMIT or close_fd(reactor.second_fd) == 0
+        let listener_closed = reactor.listener >= DESCRIPTOR_LIMIT or close_fd(reactor.listener) == 0
+        consume(reactor);
+        first_closed and second_closed and listener_closed
+    }
+}

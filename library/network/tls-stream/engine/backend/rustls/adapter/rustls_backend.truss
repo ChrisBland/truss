@@ -1,0 +1,123 @@
+implementation RustlsBackend of TlsBackend {
+    representation Session { handle: UInt64 }
+    representation ServerSessions { template: UInt64, first: UInt64, second: UInt64 }
+
+    external function native_open(configuration: &Slice<UInt8>) -> UInt64
+        effects { host_io, read(configuration) } = "truss_tls_engine_open";
+    external function native_call(handle: UInt64, operation: UInt32, bytes: &mutable Slice<UInt8>) -> UInt64
+        effects { host_io, read(bytes), write(bytes) } = "truss_tls_engine_call";
+    external function native_close(handle: UInt64) -> () effects { host_io } = "truss_tls_engine_close";
+
+    private function open_handle(configuration: &Slice<UInt8>) -> UInt64 effects { host_io, read(configuration) } {
+        if configuration.len == 0 or configuration.len > 262144 { return 0 }
+        native_open(configuration)
+    }
+
+    function open(configuration: &Slice<UInt8>) -> Session { Session { handle: open_handle(configuration) } }
+
+    function configured(session: &Session) -> Bool { session.handle != 0 }
+
+    private function clone_server(handle: UInt64) -> UInt64 effects { host_io } {
+        if handle == 0 { return 0 }
+        let mutable empty: [UInt8; 1] = [0; 1]
+        native_call(handle, 13, &mutable empty[0..0])
+    }
+
+    function start_server(template: &mutable Session) -> Session { Session { handle: clone_server(template.handle) } }
+
+    private function call_handle(handle: UInt64, operation: UInt32, bytes: &mutable Slice<UInt8>) -> TlsBackendReport
+        effects { host_io, read(bytes), write(bytes) }
+        ensures (operation > 4 and operation != 8 or result.value <= bytes.len)
+            and (operation != 1 or result.status != 0 or result.value == bytes.len)
+    {
+        if handle == 0 or operation == 0 or operation > 12 or bytes.len > 16384 {
+            return TlsBackendReport { status: 2, value: 0 }
+        }
+        let empty = (operation >= 5 and operation <= 7) or operation == 12
+        if (empty and bytes.len != 0) or (empty == false and bytes.len == 0) {
+            return TlsBackendReport { status: 2, value: 0 }
+        }
+        let result = native_call(handle, operation, bytes)
+        let value = result / 4294967296
+        let status = result modulo 4294967296
+        if status > 10 or (status != 0 and value != 0) {
+            return TlsBackendReport { status: 3, value: 0 }
+        }
+        if (operation <= 4 or operation == 8) and value > bytes.len {
+            return TlsBackendReport { status: 3, value: 0 }
+        }
+        if operation == 1 and status == 0 and value != bytes.len {
+            return TlsBackendReport { status: 3, value: 0 }
+        }
+        if (operation == 5 and value > 63) or
+        (operation > 4 and operation != 5 and operation != 8 and value != 0) {
+            return TlsBackendReport { status: 3, value: 0 }
+        }
+        TlsBackendReport { status: UInt32(status), value: UInt32(value) }
+    }
+
+    function call(session: &mutable Session, operation: UInt32, bytes: &mutable Slice<UInt8>) -> TlsBackendReport {
+        call_handle(session.handle, operation, bytes)
+    }
+
+    private function close_handle(handle: UInt64) -> () effects { host_io } {
+        if handle != 0 { native_close(handle); }
+    }
+
+    function abort(session: &mutable Session) -> () {
+        let handle = session.handle
+        session.handle = 0
+        close_handle(handle)
+    }
+
+    function close(session: Session) -> () {
+        close_handle(session.handle);
+        consume(session);
+    }
+
+    function open_server_sessions(configuration: &Slice<UInt8>) -> ServerSessions {
+        let template = if configuration.len != 0 and configuration[0] == 2 { open_handle(configuration) } else { 0 }
+        ServerSessions { template: template, first: 0, second: 0 }
+    }
+
+    function server_configured(sessions: &ServerSessions) -> Bool { sessions.template != 0 }
+
+    private function peer_handle(sessions: &ServerSessions, slot: UInt8) -> UInt64 effects { read(sessions) } terminates {
+        if slot == 0 { return sessions.first }
+        if slot == 1 { return sessions.second }
+        0
+    }
+
+    private function store_peer(sessions: &mutable ServerSessions, slot: UInt8, handle: UInt64) -> ()
+        effects { write(sessions) } terminates
+    {
+        if slot == 0 { sessions.first = handle };
+        if slot == 1 { sessions.second = handle };
+    }
+
+    function start_peer(sessions: &mutable ServerSessions, slot: UInt8) -> Bool {
+        if slot > 1 or peer_handle(&sessions, slot) != 0 { return false }
+        let handle = clone_server(sessions.template)
+        store_peer(sessions, slot, handle);
+        handle != 0
+    }
+
+    function call_peer(sessions: &mutable ServerSessions, slot: UInt8, operation: UInt32, bytes: &mutable Slice<UInt8>)
+        -> TlsBackendReport
+    {
+        call_handle(peer_handle(&sessions, slot), operation, bytes)
+    }
+
+    function abort_peer(sessions: &mutable ServerSessions, slot: UInt8) -> () {
+        let handle = peer_handle(&sessions, slot)
+        store_peer(sessions, slot, 0);
+        close_handle(handle)
+    }
+
+    function close_server_sessions(sessions: ServerSessions) -> () {
+        close_handle(sessions.first);
+        close_handle(sessions.second);
+        close_handle(sessions.template);
+        consume(sessions);
+    }
+}

@@ -1,0 +1,117 @@
+const MAX_WORD: UnsignedWord = 18446744073709551615
+const DEFAULT_TIMEOUT: UnsignedWord = 10000000000
+const MAX_TIMEOUT_MS: UnsignedWord = 600000
+
+function bounded_decimal(input: &Slice<UInt8>, max: UnsignedWord) -> UnsignedWord effects { read(input) } {
+    if input.len == 0 { return MAX_WORD }
+    let mutable at: UnsignedWord = 0
+    let mutable value: UnsignedWord = 0
+    while at < input.len {
+        let byte = input[at]
+        if byte < '0' or byte > '9' { return MAX_WORD }
+        let digit = UnsignedWord(byte - '0')
+        if digit > max or value > (max - digit) / 10 { return MAX_WORD }
+        value = value * 10 + digit
+        at = at + 1
+    }
+    value
+}
+
+function hostname_argument(input: &Slice<UInt8>) -> Bool effects { read(input) } terminates {
+    let mutable at: UnsignedWord = 0
+    let mutable named = false
+    while at < input.len
+        invariant at <= input.len
+        decreases input.len - at
+    {
+        let byte = input[at]
+        if byte >= 'A' and byte <= 'Z' or byte >= 'a' and byte <= 'z' or byte == '-' {
+            named = true
+        } else if (byte >= '0' and byte <= '9' or byte == '.') == false { return false };
+        at = at + 1
+    }
+    // Keep malformed dotted numeric addresses out of hostname resolution.
+    named
+}
+
+record TlsIpv6Identity { high: UInt64, low: UInt64 }
+enum TlsReferenceIdentity { TlsInvalidReference, TlsDnsReference, TlsIpv4Reference(UInt32), TlsIpv6Reference(TlsIpv6Identity) }
+
+function dns_reference_edge(byte: UInt8) -> Bool terminates {
+    byte >= 'A' and byte <= 'Z' or byte >= 'a' and byte <= 'z' or byte >= '0' and byte <= '9'
+}
+
+// A DNS reference uses the original peer bytes. IP references use the numeric
+// address from that same peer. The HTTP Host argument supplies neither identity.
+function tls_reference_identity(peer: &Slice<UInt8>) -> TlsReferenceIdentity
+    imports Ip = IpAddress effects { read(peer) }
+    ensures match result {
+        TlsInvalidReference => true,
+        TlsDnsReference => peer.len > 0 and peer.len <= 253,
+        TlsIpv4Reference(_) => peer.len > 0 and peer.len <= 15,
+        TlsIpv6Reference(_) => forall(index, peer.len, peer[index] != '%'),
+    }
+{
+    if peer.len == 0 or peer.len > 253 { return TlsInvalidReference }
+    let address = Ip.parse(peer)
+    if address.kind == Ipv4Literal {
+        if peer.len > 15 or address.low > 4294967295 { return TlsInvalidReference }
+        return TlsIpv4Reference(UInt32(address.low))
+    }
+    if address.kind == Ipv6Literal {
+        if address.scope != 0 { return TlsInvalidReference }
+        let mutable at: UnsignedWord = 0
+        while at < peer.len
+            invariant at <= peer.len and forall(index, at, peer[index] != '%')
+            decreases peer.len - at
+        {
+            if peer[at] == '%' { return TlsInvalidReference }
+            at = at + 1
+        }
+        return TlsIpv6Reference(TlsIpv6Identity { high: address.high, low: address.low })
+    }
+    if dns_reference_edge(peer[0]) and dns_reference_edge(peer[peer.len - 1]) and hostname_argument(peer) {
+        return TlsDnsReference
+    }
+    TlsInvalidReference
+}
+
+function argument(index: UnsignedWord, output: &mutable Slice<UInt8>) -> UnsignedWord
+    imports P = Process effects { host_io, read(output), write(output) }
+{
+    match P.copy_argument(index, output) {
+        Present(length) => {
+            if length <= 1 or length > output.len or output[length - 1] != 0 { 0 } else { length - 1 }
+        },
+        Missing => 0,
+        Truncated => 0,
+    }
+}
+
+function timeout_from_args(count: UnsignedWord, index: UnsignedWord) -> UnsignedWord effects { host_io } {
+    if count == index { return DEFAULT_TIMEOUT }
+    let mutable buffer: [UInt8; 16] = [0; 16]
+    let length = argument(index, &mutable buffer)
+    let milliseconds = bounded_decimal(&buffer[0..length], MAX_TIMEOUT_MS)
+    if milliseconds == 0 or milliseconds > MAX_TIMEOUT_MS { return 0 }
+    milliseconds * 1000000
+}
+
+function argument_is(input: &Slice<UInt8>, option: &Slice<UInt8>) -> Bool
+    imports B = Bytes effects { read(input), read(option) }
+{
+    input.len == option.len and B.starts_with(input, 0, option)
+}
+
+function target_method(input: &Slice<UInt8>) -> UInt8 imports B = Bytes effects { read(input) } {
+    if input.len == 3 and B.starts_with(input, 0, &"get") { return 1 }
+    if input.len == 4 and B.starts_with(input, 0, &"head") { return 2 }
+    0
+}
+
+function client_deadline(timeout: UnsignedWord) -> UnsignedWord imports Time = Clock effects { host_io } {
+    match Time.monotonic_nanoseconds() {
+        Reading(now) => if timeout > MAX_WORD - now { MAX_WORD } else { now + timeout },
+        ClockUnavailable => 0,
+    }
+}

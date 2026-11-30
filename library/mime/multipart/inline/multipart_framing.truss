@@ -1,0 +1,363 @@
+implementation InlineMultipart of Multipart {
+    const LINE_MISMATCH: UInt8 = 0
+    const LINE_NEED: UInt8 = 1
+    const LINE_PART: UInt8 = 2
+    const LINE_END: UInt8 = 3
+    const LINE_MALFORMED: UInt8 = 4
+    const LINE_LIMIT: UInt8 = 5
+
+    const TAG_MISMATCH: UInt8 = 0
+    const TAG_PREFIX: UInt8 = 1
+    const TAG_MATCH: UInt8 = 2
+
+    private record TagMatch { state: UInt8, end: UnsignedWord }
+    private record Delimiter { state: UInt8, consumed: UnsignedWord }
+
+    private function boundary_byte(value: UInt8) -> Bool terminates {
+        (value >= '0' and value <= '9') or (value >= 'A' and value <= 'Z') or (value >= 'a' and value <= 'z')
+            or value == 39 or value == '(' or value == ')' or value == '+' or value == '_' or value == ','
+            or value == '-' or value == '.' or value == '/' or value == ':' or value == '=' or value == '?'
+            or value == ' '
+    }
+
+    private function valid_boundary(boundary: &Slice<UInt8>) -> Bool effects { read(boundary) }
+        ensures if result { 0 < boundary.len and boundary.len <= 70 } else { true }
+        terminates
+    {
+        if boundary.len == 0 or boundary.len > 70 { return false }
+        if boundary[boundary.len - 1] == ' ' { return false }
+        let mutable at: UnsignedWord = 0
+        while at < boundary.len invariant at <= boundary.len decreases boundary.len - at {
+            if boundary_byte(boundary[at]) == false { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    private function matching(input: &Slice<UInt8>, start: UnsignedWord, expected: &Slice<UInt8>) -> TagMatch
+        effects { read(input), read(expected) }
+        requires start <= input.len
+        ensures start <= result.end and result.end <= input.len
+            and result.end - start <= expected.len
+            and same_bytes(input, start, expected, 0, result.end - start)
+            and (if result.state == TAG_MATCH { result.end - start == expected.len } else { true })
+            and (if result.state == TAG_PREFIX { result.end == input.len and input.len - start < expected.len } else { true })
+            and (if result.state == TAG_MISMATCH {
+                result.end < input.len and result.end - start < expected.len
+                    and input[result.end] != expected[result.end - start]
+            } else { true })
+        terminates
+    {
+        let mutable index: UnsignedWord = 0
+        while index < expected.len
+            invariant index <= input.len - start and index <= expected.len
+            invariant same_bytes(input, start, expected, 0, index)
+            decreases expected.len - index
+        {
+            if index == input.len - start { return TagMatch { state: TAG_PREFIX, end: input.len } }
+            if input[start + index] != expected[index] {
+                return TagMatch { state: TAG_MISMATCH, end: start + index }
+            }
+            index = index + 1
+        }
+        TagMatch { state: TAG_MATCH, end: start + index }
+    }
+
+    private function no_delimiter(state: UInt8) -> Delimiter
+        ensures result.state == state and result.consumed == 0 terminates
+    {
+        Delimiter { state: state, consumed: 0 }
+    }
+
+    private function incomplete(eof: Bool) -> Delimiter
+        ensures (if eof { result.state == LINE_MALFORMED } else { result.state == LINE_NEED }) and result.consumed == 0
+        terminates
+    {
+        no_delimiter(if eof { LINE_MALFORMED } else { LINE_NEED })
+    }
+
+    private function transport_padding(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= input.len
+        ensures start <= result and result <= input.len and result - start <= 16
+            and padding_bytes(input, start, result)
+        terminates
+    {
+        let mutable at = start
+        while at < input.len and at - start < 16
+            invariant start <= at and at <= input.len and at - start <= 16
+            invariant padding_bytes(input, start, at)
+            decreases input.len - at
+        {
+            if input[at] != ' ' and input[at] != 9 { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function finish_line(input: &Slice<UInt8>, start: UnsignedWord, closing: Bool, eof: Bool) -> Delimiter
+        effects { read(input) }
+        requires 0 < start and start <= input.len
+        ensures (if result.state == LINE_PART or result.state == LINE_END {
+            start <= result.consumed and result.consumed <= input.len and result.consumed - start <= 18
+                and (if closing and eof and result.consumed == input.len and result.consumed - start <= 16 { true } else {
+                    result.consumed - start >= 2 and input[result.consumed - 2] == 13
+                        and input[result.consumed - 1] == 10
+                })
+        } else { true })
+        and (if result.state == LINE_PART { closing == false } else { true })
+        and (if result.state == LINE_END { closing } else { true })
+        and (if result.state == LINE_NEED { eof == false and input.len - start <= 17 } else { true })
+        terminates
+    {
+        let at = transport_padding(input, start)
+        if at == input.len {
+            if closing and eof { return Delimiter { state: LINE_END, consumed: at } }
+            return incomplete(eof)
+        }
+        let next = input[at]
+        if next == ' ' or next == 9 { return no_delimiter(LINE_LIMIT) }
+        if next != 13 { return no_delimiter(LINE_MISMATCH) }
+        if input.len - at == 1 { return incomplete(eof) }
+        if input[at + 1] != 10 { return no_delimiter(LINE_MISMATCH) }
+        Delimiter { state: if closing { LINE_END } else { LINE_PART }, consumed: at + 2 }
+    }
+
+    private function delimiter_suffix(input: &Slice<UInt8>, start: UnsignedWord, eof: Bool) -> Delimiter
+        effects { read(input) }
+        requires 0 < start and start <= input.len
+        ensures (if result.state == LINE_PART {
+            start <= result.consumed and result.consumed <= input.len
+                and 2 <= result.consumed - start and result.consumed - start <= 18
+                and input[result.consumed - 2] == 13 and input[result.consumed - 1] == 10
+        } else { true })
+        and (if result.state == LINE_END {
+            start + 2 <= result.consumed and result.consumed <= input.len and result.consumed - start <= 20
+                and input[start] == '-' and input[start + 1] == '-'
+                and (if eof and result.consumed == input.len and result.consumed - start <= 18 { true } else {
+                    4 <= result.consumed - start and input[result.consumed - 2] == 13
+                        and input[result.consumed - 1] == 10
+                })
+        } else { true })
+        and (if result.state == LINE_NEED { eof == false and input.len - start <= 19 } else { true })
+        terminates
+    {
+        if start == input.len { return incomplete(eof) }
+        if input[start] != '-' { return finish_line(input, start, false, eof) }
+        if input.len - start == 1 { return incomplete(eof) }
+        if input[start + 1] != '-' { return no_delimiter(LINE_MISMATCH) }
+        finish_line(input, start + 2, true, eof)
+    }
+
+    private function classify_line(input: &Slice<UInt8>, leading: UnsignedWord, boundary: &Slice<UInt8>, eof: Bool) -> Delimiter
+        effects { read(input), read(boundary) }
+        requires (leading == 2 or leading == 4) and 0 < boundary.len and boundary.len <= 70
+        ensures (if result.state == LINE_PART or result.state == LINE_END {
+            leading + boundary.len <= result.consumed and result.consumed <= input.len
+                and (if leading == 4 { input[0] == 13 and input[1] == 10 and input[2] == '-' and input[3] == '-' }
+                    else { input[0] == '-' and input[1] == '-' })
+                and same_bytes(input, leading, boundary, 0, boundary.len)
+        } else { true })
+        and (if result.state == LINE_PART {
+            2 <= result.consumed - leading - boundary.len and result.consumed - leading - boundary.len <= 18
+                and input[result.consumed - 2] == 13 and input[result.consumed - 1] == 10
+        } else { true })
+        and (if result.state == LINE_END {
+            2 <= result.consumed - leading - boundary.len and result.consumed - leading - boundary.len <= 20
+                and input[leading + boundary.len] == '-' and input[leading + boundary.len + 1] == '-'
+                and (if eof and result.consumed == input.len and result.consumed - leading - boundary.len <= 18 { true } else {
+                    4 <= result.consumed - leading - boundary.len
+                        and input[result.consumed - 2] == 13 and input[result.consumed - 1] == 10
+                })
+        } else { true })
+        and (if result.state == LINE_NEED {
+            eof == false and input.len <= leading + boundary.len + 19
+                and (if leading == 4 {
+                    (if input.len > 0 { input[0] == 13 } else { true })
+                        and (if input.len > 1 { input[1] == 10 } else { true })
+                        and (if input.len > 2 { input[2] == '-' } else { true })
+                        and (if input.len > 3 { input[3] == '-' } else { true })
+                } else {
+                    (if input.len > 0 { input[0] == '-' } else { true })
+                        and (if input.len > 1 { input[1] == '-' } else { true })
+                })
+                and (if input.len >= leading {
+                    if input.len - leading < boundary.len {
+                        same_bytes(input, leading, boundary, 0, input.len - leading)
+                    } else { same_bytes(input, leading, boundary, 0, boundary.len) }
+                } else { true })
+        } else { true })
+        terminates
+    {
+        if leading == 4 {
+            if input.len == 0 { return incomplete(eof) }
+            if input[0] != 13 { return no_delimiter(LINE_MISMATCH) }
+            if input.len == 1 { return incomplete(eof) }
+            if input[1] != 10 { return no_delimiter(LINE_MISMATCH) }
+            if input.len == 2 { return incomplete(eof) }
+            if input[2] != '-' { return no_delimiter(LINE_MISMATCH) }
+            if input.len == 3 { return incomplete(eof) }
+            if input[3] != '-' { return no_delimiter(LINE_MISMATCH) }
+        } else {
+            if input.len == 0 { return incomplete(eof) }
+            if input[0] != '-' { return no_delimiter(LINE_MISMATCH) }
+            if input.len == 1 { return incomplete(eof) }
+            if input[1] != '-' { return no_delimiter(LINE_MISMATCH) }
+        }
+        let tag = matching(input, leading, boundary)
+        if tag.state == TAG_PREFIX { return incomplete(eof) }
+        if tag.state != TAG_MATCH { return no_delimiter(LINE_MISMATCH) }
+        delimiter_suffix(input, leading + boundary.len, eof)
+    }
+
+    function open(input: &Slice<UInt8>, boundary: &Slice<UInt8>, eof: Bool) -> MultipartScanResult {
+        if valid_boundary(boundary) == false { return MultipartMalformed }
+        let line = classify_line(input, 2, boundary, eof)
+        if line.state == LINE_PART { return MultipartNext(line.consumed) }
+        if line.state == LINE_END { return MultipartEnd(line.consumed) }
+        if line.state == LINE_NEED { return MultipartNeedMore }
+        if line.state == LINE_LIMIT { return MultipartLimit }
+        MultipartMalformed
+    }
+
+    private function body_stop(input: &Slice<UInt8>, boundary: &Slice<UInt8>, eof: Bool) -> UnsignedWord
+        effects { read(input), read(boundary) }
+        requires 0 < input.len and 0 < boundary.len and boundary.len <= 70
+        ensures 0 < result and result <= input.len
+            and (if result < input.len { input[result] == 13 } else { true })
+        terminates
+    {
+        let mutable at: UnsignedWord = 1
+        while at < input.len invariant 0 < at and at <= input.len decreases input.len - at {
+            if input[at] == 13 {
+                let line = classify_line(&input[at..input.len], 4, boundary, eof)
+                if line.state != LINE_MISMATCH { return at }
+            }
+            at = at + 1
+        }
+        at
+    }
+
+    function scan(input: &Slice<UInt8>, boundary: &Slice<UInt8>, eof: Bool, remaining_body: UnsignedWord) -> MultipartScanResult {
+        if valid_boundary(boundary) == false { return MultipartMalformed }
+        if input.len == 0 { return if eof { MultipartMalformed } else { MultipartNeedMore } }
+        if input[0] == 13 {
+            let line = classify_line(input, 4, boundary, eof)
+            if line.state == LINE_PART { return MultipartNext(line.consumed) }
+            if line.state == LINE_END { return MultipartEnd(line.consumed) }
+            if line.state == LINE_NEED { return MultipartNeedMore }
+            if line.state == LINE_LIMIT { return MultipartLimit }
+            if line.state != LINE_MISMATCH { return MultipartMalformed }
+        }
+        let consumed = body_stop(input, boundary, eof)
+        if consumed > remaining_body { MultipartLimit } else { MultipartData(consumed) }
+    }
+
+    function headers(input: &Slice<UInt8>, maximum_bytes: UnsignedWord, eof: Bool) -> MultipartHeaderResult {
+        let limit = if maximum_bytes < input.len { maximum_bytes } else { input.len }
+        if limit >= 2 and input[0] == 13 and input[1] == 10 {
+            return MultipartHeaderReady(MultipartHeaderBlock { end: 0, consumed: 2 })
+        }
+        let mutable at: UnsignedWord = 0
+        while limit - at >= 4 invariant at <= limit decreases limit - at {
+            if input[at] == 13 and input[at + 1] == 10 and input[at + 2] == 13 and input[at + 3] == 10 {
+                return MultipartHeaderReady(MultipartHeaderBlock { end: at, consumed: at + 4 })
+            }
+            at = at + 1
+        }
+        if maximum_bytes < 2 or input.len >= maximum_bytes { return MultipartHeaderLimit }
+        if eof { MultipartHeaderMalformed } else { MultipartHeaderNeedMore }
+    }
+
+    private function decode_boundary(input: &Slice<UInt8>, quoted: Bool, output: &mutable Slice<UInt8>) -> MultipartBoundaryResult
+        imports M = MediaType effects { read(input), write(output) }
+        ensures match result {
+            MultipartBoundaryReady(count) => 0 < count and count <= 70 and count <= output.len,
+            MultipartBoundaryMissing => false,
+            MultipartBoundaryDuplicate => false,
+            MultipartBoundaryMalformed => true,
+            MultipartBoundaryLimit => true,
+        }
+        terminates
+    {
+        let mutable bytes: [UInt8; 70] = [0; 70]
+        let mutable at: UnsignedWord = 0
+        let mutable count: UnsignedWord = 0
+        while at < input.len invariant at <= input.len and count <= 70 decreases input.len - at {
+            if count == 70 { return MultipartBoundaryMalformed }
+            match M.value_unit(input, at, quoted) {
+                ValueByte(unit) => {
+                    bytes[count] = unit.value
+                    count = count + 1
+                    at = unit.next
+                },
+                ValueEnd => { return MultipartBoundaryMalformed },
+                MalformedValueByte => { return MultipartBoundaryMalformed },
+            }
+        }
+        if valid_boundary(&bytes[0..count]) == false { return MultipartBoundaryMalformed }
+        if output.len < count { return MultipartBoundaryLimit }
+        let mutable index: UnsignedWord = 0
+        while index < count invariant index <= count decreases count - index {
+            output[index] = bytes[index]
+            index = index + 1
+        }
+        MultipartBoundaryReady(count)
+    }
+
+    private function select_boundary(input: &Slice<UInt8>, start: UnsignedWord, output: &mutable Slice<UInt8>) -> MultipartBoundaryResult
+        imports M = MediaType effects { read(input), write(output) }
+        requires start <= input.len
+        ensures match result {
+            MultipartBoundaryReady(count) => 0 < count and count <= 70 and count <= output.len,
+            MultipartBoundaryMissing => true,
+            MultipartBoundaryDuplicate => true,
+            MultipartBoundaryMalformed => true,
+            MultipartBoundaryLimit => true,
+        }
+        terminates
+    {
+        let mutable cursor = start
+        let mutable first: UnsignedWord = 0
+        let mutable end: UnsignedWord = 0
+        let mutable quoted = false
+        let mutable found = false
+        while cursor < input.len
+            invariant cursor <= input.len and first <= end and end <= input.len decreases input.len - cursor
+        {
+            match M.next_parameter(input, cursor) {
+                ParameterReady(parameter) => {
+                    if M.equal_ascii_fold(&input[parameter.name_start..parameter.name_end], &"boundary") {
+                        if found { return MultipartBoundaryDuplicate }
+                        found = true
+                        first = parameter.value_start
+                        end = parameter.value_end
+                        quoted = parameter.quoted
+                    }
+                    cursor = parameter.next
+                },
+                ParametersEnd => { cursor = input.len },
+                ParameterMalformed(_) => { return MultipartBoundaryMalformed },
+            }
+        }
+        if found == false { return MultipartBoundaryMissing }
+        decode_boundary(&input[first..end], quoted, output)
+    }
+
+    function extract_boundary(content_type: &Slice<UInt8>, maximum_bytes: UnsignedWord,
+        maximum_parameters: UnsignedWord, output: &mutable Slice<UInt8>)
+        -> MultipartBoundaryResult imports M = MediaType
+    {
+        match M.parse(content_type, maximum_bytes, maximum_parameters) {
+            MediaParsed(media) => {
+                if M.equal_ascii_fold(&content_type[media.type_start..media.type_end], &"multipart") == false {
+                    return MultipartBoundaryMalformed
+                }
+                select_boundary(content_type, media.subtype_end, output)
+            },
+            MediaMalformed(_) => MultipartBoundaryMalformed,
+            MediaByteLimit => MultipartBoundaryLimit,
+            MediaParameterLimit => MultipartBoundaryLimit,
+        }
+    }
+}

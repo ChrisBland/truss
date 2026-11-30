@@ -1,0 +1,306 @@
+// Copyright Bret Taylor
+
+// Templates have no concrete layouts during declaration collection. Parse
+// their syntax now and leave type checking and proof checking to specialization.
+function template_word(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    word: &Slice<UInt8>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state), read(word) } {
+    if token_is(input, tokens, state[0], word) == false { return false }
+    state[0] = state[0] + 1
+    true
+}
+
+function template_name(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(input), read(tokens), read(state), write(state) }
+{
+    identifier_token(input, tokens, state[0]) and accept(tokens, state, 1)
+}
+
+function template_array_count(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    accept(tokens, state, 2) or accept(tokens, state, 4) or template_name(input, tokens, state)
+}
+
+// Template type checking is syntactic, but still needs unbounded source
+// nesting. Its explicit continuation stack shares the parser's LIFO arena.
+const TEMPLATE_TYPE_COMPLETE: UnsignedWord = 1
+const TEMPLATE_TYPE_PREFIX: UnsignedWord = 2
+const TEMPLATE_TYPE_ARRAY: UnsignedWord = 3
+const TEMPLATE_TYPE_SINGLE: UnsignedWord = 4
+const TEMPLATE_TYPE_RESULT: UnsignedWord = 5
+const TEMPLATE_TYPE_APPLICATION: UnsignedWord = 6
+const TEMPLATE_TYPE_FRAME_WORDS: UnsignedWord = 4
+
+function template_type_start(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '&') {
+        template_word(input, tokens, state, &"mutable");
+        return TEMPLATE_TYPE_PREFIX
+    }
+    if accept(tokens, state, '(') { return if accept(tokens, state, ')') { TEMPLATE_TYPE_COMPLETE } else { 0 } }
+    if accept(tokens, state, '[') { return TEMPLATE_TYPE_ARRAY }
+    let name = state[0]
+    if template_name(input, tokens, state) == false { return 0 }
+    if accept(tokens, state, '.') {
+        if template_name(input, tokens, state) == false { return 0 }
+    } else {
+        if token_is(input, tokens, name, &"Slice") or token_is(input, tokens, name, &"Option")
+            or token_is(input, tokens, name, &"Storage") or token_is(input, tokens, name, &"Mutex")
+        { return if accept(tokens, state, '<') { TEMPLATE_TYPE_SINGLE } else { 0 } }
+        if token_is(input, tokens, name, &"Result") {
+            return if accept(tokens, state, '<') { TEMPLATE_TYPE_RESULT } else { 0 }
+        }
+        if token_is(input, tokens, name, &"UInt8") or token_is(input, tokens, name, &"UInt16")
+            or token_is(input, tokens, name, &"UnsignedWord") or token_is(input, tokens, name, &"Natural")
+            or token_is(input, tokens, name, &"Bool")
+        { return TEMPLATE_TYPE_COMPLETE }
+    };
+    if accept(tokens, state, '<') { TEMPLATE_TYPE_APPLICATION } else { TEMPLATE_TYPE_COMPLETE }
+}
+
+function template_type_walk(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let mutable frame: UnsignedWord = 0
+    let mutable complete = false
+    while true {
+        if complete == false {
+            let kind = template_type_start(input, tokens, state)
+            if kind == 0 { return false }
+            if kind == TEMPLATE_TYPE_COMPLETE { complete = true }
+            else if kind != TEMPLATE_TYPE_PREFIX {
+                let next = parser_allocate_scratch(state, TEMPLATE_TYPE_FRAME_WORDS)
+                if next == 0 { return false }
+                state[next] = frame
+                state[next + 1] = kind
+                frame = next
+            };
+        } else {
+            if frame == 0 { return true }
+            let kind = state[frame + 1]
+            let previous = state[frame]
+            if kind == TEMPLATE_TYPE_RESULT and state[frame + 2] == 0 {
+                if accept(tokens, state, ',') == false { return false }
+                state[frame + 2] = 1
+                complete = false
+            } else if kind == TEMPLATE_TYPE_APPLICATION {
+                let count = state[frame + 2] + 1
+                state[frame + 2] = count
+                let mutable closed = accept(tokens, state, '>')
+                if closed == false {
+                    if accept(tokens, state, ',') == false { return false }
+                    closed = accept(tokens, state, '>')
+                }
+                if closed {
+                    parser_release_scratch(state, frame)
+                    frame = previous
+                } else {
+                    if count >= GENERIC_TYPE_ARITY { return false }
+                    complete = false
+                };
+            } else {
+                if kind == TEMPLATE_TYPE_ARRAY {
+                    if accept(tokens, state, ';') == false or template_array_count(input, tokens, state) == false
+                        or accept(tokens, state, ']') == false { return false }
+                } else if accept(tokens, state, '>') == false { return false };
+                parser_release_scratch(state, frame)
+                frame = previous
+            };
+        };
+    }
+    false
+}
+
+function template_type(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let scratch = parser_allocate_scratch(state, 0)
+    if scratch == 0 { return false }
+    let result = template_type_walk(input, tokens, state)
+    parser_release_scratch(state, scratch)
+    result
+}
+
+function template_type_arguments(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    let mutable count: UnsignedWord = 0
+    while current_token(tokens, &state) != '>' {
+        if count >= GENERIC_TYPE_ARITY or template_type(input, tokens, state, depth) == false {
+            return false
+        }
+        count = count + 1
+        if accept(tokens, state, ',') == false { return accept(tokens, state, '>') }
+    }
+    count != 0 and accept(tokens, state, '>')
+}
+
+function template_parameters(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '(') == false { return false }
+    while current_token(tokens, &state) != ')' {
+        if template_name(input, tokens, state) == false
+            or accept(tokens, state, ':') == false or template_type(input, tokens, state, 0) == false
+        { return false }
+        if accept(tokens, state, ',') == false { return accept(tokens, state, ')') }
+    }
+    accept(tokens, state, ')')
+}
+
+function template_imports(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(input), read(tokens), read(state), write(state) }
+{
+    let mutable more = true
+    while more {
+        if template_name(input, tokens, state) == false or accept(tokens, state, '=') == false
+            or template_name(input, tokens, state) == false
+        { return false }
+        more = accept(tokens, state, ',')
+    }
+    true
+}
+
+function template_effects(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(input), read(tokens), read(state), write(state) }
+{
+    if accept(tokens, state, '{') == false { return false }
+    while current_token(tokens, &state) != '}' {
+        if template_word(input, tokens, state, &"read") or template_word(input, tokens, state, &"write") {
+            if accept(tokens, state, '(') == false or template_name(input, tokens, state) == false
+                or accept(tokens, state, ')') == false
+            { return false }
+        } else if template_word(input, tokens, state, &"host_io") == false
+            and template_word(input, tokens, state, &"read_stdin") == false
+            and template_word(input, tokens, state, &"write_stdout") == false
+            and template_word(input, tokens, state, &"write_stderr") == false
+            and template_word(input, tokens, state, &"preserves_stdout") == false
+        { return false };
+        if accept(tokens, state, ',') == false { return accept(tokens, state, '}') }
+    }
+    accept(tokens, state, '}')
+}
+
+function template_signature(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    private_helper: Bool,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    if template_parameters(input, tokens, state) == false or accept(tokens, state, 256) == false
+        or template_type(input, tokens, state, 0) == false
+    { return false }
+    let context = state[SCOPE_CONTEXT]
+    if template_word(input, tokens, state, &"borrows") {
+        if context != 0 or identifier_token(input, tokens, state[0]) == false or accept(tokens, state, 1) == false {
+            return false
+        }
+    }
+    let interface = context modulo 2 != 0
+    let declares_contract = context == 0 or interface or private_helper
+    let mutable imports_seen = false
+    let mutable effects_seen = false
+    let mutable guarantee_seen = false
+    let mutable termination_seen = false
+    while true {
+        if template_word(input, tokens, state, &"imports") {
+            if interface or imports_seen or template_imports(input, tokens, state) == false { return false }
+            imports_seen = true
+        } else if template_word(input, tokens, state, &"effects") {
+            if declares_contract == false or effects_seen or template_effects(input, tokens, state) == false { return false }
+            effects_seen = true
+        } else if template_word(input, tokens, state, &"requires") {
+            if declares_contract == false or template_expression(input, tokens, state, 0, 0) == 0 { return false }
+        } else if template_word(input, tokens, state, &"ensures") {
+            if declares_contract == false or guarantee_seen or template_expression(input, tokens, state, 0, 0) == 0 { return false }
+            guarantee_seen = true
+        } else if template_word(input, tokens, state, &"terminates") {
+            if declares_contract == false or termination_seen { return false }
+            termination_seen = true
+        } else { return interface or current_token(tokens, &state) == '{' };
+    }
+    false
+}
+
+const TEMPLATE_VALUE: UnsignedWord = 1
+const TEMPLATE_PLACE: UnsignedWord = 2
+const TEMPLATE_IF_STATEMENT: UnsignedWord = 3
+const TEMPLATE_NAME: UnsignedWord = 4
+
+// Keep the declaration scanner's entry points stable. The former depth
+// argument is no longer a limit; every nested production uses heap frames.
+function template_expression(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    minimum: UnsignedWord, depth: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    template_run(input, tokens, state, TM_EXPRESSION, minimum)
+}
+
+function template_operand(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    template_run(input, tokens, state, TM_OPERAND, 0)
+}
+
+function template_primary(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    template_run(input, tokens, state, TM_PRIMARY, 0)
+}
+
+function template_named_expression(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    template_run(input, tokens, state, TM_NAMED, 0)
+}
+
+function template_expression_list(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    close: UnsignedWord, depth: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    template_run(input, tokens, state, TM_LIST, close) != 0
+}
+
+function template_if(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), write(state) } {
+    template_run(input, tokens, state, TM_IF, 0)
+}
+
+function template_match(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    template_run(input, tokens, state, TM_MATCH, 0) != 0
+}
+
+function template_match_bindings(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    while current_token(tokens, &state) != ')' {
+        if template_word(input, tokens, state, &"_") == false and template_name(input, tokens, state) == false {
+            return false
+        }
+        if accept(tokens, state, ',') == false { return accept(tokens, state, ')') }
+    }
+    accept(tokens, state, ')')
+}
+
+function template_block(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    template_run(input, tokens, state, TM_BLOCK, 0) != 0
+}
+
+function template_statement(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>,
+    depth: UnsignedWord,
+) -> Bool effects { read(input), read(tokens), read(state), write(state) } {
+    template_run(input, tokens, state, TM_STATEMENT, 0) != 0
+}

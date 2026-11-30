@@ -1,0 +1,192 @@
+// Copyright Bret Taylor
+
+// Static x86-64 Linux ELF64 for checked machine code and audited optional thunks.
+const AMD64_ELF_ENTRY_BYTES: UnsignedWord = 18
+const AMD64_ELF_STACK_CAPTURE_BYTES: UnsignedWord = 3
+const AMD64_ELF_MAX_TEXT: UnsignedWord = 134217728
+const AMD64_ELF_MAX_IMAGE: UnsignedWord =
+    ELF_ENTRY_OFFSET + AMD64_ELF_ENTRY_BYTES + AMD64_ELF_STACK_CAPTURE_BYTES + 2 * AMD64_ELF_MAX_TEXT
+
+record Amd64ElfCall {
+    offset: UnsignedWord,
+    target: UnsignedWord,
+}
+
+function amd64_elf_text_offset(capture_stack: Bool) -> UnsignedWord
+    ensures result == 194 or result == 197
+    terminates
+{
+    if capture_stack {
+        return ELF_ENTRY_OFFSET + AMD64_ELF_ENTRY_BYTES + AMD64_ELF_STACK_CAPTURE_BYTES
+    }
+    ELF_ENTRY_OFFSET + AMD64_ELF_ENTRY_BYTES
+}
+
+function amd64_elf_image_size(code_bytes: UnsignedWord, thunk_bytes: UnsignedWord, capture_stack: Bool)
+    -> UnsignedWord
+    ensures result == 0 or result == 194 + code_bytes + thunk_bytes
+        or result == 197 + code_bytes + thunk_bytes
+    terminates
+{
+    // Both regions are bounded well below the signed rel32 range.
+    if code_bytes == 0 or code_bytes > AMD64_ELF_MAX_TEXT or thunk_bytes > AMD64_ELF_MAX_TEXT {
+        return 0
+    }
+    amd64_elf_text_offset(capture_stack) + code_bytes + thunk_bytes
+}
+
+function amd64_elf_has_entry(entries: &Slice<UnsignedWord>, offset: UnsignedWord)
+    -> Bool effects { read(entries) } {
+    let mutable start: UnsignedWord = 0
+    let mutable end = entries.len
+    while start < end {
+        let middle = start + (end - start) / 2
+        let entry = entries[middle]
+        if entry == offset { return true }
+        if entry < offset { start = middle + 1 } else { end = middle }
+    }
+    false
+}
+
+function amd64_elf_valid_object(
+    code: &Slice<UInt8>, main: UnsignedWord, thunk_bytes: UnsignedWord,
+    entries: &Slice<UnsignedWord>, calls: &Slice<Amd64ElfCall>,
+) -> Bool effects { read(code), read(entries), read(calls) } {
+    if main >= code.len or entries.len == 0 or entries[0] != 0 { return false }
+    let extent = code.len + thunk_bytes
+    let mutable entry: UnsignedWord = 1
+    while entry < entries.len {
+        if entries[entry] <= entries[entry - 1] or entries[entry] >= extent { return false }
+        entry = entry + 1
+    }
+    if amd64_elf_has_entry(entries, main) == false { return false }
+
+    let mutable next: UnsignedWord = 0
+    let mutable index: UnsignedWord = 0
+    while index < calls.len {
+        let call = calls[index]
+        let at = call.offset
+        if at < next or at >= code.len or code.len - at < 5 { return false }
+        if code[at] != 232 or code[at + 1] != 0 or code[at + 2] != 0
+            or code[at + 3] != 0 or code[at + 4] != 0 {
+            return false
+        }
+        if amd64_elf_has_entry(entries, call.target) == false { return false }
+        next = at + 5
+        index = index + 1
+    }
+    true
+}
+
+function amd64_elf_rel32(after: UnsignedWord, target: UnsignedWord) -> UnsignedWord
+    ensures result < 4294967296 and (after > AMD64_ELF_MAX_IMAGE or target > AMD64_ELF_MAX_IMAGE
+        or (target >= after and result == target - after)
+        or (target < after and result == 4294967296 - (after - target)))
+    terminates
+{
+    if after > AMD64_ELF_MAX_IMAGE or target > AMD64_ELF_MAX_IMAGE { return 0 }
+    if target >= after { return target - after }
+    4294967296 - (after - target)
+}
+
+function amd64_elf_patch_call(image: &mutable Slice<UInt8>, at: UnsignedWord, target: UnsignedWord)
+    -> () effects { write(image) } {
+    elf_put(image, at + 1, 4, amd64_elf_rel32(at + 5, target))
+}
+
+function amd64_elf_write_header(image: &mutable Slice<UInt8>, size: UnsignedWord)
+    -> () effects { write(image) } {
+    let mutable at: UnsignedWord = 0
+    while at < ELF_ENTRY_OFFSET {
+        image[at] = 0
+        at = at + 1
+    }
+    let ident: [UInt8; 7] = [127, 'E', 'L', 'F', 2, 1, 1]
+    at = 0
+    while at < ident.len {
+        image[at] = ident[at]
+        at = at + 1
+    }
+    elf_put(image, 16, 2, 2) // ET_EXEC.
+    elf_put(image, 18, 2, 62) // EM_X86_64.
+    elf_put(image, 20, 4, 1)
+    elf_put(image, 24, 8, ELF_IMAGE_BASE + ELF_ENTRY_OFFSET)
+    elf_put(image, 32, 8, ELF_HEADER_BYTES)
+    elf_put(image, 52, 2, ELF_HEADER_BYTES)
+    elf_put(image, 54, 2, ELF_PROGRAM_HEADER_BYTES)
+    elf_put(image, 56, 2, 2)
+
+    let load = ELF_HEADER_BYTES
+    elf_put(image, load, 4, 1) // PT_LOAD.
+    elf_put(image, load + 4, 4, 5) // Read and execute.
+    elf_put(image, load + 16, 8, ELF_IMAGE_BASE)
+    elf_put(image, load + 24, 8, ELF_IMAGE_BASE)
+    elf_put(image, load + 32, 8, size)
+    elf_put(image, load + 40, 8, size)
+    elf_put(image, load + 48, 8, 4096)
+
+    let stack = load + ELF_PROGRAM_HEADER_BYTES
+    elf_put(image, stack, 4, 1685382481) // PT_GNU_STACK.
+    elf_put(image, stack + 4, 4, 6) // Read and write.
+    elf_put(image, stack + 48, 8, 16)
+}
+
+function amd64_elf_write_entry(
+    image: &mutable Slice<UInt8>, text: UnsignedWord, main: UnsignedWord, capture_stack: Bool,
+) -> () effects { write(image) } {
+    amd64_elf_write_entry_at(image, ELF_ENTRY_OFFSET, text, main, capture_stack)
+}
+
+function amd64_elf_write_entry_at(
+    image: &mutable Slice<UInt8>, entry: UnsignedWord, text: UnsignedWord, main: UnsignedWord, capture_stack: Bool,
+) -> () effects { write(image) } {
+    // Preserve Linux's 16-byte stack alignment at the call to main.
+    elf_put(image, entry, 2, 60721) // xor ebp, ebp.
+    let prefix = entry + 2
+    let call = text - 16
+    if capture_stack {
+        elf_put(image, prefix, AMD64_ELF_STACK_CAPTURE_BYTES, 14977353) // mov r12, rsp.
+    }
+    image[call] = 232
+    amd64_elf_patch_call(image, call, text + main)
+    let exit: [UInt8; 11] = [137, 199, 184, 60, 0, 0, 0, 15, 5, 15, 11]
+    let mutable at: UnsignedWord = 0
+    while at < exit.len {
+        image[call + 5 + at] = exit[at]
+        at = at + 1
+    }
+}
+
+// Entries are sorted byte offsets in code followed by thunks. The encoder
+// supplies function and audited thunk starts. Calls are sorted by opcode offset
+// in code and identify their destination by its entry byte offset.
+// The caller owns any image identity trailer and finalizes it after linking.
+function amd64_elf_link(
+    code: &Slice<UInt8>, main: UnsignedWord, thunks: &Slice<UInt8>, capture_stack: Bool,
+    entries: &Slice<UnsignedWord>, calls: &Slice<Amd64ElfCall>, image: &mutable Slice<UInt8>,
+) -> UnsignedWord effects { read(code), read(thunks), read(entries), read(calls), write(image) } {
+    let size = amd64_elf_image_size(code.len, thunks.len, capture_stack)
+    if size == 0 or size > image.len { return 0 }
+    if amd64_elf_valid_object(code, main, thunks.len, entries, calls) == false { return 0 }
+
+    let text = amd64_elf_text_offset(capture_stack)
+    amd64_elf_write_header(image, size)
+    amd64_elf_write_entry(image, text, main, capture_stack)
+    let mutable at: UnsignedWord = 0
+    while at < code.len {
+        image[text + at] = code[at]
+        at = at + 1
+    }
+    at = 0
+    while at < thunks.len {
+        image[text + code.len + at] = thunks[at]
+        at = at + 1
+    }
+    at = 0
+    while at < calls.len {
+        let call = calls[at]
+        amd64_elf_patch_call(image, text + call.offset, text + call.target)
+        at = at + 1
+    }
+    size
+}

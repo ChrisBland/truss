@@ -1,0 +1,118 @@
+enum ReadStep { AcceptedToken, FilledWindow, RebasedWindow, ReaderDone, ReaderFailed }
+
+function native_report(outcome: N.NativeTransfer) -> S.Transfer imports N = NativeStream, S = Stream {
+    match outcome {
+        NativeProgress(count) => S.report(Progress, count, 0),
+        NativeEnd => S.report(End, 0, 0),
+        NativeIdle => S.report(Idle, 0, 0),
+        NativeInterrupted => S.report(Interrupted, 0, 0),
+        NativeWouldBlock => S.report(WouldBlock, 0, 0),
+        NativeFailed(error) => S.report(Failed, 0, error),
+    }
+}
+
+function refill(reader: &N.Port, buffer: &mutable Slice<UInt8>, window: &mutable R.JsonReadWindow) -> Bool
+    imports N = NativeStream, R = JsonStream effects { host_io, read(reader), write(buffer), read(window), write(window) }
+{
+    let last = window.last
+    if last >= buffer.len { return false }
+    let end = if buffer.len - last > 3 { last + 3 } else { buffer.len }
+    let report = native_report(N.read(reader, &mutable buffer[last..end]))
+    if commit_json(window, buffer.len, end, report) == false { return false }
+    report.status == 0 or report.status == 1 or report.status == 3 or report.status == 4
+}
+
+function read_step(reader: &N.Port, active: &mutable Slice<UInt8>, spare: &mutable Slice<UInt8>,
+    window: &mutable R.JsonReadWindow, a: &mutable Slice<UInt8>, b: &mutable Slice<UInt8>,
+    stack_a: Bool, index: UInt8) -> ReadStep
+    imports N = NativeStream, R = JsonStream
+    effects { host_io, read(reader), read(active), write(active), write(spare), read(window), write(window),
+        read(a), write(a), read(b), write(b) }
+{
+    let outcome = if stack_a { R.next(&active, window, &a, b) } else { R.next(&active, window, &b, a) }
+    match outcome {
+        JsonTokenReady(token) => if expected_token(&active, token, index) { AcceptedToken } else { ReaderFailed },
+        JsonInputRequired => {
+            if window.first == 0 {
+                return if refill(reader, active, window) { FilledWindow } else { ReaderFailed }
+            }
+            if R.relocate(&active, spare, window) == false { return ReaderFailed }
+            if refill(reader, spare, window) { RebasedWindow } else { ReaderFailed }
+        },
+        JsonInputEnd => ReaderDone,
+        JsonWindowFull => ReaderFailed,
+        JsonDepthExceeded(_) => ReaderFailed,
+        JsonInputSyntax(_) => ReaderFailed,
+        JsonWindowInvalid => ReaderFailed,
+    }
+}
+
+function drain(reader: &N.Port, window: &mutable R.JsonReadWindow) -> UInt8
+    imports N = NativeStream, R = JsonStream effects { host_io, read(reader), read(window), write(window) }
+{
+    let mutable input_a: [UInt8; 24] = [90; 24]
+    let mutable input_b: [UInt8; 24] = [89; 24]
+    let mutable stack_a: [UInt8; 2] = [88; 2]
+    let mutable stack_b: [UInt8; 2] = [87; 2]
+    let mutable first_input = true
+    let mutable first_stack = true
+    let mutable moved = false
+    let mutable token: UInt8 = 0
+    let mutable rounds: UInt8 = 0
+    while rounds < 64 invariant rounds <= 64 and token <= 10 {
+        let step = if first_input {
+            read_step(reader, &mutable input_a, &mutable input_b, window, &mutable stack_a, &mutable stack_b,
+                first_stack, token)
+        } else {
+            read_step(reader, &mutable input_b, &mutable input_a, window, &mutable stack_a, &mutable stack_b,
+                first_stack, token)
+        }
+        match step {
+            AcceptedToken => {
+                if token >= 10 { return 11 }
+                token = token + 1
+                first_stack = first_stack == false
+            },
+            FilledWindow => {},
+            RebasedWindow => { first_input = first_input == false; moved = true },
+            ReaderDone => { return if moved and token == 10 and window.final_input { 0 } else { 12 } },
+            ReaderFailed => { return 13 },
+        };
+        rounds = rounds + 1
+    }
+    14
+}
+
+function exercise(pipe: &mutable N.Port) -> UInt8
+    imports N = NativeStream, R = JsonStream effects { host_io, read(pipe), write(pipe) }
+{
+    let mutable window = R.empty()
+    let mutable scratch: [UInt8; 3] = [88; 3]
+    let initial = native_report(N.read(&pipe, &mutable scratch))
+    if initial.status != 4 or initial.count != 0 or scratch[0] != 'X' { return 2 }
+    if commit_json(&mutable window, scratch.len, scratch.len, initial) == false { return 3 }
+    if window.last != 0 or window.final_input { return 4 }
+
+    let document = "[{\"n\":-12.5e+2,\"s\":\"\\uD834\\uDD1Eé\"},true,null]\t\n"
+    match N.write(&pipe, &document) {
+        NativeProgress(count) => { if count != document.len { return 5 } },
+        NativeEnd => { return 5 }, NativeIdle => { return 5 }, NativeInterrupted => { return 5 },
+        NativeWouldBlock => { return 5 }, NativeFailed(_) => { return 5 },
+    };
+    if N.close_writer(pipe) != 0 { return 6 }
+    drain(&pipe, &mutable window)
+}
+
+function native_reader() -> UInt8 imports N = NativeStream effects { host_io } {
+    let mutable pipe = N.open_pipe()
+    let opened = N.open_error(&pipe) == 0
+    let runtime: UInt8 = if opened { exercise(&mutable pipe) } else { 1 }
+    let closed = N.close(pipe) == 0
+    if runtime != 0 { runtime } else if closed { 0 } else { 15 }
+}
+
+function main() -> UInt8 effects { host_io } {
+    let reader = native_reader()
+    if reader != 0 { return reader }
+    native_writer()
+}

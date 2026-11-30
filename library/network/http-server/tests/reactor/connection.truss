@@ -1,0 +1,81 @@
+function peer_token(peer: &Peer<C.ChunkRequestCursor>) -> R.ReactorToken
+    imports R = TcpReactor, C = HttpChunkedBody effects { read(peer) } {
+    R.ReactorToken { slot: peer.slot, generation: peer.generation }
+}
+
+function retire_peer(reactor: &mutable R.Reactor, peer: &mutable Peer<C.ChunkRequestCursor>) -> Bool
+    imports R = TcpReactor, C = HttpChunkedBody effects { host_io, read(reactor), write(reactor), read(peer), write(peer) } {
+    let token = peer_token(&peer)
+    peer.slot = 0
+    R.retire(reactor, token)
+}
+
+function arm_peer(reactor: &mutable R.Reactor, peer: &Peer<C.ChunkRequestCursor>) -> Bool
+    imports R = TcpReactor, C = HttpChunkedBody effects { read(reactor), write(reactor), read(peer) } {
+    let sending = peer.pending != 0
+    R.interest(reactor, peer_token(peer), sending == false, sending)
+}
+
+function send_turn(reactor: &R.Reactor, peer: &mutable Peer<C.ChunkRequestCursor>, output: &Slice<UInt8>) -> Bool
+    imports R = TcpReactor, C = HttpChunkedBody effects { host_io, read(reactor), read(peer), write(peer), read(output) } {
+    if peer.sent >= peer.pending or peer.pending > output.len { return false }
+    let remaining = peer.pending - peer.sent
+    let offered = if remaining > SEND_QUANTUM { SEND_QUANTUM } else { remaining }
+    match R.send(reactor, peer_token(&peer), &output[peer.sent..peer.sent + offered]) {
+        Progress(count) => {
+            if count == 0 or count > offered { return false }
+            peer.sent = peer.sent + count
+            true
+        },
+        Interrupted => true, WouldBlock => true,
+        StaleToken => false, Idle => false, End => false, TransferFailed(_) => false,
+    }
+}
+
+function send_peer(reactor: &mutable R.Reactor, peer: &mutable Peer<C.ChunkRequestCursor>,
+    input: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>, chunk_storage: &mutable Slice<UInt8>, file: &O.File) -> Bool
+    imports R = TcpReactor, C = HttpChunkedBody, O = RootedDirectories
+    effects { host_io, read(reactor), write(reactor), read(peer), write(peer),
+        read(input), write(input), read(output), write(output), read(chunk_storage), write(chunk_storage), read(file) } {
+    if send_turn(&reactor, peer, &output) == false { return retire_peer(reactor, peer) }
+    if peer.sent < peer.pending { return true }
+    if peer.sent != peer.pending or peer.pending == 0 { return retire_peer(reactor, peer) }
+    if complete_output(peer, input, output, chunk_storage, file, &"") != HttpContinue { return retire_peer(reactor, peer) }
+    arm_peer(reactor, &peer)
+}
+
+function receive_peer(reactor: &mutable R.Reactor, peer: &mutable Peer<C.ChunkRequestCursor>,
+    input: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>, chunk_storage: &mutable Slice<UInt8>,
+    events: UInt8) -> Bool
+    imports R = TcpReactor, C = HttpChunkedBody effects { host_io, read(reactor), write(reactor), read(peer), write(peer),
+        read(input), write(input), write(output), read(chunk_storage), write(chunk_storage) } {
+    if peer.used >= input.len { return retire_peer(reactor, peer) }
+    match R.receive(&reactor, peer_token(&peer), &mutable input[peer.used..input.len]) {
+        Progress(count) => {
+            if count == 0 or count > input.len - peer.used { return retire_peer(reactor, peer) }
+            peer.used = peer.used + count
+            if prepare_request(peer, input, output, chunk_storage, &"") != HttpContinue { return retire_peer(reactor, peer) }
+            arm_peer(reactor, &peer)
+        },
+        Interrupted => true,
+        WouldBlock => {
+            if bitwise_and(events, 12) == 0 { true } else { retire_peer(reactor, peer) }
+        },
+        End => retire_peer(reactor, peer), Idle => retire_peer(reactor, peer),
+        StaleToken => false, TransferFailed(_) => retire_peer(reactor, peer),
+    }
+}
+
+function service_peer(reactor: &mutable R.Reactor, peer: &mutable Peer<C.ChunkRequestCursor>,
+    input: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>, chunk_storage: &mutable Slice<UInt8>,
+    events: UInt8, file: &O.File, sink_pending: Bool)
+    -> Bool imports R = TcpReactor, C = HttpChunkedBody, O = RootedDirectories effects { host_io, read(reactor), write(reactor), read(peer), write(peer),
+        read(input), write(input), read(output), write(output), read(chunk_storage), write(chunk_storage), read(file) } {
+    if peer.slot == 0 or events == 0 { return true }
+    if peer.pending != 0 {
+        if bitwise_and(events, 14) == 0 { return true }
+        return send_peer(reactor, peer, input, output, chunk_storage, file)
+    }
+    if sink_pending or bitwise_and(events, 13) == 0 { return true }
+    receive_peer(reactor, peer, input, output, chunk_storage, events)
+}

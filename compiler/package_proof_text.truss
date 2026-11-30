@@ -1,0 +1,429 @@
+// Copyright Bret Taylor
+
+// Text certificates decode to bounded compiler-local replay records.
+record PackageTextReader { at: UnsignedWord }
+
+function package_text_take(input: &Slice<UInt8>, reader: &mutable PackageTextReader, value: &Slice<UInt8>)
+    -> Bool effects { read(input), read(reader), write(reader), read(value) } {
+    if source_path_matches(input, reader.at, value.len, value) == false { return false }
+    reader.at = reader.at + value.len
+    true
+}
+
+function package_text_unsigned(input: &Slice<UInt8>, reader: &mutable PackageTextReader, limit: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(reader), write(reader) } {
+    let start = reader.at
+    if start >= input.len or decimal_digit(input[start]) == false { return FILE_FAILURE }
+    let mutable at = start
+    let mutable result: UnsignedWord = 0
+    while at < input.len and decimal_digit(input[at]) {
+        let digit = UnsignedWord(input[at] - '0')
+        if digit > limit or result > (limit - digit) / 10 or at != start and input[start] == '0' {
+            return FILE_FAILURE
+        }
+        result = result * 10 + digit
+        at = at + 1
+    }
+    reader.at = at
+    result
+}
+
+function package_text_weight(input: &Slice<UInt8>, reader: &mutable PackageTextReader)
+    -> ProofInteger effects { read(input), read(reader), write(reader) } {
+    let start = reader.at
+    if start >= input.len or input[start] < '1' or input[start] > '9' { return proof_integer_invalid() }
+    let mutable result = proof_integer(UnsignedWord(input[start] - '0'))
+    let mutable at = start + 1
+    while at < input.len and decimal_digit(input[at]) {
+        result = proof_integer_add(proof_integer_scale(result, proof_integer(10)), proof_integer(UnsignedWord(input[at] - '0')))
+        if result.valid == false { return result }
+        at = at + 1
+    }
+    reader.at = at
+    result
+}
+
+function package_text_hex(byte: UInt8) -> UInt8 {
+    if byte >= '0' and byte <= '9' { return byte - '0' }
+    if byte >= 'a' and byte <= 'f' { return byte - 'a' + 10 }
+    16
+}
+
+function package_text_digest(input: &Slice<UInt8>, reader: &mutable PackageTextReader,
+    output: &mutable Slice<UInt8>, target: UnsignedWord) -> Bool
+    effects { read(input), read(reader), write(reader), write(output) } {
+    let start = reader.at
+    if start > input.len or input.len - start < 64 or target > output.len or output.len - target < 32 { return false }
+    let mutable i: UnsignedWord = 0
+    while i < 32 {
+        let high = package_text_hex(input[start + 2 * i])
+        let low = package_text_hex(input[start + 2 * i + 1])
+        if high == 16 or low == 16 { return false }
+        output[target + i] = high * 16 + low
+        i = i + 1
+    }
+    reader.at = start + 64
+    true
+}
+
+function package_text_identifier(input: &Slice<UInt8>, reader: &mutable PackageTextReader)
+    -> UnsignedWord effects { read(input), read(reader), write(reader) } {
+    let start = reader.at
+    if start >= input.len or identifier_start(input[start]) == false { return 0 }
+    let mutable at = start + 1
+    while at < input.len and identifier_continue(input[at]) { at = at + 1 }
+    reader.at = at
+    at - start
+}
+
+function package_text_operand(input: &Slice<UInt8>, reader: &mutable PackageTextReader, prefix: &Slice<UInt8>,
+    limit: UnsignedWord) -> UnsignedWord effects { read(input), read(reader), write(reader), read(prefix) } {
+    if package_text_take(input, reader, prefix) == false { return FILE_FAILURE }
+    package_text_unsigned(input, reader, limit)
+}
+
+function package_text_claim_kind(input: &Slice<UInt8>, reader: &mutable PackageTextReader) -> UInt8
+    effects { read(input), read(reader), write(reader) } {
+    if package_text_take(input, reader, &"lemma ") { return PACKAGE_PROOF_PUBLIC_LEMMA }
+    if package_text_take(input, reader, &"operation ") { return PACKAGE_PROOF_PROVIDER_OPERATION }
+    if package_text_take(input, reader, &"support ") { return PACKAGE_PROOF_SUPPORT }
+    if package_text_take(input, reader, &"lowering ") { return PACKAGE_PROOF_LOWERING }
+    if package_text_take(input, reader, &"function ") { return PACKAGE_PROOF_FUNCTION }
+    0
+}
+
+record PackageTextClaim {
+    kind: UInt8, owner: UnsignedWord, owners: UnsignedWord, member: UnsignedWord, members: UnsignedWord,
+    site: UnsignedWord, argument: UnsignedWord,
+}
+
+function package_text_claim_head(input: &Slice<UInt8>, reader: &mutable PackageTextReader)
+    -> Option<PackageTextClaim> effects { read(input), read(reader), write(reader) } {
+    let kind = package_text_claim_kind(input, reader)
+    if kind == 0 { return None }
+    let first = reader.at
+    let length = package_text_identifier(input, reader)
+    if length == 0 or length > 4294967295 { return None }
+    let qualified = package_text_take(input, reader, &".")
+    if (kind == PACKAGE_PROOF_FUNCTION and qualified)
+        or (kind != PACKAGE_PROOF_FUNCTION and kind != PACKAGE_PROOF_LOWERING and qualified == false) { return None }
+    let member = if qualified { reader.at } else { first }
+    let members = if qualified { package_text_identifier(input, reader) } else { length }
+    if members == 0 or members > 4294967295 { return None }
+    let site = if kind == PACKAGE_PROOF_LOWERING { package_text_operand(input, reader, &" at ", 4294967295) } else { 0 }
+    let argument = if kind == PACKAGE_PROOF_LOWERING {
+        package_text_operand(input, reader, &" unsigned-remainder-mask retain ", 4294967295)
+    } else { 0 }
+    if site == FILE_FAILURE or argument == FILE_FAILURE or package_text_take(input, reader, &" {\n  subject ") == false { return None }
+    Some(PackageTextClaim { kind: kind, owner: first, owners: if qualified { length } else { 0 },
+        member: member, members: members, site: site, argument: argument })
+}
+
+// Each root row contains its hexadecimal span and the binary ordinal slot.
+function package_text_claim(input: &Slice<UInt8>, reader: &mutable PackageTextReader,
+    output: &mutable Slice<UInt8>, target: UnsignedWord, roots: &mutable Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(input), read(reader), write(reader), read(output), write(output), read(roots), write(roots) } {
+    let claim = match package_text_claim_head(input, reader) { Some(found) => found, None => { return FILE_FAILURE } }
+    if target > output.len or output.len - target < 53
+        or claim.owners > output.len - target - 53 or claim.members > output.len - target - 53 - claim.owners { return FILE_FAILURE }
+    output[target] = claim.kind
+    proof_cache_write_word(output, target + 1, 4, claim.owners)
+    proof_cache_copy_bytes(output, target + 5, &input[claim.owner..claim.owner + claim.owners], claim.owners)
+    let member = target + 9 + claim.owners
+    proof_cache_write_word(output, member - 4, 4, claim.members)
+    proof_cache_copy_bytes(output, member, &input[claim.member..claim.member + claim.members], claim.members)
+    let tail = member + claim.members
+    proof_cache_write_word(output, tail, 4, claim.site)
+    proof_cache_write_word(output, tail + 4, 4, claim.argument)
+    if package_text_digest(input, reader, output, tail + 8) == false or package_text_take(input, reader, &"\n") == false {
+        return FILE_FAILURE
+    }
+    let mutable count: UnsignedWord = 0
+    let mutable at = tail + 44
+    let mutable digest: [UInt8; 32] = [0; 32]
+    while package_text_take(input, reader, &"  root ") {
+        if count == PACKAGE_PROOF_ROOT_LIMIT or claim.kind == PACKAGE_PROOF_LOWERING
+            or count >= roots.len / 2 or output.len - at < 4 { return FILE_FAILURE }
+        roots[count * 2] = reader.at
+        roots[count * 2 + 1] = at
+        if package_text_digest(input, reader, &mutable digest, 0) == false
+            or package_text_take(input, reader, &"\n") == false { return FILE_FAILURE }
+        count = count + 1
+        at = at + 4
+    }
+    if package_text_take(input, reader, &"}\n") == false { return FILE_FAILURE }
+    proof_cache_write_word(output, tail + 40, 4, count)
+    at
+}
+
+function package_text_affine_step(input: &Slice<UInt8>, reader: &mutable PackageTextReader,
+    output: &mutable Slice<UInt8>, at: UnsignedWord, row: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(reader), write(reader), write(output) } {
+    if at == output.len { return FILE_FAILURE }
+    if package_text_take(input, reader, &"premise ") {
+        let premise = package_text_unsigned(input, reader, LINEAR_ROWS - 1)
+        if premise == FILE_FAILURE or output.len - at < 3 { return FILE_FAILURE }
+        output[at] = 0
+        proof_cache_write_word(output, at + 1, 2, premise)
+        return at + 3
+    }
+    if package_text_take(input, reader, &"negated-goal") {
+        output[at] = 1
+        return at + 1
+    }
+    if row == 0 or output.len - at < 37 or package_text_take(input, reader, &"combine ") == false {
+        return FILE_FAILURE
+    }
+    let first = package_text_weight(input, reader)
+    let left = package_text_operand(input, reader, &" * @", row - 1)
+    if first.valid == false or left == FILE_FAILURE or package_text_take(input, reader, &" + ") == false {
+        return FILE_FAILURE
+    }
+    let second = package_text_weight(input, reader)
+    let right = package_text_operand(input, reader, &" * @", row - 1)
+    if second.valid == false or right == FILE_FAILURE { return FILE_FAILURE }
+    output[at] = 2
+    proof_cache_write_word(output, at + 1, 2, left)
+    proof_cache_write_word(output, at + 3, 2, right)
+    proof_cache_write_word(output, at + 5, 8, first.low)
+    proof_cache_write_word(output, at + 13, 8, first.high)
+    proof_cache_write_word(output, at + 21, 8, second.low)
+    proof_cache_write_word(output, at + 29, 8, second.high)
+    at + 37
+}
+
+function package_text_logic_step_kind(input: &Slice<UInt8>, reader: &mutable PackageTextReader)
+    -> UnsignedWord effects { read(input), read(reader), write(reader) } {
+    if package_text_take(input, reader, &"assume") { return PORTABLE_ASSUME }
+    if package_text_take(input, reader, &"left") { return PORTABLE_LEFT }
+    if package_text_take(input, reader, &"right") { return PORTABLE_RIGHT }
+    if package_text_take(input, reader, &"instantiate") { return PORTABLE_INSTANTIATE }
+    if package_text_take(input, reader, &"conjoin") { return PORTABLE_CONJOIN }
+    if package_text_take(input, reader, &"introduce-witness") { return PORTABLE_INTRODUCE_WITNESS }
+    if package_text_take(input, reader, &"chain-order") { return PORTABLE_CHAIN_ORDER }
+    if package_text_take(input, reader, &"reverse-equality") { return PORTABLE_REVERSE_EQUALITY }
+    0
+}
+
+function package_text_logic_step(input: &Slice<UInt8>, reader: &mutable PackageTextReader,
+    output: &mutable Slice<UInt8>, at: UnsignedWord, row: UnsignedWord, logic_revision: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(reader), write(reader), write(output) } {
+    let rule = package_text_logic_step_kind(input, reader)
+    if rule == 0 or output.len - at < PORTABLE_ROW_BYTES or logic_revision == 1 and rule >= PORTABLE_CHAIN_ORDER {
+        return FILE_FAILURE
+    }
+    if row == 0 and rule != PORTABLE_ASSUME { return FILE_FAILURE }
+    let earlier = if row == 0 { 0 } else { row - 1 }
+    let a = if rule == PORTABLE_ASSUME { package_text_operand(input, reader, &" p", PORTABLE_NODES - 1) }
+        else if rule == PORTABLE_INTRODUCE_WITNESS { package_text_operand(input, reader, &" t", PORTABLE_NODES - 1) }
+        else { package_text_operand(input, reader, &" @", earlier) }
+    let b = if rule == PORTABLE_INSTANTIATE or rule == PORTABLE_INTRODUCE_WITNESS {
+        package_text_operand(input, reader, &" t", PORTABLE_NODES - 1)
+    } else if rule == PORTABLE_CONJOIN or rule == PORTABLE_CHAIN_ORDER {
+        package_text_operand(input, reader, &" @", earlier)
+    } else { 0 }
+    let c = if rule == PORTABLE_INSTANTIATE or rule == PORTABLE_INTRODUCE_WITNESS {
+        package_text_operand(input, reader, &" @", earlier)
+    } else { 0 }
+    if a == FILE_FAILURE or b == FILE_FAILURE or c == FILE_FAILURE { return FILE_FAILURE }
+    output[at] = UInt8(rule)
+    proof_cache_write_word(output, at + 1, 2, a)
+    proof_cache_write_word(output, at + 3, 2, b)
+    proof_cache_write_word(output, at + 5, 2, c)
+    at + PORTABLE_ROW_BYTES
+}
+
+function package_text_witness(input: &Slice<UInt8>, reader: &mutable PackageTextReader,
+    output: &mutable Slice<UInt8>, target: UnsignedWord)
+    -> UnsignedWord effects { read(input), read(reader), write(reader), write(output) } {
+    if target > output.len or output.len - target < PACKAGE_PROOF_BLOCK_HEADER + PORTABLE_PROOF_HEADER { return FILE_FAILURE }
+    let logic_revision = if package_text_take(input, reader, &"affine ") { 0 }
+        else if package_text_take(input, reader, &"logic-v1 ") { 1 }
+        else if package_text_take(input, reader, &"logic-v2 ") { 2 }
+        else { return FILE_FAILURE }
+    let affine = logic_revision == 0
+    let rule = if affine { PACKAGE_PROOF_AFFINE } else { PACKAGE_PROOF_LOGICAL }
+    let payload = target + PACKAGE_PROOF_BLOCK_HEADER
+    let judgment = if affine { payload } else { payload + 8 }
+    if package_text_digest(input, reader, output, target) == false
+        or package_text_take(input, reader, &" for ") == false
+        or package_text_digest(input, reader, output, judgment) == false
+        or package_text_take(input, reader, &" {\n") == false { return FILE_FAILURE }
+    let header = if affine { 40 } else { PORTABLE_PROOF_HEADER }
+    let maximum = if affine { LINEAR_MAX_STEPS } else { PORTABLE_STEPS }
+    let mutable at = payload + header
+    let mutable rows: UnsignedWord = 0
+    while package_text_take(input, reader, &"  ") {
+        if rows == maximum { return FILE_FAILURE }
+        let next = if affine { package_text_affine_step(input, reader, output, at, rows) }
+            else { package_text_logic_step(input, reader, output, at, rows, logic_revision) }
+        if next == FILE_FAILURE or package_text_take(input, reader, &"\n") == false { return FILE_FAILURE }
+        rows = rows + 1
+        at = next
+    }
+    if rows == 0 or package_text_take(input, reader, &"}\n") == false { return FILE_FAILURE }
+    proof_cache_write_word(output, target + 32, 2, rule)
+    proof_cache_write_word(output, target + 34, 8, at - payload)
+    if affine {
+        proof_cache_write_word(output, payload + 32, 4, at - payload - 36)
+        proof_cache_write_word(output, payload + 36, 4, rows)
+    } else {
+        let magic: [UInt8; 8] = [84, 82, 76, 71, 67, 0, 0, 0]
+        proof_cache_copy_bytes(output, payload, &magic, 8)
+        output[payload + 5] = UInt8(logic_revision)
+        proof_cache_write_word(output, payload + 40, 2, rows)
+    };
+    at
+}
+
+function package_text_witness_key(input: &Slice<UInt8>, block: UnsignedWord) -> UnsignedWord
+    effects { read(input) } {
+    let offset = if proof_cache_read_word(input, block + 32, 2) == PACKAGE_PROOF_AFFINE { 0 } else { 8 }
+    block + PACKAGE_PROOF_BLOCK_HEADER + offset
+}
+
+function package_text_witness_before(input: &Slice<UInt8>, left: UnsignedWord, right: UnsignedWord)
+    -> Bool effects { read(input) } {
+    let left_rule = proof_cache_read_word(input, left + 32, 2)
+    let right_rule = proof_cache_read_word(input, right + 32, 2)
+    if left_rule != right_rule { return left_rule < right_rule }
+    let a = package_text_witness_key(input, left)
+    let b = package_text_witness_key(input, right)
+    let judgment = package_proof_byte_order(&input[a..a + 32], &input[b..b + 32])
+    if judgment != 0 { return judgment == 1 }
+    package_proof_byte_order(&input[left..left + 32], &input[right..right + 32]) == 1
+}
+
+record PackageTextCounts { claims: UnsignedWord, witnesses: UnsignedWord, roots: UnsignedWord }
+
+function package_text_counts(input: &Slice<UInt8>, start: UnsignedWord) -> PackageTextCounts effects { read(input) } {
+    let mutable result = PackageTextCounts { claims: 0, witnesses: 0, roots: 0 }
+    let mutable at = start
+    while at < input.len {
+        if input[at] == 'c' and source_path_matches(input, at, 6, &"claim ") { result.claims = result.claims + 1 }
+        else if input[at] == 'w' and source_path_matches(input, at, 8, &"witness ") { result.witnesses = result.witnesses + 1 }
+        else if input[at] == ' ' and source_path_matches(input, at, 7, &"  root ") { result.roots = result.roots + 1 };
+        while at < input.len and input[at] != '\n' { at = at + 1 }
+        at = at + 1
+    }
+    result
+}
+
+function package_text_ordinal(wire: &Slice<UInt8>, blocks: &Slice<UnsignedWord>, digest: &Slice<UInt8>)
+    -> UnsignedWord effects { read(wire), read(blocks), read(digest) } {
+    let mutable first: UnsignedWord = 0
+    let mutable last = blocks.len / PACKAGE_PROOF_ORDER_WORDS
+    while first < last {
+        let middle = first + (last - first) / 2
+        let at = blocks[middle * PACKAGE_PROOF_ORDER_WORDS]
+        let order = package_proof_byte_order(&wire[at..at + 32], digest)
+        if order == 0 { return middle }
+        if order == 1 { first = middle + 1 } else { last = middle };
+    }
+    FILE_FAILURE
+}
+
+function package_text_resolve_roots(input: &Slice<UInt8>, output: &mutable Slice<UInt8>, blocks: &Slice<UnsignedWord>,
+    roots: &Slice<UnsignedWord>) -> Bool effects { read(input), read(output), write(output), read(blocks), read(roots) } {
+    let mutable at: UnsignedWord = 0
+    let mutable digest: [UInt8; 32] = [0; 32]
+    while at < roots.len {
+        let mutable root = PackageTextReader { at: roots[at] }
+        if package_text_digest(input, &mutable root, &mutable digest, 0) == false { return false }
+        let ordinal = package_text_ordinal(&output, blocks, &digest)
+        if ordinal == FILE_FAILURE { return false }
+        proof_cache_write_word(output, roots[at + 1], 4, ordinal)
+        at = at + 2
+    }
+    true
+}
+
+function package_proof_text_decode(input: &Slice<UInt8>) -> Result<ByteRegion, UnsignedWord> imports Storage = Memory
+    effects { host_io, read(input) } {
+    let mutable reader = PackageTextReader { at: 0 }
+    if package_text_take(input, &mutable reader, &"truss-proof-v1\n") == false
+        or input.len > STORAGE_MAP_LIMIT / 2 { return Error(reader.at) }
+    let counts = package_text_counts(input, reader.at)
+    if counts.claims > 4294967295 or counts.witnesses > 4294967295
+        or counts.witnesses > WORKSPACE_MAX_WORDS / PACKAGE_PROOF_ORDER_WORDS
+        or counts.roots > WORKSPACE_MAX_WORDS / 2 { return Error(reader.at) }
+    let mutable roots = match workspace_words(counts.roots * 2) {
+        Success(values) => values, Error(_) => { return Error(reader.at) },
+    }
+    defer release_storage(roots)
+    let mutable blocks = match workspace_words(counts.witnesses * PACKAGE_PROOF_ORDER_WORDS) {
+        Success(values) => values, Error(_) => { return Error(reader.at) },
+    }
+    defer release_storage(blocks)
+    // A combine encodes to 37 internal bytes and occupies at least 25 text
+    // bytes. Every other record fits in twice its textual size as well.
+    let mutable wire = Storage.reserve(2 * input.len)
+    defer Storage.release(wire)
+    if wire.len != 2 * input.len { return Error(reader.at) }
+    proof_cache_copy_bytes(&mutable wire, 0, &"TRUSINT1", 8)
+    proof_cache_write_word(&mutable wire, 8, 4, counts.claims)
+    proof_cache_write_word(&mutable wire, 12, 4, counts.witnesses)
+    let mutable at = PACKAGE_PROOF_HEADER
+    let mutable root: UnsignedWord = 0
+    let mutable claim: UnsignedWord = 0
+    while claim < counts.claims {
+        if package_text_take(input, &mutable reader, &"\nclaim ") == false { return Error(reader.at) }
+        let next = package_text_claim(input, &mutable reader, &mutable wire, at, &mutable roots[root..roots.len])
+        if next == FILE_FAILURE { return Error(reader.at) }
+        let entry = match package_proof_entry(&wire, at) { Some(found) => found, None => { return Error(reader.at) } }
+        if entry.root_count > (roots.len - root) / 2 { return Error(reader.at) }
+        root = root + entry.root_count * 2
+        at = next
+        claim = claim + 1
+    }
+    if root != roots.len { return Error(reader.at) }
+    let claim_end = at
+    let mutable row: UnsignedWord = 0
+    while row < blocks.len {
+        if package_text_take(input, &mutable reader, &"\nwitness ") == false { return Error(reader.at) }
+        let next = package_text_witness(input, &mutable reader, &mutable wire, at)
+        if next == FILE_FAILURE or row != 0
+            and package_text_witness_before(&wire, blocks[row - PACKAGE_PROOF_ORDER_WORDS], at) == false {
+            return Error(reader.at)
+        }
+        blocks[row] = at
+        blocks[row + 1] = 32
+        blocks[row + 2] = next - at
+        at = next
+        row = row + PACKAGE_PROOF_ORDER_WORDS
+    }
+    if reader.at != input.len { return Error(reader.at) }
+    package_proof_order(&wire, &mutable blocks)
+    if package_text_resolve_roots(input, &mutable wire, &blocks, &roots) == false { return Error(reader.at) }
+    let mutable output = Storage.reserve(at)
+    if output.len != at { Storage.release(output); return Error(reader.at) }
+    proof_cache_copy_bytes(&mutable output, 0, &wire[0..claim_end], claim_end)
+    let mutable cursor = claim_end
+    row = 0
+    while row < blocks.len {
+        let first = blocks[row]
+        let size = blocks[row + 2]
+        proof_cache_copy_bytes(&mutable output, cursor, &wire[first..first + size], size)
+        cursor = cursor + size
+        row = row + PACKAGE_PROOF_ORDER_WORDS
+    }
+    Success(output)
+}
+
+function package_proof_text_error(input: &Slice<UInt8>, at: UnsignedWord)
+    -> UInt8 effects { read(input), write_stderr } {
+    let mutable line: UnsignedWord = 1
+    let mutable column: UnsignedWord = 1
+    let mutable cursor: UnsignedWord = 0
+    while cursor < at and cursor < input.len {
+        if input[cursor] == '\n' { line = line + 1; column = 1 }
+        else { column = column + 1 };
+        cursor = cursor + 1
+    }
+    compiler_error_text(&"truss: package.proof:")
+    diagnostic_magnitude_decimal(proof_integer(line))
+    write_error_byte(':')
+    diagnostic_magnitude_decimal(proof_integer(column))
+    compiler_error_text(&": invalid package.proof text\n")
+    1
+}

@@ -1,0 +1,93 @@
+function ledger_message(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    watch: UnsignedWord) -> ChunkLedger imports C = HttpClient
+    effects { read(output), write(output), read(wire), read(widths) }
+    requires wire.len <= output.len
+    ensures result.payload <= result.committed and result.committed <= wire.len
+        and (if watch < result.payload {
+            result.source < result.committed and output[watch] == wire[result.source]
+        } else { result.source == 0 })
+    terminates
+{
+    let head = first_head_in_window(wire, 64, EofReport)
+    let failed = ChunkLedger { committed: 0, payload: 0, source: 0, status: ChunkMalformed }
+    if head.status != FixedComplete { return failed }
+    let response = C.parse_response(&wire[0..head.end], ClientGet)
+    if response.kind != ClientChunkedBody { return failed }
+    let mutable cursor = C.begin_body(response, wire.len, wire.len)
+    let mutable line: [UInt8; 64] = [193; 64]
+    let received = ledger_chunk_transcript(output, &wire[head.end..wire.len], widths, &mutable cursor, &mutable line, watch)
+    let origin = if watch < received.payload {
+        let source = head.end + received.source
+        proof { assert output[watch] == wire[source] }
+        source
+    } else { 0 }
+    ChunkLedger { committed: head.end + received.committed, payload: received.payload,
+        source: origin, status: received.status }
+}
+
+record PairedChunkLedger {
+    first_end: UnsignedWord, second_start: UnsignedWord, end: UnsignedWord,
+    payload: UnsignedWord, source: UnsignedWord, status: UInt8, started_second: Bool,
+}
+
+function ledger_two_chunked_messages(output: &mutable Slice<UInt8>, wire: &Slice<UInt8>, first_widths: &Slice<UnsignedWord>,
+    next_widths: &Slice<UnsignedWord>, watch: UnsignedWord) -> PairedChunkLedger
+    effects { read(output), write(output), read(wire), read(first_widths), read(next_widths) }
+    requires wire.len <= output.len
+    ensures result.first_end <= result.end and result.end <= wire.len and result.payload <= result.end
+        and (if result.started_second { result.second_start == result.first_end } else { result.end == result.first_end })
+        and same_bytes(wire, result.end, old(wire), result.end, wire.len - result.end)
+        and (if watch < result.payload {
+            result.source < result.end and output[watch] == wire[result.source]
+        } else { result.source == 0 })
+    terminates
+{
+    let first = ledger_message(output, wire, first_widths, watch)
+    if first.status != ChunkComplete {
+        return PairedChunkLedger { first_end: first.committed, second_start: 0, end: first.committed,
+            payload: first.payload, source: first.source, status: first.status, started_second: false }
+    }
+    let relative = if watch < first.payload { 0 } else { watch - first.payload }
+    let next = ledger_message(&mutable output[first.payload..output.len], &wire[first.committed..wire.len], next_widths, relative)
+    let origin = if watch < first.payload {
+        proof { assert output[watch] == wire[first.source] }
+        first.source
+    } else if relative < next.payload {
+        let source = first.committed + next.source
+        proof { assert output[watch] == wire[source] }
+        source
+    } else { 0 }
+    PairedChunkLedger { first_end: first.committed, second_start: first.committed, end: first.committed + next.committed,
+        payload: first.payload + next.payload, source: origin, status: next.status, started_second: true }
+}
+
+function check_pair_ledger() -> Bool {
+    let first = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n3\r\nxyz\r\n0\r\nX-End: value\r\n\r\n"
+    let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n3\r\nxyz\r\n0\r\nX-End: value\r\n\r\nHTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nk\r\n2\r\nmn\r\n0\r\n\r\nnext"
+    let expected = "abxyzkmn"
+    let left: [UnsignedWord; 12] = [0, 1, 1, 2, 1, 3, 1, 4, 5, 0, 5, 3]
+    let right: [UnsignedWord; 12] = [2, 3, 0, 4, 1, 2, 1, 2, 3, 7, 1, 0]
+    let mutable expected_left: [UInt8; 192] = [16; 192]
+    let mutable expected_right: [UInt8; 192] = [29; 192]
+    let proved = paired_two_chunked_messages(&mutable expected_left, &mutable expected_right, &wire, &left, &right,
+        PairedChunkLimits { decoded: 32, framing: 64, line: 64 })
+    if proved.started_second == false or proved.first_end != first.len or proved.second_start != first.len
+        or proved.end != wire.len - 4 or proved.payload != expected.len or proved.status != ChunkComplete { return false }
+    let mutable watch: UnsignedWord = 0
+    while watch < expected.len {
+        let mutable a: [UInt8; 192] = [16; 192]
+        let mutable b: [UInt8; 192] = [29; 192]
+        let one = ledger_two_chunked_messages(&mutable a, &wire, &left, &right, watch)
+        let two = ledger_two_chunked_messages(&mutable b, &wire, &right, &left, watch)
+        if one.started_second == false or two.started_second == false
+            or one.first_end != first.len or two.first_end != first.len
+            or one.second_start != first.len or two.second_start != first.len
+            or one.end != wire.len - 4 or two.end != one.end or wire[one.end] != 'n'
+            or one.status != ChunkComplete or two.status != ChunkComplete
+            or one.payload != expected.len or two.payload != expected.len or one.source != two.source
+            or a[watch] != expected[watch] or b[watch] != expected[watch]
+            or expected_left[watch] != a[watch] or expected_right[watch] != b[watch] { return false }
+        watch = watch + 1
+    }
+    true
+}

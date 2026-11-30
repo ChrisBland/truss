@@ -1,0 +1,135 @@
+// Build the exact shared padding overhead and copy each checked pending tail.
+function fill_pad(output: &mutable Slice<UInt8>, overhead: &Slice<UInt8>, tail: &Slice<UInt8>, extent: UInt64) -> ()
+    imports Copy = Bytes effects { write(output), read(overhead), read(tail) }
+    requires tail.len <= extent and extent <= output.len and extent <= overhead.len
+    ensures same_bytes(output, 0, tail, 0, tail.len)
+        and same_bytes(output, tail.len, overhead, tail.len, extent - tail.len)
+    terminates
+{
+    Copy.copy(&mutable output[0..tail.len], 0, tail, 0, tail.len);
+    Copy.copy(&mutable output[tail.len..extent], 0, &overhead[tail.len..extent], 0, extent - tail.len);
+}
+
+function encode_bit_length(trailer: &mutable Slice<UInt8>, total: UInt64) -> ()
+    effects { write(trailer) }
+    requires trailer.len == 8 and total <= MAX_MESSAGE_BYTES
+    ensures radix_fold(trailer, 0, 8, 0, 256, 0, to_natural(total) * 8)
+    terminates
+{
+    encode_length(trailer, total * 8)
+    proof { assert radix_fold(trailer, 0, 8, 0, 256, 0, to_natural(total) * 8) }
+}
+
+function paired_padding(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>,
+    left_tail: &Slice<UInt8>, right_tail: &Slice<UInt8>, blocks: UInt64) -> UInt64
+    effects { write(left), write(right), read(left_tail), read(right_tail) }
+    requires left.len == 128 and right.len == 128
+    requires left_tail.len == right_tail.len and left_tail.len < 64
+    requires 64 * to_natural(blocks) + left_tail.len <= MAX_MESSAGE_BYTES
+    requires same_bytes(left_tail, 0, right_tail, 0, left_tail.len)
+    ensures (if left_tail.len < 56 { result == 64 } else { result == 128 })
+        and same_bytes(left, 0, right, 0, result)
+        and same_bytes(left, 0, left_tail, 0, left_tail.len)
+        and same_bytes(right, 0, right_tail, 0, right_tail.len)
+    terminates
+{
+    let total = blocks * 64 + left_tail.len
+    let buffered = total modulo 64
+    proof { assert buffered == left_tail.len }
+    let mutable overhead: [UInt8; 128] = [0; 128]
+    let extent = if buffered < 56 { 64 } else { 128 }
+    proof {
+        assert buffered < extent - 8
+        assert forall(index, extent - 8 - buffered - 1, overhead[buffered + 1 + index] == 0)
+    }
+    overhead[buffered] = 128
+    proof {
+        assert buffered < extent - 8
+        assert overhead[buffered] == 128
+        assert forall(index, extent - 8 - buffered - 1, overhead[buffered + 1 + index] == 0)
+    }
+    encode_bit_length(&mutable overhead[extent - 8..extent], total)
+    proof {
+        assert buffered < extent - 8
+        assert overhead[buffered] == 128
+        assert forall(index, extent - 8 - buffered - 1, overhead[buffered + 1 + index] == 0)
+    }
+    fill_pad(left, &overhead, left_tail, extent)
+    fill_pad(right, &overhead, right_tail, extent)
+    proof {
+        assert same_bytes(left, 0, right_tail, 0, buffered)
+        assert same_bytes(left, 0, right, 0, buffered)
+        assert same_bytes(left, buffered, right, buffered, extent - buffered)
+        assert same_bytes(left, 0, right, 0, extent)
+    }
+    extent
+}
+
+function finish_paired(chain: &mutable Slice<WordPair>, left_tail: &Slice<UInt8>, right_tail: &Slice<UInt8>, blocks: UInt64) -> UInt64
+    effects { read(chain), write(chain), read(left_tail), read(right_tail) }
+    requires chain.len == 8
+    requires forall(index, 8, to_natural(chain[index].first) - to_natural(chain[index].second) == 0)
+    requires left_tail.len == right_tail.len and left_tail.len < 64
+    requires 64 * to_natural(blocks) + left_tail.len <= MAX_MESSAGE_BYTES
+    requires same_bytes(left_tail, 0, right_tail, 0, left_tail.len)
+    ensures forall(index, 8, to_natural(chain[index].first) - to_natural(chain[index].second) == 0)
+        and (if left_tail.len < 56 { result == 1 } else { result == 2 })
+    terminates
+{
+    let mutable left: [UInt8; 128] = [0; 128]
+    let mutable right: [UInt8; 128] = [0; 128]
+    let extent = paired_padding(&mutable left, &mutable right, left_tail, right_tail, blocks)
+    compress_paired(chain, &left[0..64], &right[0..64])
+    if extent == 128 {
+        proof {
+            assert left_tail.len >= 56
+            assert same_bytes(left, 64, right, 64, 64)
+        }
+        compress_paired(chain, &left[64..128], &right[64..128])
+        return 2
+    }
+    1
+}
+
+// Encode a word once after checking that both lanes have that same value.
+function emit_digest_word(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>, words: WordPair) -> ()
+    imports Copy = Bytes effects { write(left), write(right) }
+    requires left.len == 4 and right.len == 4 and words.first == words.second
+    ensures same_bytes(left, 0, right, 0, 4)
+        and radix_fold(left, 0, 4, 0, 256, 0, words.first)
+        and radix_fold(right, 0, 4, 0, 256, 0, words.second)
+    terminates
+{
+    let mutable encoded: [UInt8; 4] = [0; 4]
+    let value = UInt64(words.first)
+    proof { assert radix_fits(value, 4, 256) }
+    encode_big_endian(&mutable encoded, value)
+    Copy.copy(left, 0, &encoded, 0, 4);
+    Copy.copy(right, 0, &encoded, 0, 4);
+    proof { assert same_bytes(right, 0, encoded, 0, 4) }
+}
+
+function emit_digest_pair(left: &mutable Slice<UInt8>, right: &mutable Slice<UInt8>, chain: &Slice<WordPair>) -> ()
+    effects { write(left), write(right), read(chain) }
+    requires left.len >= 32 and right.len >= 32 and chain.len == 8
+    requires forall(index, 8, to_natural(chain[index].first) - to_natural(chain[index].second) == 0)
+    ensures same_bytes(left, 0, right, 0, 32)
+        and same_bytes(left, 32, old(left), 32, left.len - 32)
+        and same_bytes(right, 32, old(right), 32, right.len - 32)
+    terminates
+{
+    let mutable at: UInt64 = 0
+    while at < 8
+        invariant at <= 8
+        invariant same_bytes(left, 0, right, 0, 4 * at)
+        invariant same_bytes(left, 32, old(left), 32, left.len - 32)
+        invariant same_bytes(right, 32, old(right), 32, right.len - 32)
+        decreases 8 - at
+    {
+        proof {
+            assert instantiate(index, 8, to_natural(chain[index].first) - to_natural(chain[index].second) == 0, at)
+        }
+        emit_digest_word(&mutable left[4 * at..4 * at + 4], &mutable right[4 * at..4 * at + 4], chain[at])
+        at = at + 1
+    }
+}

@@ -1,0 +1,92 @@
+function initially_running(pool: &mutable Workers.Pool) -> Bool
+    imports Workers = ProcessWorkers effects { host_io, read(pool), write(pool) } {
+    match Workers.poll(&mutable pool) {
+        Running => true, Exited(_) => false, WaitFailed(_) => false,
+    }
+}
+
+function expect_status(pool: &mutable Workers.Pool, status: UInt8) -> Bool
+    imports Workers = ProcessWorkers effects { host_io, read(pool), write(pool) } {
+    let mutable attempts: UInt32 = 0
+    while attempts < 200 {
+        match Workers.poll(&mutable pool) {
+            Running => {},
+            Exited(code) => { return code == status },
+            WaitFailed(_) => { return false },
+        };
+        if Workers.pause(5) == false { return false }
+        attempts = attempts + 1
+    }
+    false
+}
+
+function observe_termination(pipe: &Pipe.Endpoints) -> Bool
+    imports Workers = ProcessWorkers, Pipe = Pipe effects { host_io, read(pipe) } {
+    let mutable attempts: UInt32 = 0
+    while attempts < 400 {
+        if Workers.termination_requested() {
+            return match Pipe.write(pipe, &"T") {
+                WriteProgress(count) => count == 1, WriteIdle => false, WriteWouldBlock => false,
+                WriteInterrupted => false, WriteFailed(_) => false,
+            }
+        }
+        if Workers.pause(5) == false { return false }
+        attempts = attempts + 1
+    }
+    false
+}
+
+function signal_received(pipe: &Pipe.Endpoints) -> Bool imports Pipe = Pipe effects { host_io, read(pipe) } {
+    let mutable received: [UInt8; 1] = [0]
+    match Pipe.read(pipe, &mutable received) {
+        ReadProgress(count) => count == 1 and received[0] == 84,
+        ReadEnd => false, ReadIdle => false, ReadWouldBlock => false,
+        ReadInterrupted => false, ReadFailed(_) => false,
+    }
+}
+
+function graceful_child(owned_pool: Workers.Pool) -> UInt8
+    imports Workers = ProcessWorkers, Pipe = Pipe effects { host_io } {
+    let mutable pipe = Pipe.open()
+    if Pipe.open_error(&pipe) != 0 { Pipe.close(pipe); Workers.close(owned_pool); return 6 }
+    let mutable pool = owned_pool
+    match Workers.start_worker(&mutable pool) {
+        Child => {
+            let reader_closed = Pipe.close_reader(&mutable pipe) == 0
+            let terminated = observe_termination(&pipe)
+            let pipe_closed = Pipe.close(pipe) == 0
+            let pool_closed = Workers.close(pool)
+            if reader_closed and terminated and pipe_closed and pool_closed { return 0 }
+            return 7
+        },
+        Started => {},
+        WorkerLimit => { Pipe.close(pipe); Workers.close(pool); return 8 },
+        SpawnFailed(_) => { Pipe.close(pipe); Workers.close(pool); return 9 },
+    };
+    let writer_closed = Pipe.close_writer(&mutable pipe) == 0
+    let pool_closed = Workers.close(pool)
+    let signalled = signal_received(&pipe)
+    let pipe_closed = Pipe.close(pipe) == 0
+    if writer_closed and pool_closed and signalled and pipe_closed { 0 } else { 10 }
+}
+
+function main() -> UInt8 imports Workers = ProcessWorkers, Pipe = Pipe effects { host_io } {
+    let mutable pool = Workers.begin()
+    if initially_running(&mutable pool) == false { Workers.close(pool); return 1 }
+    match Workers.start_worker(&mutable pool) {
+        Child => {
+            let parent_alive = Workers.supervisor_alive(&pool)
+            let retired = Workers.close(pool)
+            if parent_alive and retired { return 42 }
+            return 2
+        },
+        Started => {},
+        WorkerLimit => { Workers.close(pool); return 3 },
+        SpawnFailed(_) => { Workers.close(pool); return 4 },
+    };
+    if expect_status(&mutable pool, 42) == false or initially_running(&mutable pool) == false {
+        Workers.close(pool);
+        return 5
+    }
+    graceful_child(pool)
+}

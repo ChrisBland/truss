@@ -1,0 +1,541 @@
+// Copyright Bret Taylor
+
+// Experimental typed judgment and explicit-deduction evidence.
+// The separately supplied judgment fixes the assumptions and conclusion.
+const PORTABLE_PARAMETERS: UnsignedWord = 32
+const PORTABLE_NODES: UnsignedWord = 512
+const PORTABLE_STEPS: UnsignedWord = 128
+const PORTABLE_DEPTH: UnsignedWord = 16
+const PORTABLE_SUBSTITUTION_LIMIT: UnsignedWord = 4096
+const PORTABLE_ROW_BYTES: UnsignedWord = 7
+const PORTABLE_PROOF_HEADER: UnsignedWord = 42
+const PORTABLE_JUDGMENT_MAX: UnsignedWord = 15 + PORTABLE_PARAMETERS + 9 * PORTABLE_NODES
+const PORTABLE_PROOF_MAX: UnsignedWord = PORTABLE_PROOF_HEADER + PORTABLE_ROW_BYTES * PORTABLE_STEPS
+const PORTABLE_NATURAL: UnsignedWord = 1
+const PORTABLE_FORMULA: UnsignedWord = 4
+const PORTABLE_PARAMETER_TERM: UnsignedWord = 1
+const PORTABLE_LENGTH: UnsignedWord = 2
+const PORTABLE_INDEX: UnsignedWord = 3
+const PORTABLE_LITERAL: UnsignedWord = 4
+const PORTABLE_READ: UnsignedWord = 5
+const PORTABLE_ELEMENT_PARAMETER: UnsignedWord = 6
+const PORTABLE_LESS: UnsignedWord = 10
+const PORTABLE_EQUAL: UnsignedWord = 12
+const PORTABLE_AND: UnsignedWord = 13
+const PORTABLE_FORALL: UnsignedWord = 14
+const PORTABLE_EXISTS: UnsignedWord = 15
+const PORTABLE_LESS_EQUAL: UnsignedWord = 16
+const PORTABLE_ADD: UnsignedWord = 17
+const PORTABLE_SUBTRACT: UnsignedWord = 18
+const PORTABLE_ASSUME: UnsignedWord = 1
+const PORTABLE_LEFT: UnsignedWord = 2
+const PORTABLE_RIGHT: UnsignedWord = 3
+const PORTABLE_INSTANTIATE: UnsignedWord = 4
+const PORTABLE_CONJOIN: UnsignedWord = 5
+const PORTABLE_INTRODUCE_WITNESS: UnsignedWord = 6
+const PORTABLE_CHAIN_ORDER: UnsignedWord = 7
+const PORTABLE_REVERSE_EQUALITY: UnsignedWord = 8
+const PORTABLE_NODE_COUNT: UnsignedWord = 0
+const PORTABLE_PARAMETER_COUNT: UnsignedWord = 1
+const PORTABLE_WITNESS_NODES: UnsignedWord = 2
+const PORTABLE_PREMISE_COUNT: UnsignedWord = 3
+const PORTABLE_CONCLUSION: UnsignedWord = 4
+const PORTABLE_SUBSTITUTION_REMAINING: UnsignedWord = 5
+const PORTABLE_PARAMETER_BASE: UnsignedWord = 6
+const PORTABLE_PREMISE_BASE: UnsignedWord = PORTABLE_PARAMETER_BASE + PORTABLE_PARAMETERS
+const PORTABLE_NODE_BASE: UnsignedWord = PORTABLE_PREMISE_BASE + PORTABLE_NODES
+const PORTABLE_NODE_WIDTH: UnsignedWord = 7
+const PORTABLE_WORKSPACE: UnsignedWord = PORTABLE_NODE_BASE + PORTABLE_NODES * PORTABLE_NODE_WIDTH
+const PORTABLE_INVALID: UnsignedWord = 65536
+
+record PortableRow { rule: UnsignedWord, a: UnsignedWord, b: UnsignedWord, c: UnsignedWord }
+record PortableNode { row: PortableRow, sort: UnsignedWord, scope: UnsignedWord, depth: UnsignedWord }
+
+function portable_scalar(value: UnsignedWord) -> Bool { value >= 1 and value <= 3 }
+
+function portable_natural_parameter(sort: UnsignedWord) -> Bool {
+    sort == PORTABLE_NATURAL or sort == 8 or sort == 16 or sort == 32 or sort == 64
+}
+
+function portable_bounded(rule: UnsignedWord) -> Bool { rule == PORTABLE_FORALL or rule == PORTABLE_EXISTS }
+
+function portable_natural_witness(node: PortableNode) -> Bool {
+    node.scope == 0 and (node.row.rule == PORTABLE_PARAMETER_TERM or node.row.rule == PORTABLE_LENGTH
+            or node.row.rule == PORTABLE_LITERAL)
+}
+
+function portable_ordered(rule: UnsignedWord) -> Bool {
+    rule == PORTABLE_LESS or rule == PORTABLE_EQUAL or rule == PORTABLE_LESS_EQUAL
+}
+
+function portable_chains(first: PortableRow, next: PortableRow) -> Bool {
+    portable_ordered(first.rule) and portable_ordered(next.rule) and first.b == next.a
+}
+
+function portable_row(bytes: &Slice<UInt8>, at: UnsignedWord) -> PortableRow effects { read(bytes) } {
+    PortableRow { rule: UnsignedWord(bytes[at]), a: proof_cache_read_word(bytes, at + 1, 2),
+        b: proof_cache_read_word(bytes, at + 3, 2), c: proof_cache_read_word(bytes, at + 5, 2) }
+}
+
+function portable_same(left: PortableRow, right: PortableRow) -> Bool {
+    left.rule == right.rule and left.a == right.a and left.b == right.b and left.c == right.c
+}
+
+function portable_get(nodes: &Slice<UnsignedWord>, id: UnsignedWord) -> PortableNode effects { read(nodes) } {
+    if id >= nodes[PORTABLE_NODE_COUNT] {
+        return PortableNode { row: PortableRow { rule: 0, a: 0, b: 0, c: 0 }, sort: 0, scope: 0, depth: 0 }
+    }
+    let at = PORTABLE_NODE_BASE + id * PORTABLE_NODE_WIDTH
+    PortableNode { row: PortableRow { rule: nodes[at], a: nodes[at + 1], b: nodes[at + 2], c: nodes[at + 3] },
+        sort: nodes[at + 4], scope: nodes[at + 5], depth: nodes[at + 6] }
+}
+
+function portable_max(a: UnsignedWord, b: UnsignedWord) -> UnsignedWord { if a >= b { a } else { b } }
+
+function portable_intern(nodes: &mutable Slice<UnsignedWord>, row: PortableRow) -> UnsignedWord
+    effects { read(nodes), write(nodes) }
+{
+    let count = nodes[PORTABLE_NODE_COUNT]
+    let mutable previous: UnsignedWord = 0
+    while previous < count {
+        if portable_same(portable_get(&nodes, previous).row, row) { return previous }
+        previous = previous + 1
+    }
+    if count >= PORTABLE_NODES or row.c != 0 { return PORTABLE_INVALID }
+    let slot = if row.a < nodes[PORTABLE_PARAMETER_COUNT] { nodes[PORTABLE_PARAMETER_BASE + row.a] } else { 0 }
+    let mutable sort: UnsignedWord = PORTABLE_NATURAL
+    let mutable scope: UnsignedWord = 0
+    let mutable depth: UnsignedWord = 1
+    if row.rule == PORTABLE_PARAMETER_TERM {
+        if row.b != 0 or portable_natural_parameter(slot) == false { return PORTABLE_INVALID }
+    } else if row.rule == PORTABLE_ELEMENT_PARAMETER {
+        if row.b != 0 or (slot != 8 and slot != 64) { return PORTABLE_INVALID }
+        sort = if slot == 8 { 2 } else { 3 }
+    } else if row.rule == PORTABLE_LENGTH {
+        if row.b != 0 or (slot != 2 and slot != 3) { return PORTABLE_INVALID }
+    } else if row.rule == PORTABLE_INDEX {
+        if row.b != 0 or row.a >= PORTABLE_DEPTH { return PORTABLE_INVALID }
+        scope = row.a + 1
+    } else if row.rule == PORTABLE_LITERAL {
+        if row.b != 0 { return PORTABLE_INVALID }
+    } else if row.rule == PORTABLE_READ {
+        let index = portable_get(&nodes, row.b)
+        if (slot != 2 and slot != 3) or index.sort != PORTABLE_NATURAL { return PORTABLE_INVALID }
+        sort = slot
+        scope = index.scope
+        depth = index.depth + 1
+    } else if row.rule == PORTABLE_ADD or row.rule == PORTABLE_SUBTRACT {
+        let a = portable_get(&nodes, row.a)
+        let b = portable_get(&nodes, row.b)
+        if a.sort != PORTABLE_NATURAL or b.sort != PORTABLE_NATURAL { return PORTABLE_INVALID }
+        scope = portable_max(a.scope, b.scope)
+        depth = portable_max(a.depth, b.depth) + 1
+    } else if row.rule >= PORTABLE_LESS and row.rule <= PORTABLE_LESS_EQUAL {
+        let a = portable_get(&nodes, row.a)
+        let b = portable_get(&nodes, row.b)
+        let valid = if row.rule == PORTABLE_AND { a.sort == PORTABLE_FORMULA and b.sort == PORTABLE_FORMULA }
+            else if portable_bounded(row.rule) { a.sort == PORTABLE_NATURAL and b.sort == PORTABLE_FORMULA }
+            else { portable_scalar(a.sort) and a.sort == b.sort }
+        if valid == false { return PORTABLE_INVALID }
+        let body_scope = if portable_bounded(row.rule) and b.scope > 0 { b.scope - 1 } else { b.scope }
+        sort = PORTABLE_FORMULA
+        scope = portable_max(a.scope, body_scope)
+        depth = portable_max(a.depth, b.depth) + 1
+    } else {
+        return PORTABLE_INVALID
+    }
+    if depth > PORTABLE_DEPTH { return PORTABLE_INVALID }
+    let at = PORTABLE_NODE_BASE + count * PORTABLE_NODE_WIDTH
+    nodes[at] = row.rule
+    nodes[at + 1] = row.a
+    nodes[at + 2] = row.b
+    nodes[at + 3] = row.c
+    nodes[at + 4] = sort
+    nodes[at + 5] = scope
+    nodes[at + 6] = depth
+    nodes[PORTABLE_NODE_COUNT] = count + 1
+    count
+}
+
+function portable_closed(nodes: &Slice<UnsignedWord>, id: UnsignedWord) -> Bool effects { read(nodes) } {
+    let node = portable_get(nodes, id)
+    node.sort == PORTABLE_FORMULA and node.scope == 0
+}
+
+function portable_decode(subject: &Slice<UInt8>, nodes: &mutable Slice<UnsignedWord>) -> Bool
+    effects { read(subject), read(nodes), write(nodes) }
+{
+    let magic: [UInt8; 8] = [84, 82, 74, 68, 71, 1, 0, 0]
+    if subject.len < 15 or source_path_matches(subject, 0, 8, &magic) == false { return false }
+    let slots = UnsignedWord(subject[8])
+    let count = proof_cache_read_word(subject, 9, 2)
+    let premises = proof_cache_read_word(subject, 11, 2)
+    if slots > PORTABLE_PARAMETERS or count == 0 or count > PORTABLE_NODES or premises > count
+        or subject.len != 15 + slots + PORTABLE_ROW_BYTES * count + 2 * premises
+    { return false }
+    nodes[PORTABLE_NODE_COUNT] = 0
+    nodes[PORTABLE_PARAMETER_COUNT] = slots
+    nodes[PORTABLE_WITNESS_NODES] = count
+    nodes[PORTABLE_PREMISE_COUNT] = premises
+    let mutable at: UnsignedWord = 0
+    while at < slots {
+        let sort = UnsignedWord(subject[13 + at])
+        if portable_scalar(sort) == false and portable_natural_parameter(sort) == false { return false }
+        nodes[PORTABLE_PARAMETER_BASE + at] = sort
+        at = at + 1
+    }
+    at = 0
+    let mutable cursor = 13 + slots
+    while at < count {
+        if portable_intern(nodes, portable_row(subject, cursor)) != at { return false }
+        cursor = cursor + PORTABLE_ROW_BYTES
+        at = at + 1
+    }
+    at = 0
+    while at < premises {
+        let id = proof_cache_read_word(subject, cursor, 2)
+        if portable_closed(&nodes, id) == false { return false }
+        nodes[PORTABLE_PREMISE_BASE + at] = id
+        at = at + 1
+        cursor = cursor + 2
+    }
+    nodes[PORTABLE_CONCLUSION] = proof_cache_read_word(subject, cursor, 2)
+    portable_closed(&nodes, nodes[PORTABLE_CONCLUSION])
+}
+
+function portable_substitute(
+    nodes: &mutable Slice<UnsignedWord>, id: UnsignedWord, binder: UnsignedWord, witness: UnsignedWord,
+) -> UnsignedWord effects { read(nodes), write(nodes) } {
+    if nodes[PORTABLE_SUBSTITUTION_REMAINING] == 0 { return PORTABLE_INVALID }
+    nodes[PORTABLE_SUBSTITUTION_REMAINING] = nodes[PORTABLE_SUBSTITUTION_REMAINING] - 1
+    let node = portable_get(&nodes, id)
+    if node.sort == 0 { return PORTABLE_INVALID }
+    if node.scope <= binder { return id }
+    let mutable row = node.row
+    if row.rule == PORTABLE_INDEX {
+        if row.a == binder { return witness }
+        row.a = row.a - 1
+    } else if row.rule == PORTABLE_READ {
+        row.b = portable_substitute(nodes, row.b, binder, witness)
+    } else {
+        row.a = portable_substitute(nodes, row.a, binder, witness)
+        let depth = if portable_bounded(row.rule) { binder + 1 } else { binder }
+        row.b = portable_substitute(nodes, row.b, depth, witness)
+    }
+    portable_intern(nodes, row)
+}
+
+function portable_step(
+    nodes: &mutable Slice<UnsignedWord>, known: &Slice<UnsignedWord>, evidence: PortableRow,
+) -> UnsignedWord effects { read(nodes), write(nodes), read(known) } {
+    if evidence.rule == PORTABLE_ASSUME {
+        if evidence.a >= nodes[PORTABLE_PREMISE_COUNT] or evidence.b != 0 or evidence.c != 0 { return PORTABLE_INVALID }
+        return nodes[PORTABLE_PREMISE_BASE + evidence.a]
+    }
+    if evidence.rule == PORTABLE_INTRODUCE_WITNESS {
+        if evidence.a >= nodes[PORTABLE_WITNESS_NODES] or evidence.b >= nodes[PORTABLE_WITNESS_NODES]
+            or evidence.c >= known.len or portable_closed(&nodes, evidence.a) == false { return PORTABLE_INVALID }
+        let target = portable_get(&nodes, evidence.a).row
+        let witness = portable_get(&nodes, evidence.b)
+        let pair = portable_get(&nodes, known[evidence.c]).row
+        let bound = portable_get(&nodes, pair.a).row
+        if target.rule != PORTABLE_EXISTS or portable_natural_witness(witness) == false
+            or pair.rule != PORTABLE_AND or bound.rule != PORTABLE_LESS or bound.a != evidence.b or bound.b != target.a
+        { return PORTABLE_INVALID }
+        nodes[PORTABLE_SUBSTITUTION_REMAINING] = PORTABLE_SUBSTITUTION_LIMIT
+        let body = portable_substitute(nodes, target.b, 0, evidence.b)
+        return if body == pair.b { evidence.a } else { PORTABLE_INVALID }
+    }
+    if evidence.a >= known.len { return PORTABLE_INVALID }
+    if evidence.rule == PORTABLE_CONJOIN {
+        if evidence.b >= known.len or evidence.c != 0 { return PORTABLE_INVALID }
+        return portable_intern(nodes, PortableRow { rule: PORTABLE_AND, a: known[evidence.a], b: known[evidence.b], c: 0 })
+    }
+    let fact = portable_get(&nodes, known[evidence.a]).row
+    if evidence.rule == PORTABLE_CHAIN_ORDER {
+        if evidence.b >= known.len or evidence.c != 0 { return PORTABLE_INVALID }
+        let next = portable_get(&nodes, known[evidence.b]).row
+        if portable_chains(fact, next) == false { return PORTABLE_INVALID }
+        let relation = if fact.rule == PORTABLE_LESS or next.rule == PORTABLE_LESS { PORTABLE_LESS }
+            else if fact.rule == PORTABLE_LESS_EQUAL or next.rule == PORTABLE_LESS_EQUAL { PORTABLE_LESS_EQUAL }
+            else { PORTABLE_EQUAL }
+        return portable_intern(nodes, PortableRow { rule: relation, a: fact.a, b: next.b, c: 0 })
+    }
+    if evidence.rule == PORTABLE_REVERSE_EQUALITY {
+        if fact.rule != PORTABLE_EQUAL or evidence.b != 0 or evidence.c != 0 { return PORTABLE_INVALID }
+        return portable_intern(nodes, PortableRow { rule: PORTABLE_EQUAL, a: fact.b, b: fact.a, c: 0 })
+    }
+    if evidence.rule == PORTABLE_LEFT or evidence.rule == PORTABLE_RIGHT {
+        if fact.rule != PORTABLE_AND or evidence.b != 0 or evidence.c != 0 { return PORTABLE_INVALID }
+        return if evidence.rule == PORTABLE_LEFT { fact.a } else { fact.b }
+    }
+    if evidence.rule != PORTABLE_INSTANTIATE or fact.rule != PORTABLE_FORALL
+        or evidence.b >= nodes[PORTABLE_WITNESS_NODES] or evidence.c >= known.len
+    { return PORTABLE_INVALID }
+    let witness = portable_get(&nodes, evidence.b)
+    let bound = portable_get(&nodes, known[evidence.c]).row
+    if portable_natural_witness(witness) == false
+        or bound.rule != PORTABLE_LESS or bound.a != evidence.b or bound.b != fact.a
+    { return PORTABLE_INVALID }
+    nodes[PORTABLE_SUBSTITUTION_REMAINING] = PORTABLE_SUBSTITUTION_LIMIT
+    portable_substitute(nodes, fact.b, 0, evidence.b)
+}
+
+function portable_replay(
+    nodes: &mutable Slice<UnsignedWord>, artifact: &Slice<UInt8>, digest: &Slice<UInt8>,
+) -> Bool effects { read(nodes), write(nodes), read(artifact), read(digest) } {
+    let legacy: [UInt8; 8] = [84, 82, 76, 71, 67, 1, 0, 0]
+    let ordered: [UInt8; 8] = [84, 82, 76, 71, 67, 2, 0, 0]
+    if artifact.len < PORTABLE_PROOF_HEADER { return false }
+    let version_one = source_path_matches(artifact, 0, 8, &legacy)
+    if (version_one == false and source_path_matches(artifact, 0, 8, &ordered) == false)
+        or source_path_matches(artifact, 8, 32, digest) == false
+    { return false }
+    let count = proof_cache_read_word(artifact, 40, 2)
+    if count == 0 or count > PORTABLE_STEPS or artifact.len != PORTABLE_PROOF_HEADER + PORTABLE_ROW_BYTES * count {
+        return false
+    }
+    let mutable known: [UnsignedWord; PORTABLE_STEPS] = [0; PORTABLE_STEPS]
+    let mutable index: UnsignedWord = 0
+    while index < count {
+        let row = portable_row(artifact, PORTABLE_PROOF_HEADER + PORTABLE_ROW_BYTES * index)
+        if version_one and row.rule >= PORTABLE_CHAIN_ORDER { return false }
+        let result = portable_step(nodes, &known[0..index], row)
+        if result == PORTABLE_INVALID { return false }
+        known[index] = result
+        index = index + 1
+    }
+    known[count - 1] == nodes[PORTABLE_CONCLUSION]
+}
+
+function portable_offer(
+    nodes: &mutable Slice<UnsignedWord>, known: &mutable Slice<UnsignedWord>, artifact: &mutable Slice<UInt8>,
+    count: UnsignedWord, row: PortableRow,
+) -> UnsignedWord effects { read(nodes), write(nodes), read(known), write(known), write(artifact) } {
+    let result = portable_step(nodes, &known[0..count], row)
+    if result == PORTABLE_INVALID { return PORTABLE_INVALID }
+    let mutable prior: UnsignedWord = 0
+    while prior < count {
+        if known[prior] == result { return count }
+        prior = prior + 1
+    }
+    if count >= PORTABLE_STEPS { return PORTABLE_INVALID }
+    known[count] = result
+    let cursor = PORTABLE_PROOF_HEADER + count * PORTABLE_ROW_BYTES
+    artifact[cursor] = UInt8(row.rule)
+    if row.rule >= PORTABLE_CHAIN_ORDER { artifact[5] = 2 }
+    proof_cache_write_word(artifact, cursor + 1, 2, row.a)
+    proof_cache_write_word(artifact, cursor + 3, 2, row.b)
+    proof_cache_write_word(artifact, cursor + 5, 2, row.c)
+    count + 1
+}
+
+function portable_known(known: &Slice<UnsignedWord>, node: UnsignedWord) -> UnsignedWord effects { read(known) } {
+    let mutable at: UnsignedWord = 0
+    while at < known.len {
+        if known[at] == node { return at }
+        at = at + 1
+    }
+    PORTABLE_INVALID
+}
+
+function portable_introduce_goal(
+    nodes: &mutable Slice<UnsignedWord>, known: &mutable Slice<UnsignedWord>,
+    artifact: &mutable Slice<UInt8>, count: UnsignedWord,
+) -> UnsignedWord effects { read(nodes), write(nodes), read(known), write(known), write(artifact) } {
+    let goal = nodes[PORTABLE_CONCLUSION]
+    let target = portable_get(&nodes, goal).row
+    if target.rule == PORTABLE_AND {
+        let left = portable_known(&known[0..count], target.a)
+        let right = portable_known(&known[0..count], target.b)
+        if left != PORTABLE_INVALID and right != PORTABLE_INVALID {
+            let result = portable_offer(nodes, known, artifact, count,
+                PortableRow { rule: PORTABLE_CONJOIN, a: left, b: right, c: 0 })
+            if result != PORTABLE_INVALID { return result }
+        }
+    }
+    if target.rule == PORTABLE_EXISTS {
+        let mutable at: UnsignedWord = 0
+        while at < count {
+            let bound = portable_get(&nodes, known[at]).row
+            let witness = portable_get(&nodes, bound.a)
+            if bound.rule == PORTABLE_LESS and bound.b == target.a and bound.a < nodes[PORTABLE_WITNESS_NODES]
+                and portable_natural_witness(witness) {
+                nodes[PORTABLE_SUBSTITUTION_REMAINING] = PORTABLE_SUBSTITUTION_LIMIT
+                let body = portable_substitute(nodes, target.b, 0, bound.a)
+                if body == PORTABLE_INVALID { return 0 }
+                let proved = portable_known(&known[0..count], body)
+                if proved != PORTABLE_INVALID {
+                    let pair = portable_intern(nodes, PortableRow { rule: PORTABLE_AND, a: known[at], b: body, c: 0 })
+                    if pair == PORTABLE_INVALID { return 0 }
+                    let updated = portable_offer(nodes, known, artifact, count,
+                        PortableRow { rule: PORTABLE_CONJOIN, a: at, b: proved, c: 0 })
+                    if updated == PORTABLE_INVALID { return 0 }
+                    let premise = portable_known(&known[0..updated], pair)
+                    let result = portable_offer(nodes, known, artifact, updated,
+                        PortableRow { rule: PORTABLE_INTRODUCE_WITNESS, a: goal, b: bound.a, c: premise })
+                    return if result == PORTABLE_INVALID { 0 } else { result }
+                }
+            }
+            at = at + 1
+        }
+    }
+    0
+}
+
+function portable_derive_order(
+    nodes: &mutable Slice<UnsignedWord>, known: &mutable Slice<UnsignedWord>,
+    artifact: &mutable Slice<UInt8>, start: UnsignedWord,
+) -> UnsignedWord effects { read(nodes), write(nodes), read(known), write(known), write(artifact) } {
+    let goal = nodes[PORTABLE_CONCLUSION]
+    let mutable count = start
+    let mutable at: UnsignedWord = 0
+    while at < start {
+        let fact = portable_get(&nodes, known[at]).row
+        if portable_ordered(fact.rule) {
+            if fact.rule == PORTABLE_EQUAL {
+                count = portable_offer(nodes, known, artifact, count,
+                    PortableRow { rule: PORTABLE_REVERSE_EQUALITY, a: at, b: 0, c: 0 })
+                if count == PORTABLE_INVALID { return count }
+                if known[count - 1] == goal { return count }
+            }
+            let candidates = count
+            let mutable next: UnsignedWord = 0
+            while next < candidates {
+                let other = portable_get(&nodes, known[next]).row
+                if portable_chains(fact, other) {
+                    count = portable_offer(nodes, known, artifact, count,
+                        PortableRow { rule: PORTABLE_CHAIN_ORDER, a: at, b: next, c: 0 })
+                    if count == PORTABLE_INVALID { return count }
+                    if known[count - 1] == goal { return count }
+                }
+                next = next + 1
+            }
+        }
+        at = at + 1
+    }
+    count
+}
+
+function portable_produce(
+    nodes: &mutable Slice<UnsignedWord>, artifact: &mutable Slice<UInt8>,
+) -> UnsignedWord effects { read(nodes), write(nodes), write(artifact) } {
+    let mutable known: [UnsignedWord; PORTABLE_STEPS] = [0; PORTABLE_STEPS]
+    let goal = nodes[PORTABLE_CONCLUSION]
+    let mutable count: UnsignedWord = 0
+    let mutable premise: UnsignedWord = 0
+    while premise < nodes[PORTABLE_PREMISE_COUNT] {
+        count = portable_offer(nodes, &mutable known, artifact, count,
+            PortableRow { rule: PORTABLE_ASSUME, a: premise, b: 0, c: 0 })
+        if count == PORTABLE_INVALID { return 0 }
+        if known[count - 1] == goal { return count }
+        premise = premise + 1
+    }
+    let mutable seen: UnsignedWord = PORTABLE_INVALID
+    while seen != count {
+        seen = count
+        let mutable at: UnsignedWord = 0
+        while at < count {
+            let fact = portable_get(&nodes, known[at]).row
+            if fact.rule == PORTABLE_AND {
+                let left = PortableRow { rule: PORTABLE_LEFT, a: at, b: 0, c: 0 }
+                count = portable_offer(nodes, &mutable known, artifact, count, left)
+                if count == PORTABLE_INVALID { return 0 }
+                if known[count - 1] == goal { return count }
+                let right = PortableRow { rule: PORTABLE_RIGHT, a: at, b: 0, c: 0 }
+                count = portable_offer(nodes, &mutable known, artifact, count, right)
+                if count == PORTABLE_INVALID { return 0 }
+                if known[count - 1] == goal { return count }
+            } else if fact.rule == PORTABLE_FORALL {
+                let mutable bound: UnsignedWord = 0
+                while bound < count {
+                    let pair = portable_get(&nodes, known[bound]).row
+                    if pair.rule == PORTABLE_LESS and pair.b == fact.a and pair.a < nodes[PORTABLE_WITNESS_NODES] {
+                        let witness = portable_get(&nodes, pair.a)
+                        if portable_natural_witness(witness) {
+                            let step = PortableRow { rule: PORTABLE_INSTANTIATE, a: at, b: pair.a, c: bound }
+                            count = portable_offer(nodes, &mutable known, artifact, count, step)
+                            if count == PORTABLE_INVALID { return 0 }
+                            if known[count - 1] == goal { return count }
+                        };
+                    };
+                    bound = bound + 1
+                }
+            };
+            at = at + 1
+        }
+        if seen == count {
+            let direct = portable_introduce_goal(nodes, &mutable known, artifact, count)
+            if direct != 0 { return direct }
+            count = portable_derive_order(nodes, &mutable known, artifact, count)
+            if count == PORTABLE_INVALID { return 0 }
+            if count > seen and known[count - 1] == goal { return count }
+        };
+    }
+    0
+}
+
+function portable_fail(text: &Slice<UInt8>) -> UInt8 effects { read(text), write_stderr } {
+    compiler_error_text(text)
+    4
+}
+
+function portable_check_single(subject: &Slice<UInt8>, artifact: &Slice<UInt8>)
+    -> Bool effects { read(subject), read(artifact) } {
+    let mutable digest: [UInt8; 32] = [0; 32]
+    let mutable nodes: [UnsignedWord; PORTABLE_WORKSPACE] = [0; PORTABLE_WORKSPACE]
+    sha256(subject, 0, subject.len, &mutable digest, 0)
+        and portable_decode(subject, &mutable nodes)
+        and portable_replay(&mutable nodes, artifact, &digest)
+}
+
+function portable_prove_single(subject: &Slice<UInt8>, artifact: &mutable Slice<UInt8>)
+    -> UnsignedWord effects { read(subject), read(artifact), write(artifact) } {
+    if artifact.len < PORTABLE_PROOF_MAX { return 0 }
+    let mutable nodes: [UnsignedWord; PORTABLE_WORKSPACE] = [0; PORTABLE_WORKSPACE]
+    if portable_decode(subject, &mutable nodes) == false { return 0 }
+    let magic: [UInt8; 8] = [84, 82, 76, 71, 67, 1, 0, 0]
+    proof_cache_copy_bytes(artifact, 0, &magic, 8)
+    let count = portable_produce(&mutable nodes, artifact)
+    if count == 0 { return 0 }
+    if sha256(subject, 0, subject.len, artifact, 8) == false { return 0 }
+    proof_cache_write_word(artifact, 40, 2, count)
+    let extent = PORTABLE_PROOF_HEADER + count * PORTABLE_ROW_BYTES
+    if portable_check_single(subject, &artifact[0..extent]) { extent } else { 0 }
+}
+
+function portable_logic_command(argc: UnsignedWord, replay: Bool) -> UInt8
+    imports Storage = Memory effects { host_io, write_stderr }
+{
+    let expected = if replay { 4 } else { 3 }
+    if argc != expected { return portable_fail(&"truss: expected portable judgment path and proof path for replay\n") }
+    let mutable path: [UInt8; PATH_CAPACITY] = [0; PATH_CAPACITY]
+    let size = copy_argument(2, &mutable path)
+    if size <= 1 or size > path.len { return portable_fail(&"truss: invalid judgment path\n") }
+    let subject = match package_read_bounded_bytes(&path[0..size], PORTABLE_BUNDLE_SUBJECT_MAX) {
+        Success(bytes) => bytes,
+        Error(_) => { return portable_fail(&"truss: could not read approved portable judgment\n") },
+    }
+    defer Storage.release(subject)
+    let bundle = portable_is_bundle(&subject)
+    if replay {
+        let used = copy_argument(3, &mutable path)
+        if used <= 1 or used > path.len { return portable_fail(&"truss: invalid portable proof path\n") }
+        let limit = if bundle { PORTABLE_BUNDLE_PROOF_MAX } else { PORTABLE_PROOF_MAX }
+        let artifact = match package_read_bounded_bytes(&path[0..used], limit) {
+            Success(bytes) => bytes,
+            Error(_) => { return portable_fail(&"truss: could not read portable proof\n") },
+        }
+        defer Storage.release(artifact)
+        let checked = if bundle { portable_bundle_replay(&subject, &artifact) }
+            else { portable_check_single(&subject, &artifact) }
+        return if checked { 0 }
+            else { portable_fail(&"truss: portable proof failed against approved judgment\n") }
+    }
+    let mutable artifact: [UInt8; PORTABLE_BUNDLE_PROOF_MAX] = [0; PORTABLE_BUNDLE_PROOF_MAX]
+    let len = if bundle { portable_bundle_prove(&subject, &mutable artifact) }
+        else { portable_prove_single(&subject, &mutable artifact) }
+    if len == 0 { return portable_fail(&"truss: portable rules could not derive the approved goal\n") }
+    if filesystem_write_descriptor(1, &artifact, len) { 0 }
+    else { portable_fail(&"truss: could not write portable proof\n") }
+}

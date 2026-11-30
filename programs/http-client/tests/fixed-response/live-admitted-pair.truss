@@ -1,0 +1,702 @@
+record VerifiedPairPhase<Stream> {
+    connection: Stream, admitted: Bool, status: UInt8, length: UnsignedWord,
+    logical: UnsignedWord, live_committed: UnsignedWord, live_published: UnsignedWord,
+    model_published: UnsignedWord, model_offers: UnsignedWord,
+}
+
+record HeadReplaySetup { prefetched: UnsignedWord, capacity: UnsignedWord, terminal: UInt8, head_only: Bool }
+record HeadReplayResult { status: UInt8, published: UnsignedWord, offers: UnsignedWord }
+
+function replay_verified_head(head: &Slice<UInt8>, wire: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+    widths: &Slice<UnsignedWord>, live: ClientReceivedHead, setup: HeadReplaySetup)
+    -> HeadReplayResult imports C = HttpClient
+    effects { read(head), read(wire), read(delimiter), read(widths) }
+    requires head.len == HEAD_BYTES and live.consumed <= wire.len and live.consumed <= head.len
+    requires same_bytes(head, 0, wire, 0, live.consumed)
+    requires delimiter.len == 4
+        and delimiter[0] == '\r' and delimiter[1] == '\n' and delimiter[2] == '\r' and delimiter[3] == '\n'
+    requires setup.capacity > 0 and setup.prefetched <= wire.len and setup.prefetched <= setup.capacity
+    requires if live.complete {
+        live.consumed >= 4 and same_bytes(wire, live.consumed - 4, delimiter, 0, 4)
+            and byte_pattern_absent(byte_window(wire, 0, live.consumed - 1), 13, 10, 13, 10)
+    } else {
+        (live.consumed == wire.len or live.consumed == head.len)
+            and byte_pattern_absent(byte_window(wire, 0, live.consumed), 13, 10, 13, 10)
+    }
+    ensures live.consumed <= result.published and result.published <= wire.len
+        and result.published - live.consumed <= setup.capacity
+        and result.offers <= widths.len and result.status != ChunkWriteStopped
+    terminates
+{
+    let mutable expected: [UInt8; HEAD_BYTES] = [0; HEAD_BYTES]
+    let model = client_head_over_receives(&mutable expected, wire, delimiter, widths, setup.prefetched, setup.capacity)
+    let equal = prove_client_head_agreement(wire, delimiter, HEAD_BYTES, live, model)
+    proof { assert equal }
+    let status = if live.complete {
+        proof { assert same_bytes(head, 0, expected, 0, live.consumed) }
+        let framing = if setup.head_only {
+            let actual = C.parse_head_response(&head[0..live.consumed])
+            let canonical = C.parse_head_response(&expected[0..model.consumed])
+            proof {
+                assert actual.framing == canonical.framing
+                assert actual.status == canonical.status
+                assert actual.minor == canonical.minor
+                assert actual.length == canonical.length
+            }
+            actual.framing
+        } else {
+            let actual = C.parse_get_response(&head[0..live.consumed])
+            let canonical = C.parse_get_response(&expected[0..model.consumed])
+            proof {
+                assert actual.framing == canonical.framing
+                assert actual.status == canonical.status
+                assert actual.minor == canonical.minor
+                assert actual.length == canonical.length
+            }
+            actual.framing
+        }
+        if framing == 5 { ChunkOfferExhausted } else { ChunkMalformed }
+    } else {
+        if live.consumed == HEAD_BYTES { ChunkLimit } else { transport_chunk_status(ChunkTruncated, setup.terminal) }
+    }
+    HeadReplayResult { status: status, published: model.delivered, offers: model.offers }
+}
+
+function relate_live_head(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    prefetched: UnsignedWord, transport: VerifiedTransport) -> VerifiedPairPhase<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, C = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(wire), read(widths) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0 and input.len <= READ_BYTES
+    requires window.last - window.first <= wire.len and transport.terminal <= ScriptReceiveFailure
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires prefetched <= wire.len and prefetched <= input.len
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.live_committed == result.logical and result.logical <= result.live_published
+                and result.live_published <= wire.len and result.live_published - result.logical == window.last - window.first
+                and same_bytes(input, window.first, wire, result.logical, window.last - window.first)
+                and result.logical <= result.model_published and result.model_published <= wire.len
+                and result.model_published - result.logical <= input.len and result.model_offers <= widths.len
+                and result.status != ChunkWriteStopped and result.length == 0
+        } else { true })
+{
+    let mutable head: [UInt8; HEAD_BYTES] = [0; HEAD_BYTES]
+    let delimiter = "\r\n\r\n"
+    let live = read_verified_head(connection, input, window, &mutable head, wire, &delimiter, transport.terminal, transport.deadline)
+    if live.admitted == false {
+        return VerifiedPairPhase { connection: live.connection, admitted: false, status: ChunkMalformed, length: 0,
+            logical: 0, live_committed: 0, live_published: 0, model_published: 0, model_offers: 0 }
+    }
+    let observed = ClientReceivedHead { consumed: live.consumed, delivered: live.published, offers: 0, complete: live.complete }
+    let model = replay_verified_head(&head, wire, &delimiter, widths, observed,
+        HeadReplaySetup { prefetched: prefetched, capacity: input.len, terminal: transport.terminal, head_only: false })
+    VerifiedPairPhase { connection: live.connection, admitted: true, status: model.status, length: 0,
+        logical: live.consumed, live_committed: live.consumed, live_published: live.published,
+        model_published: model.published, model_offers: model.offers }
+}
+
+record VerifiedMetadataPlan<State> {
+    line_limit: UnsignedWord, state: State, prefetched: UnsignedWord, transport: VerifiedTransport,
+}
+
+record MetadataReplayResult { decision: MetadataDecision, published: UnsignedWord, offers: UnsignedWord }
+
+function replay_verified_metadata(line: &Slice<UInt8>, wire: &Slice<UInt8>, delimiter: &Slice<UInt8>,
+    widths: &Slice<UnsignedWord>, live: C.FirstChunkLine, state: C.ClientBodyCursor, prefetched: UnsignedWord,
+    capacity: UnsignedWord) -> MetadataReplayResult imports C = HttpClient
+    effects { read(line), read(wire), read(delimiter), read(widths) }
+    requires line.len <= LINE_BYTES and line.len <= state.framing_left
+    requires live.consumed <= wire.len and live.consumed <= line.len
+    requires same_bytes(line, 0, wire, 0, live.consumed)
+    requires delimiter.len == 2 and delimiter[0] == '\r' and delimiter[1] == '\n'
+    requires capacity > 0 and prefetched <= wire.len and prefetched <= capacity
+    requires if live.complete {
+        live.consumed >= 2 and same_bytes(wire, live.consumed - 2, delimiter, 0, 2)
+            and byte_pattern_absent(byte_window(wire, 0, live.consumed - 1), 13, 10)
+    } else {
+        (live.consumed == wire.len or live.consumed == line.len)
+            and byte_pattern_absent(byte_window(wire, 0, live.consumed), 13, 10)
+    }
+    ensures live.consumed <= result.published and result.published <= wire.len
+        and result.published - live.consumed <= capacity and result.offers <= widths.len
+        and result.decision.length <= state.body_left and result.decision.status != ChunkWriteStopped
+        and (if result.decision.status == ChunkDataLine { result.decision.length > 0 } else { true })
+    terminates
+{
+    let mutable expected: [UInt8; LINE_BYTES] = [0; LINE_BYTES]
+    let limit = line.len
+    let model = client_line_over_receives(&mutable expected[0..limit], wire, delimiter, widths, prefetched, capacity)
+    let b = C.FirstChunkLine { consumed: model.consumed, complete: model.complete }
+    let equal = prove_chunk_line_agreement(wire, delimiter, limit, live, b)
+    proof { assert equal }
+    let decision = if live.complete {
+        proof {
+            assert live.consumed >= 2
+            assert live.consumed <= line.len
+            assert live.consumed <= state.framing_left
+            assert live.consumed <= LINE_BYTES
+            assert same_bytes(line, 0, expected, 0, live.consumed)
+        }
+        classify_paired_chunk_line(line, &expected, state, live.consumed)
+    } else {
+        let status = if wire.len > 0 and live.consumed == limit { ChunkLimit } else { ChunkTruncated }
+        MetadataDecision { consumed: live.consumed, length: 0, status: status }
+    }
+    MetadataReplayResult { decision: decision, published: model.delivered, offers: model.offers }
+}
+
+function relate_live_metadata(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    plan: VerifiedMetadataPlan<C.ClientBodyCursor>) -> VerifiedPairPhase<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, C = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(wire), read(widths) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0
+    requires window.last - window.first <= wire.len and plan.transport.terminal <= ScriptReceiveFailure
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires plan.prefetched <= wire.len and plan.prefetched <= input.len and plan.line_limit <= LINE_BYTES
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.live_committed == result.logical and result.logical <= result.live_published
+                and result.live_published <= wire.len and result.live_published - result.logical == window.last - window.first
+                and same_bytes(input, window.first, wire, result.logical, window.last - window.first)
+                and result.logical <= result.model_published and result.model_published <= wire.len
+                and result.model_published - result.logical <= input.len and result.model_offers <= widths.len
+                and result.logical <= plan.state.framing_left and result.length <= plan.state.body_left
+                and (if result.status == ChunkDataLine { result.length > 0 } else { true })
+                and result.status != ChunkWriteStopped
+        } else { true })
+{
+    let mutable line: [UInt8; LINE_BYTES] = [0; LINE_BYTES]
+    let delimiter = "\r\n"
+    let limit = chunk_line_cap(plan.line_limit, plan.state.framing_left)
+    let live = read_verified_chunk_line(connection, input, window, &mutable line[0..limit], wire, &delimiter,
+        plan.transport.terminal, plan.transport.deadline)
+    if live.admitted == false {
+        return VerifiedPairPhase { connection: live.connection, admitted: false, status: ChunkMalformed, length: 0,
+            logical: 0, live_committed: 0, live_published: 0, model_published: 0, model_offers: 0 }
+    }
+    let observed = C.FirstChunkLine { consumed: live.consumed, complete: live.complete }
+    let model = replay_verified_metadata(&line[0..limit], wire, &delimiter, widths, observed, plan.state, plan.prefetched, input.len)
+    VerifiedPairPhase { connection: live.connection, admitted: true, status: model.decision.status, length: model.decision.length,
+        logical: live.consumed, live_committed: live.consumed, live_published: live.published,
+        model_published: model.published, model_offers: model.offers }
+}
+
+record VerifiedPayloadPlan<State> { state: State, prefetched: UnsignedWord, transport: VerifiedTransport }
+
+function relate_live_payload(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, output: &mutable Slice<UInt8>, expected: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, plan: VerifiedPayloadPlan<C.ClientBodyCursor>)
+    -> VerifiedPairPhase<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, C = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(output), write(output),
+        read(expected), write(expected), read(wire), read(widths) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0
+    requires window.last - window.first <= wire.len and plan.transport.terminal <= ScriptReceiveFailure
+    requires wire.len <= output.len and wire.len <= expected.len
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires plan.prefetched <= wire.len and plan.prefetched <= input.len
+    requires 0 < plan.state.remaining and plan.state.remaining <= plan.state.body_left and plan.state.phase == 4
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.live_committed <= result.logical and result.logical <= result.live_published
+                and result.live_published <= wire.len and result.live_published - result.live_committed == window.last - window.first
+                and same_bytes(input, window.first, wire, result.live_committed, window.last - window.first)
+                and result.logical <= result.model_published and result.model_published <= wire.len
+                and result.model_offers <= widths.len and result.length == result.logical
+                and result.length <= plan.state.remaining and result.length <= plan.transport.writable
+                and same_bytes(output, 0, expected, 0, result.length)
+                and (if result.status == ChunkWriteStopped {
+                    result.logical < result.live_published and result.logical < wire.len
+                        and result.length == plan.transport.writable
+                } else {
+                    result.logical == result.live_committed and result.model_published - result.logical <= input.len
+                        and (if result.status == ChunkOfferExhausted {
+                            result.length == plan.state.remaining
+                        } else { result.status == ChunkTruncated and result.length == wire.len })
+                })
+        } else { true })
+{
+    let live = read_verified_payload(connection, input, window, output, wire, plan.state, plan.transport)
+    if live.admitted == false {
+        return VerifiedPairPhase { connection: live.connection, admitted: false, status: ChunkMalformed, length: 0,
+            logical: 0, live_committed: 0, live_published: 0, model_published: 0, model_offers: 0 }
+    }
+    let expected_run = receive_scheduled_chunk_payload(expected, wire, widths, plan.state, plan.transport.writable,
+        plan.prefetched, input.len)
+    let model = expected_run.receipt
+    proof {
+        assert model.failed or model.acknowledged == wire.len or model.acknowledged == plan.state.remaining
+        assert live.acknowledged == model.acknowledged
+        assert live.short == model.failed
+        assert same_bytes(output, 0, expected, 0, live.acknowledged)
+    }
+    let status = if live.short { ChunkWriteStopped }
+        else { if live.acknowledged == plan.state.remaining { ChunkOfferExhausted } else { ChunkTruncated } }
+    VerifiedPairPhase { connection: live.connection, admitted: true, status: status, length: live.acknowledged,
+        logical: live.acknowledged, live_committed: live.committed, live_published: live.published,
+        model_published: expected_run.published, model_offers: expected_run.offers }
+}
+
+record VerifiedSeparatorPlan { framing: UnsignedWord, prefetched: UnsignedWord, transport: VerifiedTransport }
+
+function relate_live_separator(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    plan: VerifiedSeparatorPlan) -> VerifiedPairPhase<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes
+    effects { host_io, read(input), write(input), read(window), write(window), read(wire), read(widths) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0
+    requires window.last - window.first <= wire.len and plan.transport.terminal <= ScriptReceiveFailure
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires plan.prefetched <= wire.len and plan.prefetched <= input.len
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.live_committed == result.logical and result.logical <= result.live_published
+                and result.live_published <= wire.len and result.live_published - result.logical == window.last - window.first
+                and same_bytes(input, window.first, wire, result.logical, window.last - window.first)
+                and result.logical <= result.model_published and result.model_published <= wire.len
+                and result.model_published - result.logical <= input.len and result.model_offers <= widths.len
+                and result.logical <= plan.framing and result.status != ChunkWriteStopped
+        } else { true })
+{
+    let live = read_verified_separator(connection, input, window, wire, plan.framing, plan.transport)
+    if live.admitted == false {
+        return VerifiedPairPhase { connection: live.connection, admitted: false, status: ChunkMalformed, length: 0,
+            logical: 0, live_committed: 0, live_published: 0, model_published: 0, model_offers: 0 }
+    }
+    // Actual and modeled separator transitions use the same two single-byte
+    // actions. A rejected byte is examined but remains in the transport window.
+    let checked = if live.status == ChunkLimit or live.status == ChunkMalformed {
+        live.consumed + 1
+    } else { live.consumed }
+    proof { assert live.consumed <= checked and checked <= wire.len }
+    let model = receive_through_separator(wire.len, widths, plan.prefetched, input.len, checked)
+    proof { assert checked <= to_natural(live.consumed) + 1 }
+    if plan.prefetched < checked {
+        proof {
+            assert model.published - checked < input.len
+            assert model.published - live.consumed <= input.len
+        }
+    } else {
+        proof {
+            assert model.published == plan.prefetched
+            assert model.published - live.consumed <= input.len
+        }
+    }
+    VerifiedPairPhase { connection: live.connection, admitted: true, status: live.status, length: 0,
+        logical: live.consumed, live_committed: live.consumed, live_published: live.published,
+        model_published: model.published, model_offers: model.offers }
+}
+
+function relate_live_data(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, output: &mutable Slice<UInt8>, expected: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, plan: VerifiedPayloadPlan<C.ClientBodyCursor>)
+    -> VerifiedPairPhase<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, C = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(output), write(output),
+        read(expected), write(expected), read(wire), read(widths) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0
+    requires window.last - window.first <= wire.len and plan.transport.terminal <= ScriptReceiveFailure
+    requires wire.len <= output.len and wire.len <= expected.len
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires plan.prefetched <= wire.len and plan.prefetched <= input.len
+    requires 0 < plan.state.remaining and plan.state.remaining <= plan.state.body_left and plan.state.phase == 4
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.live_committed <= result.logical and result.logical <= result.live_published
+                and result.live_published <= wire.len and result.live_published - result.live_committed == window.last - window.first
+                and same_bytes(input, window.first, wire, result.live_committed, window.last - window.first)
+                and result.logical <= result.model_published and result.model_published <= wire.len
+                and result.model_offers <= widths.len and result.length <= result.logical
+                and result.length <= plan.state.remaining and result.length <= plan.transport.writable
+                and result.logical - result.length <= plan.state.framing_left
+                and same_bytes(output, 0, expected, 0, result.length)
+                and (if result.status == ChunkWriteStopped {
+                    result.logical < result.live_published and result.length == plan.transport.writable
+                } else {
+                    result.logical == result.live_committed and result.model_published - result.logical <= input.len
+                })
+        } else { true })
+{
+    let payload = relate_live_payload(connection, input, window, output, expected, wire, widths, plan)
+    if payload.admitted == false or payload.status != ChunkOfferExhausted { return payload }
+    let at = payload.logical
+    let next = payload.model_offers
+    proof {
+        assert payload.live_committed == at
+        assert window.last - window.first <= wire.len - at
+        assert payload.model_published - at <= input.len
+        assert same_bytes(input, window.first, wire, at, window.last - window.first)
+    }
+    let separator = relate_live_separator(payload.connection, input, window, &wire[at..wire.len],
+        &widths[next..widths.len], VerifiedSeparatorPlan { framing: plan.state.framing_left,
+            prefetched: payload.model_published - at, transport: plan.transport })
+    if separator.admitted == false { return separator }
+    let committed = at + separator.logical
+    proof { assert same_bytes(input, window.first, wire, committed, window.last - window.first) }
+    VerifiedPairPhase { connection: separator.connection, admitted: true, status: separator.status, length: payload.length,
+        logical: committed, live_committed: committed, live_published: at + separator.live_published,
+        model_published: at + separator.model_published, model_offers: next + separator.model_offers }
+}
+
+record VerifiedBodyPlan { decode: PairedChunkLimits, prefetched: UnsignedWord, transport: VerifiedTransport }
+
+record VerifiedCyclePlan {
+    decoded: UnsignedWord, framing: UnsignedWord, line: UnsignedWord, prefetched: UnsignedWord,
+    transport: VerifiedTransport, trailers: Bool,
+}
+
+function relate_live_chunk_cycle(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, output: &mutable Slice<UInt8>, expected: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, setup: &mutable VerifiedCyclePlan)
+    -> VerifiedPairPhase<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, C = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(output), write(output),
+        read(expected), write(expected), read(wire), read(widths), read(setup), write(setup) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0
+    requires window.last - window.first <= wire.len and setup.transport.terminal <= ScriptReceiveFailure
+    requires wire.len <= output.len and wire.len <= expected.len and setup.line <= LINE_BYTES
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires setup.prefetched <= wire.len and setup.prefetched <= input.len
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.live_committed <= result.logical and result.logical <= result.live_published
+                and result.live_published <= wire.len and result.live_published - result.live_committed == window.last - window.first
+                and result.logical <= result.model_published and result.model_published <= wire.len
+                and result.model_offers <= widths.len and result.length <= result.logical
+                and result.length <= old(setup.transport.writable) and result.length <= old(setup.decoded)
+                and setup.framing <= old(setup.framing)
+                and (if result.length > 0 { same_bytes(output, 0, expected, 0, result.length) } else { true })
+                and (if result.status == ChunkWriteStopped {
+                    result.logical < result.live_published and result.length == old(setup.transport.writable)
+                } else {
+                    result.logical == result.live_committed and result.model_published - result.logical <= input.len
+                })
+        } else { true })
+{
+    let phase: UInt8 = if setup.trailers { 7 } else { 3 }
+    let state = C.ClientBodyCursor { phase: phase, remaining: 0, body_left: setup.decoded,
+        framing_left: setup.framing, line_used: 0, line_match: 0 }
+    let metadata = relate_live_metadata(connection, input, window, wire, widths,
+        VerifiedMetadataPlan { line_limit: setup.line, state: state, prefetched: setup.prefetched, transport: setup.transport })
+    if metadata.admitted == false {
+        setup.framing = 0
+        return VerifiedPairPhase { connection: metadata.connection, admitted: false, status: ChunkMalformed, length: 0,
+            logical: 0, live_committed: 0, live_published: 0, model_published: 0, model_offers: 0 }
+    }
+    let at = metadata.logical
+    if metadata.status != ChunkDataLine {
+        let opening_trailers = metadata.status == ChunkLastLine
+        let stays_open = opening_trailers or metadata.status == ChunkTrailerField
+        setup.framing = at
+        setup.trailers = setup.trailers or opening_trailers
+        return VerifiedPairPhase {
+            connection: metadata.connection, admitted: true, status: if stays_open { ChunkOfferExhausted } else { metadata.status },
+            length: 0, logical: at, live_committed: at, live_published: metadata.live_published,
+            model_published: metadata.model_published, model_offers: metadata.model_offers,
+        }
+    }
+    let next = metadata.model_offers
+    let payload_state = C.ClientBodyCursor { phase: 4, remaining: metadata.length, body_left: setup.decoded,
+        framing_left: setup.framing - at, line_used: 0, line_match: 0 }
+    let data = relate_live_data(metadata.connection, input, window, output, expected,
+        &wire[at..wire.len], &widths[next..widths.len], VerifiedPayloadPlan { state: payload_state,
+            prefetched: metadata.model_published - at, transport: setup.transport })
+    if data.admitted == false {
+        setup.framing = at
+        return VerifiedPairPhase { connection: data.connection, admitted: false, status: ChunkMalformed, length: 0,
+            logical: 0, live_committed: 0, live_published: 0, model_published: 0, model_offers: 0 }
+    }
+    let committed = at + data.live_committed
+    proof {
+        assert same_bytes(input, window.first, wire, committed, window.last - window.first)
+        assert same_bytes(output, 0, expected, 0, data.length)
+    }
+    setup.framing = at + (data.logical - data.length)
+    VerifiedPairPhase {
+        connection: data.connection, admitted: true, status: data.status, length: data.length,
+        logical: at + data.logical, live_committed: committed, live_published: at + data.live_published,
+        model_published: at + data.model_published, model_offers: next + data.model_offers,
+    }
+}
+
+function checked_pending_wire(input: &Slice<UInt8>, window: &B.BufferWindow,
+    wire: &Slice<UInt8>, start: UnsignedWord) -> Bool imports B = BufferedBytes, X = Bytes
+    effects { read(input), read(window), read(wire) }
+    requires window.first <= window.last and window.last <= input.len
+    requires start <= wire.len and window.last - window.first <= wire.len - start
+    ensures if result { same_bytes(input, window.first, wire, start, window.last - window.first) } else { true }
+    terminates
+{
+    X.matching_prefix(wire, start, &input[window.first..window.last]) == window.last - window.first
+}
+
+function relate_live_chunk_body(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, output: &mutable Slice<UInt8>, expected: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, plan: VerifiedBodyPlan)
+    -> VerifiedPairPhase<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, C = HttpClient
+    effects { host_io, read(input), write(input), read(window), write(window), read(output), write(output),
+        read(expected), write(expected), read(wire), read(widths) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0
+    requires window.last - window.first <= wire.len and plan.transport.terminal <= ScriptReceiveFailure
+    requires wire.len <= output.len and wire.len <= expected.len and plan.decode.line <= LINE_BYTES
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires plan.prefetched <= wire.len and plan.prefetched <= input.len
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.live_committed <= result.logical and result.logical <= result.live_published
+                and result.live_published <= wire.len and result.live_published - result.live_committed == window.last - window.first
+                and result.logical <= result.model_published and result.model_published <= wire.len
+                and result.model_offers <= widths.len and result.length <= result.logical
+                and result.length <= plan.transport.writable and result.length <= plan.decode.decoded
+                and (if result.length > 0 { same_bytes(output, 0, expected, 0, result.length) } else { true })
+                and (if result.status == ChunkWriteStopped {
+                    result.logical < result.live_published and result.length == plan.transport.writable
+                } else {
+                    result.logical == result.live_committed and result.model_published - result.logical <= input.len
+                })
+        } else { true })
+{
+    let mutable stream = connection
+    let mutable at: UnsignedWord = 0
+    let mutable written: UnsignedWord = 0
+    let mutable model_published = plan.prefetched
+    let mutable offer_at: UnsignedWord = 0
+    let mutable framing = plan.decode.framing
+    let mutable trailers = false
+    while true
+        invariant window.first <= window.last and window.last <= input.len
+        invariant at <= wire.len and window.last - window.first <= wire.len - at
+        invariant same_bytes(input, window.first, wire, at, window.last - window.first)
+        invariant at <= model_published and model_published <= wire.len and model_published - at <= input.len
+        invariant offer_at <= widths.len
+        invariant written <= at and written <= plan.transport.writable
+        invariant written <= plan.decode.decoded
+        invariant same_bytes(output, 0, expected, 0, written)
+    {
+        let mutable local = VerifiedCyclePlan {
+            decoded: plan.decode.decoded - written, framing: framing, line: plan.decode.line,
+            prefetched: model_published - at, trailers: trailers,
+            transport: VerifiedTransport { writable: plan.transport.writable - written,
+                terminal: plan.transport.terminal, deadline: plan.transport.deadline },
+        }
+        let step = relate_live_chunk_cycle(stream, input, window, &mutable output[written..output.len],
+            &mutable expected[written..expected.len], &wire[at..wire.len], &widths[offer_at..widths.len], &mutable local)
+        stream = step.connection
+        if step.admitted == false {
+            return VerifiedPairPhase { connection: stream, admitted: false, status: ChunkMalformed, length: 0,
+                logical: 0, live_committed: 0, live_published: 0, model_published: 0, model_offers: 0 }
+        }
+        let next_written = written + step.length
+        let next = at + step.logical
+        let physical = at + step.live_committed
+        proof {
+            assert physical <= wire.len
+            assert window.last - window.first <= wire.len - physical
+        }
+        if checked_pending_wire(&input, &window, wire, physical) == false {
+            return VerifiedPairPhase { connection: stream, admitted: false, status: ChunkMalformed, length: 0,
+                logical: 0, live_committed: 0, live_published: 0, model_published: 0, model_offers: 0 }
+        }
+        if step.length > 0 {
+            proof { assert same_bytes(output, written, expected, written, step.length) }
+        }
+        proof {
+            assert next_written <= next and next_written <= plan.transport.writable
+            assert next_written <= plan.decode.decoded
+            assert same_bytes(output, 0, expected, 0, written)
+            assert same_bytes(output, written, expected, written, step.length)
+            assert same_bytes(output, 0, expected, 0, next_written)
+            assert same_bytes(input, window.first, wire, physical, window.last - window.first)
+        }
+        model_published = at + step.model_published
+        offer_at = offer_at + step.model_offers
+        if step.status != ChunkOfferExhausted {
+            let status = transport_chunk_status(step.status, plan.transport.terminal)
+            let published = at + step.live_published
+            proof {
+                assert physical <= next
+                assert next <= published and published <= wire.len
+                assert published - physical == window.last - window.first
+                assert next <= model_published and model_published <= wire.len
+                assert offer_at <= widths.len
+                assert same_bytes(output, 0, expected, 0, next_written)
+            }
+            if status == ChunkWriteStopped {
+                proof {
+                    assert step.status == ChunkWriteStopped
+                    assert next < published and next_written == plan.transport.writable
+                }
+            } else {
+                proof {
+                    assert step.status != ChunkWriteStopped
+                    assert next == physical and model_published - next <= input.len
+                }
+            }
+            return VerifiedPairPhase { connection: stream, admitted: true, status: status, length: next_written,
+                logical: next, live_committed: physical, live_published: published,
+                model_published: model_published, model_offers: offer_at }
+        }
+        proof { assert physical == next }
+        at = next
+        written = next_written
+        framing = framing - local.framing
+        trailers = local.trailers
+    }
+    VerifiedPairPhase { connection: stream, admitted: false, status: ChunkMalformed, length: written,
+        logical: at, live_committed: at, live_published: at, model_published: model_published, model_offers: offer_at }
+}
+
+function relate_live_chunk_response(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, output: &mutable Slice<UInt8>, expected: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, plan: VerifiedBodyPlan)
+    -> VerifiedPairPhase<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes
+    effects { host_io, read(input), write(input), read(window), write(window), read(output), write(output),
+        read(expected), write(expected), read(wire), read(widths) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0 and input.len <= READ_BYTES
+    requires window.last - window.first <= wire.len and plan.transport.terminal <= ScriptReceiveFailure
+    requires wire.len <= output.len and wire.len <= expected.len and plan.decode.line <= LINE_BYTES
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires plan.prefetched <= wire.len and plan.prefetched <= input.len
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            result.live_committed <= result.logical and result.logical <= result.live_published
+                and result.live_published <= wire.len and result.live_published - result.live_committed == window.last - window.first
+                and same_bytes(input, window.first, wire, result.live_committed, window.last - window.first)
+                and result.logical <= result.model_published and result.model_published <= wire.len
+                and result.model_offers <= widths.len and result.length <= result.logical
+                and result.length <= plan.transport.writable and same_bytes(output, 0, expected, 0, result.length)
+                and (if result.status == ChunkWriteStopped {
+                    result.logical < result.live_published and result.length == plan.transport.writable
+                } else {
+                    result.logical == result.live_committed and result.model_published - result.logical <= input.len
+                })
+        } else { true })
+{
+    let head = relate_live_head(connection, input, window, wire, widths, plan.prefetched, plan.transport)
+    if head.admitted == false or head.status != ChunkOfferExhausted { return head }
+    let at = head.logical
+    let offer_at = head.model_offers
+    let body = relate_live_chunk_body(head.connection, input, window, output, expected,
+        &wire[at..wire.len], &widths[offer_at..widths.len], VerifiedBodyPlan {
+            decode: plan.decode, prefetched: head.model_published - at, transport: plan.transport,
+    })
+    if body.admitted == false { return body }
+    let physical = at + body.live_committed
+    proof {
+        assert physical <= wire.len
+        assert window.last - window.first <= wire.len - physical
+    }
+    if checked_pending_wire(&input, &window, wire, physical) == false {
+        return VerifiedPairPhase { connection: body.connection, admitted: false, status: ChunkMalformed, length: 0,
+            logical: 0, live_committed: 0, live_published: 0, model_published: 0, model_offers: 0 }
+    }
+    if body.length > 0 {
+        proof { assert same_bytes(output, 0, expected, 0, body.length) }
+    }
+    VerifiedPairPhase { connection: body.connection, admitted: true, status: body.status, length: body.length,
+        logical: at + body.logical, live_committed: physical, live_published: at + body.live_published,
+        model_published: at + body.model_published, model_offers: offer_at + body.model_offers }
+}
+
+record VerifiedPairPlan {
+    body: VerifiedBodyPlan, first_end: UnsignedWord, started_second: Bool,
+}
+
+function relate_two_live_responses(connection: Result<Net.Stream, Secure.Stream>, input: &mutable Slice<UInt8>,
+    window: &mutable B.BufferWindow, output: &mutable Slice<UInt8>, expected: &mutable Slice<UInt8>,
+    wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, plan: &mutable VerifiedPairPlan)
+    -> VerifiedPairPhase<Result<Net.Stream, Secure.Stream>>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes
+    effects { host_io, read(input), write(input), read(window), write(window), read(output), write(output),
+        read(expected), write(expected), read(wire), read(widths), read(plan), write(plan) }
+    requires window.first <= window.last and window.last <= input.len and input.len > 0 and input.len <= READ_BYTES
+    requires window.last - window.first <= wire.len and plan.body.transport.terminal <= ScriptReceiveFailure
+    requires wire.len <= output.len and wire.len <= expected.len and plan.body.decode.line <= LINE_BYTES
+    requires same_bytes(input, window.first, wire, 0, window.last - window.first)
+    requires plan.body.prefetched <= wire.len and plan.body.prefetched <= input.len
+    ensures window.first <= window.last and window.last <= input.len
+        and (if result.admitted {
+            plan.first_end <= result.logical and result.logical <= wire.len
+                and (if plan.started_second == false { plan.first_end == result.logical } else { true })
+                and result.live_committed <= result.logical
+                and result.logical <= result.live_published and result.live_published <= wire.len
+                and result.logical <= result.model_published and result.model_published <= wire.len
+                and result.live_published - result.live_committed == window.last - window.first
+                and result.length <= result.logical and result.length <= old(plan.body.transport.writable)
+                and same_bytes(output, 0, expected, 0, result.length)
+                and same_bytes(input, window.first, wire, result.live_committed, window.last - window.first)
+        } else { true })
+{
+    let first = relate_live_chunk_response(connection, input, window, output, expected, wire, widths, plan.body)
+    let at = first.logical
+    plan.first_end = at
+    plan.started_second = first.admitted and first.status == ChunkComplete
+    if plan.started_second == false { return first }
+    let written = first.length
+    let offer_at = first.model_offers
+    let transport = VerifiedTransport { writable: plan.body.transport.writable - written, terminal: plan.body.transport.terminal,
+        deadline: plan.body.transport.deadline }
+    let second = relate_live_chunk_response(first.connection, input, window, &mutable output[written..output.len],
+        &mutable expected[written..expected.len], &wire[at..wire.len], &widths[offer_at..widths.len],
+        VerifiedBodyPlan { decode: plan.body.decode, prefetched: first.model_published - at, transport: transport })
+    if second.admitted == false { return second }
+    let acknowledged = written + second.length
+    proof {
+        assert same_bytes(output, 0, expected, 0, written)
+        assert same_bytes(output, written, expected, written, second.length)
+        assert same_bytes(output, 0, expected, 0, acknowledged)
+        assert same_bytes(input, window.first, wire, at + second.live_committed, window.last - window.first)
+    }
+    VerifiedPairPhase { connection: second.connection, admitted: true, status: second.status,
+        length: acknowledged, logical: at + second.logical, live_committed: at + second.live_committed,
+        live_published: at + second.live_published, model_published: at + second.model_published,
+        model_offers: offer_at + second.model_offers }
+}
+
+function check_verified_pair(connection: Result<Net.Stream, Secure.Stream>, request: &Slice<UInt8>,
+    deadline: UInt64, outcome: &mutable FetchOutcome) -> Result<Net.Stream, Secure.Stream>
+    imports Net = Tcp, Secure = Tls, B = BufferedBytes, X = Bytes
+    effects { host_io, read(request), write(outcome) }
+{
+    let short_request = "GET /short HTTP/1.1\r\n"
+    let truncated_request = "GET /truncated HTTP/1.1\r\n"
+    let short = request.len >= short_request.len and X.matching_prefix(request, 0, &short_request) == short_request.len
+    let truncated = request.len >= truncated_request.len
+        and X.matching_prefix(request, 0, &truncated_request) == truncated_request.len
+    let first = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;x=1\r\nab\r\n0\r\nX-End: value\r\n\r\n"
+    let second = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\n"
+    let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;x=1\r\nab\r\n0\r\nX-End: value\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\n"
+    let unwritten = "yz\r\n0\r\n\r\n"
+    let cutoff = if truncated { first.len + 9 } else { wire.len }
+    let widths: [UnsignedWord; 6] = [1, 3, 2, 19, 4, 2]
+    let mutable input: [UInt8; READ_BYTES] = [0; READ_BYTES]
+    let mutable window = B.filled(0)
+    let mutable output: [UInt8; 160] = [0; 160]
+    let mutable expected: [UInt8; 160] = [0; 160]
+    let plan = VerifiedBodyPlan {
+        decode: PairedChunkLimits { decoded: 8, framing: 64, line: 32 }, prefetched: 0,
+        transport: VerifiedTransport { writable: if short { 3 } else { 5 }, terminal: ScriptReceiveEof, deadline: deadline },
+    }
+    let mutable pair = VerifiedPairPlan { body: plan, first_end: 0, started_second: false }
+    let receipt = relate_two_live_responses(connection, &mutable input, &mutable window, &mutable output, &mutable expected,
+        &wire[0..cutoff], &widths, &mutable pair)
+    if receipt.admitted == false or pair.started_second == false or pair.first_end != first.len {
+        outcome.status = InvalidResponse
+        return receipt.connection
+    }
+    outcome.status = if short {
+        if receipt.status == ChunkWriteStopped and receipt.length == 3 and receipt.logical == cutoff - unwritten.len { OutputFailure }
+        else { InvalidResponse }
+    } else if truncated {
+        if receipt.status == ChunkTruncated and receipt.length == 2 and receipt.logical == cutoff { TruncatedResponse }
+        else { InvalidResponse }
+    } else {
+        if receipt.status == ChunkComplete and receipt.length == 5 and receipt.logical == first.len + second.len { FetchComplete }
+        else { InvalidResponse }
+    }
+    receipt.connection
+}

@@ -1,0 +1,61 @@
+record ZlibStreamExtent { consumed: UnsignedWord, written: UnsignedWord }
+record ZlibDictionaryRequest { consumed: UnsignedWord, id: UInt32 }
+
+enum ZlibDictionaryInstall {
+    ZlibDictionaryInstalled(UnsignedWord), ZlibDictionaryMismatch, ZlibDictionaryInactive, ZlibDictionaryWorkspace,
+}
+
+enum ZlibReaderError {
+    ZlibReaderBadHeader, ZlibReaderBadDeflate, ZlibReaderBadChecksum, ZlibReaderWorkspace, ZlibReaderInactive,
+}
+
+enum ZlibReadStep {
+    ZlibProvisional(ZlibStreamExtent), ZlibNeedsInput, ZlibNeedsOutput,
+    ZlibVerified(UnsignedWord), ZlibDictionaryRequired(ZlibDictionaryRequest), ZlibRejected(ZlibReaderError),
+}
+
+contract ZlibReader {
+    opaque resource type Decoder
+
+    function begin() -> Decoder
+    function reset(decoder: &mutable Decoder) -> () effects { write(decoder) }
+
+    // Pair the decoder with one 32,768-byte history ring and two 304-cell
+    // Huffman tables. Preserve the unconsumed input suffix and workspace.
+    // Decode within the advertised window. A dictionary request consumes the
+    // six-byte header and waits for install_dictionary. A rejection retires
+    // the stream until reset, except that reads while waiting stay inactive.
+    // Keep produced bytes provisional until ZlibVerified checks the trailer.
+    function read_step(input: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+        decoder: &mutable Decoder, history: &mutable Slice<UInt8>,
+        literals: &mutable Slice<UInt16>, distances: &mutable Slice<UInt16>) -> ZlibReadStep
+        effects { read(input), read(output), write(output), read(decoder), write(decoder),
+            read(history), write(history), read(literals), write(literals), read(distances), write(distances) }
+        ensures match result {
+            ZlibProvisional(extent) => extent.consumed <= input.len and extent.written <= output.len,
+            ZlibVerified(consumed) => consumed == 4 and consumed <= input.len,
+            ZlibDictionaryRequired(request) => request.consumed == 6 and request.consumed <= input.len
+                and to_natural(request.id) == to_natural(input[2]) * 16777216
+                + to_natural(input[3]) * 65536 + to_natural(input[4]) * 256 + to_natural(input[5]),
+            ZlibNeedsInput => true, ZlibNeedsOutput => true, ZlibRejected(_) => true,
+        }
+        terminates
+
+    // Check the complete dictionary against DICTID before storing its window
+    // suffix in the same history ring. Mismatch and invalid workspace can be
+    // retried while the decoder is waiting.
+    function install_dictionary(decoder: &mutable Decoder, dictionary: &Slice<UInt8>,
+        history: &mutable Slice<UInt8>) -> ZlibDictionaryInstall
+        effects { read(decoder), write(decoder), read(dictionary), write(history) }
+        ensures match result {
+            ZlibDictionaryInstalled(retained) => history.len == 32768 and retained <= dictionary.len
+                and retained <= history.len and same_bytes(history, 0, dictionary, dictionary.len - retained, retained)
+                and same_bytes(history, retained, old(history), retained, history.len - retained),
+            ZlibDictionaryMismatch => unchanged(history),
+            ZlibDictionaryInactive => unchanged(history),
+            ZlibDictionaryWorkspace => unchanged(history),
+        }
+        terminates
+
+    function close(decoder: Decoder) -> ()
+}

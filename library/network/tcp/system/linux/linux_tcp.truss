@@ -1,0 +1,431 @@
+implementation LinuxTcp of Tcp {
+    const INVALID_DESCRIPTOR: UInt32 = 4294967295
+    const SIGNED_INT_LIMIT: UInt32 = 2147483648
+    const SIGNED_WORD_LIMIT: UnsignedWord = 9223372036854775808
+    const AF_INET: UInt32 = 2
+    const AF_INET6: UInt32 = 10
+    const IPV6_ADDRESS_BYTES: UInt64 = 28
+    const SOCK_STREAM: UInt32 = 1
+    const EINTR: UInt32 = 4
+    const EBADF: UInt32 = 9
+    const ENOMEM: UInt32 = 12
+    const ENFILE: UInt32 = 23
+    const EMFILE: UInt32 = 24
+    const EPIPE: UInt32 = 32
+    const EAGAIN: UInt32 = 11
+    const EINPROGRESS: UInt32 = 115
+    const EALREADY: UInt32 = 114
+    const ECONNABORTED: UInt32 = 103
+    const ECONNRESET: UInt32 = 104
+    const ENOBUFS: UInt32 = 105
+    const ENOTCONN: UInt32 = 107
+    const POLLIN: UInt16 = 1
+    const POLLOUT: UInt16 = 4
+    const POLLNVAL: UInt32 = 32
+    const NANOS_PER_MILLISECOND: UnsignedWord = 1000000
+    const MAX_WAIT: UnsignedWord = 100
+    const MAX_WORD: UnsignedWord = 18446744073709551615
+
+    representation Listener { descriptor: UInt32, port: UInt16, error: UInt32 }
+    representation Stream { descriptor: UInt32, error: UInt32, status: TcpAccept }
+
+    private record Readiness { ready: Bool, timed_out: Bool, error: UInt32 }
+
+    external function socket(domain: UInt32, kind: UInt32, protocol: UInt32) -> UInt32
+        effects { host_io } = "socket";
+    external function bind_socket(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "bind_ipv4";
+    external function bind_socket6(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "bind_ipv6";
+    external function start_connection(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "connect_ipv4";
+    external function start_connection6(fd: UInt32, address: &Slice<UInt8>) -> UInt32
+        effects { host_io, read(address) } = "connect_ipv6";
+    external function pending_error(fd: UInt32, output: &mutable Slice<UInt8>) -> UInt32
+        effects { host_io, write(output) } = "socket_pending_error";
+    external function start_listening(fd: UInt32, backlog: UInt32) -> UInt32
+        effects { host_io } = "listen";
+    external function socket_name(fd: UInt32, address: &mutable Slice<UInt8>) -> UInt32
+        effects { host_io, write(address) } = "getsockname_ipv4";
+    external function socket_name6(fd: UInt32, address: &mutable Slice<UInt8>) -> UInt32
+        effects { host_io, write(address) } = "getsockname_ipv6";
+    external function accept_socket(fd: UInt32) -> UInt32 effects { host_io } = "accept";
+    external function receive_bytes(fd: UInt32, output: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { host_io, write(output) } = "recv";
+    external function send_bytes(fd: UInt32, input: &Slice<UInt8>) -> UnsignedWord
+        effects { host_io, read(input) } = "send_no_signal";
+    external function stop_sending(fd: UInt32) -> UInt32 effects { host_io } = "socket_shutdown_write";
+    external function close_fd(fd: UInt32) -> UInt32 effects { host_io } = "close";
+    external function set_reuse_address(fd: UInt32) -> UInt32 effects { host_io } = "set_socket_reuse";
+    external function poll_socket(fd: UInt32, events: UInt16, milliseconds: UInt32) -> UInt32
+        effects { host_io } = "socket_poll";
+
+    function ipv4(first: UInt8, second: UInt8, third: UInt8, fourth: UInt8) -> Ipv4Address {
+        Ipv4Address { first: first, second: second, third: third, fourth: fourth }
+    }
+
+    function ipv6(high: UInt64, low: UInt64, scope: UInt32) -> Ipv6Address {
+        Ipv6Address { high: high, low: low, scope: scope }
+    }
+
+    private function encode_ipv6(address: Ipv6Address, port: UInt16, output: &mutable Slice<UInt8>) -> ()
+        imports E = ByteOrder effects { write(output) }
+        requires output.len == IPV6_ADDRESS_BYTES
+        terminates
+    {
+        output[0] = 10
+        output[1] = 0
+        E.write_big_16(&mutable output[2..4], port)
+        E.write_big_32(&mutable output[4..8], 0)
+        E.write_big_64(&mutable output[8..16], address.high)
+        E.write_big_64(&mutable output[16..24], address.low)
+        E.write_little_32(&mutable output[24..28], address.scope)
+    }
+
+    private function same_ipv6_address(expected: &Slice<UInt8>, actual: &Slice<UInt8>) -> Bool
+        effects { read(expected), read(actual) }
+        requires expected.len == IPV6_ADDRESS_BYTES and actual.len == IPV6_ADDRESS_BYTES
+        terminates
+    {
+        if actual[0] != 10 or actual[1] != 0 { return false }
+        let mutable at: UInt64 = 8
+        while at < IPV6_ADDRESS_BYTES
+            invariant at <= IPV6_ADDRESS_BYTES
+            decreases IPV6_ADDRESS_BYTES - at
+        {
+            if expected[at] != actual[at] { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    function listen_ipv4(address: Ipv4Address, port: UInt16) -> Listener {
+        let high = port / 256
+        if high > 255 {
+            return Listener { descriptor: INVALID_DESCRIPTOR, port: 0, error: INVALID_DESCRIPTOR }
+        }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        if fd >= SIGNED_INT_LIMIT {
+            return Listener { descriptor: INVALID_DESCRIPTOR, port: 0, error: errno_int(fd) }
+        }
+        let mutable native_address: [UInt8; 16] = [
+            2, 0, UInt8(high), UInt8(port modulo 256),
+            address.first, address.second, address.third, address.fourth,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        let reused = set_reuse_address(fd)
+        let bound = if reused == 0 { bind_socket(fd, &native_address) } else { reused }
+        let listening = if bound == 0 { start_listening(fd, 32) } else { bound }
+        let named = if listening == 0 { socket_name(fd, &mutable native_address) } else { listening }
+        if named != 0 {
+            close_fd(fd);
+            return Listener { descriptor: INVALID_DESCRIPTOR, port: 0, error: errno_int(named) }
+        }
+        let bound_port = UInt16(native_address[2]) * 256 + UInt16(native_address[3])
+        if bound_port == 0 or (port != 0 and bound_port != port)
+            or native_address[0] != 2 or native_address[1] != 0
+            or native_address[4] != address.first or native_address[5] != address.second
+            or native_address[6] != address.third or native_address[7] != address.fourth
+        {
+            close_fd(fd);
+            return Listener { descriptor: INVALID_DESCRIPTOR, port: 0, error: INVALID_DESCRIPTOR }
+        }
+        Listener { descriptor: fd, port: bound_port, error: 0 }
+    }
+
+    function listener_open(listener: &Listener) -> Bool { listener.descriptor < SIGNED_INT_LIMIT }
+    function local_port(listener: &Listener) -> UInt16 { listener.port }
+    function listener_error(listener: &Listener) -> UInt32 { listener.error }
+
+    function listen_ipv6(address: Ipv6Address, port: UInt16) -> Listener imports E = ByteOrder {
+        let fd = socket(AF_INET6, SOCK_STREAM, 0)
+        if fd >= SIGNED_INT_LIMIT {
+            return Listener { descriptor: INVALID_DESCRIPTOR, port: 0, error: errno_int(fd) }
+        }
+        let mutable native_address: [UInt8; IPV6_ADDRESS_BYTES] = [0; IPV6_ADDRESS_BYTES]
+        let mutable bound_address: [UInt8; IPV6_ADDRESS_BYTES] = [0; IPV6_ADDRESS_BYTES]
+        encode_ipv6(address, port, &mutable native_address)
+        let reused = set_reuse_address(fd)
+        let bound = if reused == 0 { bind_socket6(fd, &native_address) } else { reused }
+        let listening = if bound == 0 { start_listening(fd, 32) } else { bound }
+        let named = if listening == 0 { socket_name6(fd, &mutable bound_address) } else { listening }
+        if named != 0 {
+            close_fd(fd);
+            return Listener { descriptor: INVALID_DESCRIPTOR, port: 0, error: errno_int(named) }
+        }
+        let bound_port = E.read_big_16(&bound_address[2..4])
+        if bound_port == 0 or (port != 0 and bound_port != port)
+            or same_ipv6_address(&native_address, &bound_address) == false
+        {
+            close_fd(fd);
+            return Listener { descriptor: INVALID_DESCRIPTOR, port: 0, error: INVALID_DESCRIPTOR }
+        }
+        Listener { descriptor: fd, port: bound_port, error: 0 }
+    }
+
+    function stream_open(stream: &Stream) -> Bool { stream.descriptor < SIGNED_INT_LIMIT }
+
+    function accept_status(stream: &Stream) -> TcpAccept { stream.status }
+
+    function connect_status(stream: &Stream) -> TcpConnect {
+        match stream.status {
+            Connected => ConnectionOpened,
+            AcceptTimedOut => ConnectTimedOut,
+            AcceptRetryable(error) => ConnectFailed(error),
+            AcceptFailed(error) => ConnectFailed(error),
+        }
+    }
+
+    private function connect_failure(error: UInt32) -> Stream {
+        Stream { descriptor: INVALID_DESCRIPTOR, error: error, status: AcceptFailed(error) }
+    }
+
+    private function connect_incomplete(wait: Readiness) -> Stream {
+        let status = if wait.timed_out { AcceptTimedOut } else { AcceptFailed(wait.error) }
+        Stream { descriptor: INVALID_DESCRIPTOR, error: wait.error, status: status }
+    }
+
+    private function connection_deadline(deadline: UnsignedWord) -> Readiness
+        imports Time = Clock effects { host_io }
+    {
+        match Time.monotonic_nanoseconds() {
+            Reading(time) => Readiness { ready: time < deadline, timed_out: time >= deadline, error: 0 },
+            ClockUnavailable => Readiness { ready: false, timed_out: false, error: INVALID_DESCRIPTOR },
+        }
+    }
+
+    function connect_ipv4(address: Ipv4Address, port: UInt16, deadline: UnsignedWord) -> Stream {
+        let high = port / 256
+        if high > 255 { return connect_failure(INVALID_DESCRIPTOR) }
+        let native_address: [UInt8; 16] = [
+            2, 0, UInt8(high), UInt8(port modulo 256),
+            address.first, address.second, address.third, address.fourth,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        connect_address(AF_INET, &native_address, deadline)
+    }
+
+    function connect_ipv6(address: Ipv6Address, port: UInt16, deadline: UnsignedWord) -> Stream {
+        let mutable native_address: [UInt8; IPV6_ADDRESS_BYTES] = [0; IPV6_ADDRESS_BYTES]
+        encode_ipv6(address, port, &mutable native_address)
+        connect_address(AF_INET6, &native_address, deadline)
+    }
+
+    private function connect_address(family: UInt32, address: &Slice<UInt8>, deadline: UInt64)
+        -> Stream effects { host_io, read(address) }
+        requires if family == AF_INET6 { address.len == IPV6_ADDRESS_BYTES } else { address.len == 16 }
+    {
+        let initial = connection_deadline(deadline)
+        if initial.ready == false { return connect_incomplete(initial) }
+        let fd = socket(family, SOCK_STREAM, 0)
+        if fd >= SIGNED_INT_LIMIT { return connect_failure(errno_int(fd)) }
+        let started = if family == AF_INET6 { start_connection6(fd, address) } else { start_connection(fd, address) }
+        let outcome = finish_connection(fd, started, deadline)
+        if outcome.ready { return Stream { descriptor: fd, error: 0, status: Connected } }
+        close_fd(fd);
+        connect_incomplete(outcome)
+    }
+
+    private function finish_connection(fd: UInt32, started: UInt32, deadline: UInt64)
+        -> Readiness effects { host_io }
+    {
+        if started == 0 {
+            return Readiness { ready: true, timed_out: false, error: 0 }
+        }
+        let error = errno_int(started)
+        if error != EINPROGRESS and error != EALREADY {
+            return Readiness { ready: false, timed_out: false, error: error }
+        }
+        let wait = readiness(fd, POLLOUT, deadline)
+        if wait.ready == false { return wait }
+        let checked = connection_error(fd)
+        Readiness { ready: checked == 0, timed_out: false, error: checked }
+    }
+
+    private function connection_error(fd: UInt32) -> UInt32 effects { host_io } {
+        let mutable bytes: [UInt8; 4] = [255; 4]
+        let status = pending_error(fd, &mutable bytes)
+        if status != 0 { return errno_int(status) }
+        UInt32(bytes[0]) + UInt32(bytes[1]) * 256
+            + UInt32(bytes[2]) * 65536 + UInt32(bytes[3]) * 16777216
+    }
+
+    private function accept_failure(error: UInt32) -> TcpAccept {
+        if error == EMFILE or error == ENFILE or error == ENOMEM or error == ENOBUFS {
+            AcceptRetryable(error)
+        } else { AcceptFailed(error) }
+    }
+
+    private function errno_int(raw: UInt32) -> UInt32 {
+        let distance = INVALID_DESCRIPTOR - raw
+        if distance < 4095 { distance + 1 } else { INVALID_DESCRIPTOR }
+    }
+
+    private function errno_word(raw: UnsignedWord) -> UInt32 {
+        let distance = MAX_WORD - raw
+        if distance < 4095 { UInt32(distance + 1) } else { INVALID_DESCRIPTOR }
+    }
+
+    private function readiness(fd: UInt32, events: UInt16, deadline: UnsignedWord) -> Readiness
+        imports Time = Clock effects { host_io }
+    {
+        let timeout = Readiness { ready: false, timed_out: true, error: 0 }
+        let clock_failure = Readiness { ready: false, timed_out: false, error: INVALID_DESCRIPTOR }
+        while true {
+            let now = match Time.monotonic_nanoseconds() {
+                Reading(time) => time,
+                ClockUnavailable => { return clock_failure },
+            }
+            if now >= deadline { return timeout }
+            let remaining = deadline - now
+            let elapsed = (remaining - 1) / NANOS_PER_MILLISECOND
+            let milliseconds = if elapsed >= MAX_WAIT { UInt32(MAX_WAIT) } else { UInt32(elapsed + 1) }
+            let status = poll_socket(fd, events, milliseconds)
+            if status >= SIGNED_INT_LIMIT {
+                let error = errno_int(status)
+                if error != EINTR { return Readiness { ready: false, timed_out: false, error: error } }
+            } else if status != 0 {
+                if bitwise_and(status, POLLNVAL) != 0 {
+                    return Readiness { ready: false, timed_out: false, error: EBADF }
+                }
+                let after = match Time.monotonic_nanoseconds() {
+                    Reading(time) => time,
+                    ClockUnavailable => { return clock_failure },
+                }
+                if after >= deadline { return timeout }
+                return Readiness { ready: true, timed_out: false, error: 0 }
+            };
+        }
+        clock_failure
+    }
+
+    function accept_until(listener: &mutable Listener, deadline: UnsignedWord) -> Stream {
+        let fd = listener.descriptor
+        if fd >= SIGNED_INT_LIMIT {
+            return Stream { descriptor: INVALID_DESCRIPTOR, error: listener.error, status: AcceptFailed(listener.error) }
+        }
+        while true {
+            let wait = readiness(fd, POLLIN, deadline)
+            if wait.ready == false {
+                let status = if wait.timed_out { AcceptTimedOut } else { accept_failure(wait.error) }
+                return Stream { descriptor: INVALID_DESCRIPTOR, error: wait.error, status: status }
+            }
+            let connection = accept_socket(fd)
+            if connection < SIGNED_INT_LIMIT {
+                return Stream { descriptor: connection, error: 0, status: Connected }
+            }
+            let error = errno_int(connection)
+            if error != EINTR and error != EAGAIN and error != ECONNABORTED {
+                return Stream { descriptor: INVALID_DESCRIPTOR, error: error, status: accept_failure(error) }
+            }
+        }
+        Stream { descriptor: INVALID_DESCRIPTOR, error: INVALID_DESCRIPTOR, status: AcceptFailed(INVALID_DESCRIPTOR) }
+    }
+
+    private function closed_error(error: UInt32) -> Bool {
+        error == EPIPE or error == ECONNRESET or error == ECONNABORTED or error == ENOTCONN
+    }
+
+    function receive_until(stream: &mutable Stream, output: &mutable Slice<UInt8>, deadline: UnsignedWord)
+        -> TimedTransfer
+    {
+        let fd = stream.descriptor
+        if fd >= SIGNED_INT_LIMIT { return TransferFailed(stream.error) }
+        if output.len == 0 { return Transferred(0) }
+        while true {
+            let wait = readiness(fd, POLLIN, deadline)
+            if wait.timed_out { return TransferTimedOut }
+            if wait.ready == false { return TransferFailed(wait.error) }
+            let count = receive_bytes(fd, output)
+            if count < SIGNED_WORD_LIMIT {
+                if count == 0 { return PeerClosed }
+                if count > output.len { return TransferFailed(INVALID_DESCRIPTOR) }
+                return Transferred(count)
+            }
+            let error = errno_word(count)
+            if error != EINTR and error != EAGAIN { return TransferFailed(error) }
+        }
+        TransferFailed(INVALID_DESCRIPTOR)
+    }
+
+    function send_until(stream: &mutable Stream, input: &Slice<UInt8>, deadline: UnsignedWord)
+        -> TimedTransfer
+    {
+        let fd = stream.descriptor
+        if fd >= SIGNED_INT_LIMIT { return TransferFailed(stream.error) }
+        if input.len == 0 { return Transferred(0) }
+        while true {
+            let wait = readiness(fd, POLLOUT, deadline)
+            if wait.timed_out { return TransferTimedOut }
+            if wait.ready == false { return TransferFailed(wait.error) }
+            let count = send_bytes(fd, input)
+            if count < SIGNED_WORD_LIMIT {
+                if count == 0 { return PeerClosed }
+                if count > input.len { return TransferFailed(INVALID_DESCRIPTOR) }
+                return Transferred(count)
+            }
+            let error = errno_word(count)
+            if closed_error(error) { return PeerClosed }
+            if error != EINTR and error != EAGAIN { return TransferFailed(error) }
+        }
+        TransferFailed(INVALID_DESCRIPTOR)
+    }
+
+    private function buffered_transfer(transfer: TimedTransfer, capacity: UnsignedWord) -> BufferedTcpStep
+        ensures result.count <= capacity
+    {
+        match transfer {
+            Transferred(count) => {
+                if count > capacity {
+                    return BufferedTcpStep { status: TcpBufferFailed, count: 0, error: INVALID_DESCRIPTOR }
+                }
+                if count == 0 { return BufferedTcpStep { status: TcpBufferIdle, count: 0, error: 0 } }
+                BufferedTcpStep { status: TcpBufferProgress, count: count, error: 0 }
+            },
+            PeerClosed => BufferedTcpStep { status: TcpBufferEnded, count: 0, error: 0 },
+            TransferTimedOut => BufferedTcpStep { status: TcpBufferTimedOut, count: 0, error: 0 },
+            TransferFailed(code) => {
+                BufferedTcpStep { status: TcpBufferFailed, count: 0, error: code }
+            },
+        }
+    }
+
+    function buffered_receive_until(
+        stream: &mutable Stream, tail: &mutable Slice<UInt8>, deadline: UnsignedWord, cancelled: Bool,
+    ) -> BufferedTcpStep imports B = Bytes {
+        if cancelled { return BufferedTcpStep { status: TcpBufferCancelled, count: 0, error: 0 } }
+        if tail.len == 0 { return BufferedTcpStep { status: TcpBufferIdle, count: 0, error: 0 } }
+        let mutable scratch: [UInt8; 4096] = [0; 4096]
+        let offered = if tail.len < scratch.len { tail.len } else { scratch.len }
+        let step = buffered_transfer(receive_until(stream, &mutable scratch[0..offered], deadline), offered)
+        if step.count > 0 {
+            proof { assert same_bytes(tail, step.count, old(tail), step.count, tail.len - step.count) }
+            B.copy(&mutable tail[0..step.count], 0, &scratch[0..step.count], 0, step.count);
+        }
+        step
+    }
+
+    function buffered_send_until(
+        stream: &mutable Stream, pending: &Slice<UInt8>, deadline: UnsignedWord, cancelled: Bool,
+    ) -> BufferedTcpStep {
+        if cancelled { return BufferedTcpStep { status: TcpBufferCancelled, count: 0, error: 0 } }
+        if pending.len == 0 { return BufferedTcpStep { status: TcpBufferIdle, count: 0, error: 0 } }
+        buffered_transfer(send_until(stream, pending, deadline), pending.len)
+    }
+
+    function close_listener(listener: Listener) -> Bool {
+        let closed = listener.descriptor >= SIGNED_INT_LIMIT or close_fd(listener.descriptor) == 0
+        consume(listener);
+        closed
+    }
+
+    function shutdown_write(stream: &mutable Stream) -> Bool {
+        stream.descriptor < SIGNED_INT_LIMIT and stop_sending(stream.descriptor) == 0
+    }
+
+    function close_stream(stream: Stream) -> Bool {
+        let closed = stream.descriptor >= SIGNED_INT_LIMIT or close_fd(stream.descriptor) == 0
+        consume(stream);
+        closed
+    }
+}

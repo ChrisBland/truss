@@ -1,0 +1,142 @@
+function send_sample(stream: &mutable T.Stream, input: &Slice<UInt8>, deadline: UnsignedWord) -> Bool
+    imports T = Tcp, P = StreamPump effects { host_io, read(stream), write(stream), read(input) }
+{
+    let mutable first: UnsignedWord = 0
+    let mutable attempts: UnsignedWord = 0
+    while first < input.len invariant first <= input.len and attempts <= first {
+        let end = offer_end(first, input.len, 2)
+        let outcome = tcp_write(stream, &input[first..end], clock(), deadline, false)
+        let booked = record_write(P.PumpWindow { first: first, last: input.len }, end, outcome)
+        if booked.accepted == false { return false }
+        match outcome {
+            SocketProgress(count) => {
+                if count == 0 or count > end - first or booked.next.first != first + count { return false }
+                first = booked.next.first
+            },
+            SocketReadEnd => { return false }, SocketIdle => { return false },
+            SocketWaitRead => { return false }, SocketWaitWrite => { return false },
+            SocketExpired => { return false }, SocketCancelled => { return false },
+            SocketTruncated => { return false }, SocketFailed(_) => { return false },
+        };
+        attempts = attempts + 1
+    }
+    attempts >= 2
+}
+
+function receive_sample(stream: &mutable T.Stream, expected: &Slice<UInt8>, deadline: UnsignedWord) -> Bool
+    imports T = Tcp, P = StreamPump effects { host_io, read(stream), write(stream), read(expected) }
+{
+    let mutable at: UnsignedWord = 0
+    let mutable short = false
+    while at < expected.len invariant at <= expected.len {
+        let mutable output: [UInt8; 8] = [165; 8]
+        let outcome = tcp_read(stream, &mutable output[0..3], clock(), deadline, false)
+        let chunk = record_read(P.PumpWindow { first: 0, last: 0 }, 3, outcome)
+        if chunk.accepted == false { return false }
+        match outcome {
+            SocketProgress(count) => {
+                if count > expected.len - at or count != chunk.next.last
+                    or match_received(&output, expected, at, count) == false { return false }
+                if count < 3 { short = true }
+                at = at + count
+            },
+            SocketReadEnd => { return false }, SocketIdle => { return false },
+            SocketWaitRead => { return false }, SocketWaitWrite => { return false },
+            SocketExpired => { return false }, SocketCancelled => { return false },
+            SocketTruncated => { return false }, SocketFailed(_) => { return false },
+        };
+    }
+    short
+}
+
+function control_frames(stream: &mutable T.Stream, deadline: UnsignedWord) -> Bool
+    imports T = Tcp, P = StreamPump effects { host_io, read(stream), write(stream) }
+{
+    let mutable output: [UInt8; 4] = [165; 4]
+    let mutable control: UInt8 = 0
+    while control < 3 invariant control <= 3 {
+        let size: UnsignedWord = if control == 2 { 0 } else { output.len }
+        let now = if control == 1 { deadline } else { clock() }
+        let outcome = tcp_read(stream, &mutable output[0..size], now, deadline, control == 0)
+        let expected = if control == 0 { CANCELLED_OFFER } else {
+            if control == 1 { EXPIRED_OFFER } else { IDLE_OFFER }
+        }
+        let accounted = record_read(P.PumpWindow { first: 4, last: 4 }, size, outcome)
+        if transfer_kind(outcome) != expected or accounted.accepted == false
+            or accounted.next.first != 4 or accounted.next.last != 4 or unchanged_tail(&output, 0, 165) == false {
+            return false
+        }
+        control = control + 1
+    }
+    true
+}
+
+function end_sample(stream: &mutable T.Stream, deadline: UnsignedWord) -> Bool
+    imports T = Tcp, P = StreamPump effects { host_io, read(stream), write(stream) }
+{
+    let mutable output: [UInt8; 3] = [165; 3]
+    let observed = tcp_read(stream, &mutable output, clock(), deadline, false)
+    let accounted = record_read(P.PumpWindow { first: 4, last: 4 }, output.len, observed)
+    transfer_kind(observed) == CLEAN_END and accounted.accepted and accounted.next.first == 4 and accounted.next.last == 4
+        and unchanged_tail(&output, 0, 165)
+}
+
+function dispose_stream(stream: T.Stream) -> () imports T = Tcp effects { host_io } { T.close_stream(stream); }
+function dispose_listener(listener: T.Listener) -> () imports T = Tcp effects { host_io } { T.close_listener(listener); }
+function dispose_pool(pool: W.Pool) -> () imports W = ProcessWorkers effects { host_io } { W.close(pool); }
+
+function client(port: UInt16, deadline: UnsignedWord) -> UInt8 imports T = Tcp effects { host_io } {
+    let mutable stream = T.connect_ipv4(T.ipv4(127, 0, 0, 1), port, deadline)
+    defer dispose_stream(stream)
+    if T.stream_open(&stream) == false or control_frames(&mutable stream, deadline) == false { return 11 }
+    if send_sample(&mutable stream, &"ping", deadline) == false or T.shutdown_write(&mutable stream) == false { return 12 }
+    if receive_sample(&mutable stream, &"pong", deadline) == false { return 13 }
+    if end_sample(&mutable stream, deadline) == false { return 14 }
+    0
+}
+
+function server(listener: &mutable T.Listener, deadline: UnsignedWord) -> UInt8
+    imports T = Tcp effects { host_io, read(listener), write(listener) }
+{
+    let mutable stream = T.accept_until(listener, deadline)
+    defer dispose_stream(stream)
+    if T.stream_open(&stream) == false or control_frames(&mutable stream, deadline) == false { return 21 }
+    if receive_sample(&mutable stream, &"ping", deadline) == false or end_sample(&mutable stream, deadline) == false { return 22 }
+    if send_sample(&mutable stream, &"pong", deadline) == false or T.shutdown_write(&mutable stream) == false { return 23 }
+    0
+}
+
+function await_worker(pool: &mutable W.Pool, deadline: UnsignedWord) -> UInt8
+    imports W = ProcessWorkers effects { host_io, read(pool), write(pool) }
+{
+    while clock() < deadline {
+        match W.poll(pool) {
+            Running => if W.pause(1) == false { return 33 },
+            Exited(status) => { return status },
+            WaitFailed(_) => { return 34 },
+        };
+    }
+    35
+}
+
+function main() -> UInt8 imports T = Tcp, W = ProcessWorkers effects { host_io } {
+    let start = clock()
+    if start > 18446744069709551615 { return 1 }
+    let deadline = start + 4000000000
+    let mutable listener = T.listen_ipv4(T.ipv4(127, 0, 0, 1), 0)
+    defer dispose_listener(listener)
+    let port = T.local_port(&listener)
+    if port == 0 { return 2 }
+    let mutable pool = W.begin()
+    defer dispose_pool(pool)
+    match W.start_worker(&mutable pool) {
+        Child => client(port, deadline),
+        Started => {
+            let outcome = server(&mutable listener, deadline)
+            if outcome != 0 { return outcome }
+            await_worker(&mutable pool, deadline)
+        },
+        WorkerLimit => 3,
+        SpawnFailed(_) => 4,
+    }
+}

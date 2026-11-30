@@ -1,0 +1,79 @@
+// Copyright Bret Taylor
+
+// Debug arithmetic guards retain their complete source extent. The five
+// MOVZ instructions use XZR, and the final BRK is the actual stopped PC.
+const TRAP_SOURCE_MARKER: UnsignedWord = 21586
+const TRAP_SOURCE_PREFIX_WORDS: UnsignedWord = 5
+const TRAP_SOURCE_HALF: UnsignedWord = 65536
+const TRAP_SOURCE_WIDTH: UnsignedWord = 4294967296
+
+function a64_trap_source(code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder, span: UnsignedWord)
+    -> () effects { write(code), read(state), write(state) }
+{
+    a64_write(code, state, A64_MOVZ + 32 * TRAP_SOURCE_MARKER + 31)
+    let mutable remaining = span
+    let mutable part: UnsignedWord = 0
+    while part < 4 {
+        a64_write(code, state, A64_MOVZ + 32 * (remaining modulo TRAP_SOURCE_HALF) + 31)
+        remaining = remaining / TRAP_SOURCE_HALF
+        part = part + 1
+    }
+    a64_write(code, state, A64_TRAP)
+}
+
+// Arithmetic emits short internal CBZ/CBNZ/B.cond edges and unresolved
+// branches to the common trap. Rebase those edges when inlining debug traps.
+function a64_debug_arithmetic(code: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder,
+    operation: UnsignedWord, width: UnsignedWord, span: UnsignedWord)
+    -> () effects { write(code), read(state), write(state) }
+{
+    let mutable arithmetic: [UnsignedWord; 64] = [0; 64]
+    let mutable original = a64_encoder(false)
+    a64_instruction(&mutable arithmetic, &mutable original, operation, width, 0, 0)
+    let used = original.position
+    if original.exhausted or used > arithmetic.len { state.exhausted = true; return }
+    let mutable positions: [UnsignedWord; 65] = [0; 65]
+    let mutable at: UnsignedWord = 0
+    while at < used {
+        let extra = if arithmetic[at] == A64_BRANCH { TRAP_SOURCE_PREFIX_WORDS } else { 0 }
+        positions[at + 1] = positions[at] + 1 + extra
+        at = at + 1
+    }
+    at = 0
+    while at < used {
+        let word = arithmetic[at]
+        if word == A64_BRANCH {
+            a64_trap_source(code, state, span)
+        } else {
+            let opcode = word / 16777216
+            if opcode == 84 or opcode == 180 or opcode == 181 {
+                let displacement = word / 32 modulo 524288
+                if displacement == 0 or displacement > used - at {
+                    state.exhausted = true
+                    return
+                }
+                let moved = positions[at + displacement] - positions[at]
+                a64_write(code, state, word - 32 * displacement + 32 * moved)
+            } else {
+                a64_write(code, state, word)
+            }
+        };
+        at = at + 1
+    }
+}
+
+function a64_debug_record(words: &Slice<UnsignedWord>, cursor: UnsignedWord,
+    code: &mutable Slice<UnsignedWord>, relocations: &mutable Slice<UnsignedWord>, state: &mutable A64Encoder)
+    -> UnsignedWord effects { read(words), write(code), write(relocations), read(state), write(state) }
+{
+    let operation = words[cursor]
+    let first = words[cursor + 1]
+    let second = words[cursor + 2]
+    let third = words[cursor + 3]
+    if operation >= 20 and operation <= 24 and third != 0 {
+        a64_debug_arithmetic(code, state, operation, first, third)
+    } else {
+        a64_emit_plain_record(code, relocations, state, operation, first, second, third, false)
+    };
+    cursor + 4
+}

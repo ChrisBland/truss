@@ -1,0 +1,139 @@
+enum ReadTurn { ReadField, Filled, Relocated, ReaderDone, ReaderFailed }
+
+function report(outcome: N.NativeTransfer) -> S.Transfer imports N = NativeStream, S = Stream {
+    match outcome {
+        NativeProgress(count) => S.report(Progress, count, 0),
+        NativeEnd => S.report(End, 0, 0),
+        NativeIdle => S.report(Idle, 0, 0),
+        NativeInterrupted => S.report(Interrupted, 0, 0),
+        NativeWouldBlock => S.report(WouldBlock, 0, 0),
+        NativeFailed(error) => S.report(Failed, 0, error),
+    }
+}
+
+function refill(reader: &N.Port, buffer: &mutable Slice<UInt8>, window: &mutable R.CsvReadWindow) -> Bool
+    imports N = NativeStream, R = CsvStream effects { host_io, read(reader), read(window), write(window), write(buffer) }
+{
+    let last = window.last
+    if last >= buffer.len { return false }
+    let end = if buffer.len - last > 3 { last + 3 } else { buffer.len }
+    let part = report(N.read(reader, &mutable buffer[last..end]))
+    if R.commit_input(window, buffer.len, end, part.status, part.count, part.error) == false { return false }
+    part.status == 0 or part.status == 1 or part.status == 3
+}
+
+function matches_value(source: &Slice<UInt8>, span: R.CsvReadSpan, expected: &Slice<UInt8>) -> Bool
+    imports R = CsvStream, C = Csv effects { read(source), read(expected) }
+{
+    if span.start > span.end or span.end > source.len { return false }
+    let mutable cursor = span.start
+    let mutable index: UnsignedWord = 0
+    while cursor < span.end invariant cursor <= span.end and index <= expected.len {
+        if index >= expected.len { return false }
+        match C.value_unit(source, cursor, span.end, span.quoted) {
+            CsvByte(unit) => {
+                if unit.byte != expected[index] { return false }
+                cursor = unit.next
+                index = index + 1
+            },
+            CsvValueEnd => { return false },
+            CsvInvalidValue => { return false },
+        }
+    }
+    index == expected.len
+}
+
+function expected(source: &Slice<UInt8>, span: R.CsvReadSpan, index: UInt8) -> Bool
+    imports R = CsvStream effects { read(source) }
+{
+    if index == 0 { return span.more_fields and span.quoted == false and matches_value(source, span, &"a") }
+    if index == 1 { return span.more_fields and span.quoted and matches_value(source, span, &"b\"c\nD") }
+    if index == 3 { return span.more_fields and span.quoted == false and matches_value(source, span, &"last") }
+    (index == 2 or index == 4) and span.more_fields == false and span.start == span.end
+}
+
+function step(reader: &N.Port, active: &mutable Slice<UInt8>, spare: &mutable Slice<UInt8>,
+        window: &mutable R.CsvReadWindow, index: UInt8) -> ReadTurn
+    imports N = NativeStream, R = CsvStream
+    effects { host_io, read(reader), read(active), write(active), write(spare), read(window), write(window) }
+{
+    match R.next(&active, window) {
+        CsvSpanReady(span) => if expected(&active, span, index) { ReadField } else { ReaderFailed },
+        CsvInputRequired => {
+            if window.first == 0 {
+                return if refill(reader, active, window) { Filled } else { ReaderFailed }
+            }
+            if R.relocate(&active, spare, window) == false { return ReaderFailed }
+            if refill(reader, spare, window) { Relocated } else { ReaderFailed }
+        },
+        CsvInputEnd => ReaderDone,
+        CsvWindowFull => ReaderFailed,
+        CsvInputSyntax(_) => ReaderFailed,
+        CsvWindowInvalid => ReaderFailed,
+    }
+}
+
+function drain(reader: &N.Port, window: &mutable R.CsvReadWindow) -> UInt8
+    imports N = NativeStream, R = CsvStream effects { host_io, read(reader), read(window), write(window) }
+{
+    let mutable a: [UInt8; 10] = [90; 10]
+    let mutable b: [UInt8; 10] = [89; 10]
+    let mutable index: UInt8 = 0
+    let mutable rounds: UInt8 = 0
+    let mutable first = true
+    let mutable moved = false
+    while rounds < 32 invariant rounds <= 32 and index <= 5 {
+        let turn = if first {
+            step(reader, &mutable a, &mutable b, window, index)
+        } else {
+            step(reader, &mutable b, &mutable a, window, index)
+        }
+        match turn {
+            ReadField => {
+                if index >= 5 { return 12 }
+                index = index + 1
+            },
+            Filled => {},
+            Relocated => { first = first == false; moved = true },
+            ReaderDone => { return if moved and index == 5 and window.final_input { 0 } else { 13 } },
+            ReaderFailed => { return 14 },
+        };
+        rounds = rounds + 1
+    }
+    15
+}
+
+function exercise(pipe: &mutable N.Port) -> UInt8
+    imports N = NativeStream, R = CsvStream effects { host_io, read(pipe), write(pipe) }
+{
+    let mutable window = R.empty()
+    let mutable empty: [UInt8; 3] = [88; 3]
+    let initial = report(N.read(&pipe, &mutable empty))
+    if initial.status != 4 or initial.count != 0 or empty[0] != 'X' { return 2 }
+    if R.commit_input(&mutable window, empty.len, empty.len, initial.status, initial.count, initial.error) == false {
+        return 3
+    }
+    if window.last != 0 or window.final_input { return 4 }
+    let wire = "a,\"b\"\"c\nD\",\r\nlast,"
+    match N.write(&pipe, &wire) {
+        NativeProgress(count) => { if count != wire.len { return 5 } },
+        NativeEnd => { return 5 }, NativeIdle => { return 5 }, NativeInterrupted => { return 5 },
+        NativeWouldBlock => { return 5 }, NativeFailed(_) => { return 5 },
+    };
+    if N.close_writer(pipe) != 0 { return 6 }
+    drain(&pipe, &mutable window)
+}
+
+function native_reader() -> UInt8 imports N = NativeStream effects { host_io } {
+    let mutable pipe = N.open_pipe()
+    let opened = N.open_error(&pipe) == 0
+    let result: UInt8 = if opened { exercise(&mutable pipe) } else { 1 }
+    let closed = N.close(pipe) == 0
+    if result != 0 { result } else if closed { 0 } else { 16 }
+}
+
+function main() -> UInt8 effects { host_io } {
+    let reader = native_reader()
+    if reader != 0 { return reader }
+    native_writer()
+}

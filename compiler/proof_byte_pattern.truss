@@ -1,0 +1,210 @@
+// Copyright Bret Taylor
+
+// Absence facts name immutable byte versions. The context arena interns
+// the view and literal pattern, while each proof path retains its own facts.
+const PROOF_BYTE_PATTERN_ABSENT: UnsignedWord = 119
+const PROOF_RANGE_BYTE_PATTERN: UnsignedWord = 6
+const PROOF_PATTERN_CONTEXT_LIMIT: UnsignedWord = 64
+const PROOF_PATTERN_CONTEXT_WORDS: UnsignedWord = 7
+
+record BytePatternView {
+    message: HistoryMessage,
+    count: UnsignedWord,
+    pattern: UnsignedWord,
+    width: UnsignedWord,
+}
+
+function parse_proof_byte_pattern(input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>,
+    state: &mutable Slice<UnsignedWord>, conflict: Bool)
+    -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if accept(tokens, state, '(') == false { return proof_invalid(state) }
+    let parts = parse_proof_byte_parts(input, tokens, state)
+    let first = add_proof_history_window(state, &parts.first)
+    let last = if parts.last.source == 0 { 0 } else { add_proof_history_window(state, &parts.last) }
+    if first == 0 or parts.last.source != 0 and last == 0 { return proof_invalid(state) }
+    let mutable witness: UnsignedWord = 0
+    if conflict {
+        if accept(tokens, state, ',') == false { return proof_invalid(state) }
+        let parsed = parse_proof_expression(input, tokens, state, 0)
+        if parsed.sort != 1 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+        let match_parts = parse_proof_byte_parts(input, tokens, state)
+        let matched = add_proof_history_window(state, &match_parts.first)
+        if matched == 0 or match_parts.last.source != 0 { return proof_invalid(state) }
+        witness = add_proof_node(state, 0, parsed.node, matched, 0)
+    }
+    let mutable pattern: UnsignedWord = 0
+    let mutable width: UnsignedWord = 0
+    while accept(tokens, state, ',') {
+        let at = state[0]
+        if width == 8 or accept(tokens, state, 2) == false { return proof_invalid(state) }
+        let byte = decimal_value(input, tokens, at)
+        if byte >= 256 { return proof_invalid(state) }
+        pattern = pattern * 256 + byte
+        width = width + 1
+    }
+    if width == 0 or accept(tokens, state, ')') == false { return proof_invalid(state) }
+    if state[PARSER_PROOF_MODEL_VALIDATING] == 0 {
+        let signature = state[PROOF_SIGNATURE_MODE] != 0
+        let id = if signature { state[SCOPE_SIGNATURE_OWNER] - 1 } else { state[4] }
+        let field = proof_function_row(&state, id) + PROOF_INDEXED_READS
+        if signature { state[field] = 2 } else if state[field] == 0 { state[field] = 1 }
+    }
+    let window = add_proof_node(state, 0, first, last, witness)
+    mark_byte_proof(state)
+    ParsedProof { node: add_proof_node(state, PROOF_BYTE_PATTERN_ABSENT, window, pattern, width),
+        sort: PROOF_BYTES_SORT }
+}
+
+function proof_pattern_context(target: &BytePatternView, engine: &mutable Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(target), read(engine), write(engine) } {
+    let used = engine[PROOF_PATTERN_CONTEXTS]
+    let mutable index: UnsignedWord = 0
+    while index < used {
+        let row = PROOF_PATTERN_CONTEXTS + 1 + index * PROOF_PATTERN_CONTEXT_WORDS
+        if engine[row] == target.pattern and engine[row + 1] == target.width
+            and engine[row + 2] == target.message.first.root and engine[row + 3] == target.message.first.index
+            and engine[row + 4] == target.message.split and engine[row + 5] == target.message.tail.root
+            and engine[row + 6] == target.message.tail.index { return row }
+        index = index + 1
+    }
+    if used >= PROOF_PATTERN_CONTEXT_LIMIT { return proof_budget_exhausted(engine) }
+    let row = PROOF_PATTERN_CONTEXTS + 1 + used * PROOF_PATTERN_CONTEXT_WORDS
+    engine[row] = target.pattern
+    engine[row + 1] = target.width
+    engine[row + 2] = target.message.first.root
+    engine[row + 3] = target.message.first.index
+    engine[row + 4] = target.message.split
+    engine[row + 5] = target.message.tail.root
+    engine[row + 6] = target.message.tail.index
+    engine[PROOF_PATTERN_CONTEXTS] = used + 1
+    row
+}
+
+function proof_known_absent_pattern(target: &BytePatternView, length: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>) -> Bool effects { read(target), read(flow), read(engine), write(engine) } {
+    let base = proof_bytes_facts(flow)
+    let zero = proof_term_constant(0, engine)
+    let mutable i = flow[base]
+    while i != 0 {
+        let known = proof_bytes_fact(flow[base + i], &engine)
+        let row = known.source
+        if known.kind == PROOF_RANGE_BYTE_PATTERN and engine[row] == target.pattern and engine[row + 1] == target.width
+            and proof_frame_guard(known.guard, flow, engine)
+            and proof_bytes_compare(35, known.length, length, flow, engine) {
+            let message = HistoryMessage {
+                first: SequenceAddress { root: engine[row + 2], index: engine[row + 3] },
+                split: engine[row + 4],
+                tail: SequenceAddress { root: engine[row + 5], index: engine[row + 6] },
+            }
+            if proof_history_messages_equal(&target.message, &message, zero, zero, length, flow, engine) { return true }
+        }
+        i = i - 1
+    }
+    false
+}
+
+function proof_excludes_last_pattern(target: &BytePatternView, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>) -> Bool effects { read(target), read(flow), read(engine), write(engine) } {
+    let one = proof_term_constant(1, engine)
+    let mutable distance: UnsignedWord = 1
+    let mutable expected = target.pattern
+    while distance <= target.width {
+        let index = proof_term_arithmetic(21, target.count, proof_term_constant(distance, engine), engine)
+        let span = proof_history_span(&target.message, index, one, flow, engine)
+        if proof_bytes_compare(30, span.length, one, flow, engine) {
+            let value = proof_equivalent_sequence_point(span.start.root, span.start.index, 8, flow, engine)
+            let byte = proof_term_constant(expected modulo 256, engine)
+            if proof_bytes_compare(31, value, byte, flow, engine) { return true }
+        }
+        expected = expected / 256
+        distance = distance + 1
+    }
+    false
+}
+
+function proof_pattern_conflict_row(parser: &Slice<UnsignedWord>, node: UnsignedWord)
+    -> UnsignedWord effects { read(parser) } {
+    let row = proof_node_row(parser, node)
+    if parser[row] != PROOF_BYTE_PATTERN_ABSENT { return 0 }
+    let parts = proof_node_row(parser, parser[row + 1])
+    if parser[parts + 3] == 0 { 0 } else { row }
+}
+
+function proof_pattern_conflict_at(target: &BytePatternView, witness: UnsignedWord, matched: &HistorySpan,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(target), read(matched), read(flow), read(engine), write(engine) } {
+    let zero = proof_term_constant(0, engine)
+    let width = proof_term_constant(target.width, engine)
+    let end = proof_term_arithmetic(20, witness, width, engine)
+    if witness == 0 or end == 0
+        or proof_bytes_compare(35, witness, zero, flow, engine) == false
+        or proof_bytes_compare(35, target.count, end, flow, engine) == false
+        or proof_known_absent_pattern(target, target.count, flow, engine) == false { return false }
+    if matched.length == 0 or proof_bytes_compare(30, matched.length, width, flow, engine) == false { return false }
+    let absent = SequenceAddress { root: 0, index: 0 }
+    let literal = HistoryMessage { first: matched.start, split: 0, tail: absent }
+    if proof_history_messages_equal(&target.message, &literal, witness, zero, width, flow, engine) == false {
+        return false
+    }
+    let mutable distance: UnsignedWord = 1
+    let mutable expected = target.pattern
+    while distance <= target.width {
+        let offset = proof_term_constant(target.width - distance, engine)
+        let index = proof_term_arithmetic(20, matched.start.index, offset, engine)
+        let value = proof_equivalent_sequence_point(matched.start.root, index, 8, flow, engine)
+        let byte = proof_term_constant(expected modulo 256, engine)
+        if proof_bytes_compare(30, value, byte, flow, engine) == false { return false }
+        expected = expected / 256
+        distance = distance + 1
+    }
+    true
+}
+
+function proof_byte_pattern_formula(row: UnsignedWord, parser: &Slice<UnsignedWord>,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord)
+    -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let parts = proof_node_row(parser, parser[row + 1])
+    let first = proof_history_window(proof_node_row(parser, parser[parts + 1]), parser, flow, engine, guard)
+    if first.length == 0 { return false }
+    let absent = SequenceAddress { root: 0, index: 0 }
+    let mutable target = BytePatternView {
+        message: HistoryMessage { first: first.start, split: 0, tail: absent },
+        count: first.length, pattern: parser[row + 2], width: parser[row + 3],
+    }
+    if parser[parts + 2] != 0 {
+        let last = proof_history_window(proof_node_row(parser, parser[parts + 2]), parser, flow, engine, guard)
+        if last.length == 0 { return false }
+        target.message.split = first.length
+        target.message.tail = last.start
+        target.count = proof_term_arithmetic(20, first.length, last.length, engine)
+    }
+    if parser[parts + 3] != 0 {
+        if guard != 0 { return false }
+        let known = proof_node_row(parser, parser[parts + 3])
+        let witness = proof_expression(parser[known + 1], parser, &flow, engine, false)
+        let matched = proof_history_window(proof_node_row(parser, parser[known + 2]), parser, flow, engine, 0)
+        return proof_pattern_conflict_at(&target, witness, &matched, &flow, engine)
+    }
+    if guard != 0 {
+        let context = proof_pattern_context(&target, engine)
+        if context == 0 { return false }
+        let range = ProofByteRange {
+            destination: target.message.first.root, start: target.message.first.index,
+            source: context, offset: 0, length: target.count, kind: PROOF_RANGE_BYTE_PATTERN, guard: guard,
+        }
+        return proof_bytes_add(&range, flow, engine)
+    }
+    let width = proof_term_constant(target.width, engine)
+    if proof_bytes_compare(32, target.count, width, &flow, engine)
+        or proof_known_absent_pattern(&target, target.count, &flow, engine) { return true }
+    let saved = flow[3]
+    let enough = proof_compare(35, target.count, width, engine)
+    if proof_fact(flow, enough, true) == false { return false }
+    // Once the shorter view is absent, only the newest window can match.
+    let previous = proof_term_arithmetic(21, target.count, proof_term_constant(1, engine), engine)
+    let holds = (proof_bytes_compare(32, previous, width, &flow, engine)
+            or proof_known_absent_pattern(&target, previous, &flow, engine))
+        and proof_excludes_last_pattern(&target, &flow, engine)
+    flow[3] = saved
+    holds
+}

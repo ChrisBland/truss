@@ -1,0 +1,250 @@
+implementation InlineDnsConfigured of DnsConfigured {
+    const SNAPSHOT_LIMIT: UnsignedWord = 4096
+    const NAME_LIMIT: UnsignedWord = 254
+    const SERVER_LIMIT: UnsignedWord = 3
+    const SEARCH_LIMIT: UnsignedWord = 6
+
+    function empty() -> ConfiguredPlan {
+        ConfiguredPlan { servers: 0, suffix_start: 0, suffix_end: 0, suffixes: 0,
+            ndots: 1, timeout_seconds: 5, attempts: 2, rotate: false }
+    }
+
+    private record Options {
+        valid: Bool,
+        ndots: UnsignedWord,
+        timeout_seconds: UnsignedWord,
+        attempts: UnsignedWord,
+        rotate: Bool,
+    }
+
+    private function options(snapshot: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord,
+        initial_ndots: UnsignedWord, initial_timeout: UnsignedWord, initial_attempts: UnsignedWord,
+        initial_rotate: Bool) -> Options imports C = ResolverConfigFile effects { read(snapshot) }
+        requires start <= end and end <= snapshot.len and initial_ndots <= 15
+            and 0 < initial_timeout and initial_timeout <= 30 and 0 < initial_attempts and initial_attempts <= 5
+        ensures result.ndots <= 15 and 0 < result.timeout_seconds and result.timeout_seconds <= 30
+            and 0 < result.attempts and result.attempts <= 5
+        terminates
+    {
+        let mutable ndots = initial_ndots
+        let mutable timeout_seconds = initial_timeout
+        let mutable attempts = initial_attempts
+        let mutable rotate = initial_rotate
+        let mutable at = start
+        while at < end
+            invariant start <= at and at <= end
+            invariant ndots <= 15 and 0 < timeout_seconds and timeout_seconds <= 30
+                and 0 < attempts and attempts <= 5
+            decreases end - at
+        {
+            let word = match C.token(snapshot, at, end) {
+                Some(value) => value,
+                None => { return Options { valid: true, ndots: ndots, timeout_seconds: timeout_seconds,
+                    attempts: attempts, rotate: rotate } },
+            }
+            match C.option(&snapshot[word.start..word.end]) {
+                ResolverNdots(value) => { ndots = value },
+                ResolverTimeoutSeconds(value) => { timeout_seconds = value },
+                ResolverAttempts(value) => { attempts = value },
+                ResolverRotate => { rotate = true },
+                ResolverUnknownOption => {},
+                ResolverMalformedOption => {
+                    return Options { valid: false, ndots: ndots, timeout_seconds: timeout_seconds,
+                        attempts: attempts, rotate: rotate }
+                },
+            };
+            at = word.end
+        }
+        Options { valid: true, ndots: ndots, timeout_seconds: timeout_seconds, attempts: attempts, rotate: rotate }
+    }
+
+    function analyze(snapshot: &Slice<UInt8>, maximum_line: UnsignedWord)
+        -> ConfiguredPlanResult imports C = ResolverConfigFile
+    {
+        if snapshot.len > SNAPSHOT_LIMIT or maximum_line == 0 or maximum_line > SNAPSHOT_LIMIT {
+            return ConfiguredPlanLimit
+        }
+        let mutable next = empty()
+        let mutable cursor: UnsignedWord = 0
+        while cursor < snapshot.len
+            invariant cursor <= snapshot.len and next.servers <= SERVER_LIMIT and next.suffixes <= SEARCH_LIMIT
+            invariant next.suffix_start <= next.suffix_end and next.suffix_end <= snapshot.len
+            invariant next.ndots <= 15 and 0 < next.timeout_seconds and next.timeout_seconds <= 30
+                and 0 < next.attempts and next.attempts <= 5
+            decreases snapshot.len - cursor
+        {
+            let line = match C.next_line(snapshot, cursor, maximum_line) {
+                ResolverEntry(value) => value,
+                ResolverConfigEnd => { return ConfiguredMalformed },
+                ResolverLineLimit => { return ConfiguredPlanLimit },
+            }
+            if line.kind == ResolverMalformed { return ConfiguredMalformed }
+            if line.kind == ResolverNameserver {
+                if line.family == 0 { return ConfiguredMalformed }
+                if next.servers == SERVER_LIMIT { return ConfiguredPlanLimit }
+                next.servers = next.servers + 1
+            } else if line.kind == ResolverSearch or line.kind == ResolverDomain {
+                if line.count > SEARCH_LIMIT { return ConfiguredPlanLimit }
+                next.suffix_start = line.value_start
+                next.suffix_end = line.value_end
+                next.suffixes = line.count
+            } else if line.kind == ResolverOptions {
+                let values = options(snapshot, line.value_start, line.value_end,
+                    next.ndots, next.timeout_seconds, next.attempts, next.rotate)
+                if values.valid == false { return ConfiguredMalformed }
+                next.ndots = values.ndots
+                next.timeout_seconds = values.timeout_seconds
+                next.attempts = values.attempts
+                next.rotate = values.rotate
+            }
+            cursor = line.next
+        }
+        if next.servers == 0 { return ConfiguredNoServer }
+        ConfiguredPlanReady(next)
+    }
+
+    function peer(snapshot: &Slice<UInt8>, plan: &ConfiguredPlan, ordinal: UnsignedWord, rotation: UnsignedWord)
+        -> Option<ConfiguredPeer> imports C = ResolverConfigFile
+    {
+        let count = plan.servers
+        if snapshot.len > SNAPSHOT_LIMIT or count == 0 or count > SERVER_LIMIT or ordinal >= count { return None }
+        let start = if plan.rotate { rotation modulo count } else { 0 }
+        let selected = (ordinal + start) modulo count
+        let mutable seen: UnsignedWord = 0
+        let mutable at: UnsignedWord = 0
+        while at < snapshot.len invariant at <= snapshot.len and seen <= selected
+            decreases snapshot.len - at
+        {
+            let entry = match C.next_line(snapshot, at, SNAPSHOT_LIMIT) {
+                ResolverEntry(value) => value, ResolverConfigEnd => { return None }, ResolverLineLimit => { return None },
+            }
+            if entry.kind == ResolverNameserver and entry.family != 0 {
+                if seen == selected {
+                    return Some(ConfiguredPeer { family: entry.family, high: entry.high, low: entry.low, scope: entry.scope })
+                }
+                seen = seen + 1
+            }
+            at = entry.next
+        }
+        None
+    }
+
+    private function valid_name(host: &Slice<UInt8>) -> Bool imports W = DnsWire
+        effects { read(host) }
+        terminates
+    {
+        let mutable wire: [UInt8; 271] = [0; 271]
+        match W.query(host, 0, true, 1, &mutable wire) {
+            DnsQueryWritten(_) => true, DnsQueryNoSpace(_) => false, DnsInvalidHost => false,
+        }
+    }
+
+    private function dot_count(host: &Slice<UInt8>) -> UnsignedWord effects { read(host) } terminates {
+        let mutable at: UnsignedWord = 0
+        let mutable count: UnsignedWord = 0
+        while at < host.len invariant count <= at and at <= host.len decreases host.len - at {
+            if host[at] == '.' { count = count + 1 }
+            at = at + 1
+        }
+        count
+    }
+
+    private record Suffix { start: UnsignedWord, end: UnsignedWord }
+
+    private function suffix(snapshot: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord, index: UnsignedWord)
+        -> Option<Suffix> imports C = ResolverConfigFile effects { read(snapshot) }
+        requires start <= end and end <= snapshot.len
+        ensures match result { Some(value) => value.start < value.end and value.end <= end, None => true }
+        terminates
+    {
+        let mutable at = start
+        let mutable left = index
+        while at < end invariant at <= end decreases end - at {
+            let word = match C.token(snapshot, at, end) { Some(value) => value, None => { return None } }
+            if left == 0 { return Some(Suffix { start: word.start, end: word.end }) }
+            left = left - 1
+            at = word.end
+        }
+        None
+    }
+
+    private function emit(host: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> ConfiguredNameResult
+        imports B = Bytes effects { read(host), write(output) }
+        requires 0 < host.len and host.len <= NAME_LIMIT
+        ensures match result {
+            ConfiguredName(count) => count == host.len and count <= output.len
+                and same_bytes(output, count, old(output), count, output.len - count),
+            ConfiguredNameNoSpace(needed) => needed == host.len and output.len < needed and unchanged(output),
+            ConfiguredInvalidPlan => unchanged(output),
+            ConfiguredNameTooLong => false, ConfiguredNamesEnd => false, ConfiguredInvalidName => false,
+        }
+        terminates
+    {
+        let size = host.len
+        if size > output.len { return ConfiguredNameNoSpace(size) }
+        proof { assert same_bytes(output, size, old(output), size, output.len - size) }
+        if B.copy(&mutable output[0..size], 0, host, 0, size).ok { ConfiguredName(size) }
+        else { ConfiguredInvalidPlan }
+    }
+
+    private function append_suffix(host: &Slice<UInt8>, suffix: &Slice<UInt8>, output: &mutable Slice<UInt8>)
+        -> ConfiguredNameResult imports B = Bytes effects { read(host), read(suffix), write(output) }
+        requires 0 < host.len and host.len < NAME_LIMIT and 0 < suffix.len
+        ensures match result {
+            ConfiguredName(count) => 0 < count and count <= NAME_LIMIT and count <= output.len
+                and same_bytes(output, count, old(output), count, output.len - count),
+            ConfiguredNameNoSpace(needed) => 0 < needed and needed <= NAME_LIMIT
+                and output.len < needed and unchanged(output),
+            ConfiguredNameTooLong => unchanged(output),
+            ConfiguredInvalidName => unchanged(output),
+            ConfiguredInvalidPlan => unchanged(output),
+            ConfiguredNamesEnd => false,
+        }
+        terminates
+    {
+        let suffix_bytes = if suffix.len == 1 and suffix[0] == '.' { 0 } else { suffix.len }
+        let head = host.len + 1
+        if suffix_bytes > NAME_LIMIT - head { return ConfiguredNameTooLong }
+        let size = head + suffix_bytes
+        let mutable stage: [UInt8; NAME_LIMIT] = [0; NAME_LIMIT]
+        if B.copy(&mutable stage[0..host.len], 0, host, 0, host.len).ok == false { return ConfiguredInvalidPlan }
+        stage[host.len] = '.'
+        if B.copy(&mutable stage[head..size], 0, suffix, 0, suffix_bytes).ok == false { return ConfiguredInvalidPlan }
+        if valid_name(&stage[0..size]) == false { return ConfiguredInvalidName }
+        emit(&stage[0..size], output)
+    }
+
+    function name(snapshot: &Slice<UInt8>, plan: &ConfiguredPlan, host: &Slice<UInt8>,
+        ordinal: UnsignedWord, output: &mutable Slice<UInt8>) -> ConfiguredNameResult
+    {
+        if plan.suffixes > SEARCH_LIMIT or plan.ndots > 15 or snapshot.len > SNAPSHOT_LIMIT
+            or plan.suffix_start > plan.suffix_end or plan.suffix_end > snapshot.len { return ConfiguredInvalidPlan }
+        if host.len == 0 or host.len > NAME_LIMIT or valid_name(host) == false { return ConfiguredInvalidName }
+        if ordinal > plan.suffixes { return ConfiguredNamesEnd }
+        if host[host.len - 1] == '.' {
+            if ordinal == 0 { return emit(host, output) }
+            return ConfiguredNamesEnd
+        }
+        if host.len >= NAME_LIMIT { return ConfiguredInvalidName }
+        let absolute_first = dot_count(host) >= plan.ndots
+        let index = if absolute_first {
+            if ordinal == 0 { return emit(host, output) }
+            ordinal - 1
+        } else {
+            if ordinal == plan.suffixes { return emit(host, output) }
+            ordinal
+        }
+        let tail = match suffix(snapshot, plan.suffix_start, plan.suffix_end, index) {
+            Some(value) => value, None => { return ConfiguredInvalidPlan },
+        }
+        append_suffix(host, &snapshot[tail.start..tail.end], output)
+    }
+
+    function attempt_deadline(at: UnsignedWord, overall: UnsignedWord, timeout_seconds: UnsignedWord)
+        -> Option<UnsignedWord>
+    {
+        if at >= overall or timeout_seconds == 0 or timeout_seconds > 30 { return None }
+        let wait = 1000000000 * timeout_seconds
+        if wait < overall - at { Some(at + wait) } else { Some(overall) }
+    }
+}

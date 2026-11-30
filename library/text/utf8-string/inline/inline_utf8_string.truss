@@ -1,0 +1,304 @@
+implementation InlineUtf8String of Utf8String {
+    private record Chunk { word: UInt64 }
+    // The first word holds the byte length. The rest hold eight bytes each.
+    representation Text { chunks: Storage<Chunk> }
+
+    model predicate byte_size(text: &Text, size: UnsignedWord) {
+        if text.chunks.len == 0 { size == 0 } else { size == text.chunks[0].word }
+    }
+
+    model predicate same_text(next: &Text, before: &Text) {
+        same_allocation(next.chunks, before.chunks)
+            and next.chunks.capacity == before.chunks.capacity
+            and same_elements(next.chunks, before.chunks)
+    }
+
+    // A complete chunk contains the exact little-endian input word.
+    private function pack_complete(source: &Slice<UInt8>, offset: UnsignedWord) -> UInt64 effects { read(source) }
+        requires offset <= source.len and 8 <= source.len - offset
+        ensures to_natural(result) == to_natural(source[offset])
+            + to_natural(source[offset + 1]) * 256
+            + to_natural(source[offset + 2]) * 65536
+            + to_natural(source[offset + 3]) * 16777216
+            + to_natural(source[offset + 4]) * 4294967296
+            + to_natural(source[offset + 5]) * 1099511627776
+            + to_natural(source[offset + 6]) * 281474976710656
+            + to_natural(source[offset + 7]) * 72057594037927936
+        terminates
+    {
+        UInt64(source[offset])
+            + UInt64(source[offset + 1]) * 256
+            + UInt64(source[offset + 2]) * 65536
+            + UInt64(source[offset + 3]) * 16777216
+            + UInt64(source[offset + 4]) * 4294967296
+            + UInt64(source[offset + 5]) * 1099511627776
+            + UInt64(source[offset + 6]) * 281474976710656
+            + UInt64(source[offset + 7]) * 72057594037927936
+    }
+
+    private function fill_tail(source: &Slice<UInt8>, offset: UnsignedWord, lanes: &mutable Slice<UInt8>) -> ()
+        effects { read(source), write(lanes) }
+        requires offset <= source.len and source.len - offset <= lanes.len
+        ensures same_bytes(lanes, 0, source, offset, source.len - offset)
+            and same_bytes(lanes, source.len - offset, old(lanes), source.len - offset,
+                lanes.len - (source.len - offset))
+        terminates
+    {
+        let count = source.len - offset
+        let mutable copied: UnsignedWord = 0
+        while copied < count
+            invariant copied <= count and count <= lanes.len
+            invariant same_bytes(lanes, 0, old(source), offset, copied)
+            invariant same_bytes(lanes, count, old(lanes), count, lanes.len - count)
+            decreases count - copied
+        {
+            lanes[copied] = source[offset + copied]
+            copied = copied + 1
+        }
+    }
+
+    private function pack_tail(source: &Slice<UInt8>, offset: UnsignedWord) -> UInt64 effects { read(source) }
+        requires offset <= source.len and source.len - offset < 8
+        terminates
+    {
+        let mutable lanes: [UInt8; 8] = [0; 8]
+        fill_tail(source, offset, &mutable lanes)
+        pack_complete(&lanes, 0)
+    }
+
+    private function pack(source: &Slice<UInt8>, offset: UnsignedWord) -> UInt64 effects { read(source) }
+        requires offset <= source.len
+        terminates
+    {
+        if 8 <= source.len - offset { pack_complete(source, offset) } else { pack_tail(source, offset) }
+    }
+
+    function from_bytes(input: &Slice<UInt8>) -> TextCreate imports U = Utf8 {
+        let parsed = U.validate(input)
+        if parsed.valid == false { return TextMalformed(parsed.prefix) }
+        let extra: UnsignedWord = if input.len modulo 8 == 0 { 0 } else { 1 }
+        let count = input.len / 8 + extra + 1
+        let mutable chunks = match allocate<Chunk>(count) {
+            Success(storage) => storage,
+            Error(_) => { return TextAllocationFailed },
+        }
+        let mutable offset: UnsignedWord = 0
+        while chunks.len < count
+            invariant chunks.len <= count and chunks.capacity == count
+            invariant offset <= input.len
+            invariant if chunks.len > 0 { chunks[0].word == input.len } else { true }
+            decreases count - chunks.len
+        {
+            let slot = chunks.len
+            let encoded = if slot == 0 { input.len } else { pack(input, offset) }
+            let written = initialize_next(chunks, Chunk { word: encoded })
+            proof { assert written }
+            if slot > 0 {
+                let remaining = input.len - offset
+                let copied = if remaining < 8 { remaining } else { 8 }
+                offset = offset + copied
+            }
+        }
+        TextCreated(Text { chunks: chunks }, input.len)
+    }
+
+    function append(text: Text, input: &Slice<UInt8>) -> TextAppend imports U = Utf8 {
+        let parsed = U.validate(input)
+        if parsed.valid == false { return TextAppendMalformed(text, parsed.prefix) }
+        let original = text.chunks
+        let original_size = read_length(&original)
+        if input.len == 0 { return TextAppended(Text { chunks: original }, original_size) }
+        if input.len > 18446744073709551615 - original_size {
+            return TextAppendAllocationFailed(Text { chunks: original })
+        }
+        let size = original_size + input.len
+        match concatenate(&original, original_size, input, size) {
+            Success(next) => {
+                release_storage(original);
+                TextAppended(Text { chunks: next }, size)
+            },
+            Error(_) => TextAppendAllocationFailed(Text { chunks: original }),
+        }
+    }
+
+    private function concatenate(original: &Slice<Chunk>, original_size: UnsignedWord, input: &Slice<UInt8>,
+        size: UnsignedWord) -> Result<Storage<Chunk>, AllocationError>
+        effects { host_io, read(original), read(input) }
+        ensures match result {
+            Success(chunks) => chunks.len >= 1 and chunks[0].word == size,
+            Error(_) => true,
+        }
+    {
+        if original_size > size or size - original_size != input.len { return Error(SizeOverflow) }
+        let extra: UnsignedWord = if size modulo 8 == 0 { 0 } else { 1 }
+        let count = size / 8 + extra + 1
+        let mutable chunks = match allocate<Chunk>(count) {
+            Success(owner) => owner,
+            Error(reason) => { return Error(reason) },
+        }
+        while chunks.len < count
+            invariant chunks.len <= count and chunks.capacity == count
+            invariant if chunks.len > 0 { chunks[0].word == size } else { true }
+            decreases count - chunks.len
+        {
+            let slot = chunks.len
+            let encoded = if slot == 0 { size } else { pack_joined(original, original_size, input, slot - 1, size) }
+            let written = initialize_next(chunks, Chunk { word: encoded })
+            proof { assert written }
+        }
+        Success(chunks)
+    }
+
+    private function pack_joined(original: &Slice<Chunk>, original_size: UnsignedWord, input: &Slice<UInt8>,
+        block: UnsignedWord, size: UnsignedWord) -> UInt64
+        effects { read(original), read(input) }
+        requires original_size <= size and size - original_size == input.len
+        requires to_natural(block) * 8 <= size
+        ensures if to_natural(block) * 8 + 8 <= original_size and block + 1 < original.len {
+            result == original[block + 1].word
+        } else { true }
+        terminates
+    {
+        let offset = block * 8
+        if original_size <= offset {
+            return pack(input, offset - original_size)
+        }
+        let slot = block + 1
+        let before_join = original_size - offset
+        if 8 <= before_join and slot < original.len {
+            return original[slot].word
+        }
+        let available = size - offset
+        let count = if available < 8 { available } else { 8 }
+        let retained = if before_join < count { before_join } else { count }
+        let mutable lanes: [UInt8; 8] = [0; 8]
+        let mutable byte: UnsignedWord = 0
+        while byte < retained
+            invariant byte <= retained and retained <= count and count <= 8
+            invariant retained <= size - offset
+            decreases retained - byte
+        {
+            lanes[byte] = byte_in(original, offset + byte)
+            byte = byte + 1
+        }
+        let added = count - retained
+        fill_tail(&input[0..added], 0, &mutable lanes[retained..8])
+        proof { assert same_bytes(lanes, retained, input, 0, added) }
+        pack_complete(&lanes, 0)
+    }
+
+    private function read_length(chunks: &Slice<Chunk>) -> UnsignedWord effects { read(chunks) }
+        ensures if chunks.len == 0 { result == 0 } else { result == chunks[0].word }
+        terminates
+    {
+        if chunks.len == 0 { 0 } else { chunks[0].word }
+    }
+
+    function byte_length(text: &Text) -> UnsignedWord { read_length(&text.chunks) }
+
+    private function byte_in(chunks: &Slice<Chunk>, at: UnsignedWord) -> UInt8
+        effects { read(chunks) } terminates
+    {
+        let slot = 1 + at / 8
+        if slot >= chunks.len { return 0 }
+        UInt8(shift_right(chunks[slot].word, (at modulo 8) * 8) modulo 256)
+    }
+
+    private function equal_chunks(left: &Slice<Chunk>, right: &Slice<Chunk>) -> Bool
+        effects { read(left), read(right) } terminates
+    {
+        if left.len != right.len { return false }
+        let mutable slot: UnsignedWord = 0
+        while slot < left.len
+            invariant slot <= left.len and left.len == right.len
+            decreases left.len - slot
+        {
+            if left[slot].word != right[slot].word { return false }
+            slot = slot + 1
+        }
+        true
+    }
+
+    function equals(left: &Text, right: &Text) -> Bool {
+        equal_chunks(&left.chunks, &right.chunks)
+    }
+
+    function equals_bytes(text: &Text, expected: &Slice<UInt8>) -> Bool {
+        if byte_length(text) != expected.len { return false }
+        let mutable at: UnsignedWord = 0
+        while at < expected.len
+            invariant at <= expected.len
+            decreases expected.len - at
+        {
+            if byte_in(&text.chunks, at) != expected[at] { return false }
+            at = at + 1
+        }
+        true
+    }
+
+    function is_boundary(text: &Text, at: UnsignedWord) -> Bool {
+        let size = byte_length(text)
+        if at > size { return false }
+        if at == size { return true }
+        let byte = byte_in(&text.chunks, at)
+        byte < 128 or byte > 191
+    }
+
+    private function decode(input: &Slice<UInt8>, at: UnsignedWord, size: UnsignedWord) -> TextStep
+        imports U = Utf8 effects { read(input) }
+        requires at < size
+        ensures match result {
+            TextScalar(value, next) => at < next and to_natural(next) <= to_natural(at) + 4
+                and value <= 1114111 and (value < 55296 or value > 57343),
+            TextEnd => false,
+            TextInvalidOffset => true,
+        }
+        terminates
+    {
+        let step = U.next_scalar(input, 0)
+        if step.valid == false or step.next > size - at { return TextInvalidOffset }
+        TextScalar(step.scalar, at + step.next)
+    }
+
+    function next_scalar(text: &Text, at: UnsignedWord) -> TextStep {
+        let size = byte_length(text)
+        if at > size { return TextInvalidOffset }
+        if at == size { return TextEnd }
+        let mutable scratch: [UInt8; 4] = [0; 4]
+        write_window(text, at, size, &mutable scratch);
+        decode(&scratch, at, size)
+    }
+
+    function copy_range(text: &Text, first: UnsignedWord, end: UnsignedWord,
+        output: &mutable Slice<UInt8>) -> TextCopy
+    {
+        if first > end or is_boundary(text, first) == false or is_boundary(text, end) == false {
+            return TextInvalidRange
+        }
+        let count = end - first
+        if count > output.len { return TextTooSmall }
+        write_window(text, first, end, &mutable output[0..count]);
+        proof { assert same_bytes(output, count, old(output), count, output.len - count) }
+        TextCopied(count)
+    }
+
+    private function write_window(text: &Text, first: UnsignedWord, end: UnsignedWord, output: &mutable Slice<UInt8>)
+        -> () effects { read(text), write(output) }
+        requires first <= end
+        terminates
+    {
+        let mutable written: UnsignedWord = 0
+        let mutable at = first
+        while written < output.len and at < end
+            invariant written <= output.len and first <= at and at <= end
+            invariant to_natural(first) + written == at
+            decreases output.len - written
+        {
+            output[written] = byte_in(&text.chunks, at)
+            written = written + 1
+            at = at + 1
+        }
+    }
+
+    function close(text: Text) -> () { release_storage(text.chunks) }
+}

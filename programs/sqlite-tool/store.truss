@@ -1,0 +1,113 @@
+record Lookup<Database> { database: Database, code: UInt8, count: UnsignedWord }
+record ValueRead { code: UInt8, count: UnsignedWord }
+
+function executed(statement: Q.Statement, completed: Bool) -> Result<Q.Database, Q.Database>
+    imports Q = SqliteQuery effects { host_io }
+{
+    let database = Q.finalize(statement)
+    if completed and Q.finalize_status(&database) == 0 { return Success(database) }
+    Error(database)
+}
+
+function expect_done(statement: &mutable Q.Statement) -> Bool
+    imports Q = SqliteQuery effects { host_io, read(statement), write(statement) }
+{
+    match Q.step(statement) { StepDone => true, StepRow => false, StepFailed => false }
+}
+
+function execute(database: Q.Database, sql: &Slice<UInt8>) -> Result<Q.Database, Q.Database>
+    imports Q = SqliteQuery effects { host_io, read(sql) }
+{
+    let mutable statement = Q.prepare_one(database, sql)
+    let done = expect_done(&mutable statement)
+    executed(statement, done)
+}
+
+function create_entries(database: Q.Database) -> Result<Q.Database, Q.Database>
+    imports Q = SqliteQuery effects { host_io }
+{
+    execute(database, &"CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")
+}
+
+function upsert(database: Q.Database, key: &Slice<UInt8>, value: &Slice<UInt8>) -> Result<Q.Database, Q.Database>
+    imports Q = SqliteQuery effects { host_io, read(key), read(value) }
+{
+    let mutable statement = Q.prepare_one(database,
+        &"INSERT INTO entries (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+    let done = Q.bind_text(&mutable statement, 0, key) == 0
+        and Q.bind_text(&mutable statement, 1, value) == 0 and expect_done(&mutable statement)
+    executed(statement, done)
+}
+
+function abandon_write(database: Q.Database) -> Result<Q.Database, Q.Database>
+    imports Q = SqliteQuery effects { host_io }
+{
+    match execute(database, &"ROLLBACK") {
+        Success(rolled_back) => Error(rolled_back),
+        Error(rollback_failed) => Error(rollback_failed),
+    }
+}
+
+function write_entry(database: Q.Database, key: &Slice<UInt8>, value: &Slice<UInt8>, commit: Bool)
+    -> Result<Q.Database, Q.Database> imports Q = SqliteQuery effects { host_io, read(key), read(value) }
+{
+    let begun = try execute(database, &"BEGIN IMMEDIATE")
+    let written = match upsert(begun, key, value) {
+        Success(ready) => ready,
+        Error(failed) => { return abandon_write(failed) },
+    }
+    if commit == false { return execute(written, &"ROLLBACK") }
+    match execute(written, &"COMMIT") {
+        Success(committed) => Success(committed),
+        Error(failed) => abandon_write(failed),
+    }
+}
+
+function copy_text_value(statement: &Q.Statement, output: &mutable Slice<UInt8>) -> ValueRead
+    imports Q = SqliteQuery effects { host_io, read(statement), write(output) }
+    ensures result.count <= output.len and (if result.code != 0 { result.count == 0 } else { true })
+{
+    let text = match Q.column_kind(statement, 0) {
+        ColumnText => true, ColumnAbsent => false, ColumnInteger => false,
+        ColumnReal => false, ColumnBlob => false, ColumnNull => false,
+    }
+    if text == false { return ValueRead { code: 1, count: 0 } }
+    let length = UnsignedWord(Q.column_length(statement, 0))
+    if length > output.len { return ValueRead { code: 1, count: 0 } }
+    let mutable at: UnsignedWord = 0
+    while at < length invariant at <= length and length <= output.len decreases length - at {
+        let byte = match Q.column_byte(statement, 0, UInt32(at)) {
+            Some(found) => found,
+            None => { return ValueRead { code: 1, count: 0 } },
+        }
+        output[at] = byte
+        at = at + 1
+    }
+    ValueRead { code: 0, count: length }
+}
+
+function lookup_entry(database: Q.Database, key: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> Lookup<Q.Database>
+    imports Q = SqliteQuery effects { host_io, read(key), write(output) }
+    ensures result.count <= output.len and (if result.code != 0 { result.count == 0 } else { true })
+{
+    let mutable statement = Q.prepare_one(database, &"SELECT value FROM entries WHERE key = ?1 LIMIT 1")
+    let value = if Q.bind_text(&mutable statement, 0, key) == 0 {
+        match Q.step(&mutable statement) {
+            StepRow => copy_text_value(&statement, output),
+            StepDone => ValueRead { code: 3, count: 0 },
+            StepFailed => ValueRead { code: 1, count: 0 },
+        }
+    } else { ValueRead { code: 1, count: 0 } }
+    let returned = Q.finalize(statement)
+    if Q.finalize_status(&returned) != 0 { return Lookup { database: returned, code: 1, count: 0 } }
+    Lookup { database: returned, code: value.code, count: value.count }
+}
+
+function complete_command(result: Result<Q.Database, Q.Database>) -> UInt8
+    imports Q = SqliteQuery effects { host_io }
+{
+    match result {
+        Success(database) => if Q.close(database) { 0 } else { 1 },
+        Error(database) => { Q.close(database); 1 },
+    }
+}

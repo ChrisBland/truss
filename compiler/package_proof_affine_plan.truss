@@ -1,0 +1,1826 @@
+// Copyright Bret Taylor
+
+// Checked execution and the pure specification share one finite instruction
+// graph. Ghost arithmetic uses mathematical integers and emits no machine
+// range obligations. Labels in the graph are local forward record offsets.
+const PACKAGE_AFFINE_PLAN_WORDS: UnsignedWord = 8192
+const PACKAGE_AFFINE_LOCAL_LIMIT: UnsignedWord = 64
+const PACKAGE_AFFINE_LOCAL_BYTE_ARRAY_LIMIT: UnsignedWord = 4096
+const PACKAGE_AFFINE_STANDARD_NATIVE_LOCALS: UnsignedWord = 128
+const PACKAGE_AFFINE_NATIVE_LOCALS: UnsignedWord = 192
+const PACKAGE_AFFINE_LOCAL_GAP_WORDS: UnsignedWord = 2 * PACKAGE_AFFINE_VIEW_LIMIT
+const PACKAGE_AFFINE_GHOST_ADD: UnsignedWord = 61
+const PACKAGE_AFFINE_GHOST_SUB: UnsignedWord = 62
+const PACKAGE_AFFINE_ARGUMENT: UnsignedWord = 63
+const PACKAGE_AFFINE_RESULT: UnsignedWord = 64
+const PACKAGE_AFFINE_REQUIRES: UnsignedWord = 65
+const PACKAGE_AFFINE_ENSURES: UnsignedWord = 66
+const PACKAGE_AFFINE_AND_BRANCH: UnsignedWord = 67
+const PACKAGE_AFFINE_OR_BRANCH: UnsignedWord = 68
+const PACKAGE_AFFINE_GHOST_MUL: UnsignedWord = 69
+const PACKAGE_AFFINE_CALL: UnsignedWord = 70
+const PACKAGE_AFFINE_CALL_PRE: UnsignedWord = 71
+const PACKAGE_AFFINE_CALL_RESULT: UnsignedWord = 72
+const PACKAGE_AFFINE_CALL_POST: UnsignedWord = 73
+const PACKAGE_AFFINE_CALL_DONE: UnsignedWord = 74
+const PACKAGE_AFFINE_GOAL: UnsignedWord = 75
+const PACKAGE_AFFINE_UNCHANGED: UnsignedWord = 76
+const PACKAGE_AFFINE_GHOST_DEPTH: UnsignedWord = 64
+// Every entry scalar cell and call result contributes two type bounds.
+const PACKAGE_AFFINE_MAX_SYMBOLS: UnsignedWord = PACKAGE_AFFINE_PREMISES / 2
+
+record PackageAffinePlan { entry_cells: UnsignedWord, entry_slots: UnsignedWord, symbols: UnsignedWord, extent: UnsignedWord }
+
+function package_affine_scalar(ty: UnsignedWord) -> Bool { ty == 2 or integer_type(ty) }
+
+function package_affine_enum_count(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> UnsignedWord
+    effects { read(state) } {
+    if payload_free_enum(state, ty) == false or owned_type(state, ty) or opaque_type(state, ty) { return 0 }
+    state[aggregate_layout(state, aggregate_id(ty)) + 5]
+}
+
+function package_affine_cell_type(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> Bool effects { read(state) } {
+    package_affine_scalar(ty) or package_affine_enum_count(state, ty) != 0
+}
+
+function package_affine_slice_element(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    if slice_type(ty) == false { return 0 }
+    let element = sequence_element(state, ty)
+    if portable_store_word(element) { element }
+    else if package_affine_record_slice(state, ty) != 0 { PACKAGE_AFFINE_RECORD_SEQUENCE }
+    else { 0 }
+}
+
+function package_affine_record_layout_cells(state: &Slice<UnsignedWord>, row: UnsignedWord, ty: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    let mutable cell: UnsignedWord = 0
+    let mutable field: UnsignedWord = 0
+    while field < state[row + 5] {
+        let at = row + LAYOUT_HEADER_WORDS + 3 * field
+        let part = state[at + 1]
+        if state[at + 2] != cell or package_affine_cell_type(state, part) == false
+            and package_affine_resource_payload(state, part) == 0 { return 0 }
+        cell = cell + value_words(part)
+        field = field + 1
+    }
+    if cell == value_words(ty) { cell } else { 0 }
+}
+
+// Flatten fields only within the selected provider's exact resource representation.
+function package_affine_opaque_cells(state: &Slice<UnsignedWord>, ty: UnsignedWord, context: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    if package_resource_record(state, ty, context) == false { return 0 }
+    let row = aggregate_layout(state, aggregate_id(ty))
+    package_affine_record_layout_cells(state, row, ty)
+}
+
+// A transparent record may contain an exact nominal enum with one
+// uniformly typed payload cell. Keep the tag and payload as separate cells.
+function package_affine_direct_record_cells(state: &Slice<UnsignedWord>, ty: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    if aggregate_type(ty) == false or owned_type(state, ty) or opaque_type(state, ty) { return 0 }
+    let id = aggregate_id(ty)
+    if id >= state[PARSER_NAMED_LAYOUT_COUNT] { return 0 }
+    let row = aggregate_layout(state, id)
+    if state[row + 3] != value_words(ty) or state[row + 4] != 2 or state[row + 6] != 0
+        or generic_record_arity(state, row) != 0 { return 0 }
+    package_affine_record_layout_cells(state, row, ty)
+}
+
+function package_affine_value_record_width(state: &Slice<UnsignedWord>, ty: UnsignedWord, context: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    let transparent = package_affine_record_width(state, ty)
+    if transparent != 0 { return transparent }
+    if opaque_type(state, ty) { return package_affine_opaque_cells(state, ty, context) }
+    package_affine_direct_record_cells(state, ty)
+}
+
+function package_affine_foreign_loan(state: &Slice<UnsignedWord>, ty: UnsignedWord, context: UnsignedWord)
+    -> Bool effects { read(state) } {
+    record_reference(ty) and package_affine_foreign_owner(state, referent_type(ty), context)
+}
+
+function package_affine_parameter_width(state: &Slice<UnsignedWord>, ty: UnsignedWord, context: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    if package_affine_supported_storage(state, ty) { return 2 }
+    if aggregate_type(ty) and owned_type(state, ty) {
+        let cells = package_affine_owner_input_cells(state, ty, context)
+        if cells != 0 { return cells }
+        if package_affine_foreign_wrapper(state, ty, context) { return 1 }
+    }
+    if ty == BYTE_REGION_TYPE or package_affine_cell_type(state, ty) or package_affine_slice_element(state, ty) != 0 { return 1 }
+    if record_reference(ty) == false { return package_affine_value_record_width(state, ty, context) }
+    let referent = referent_type(ty)
+    if package_affine_inline_reference(state, ty, context) != 0 { return value_words(referent) }
+    if package_affine_resource_borrow(state, ty, context) != 0 { return value_words(referent) }
+    if package_affine_foreign_loan(state, ty, context)
+        or package_affine_delegated_loan(state, ty, context) != 0 { return 1 }
+    if opaque_type(state, referent) { return package_affine_opaque_cells(state, referent, context) }
+    package_affine_record_width(state, referent)
+}
+
+function package_affine_owned_records(state: &Slice<UnsignedWord>, id: UnsignedWord) -> Bool effects { read(state) } {
+    let signature = function_record(id)
+    let context = state[signature + 7]
+    if package_affine_opaque_cells(state, state[signature + 2], context) != 0 { return true }
+    let mutable parameter: UnsignedWord = 0
+    while parameter < state[signature + 1] {
+        if package_affine_opaque_cells(state, state[signature + 8 + parameter], context) != 0 { return true }
+        parameter = parameter + 1
+    }
+    false
+}
+
+function package_affine_record_field_type(state: &Slice<UnsignedWord>, ty: UnsignedWord,
+    offset: UnsignedWord, depth: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    if depth >= 32 or aggregate_type(ty) == false or owned_type(state, ty) or opaque_type(state, ty) { return 0 }
+    let id = aggregate_id(ty)
+    if id >= state[PARSER_NAMED_LAYOUT_COUNT] { return 0 }
+    let row = aggregate_layout(state, id)
+    if state[row + 3] != value_words(ty) or offset >= state[row + 3] or state[row + 4] != 2
+        or state[row + 6] != 0 or generic_record_arity(state, row) != 0 { return 0 }
+    let mutable field: UnsignedWord = 0
+    while field < state[row + 5] {
+        let declaration = row + LAYOUT_HEADER_WORDS + 3 * field
+        let part = state[declaration + 1]
+        let position = state[declaration + 2]
+        if offset >= position and offset - position < value_words(part) {
+            if package_affine_cell_type(state, part) { return part }
+            return package_affine_record_field_type(state, part, offset - position, depth + 1)
+        }
+        field = field + 1
+    }
+    0
+}
+
+function package_affine_record_width(state: &Slice<UnsignedWord>, ty: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    if aggregate_type(ty) == false { return 0 }
+    let width = value_words(ty)
+    let mutable cell: UnsignedWord = 0
+    while cell < width {
+        if package_affine_record_field_type(state, ty, cell, 0) == 0 { return 0 }
+        cell = cell + 1
+    }
+    width
+}
+
+function package_affine_value_field_type(state: &Slice<UnsignedWord>, ty: UnsignedWord, cell: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    if opaque_type(state, ty) == false {
+        let regular = package_affine_record_field_type(state, ty, cell, 0)
+        if regular != 0 { return regular }
+        if package_affine_direct_record_cells(state, ty) == 0 { return 0 }
+    }
+    package_affine_resource_field_type(state, ty, cell)
+}
+
+function package_affine_parameter_cells(state: &Slice<UnsignedWord>, id: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    let signature = function_record(id)
+    let mutable cells: UnsignedWord = 0
+    let mutable tagged: UnsignedWord = 0
+    let mutable parameter: UnsignedWord = 0
+    while parameter < state[signature + 1] {
+        let ty = state[signature + 8 + parameter]
+        if package_affine_tagged_parameter(state, ty) != 0 {
+            tagged = tagged + 1
+            if tagged > 1 { return FILE_FAILURE }
+        } else {
+            let context = state[signature + 7]
+            let width = package_affine_parameter_width(state, ty, context)
+            let borrow_layout = package_affine_resource_borrow(state, ty, context)
+            let delegate = package_affine_delegated_loan(state, ty, context)
+            let foreign = package_affine_foreign_loan(state, ty, context) or delegate != 0
+            if delegate != 0 and (parameter != 0 or state[signature + 24] != 1 or state[signature + 5] != 0) {
+                return FILE_FAILURE
+            }
+            if foreign and (state[proof_function_row(state, id) + PROOF_STORAGE_EFFECTS] != 0
+                    or package_affine_loan_permissions(ty, state[signature + 24 + parameter]) == FILE_FAILURE) { return FILE_FAILURE }
+            let count = if package_affine_inline_reference(state, ty, context) != 0 {
+                package_affine_inline_array_scalar_count(state, ty)
+            } else if borrow_layout != 0 { package_affine_resource_borrow_symbols(state, borrow_layout) }
+            else if foreign { 0 }
+            else if package_affine_foreign_wrapper(state, ty, context) { package_affine_owner_input_cells(state, ty, context) }
+            else { width }
+            if width == 0 or count > PACKAGE_AFFINE_MAX_SYMBOLS - cells { return FILE_FAILURE }
+            cells = cells + count
+        };
+        parameter = parameter + 1
+    }
+    cells
+}
+
+function package_affine_result_width(state: &Slice<UnsignedWord>, id: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    let ty = state[function_record(id) + 2]
+    if ty == 1 { return 0 }
+    if package_affine_wrapper_signature(state, function_record(id)) { return value_words(ty) }
+    if package_affine_foreign_result(state, ty, state[function_record(id) + 7]) { return value_words(ty) }
+    if package_affine_owned_inline_result(state, id) != 0 { return value_words(ty) }
+    if package_affine_scalar(ty) { return 1 }
+    if ty == BYTE_REGION_TYPE { return 2 }
+    if package_affine_supported_storage(state, ty) { return 3 }
+    if package_affine_storage_tagged_result(state, ty) { return 4 }
+    if package_affine_moving_lane(state, ty) != FILE_FAILURE { return value_words(ty) }
+    if package_affine_owner_product(state, function_record(id)) or package_affine_record_move_shape(state, id).input != 0 { return value_words(ty) }
+    if aggregate_type(ty) {
+        let row = aggregate_layout(state, aggregate_id(ty))
+        if state[row + 6] == 1 and owned_type(state, ty) == false and opaque_type(state, ty) == false {
+            let mutable tag: UnsignedWord = 0
+            while tag < state[row + 5] {
+                let variant = variant_layout(row, tag)
+                if package_affine_variant_extent(state, variant) >= value_words(ty) { return FILE_FAILURE }
+                tag = tag + 1
+            }
+            return value_words(ty)
+        }
+        let width = package_affine_value_record_width(state, ty, state[function_record(id) + 7])
+        if width != 0 { return width }
+    }
+    FILE_FAILURE
+}
+
+function package_affine_parameter_slots(state: &Slice<UnsignedWord>, id: UnsignedWord) -> UnsignedWord effects { read(state) } {
+    let signature = function_record(id)
+    let mutable slots: UnsignedWord = 0
+    let mutable parameter: UnsignedWord = 0
+    while parameter < state[signature + 1] {
+        let width = value_words(state[signature + 8 + parameter])
+        if width > PACKAGE_AFFINE_LOCAL_LIMIT - slots { return FILE_FAILURE }
+        slots = slots + width
+        parameter = parameter + 1
+    }
+    slots
+}
+
+function package_affine_writes(state: &Slice<UnsignedWord>, id: UnsignedWord) -> Bool effects { read(state) } {
+    let signature = function_record(id)
+    let mutable parameter: UnsignedWord = 0
+    while parameter < state[signature + 1] {
+        if state[signature + 24 + parameter] / 2 modulo 2 != 0 { return true }
+        parameter = parameter + 1
+    }
+    false
+}
+
+function package_affine_slice_slot(state: &Slice<UnsignedWord>, id: UnsignedWord, slot: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    let ty = package_affine_parameter_at_slot(state, id, slot)
+    package_affine_slice_element(state, ty)
+}
+
+function package_affine_parameter_at_slot(state: &Slice<UnsignedWord>, id: UnsignedWord, slot: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    let signature = function_record(id)
+    let mutable first: UnsignedWord = 0
+    let mutable parameter: UnsignedWord = 0
+    while parameter < state[signature + 1] and first <= slot {
+        let ty = state[signature + 8 + parameter]
+        if first == slot { return ty }
+        first = first + value_words(ty)
+        parameter = parameter + 1
+    }
+    0
+}
+
+function package_affine_slice_parameter(state: &Slice<UnsignedWord>, id: UnsignedWord, target: UnsignedWord)
+    -> UnsignedWord effects { read(state) } {
+    let signature = function_record(id)
+    if target >= state[signature + 1]
+        or package_affine_slice_element(state, state[signature + 8 + target]) == 0 { return FILE_FAILURE }
+    let mutable first: UnsignedWord = 0
+    let mutable parameter: UnsignedWord = 0
+    while parameter < target {
+        first = first + value_words(state[signature + 8 + parameter])
+        parameter = parameter + 1
+    }
+    first
+}
+
+// Large declaration plans are allocated only on a reported capacity miss.
+// A trailing word outside aligned instruction slots records that miss.
+function package_affine_plan_room(plan: &mutable Slice<UnsignedWord>, at: UnsignedWord, words: UnsignedWord)
+    -> Bool effects { write(plan) } {
+    if at <= plan.len and words <= plan.len - at { return true }
+    if plan.len modulo 4 == 1 { plan[plan.len - 1] = 1 }
+    false
+}
+
+function package_affine_instruction(plan: &mutable Slice<UnsignedWord>, at: UnsignedWord,
+    operation: UnsignedWord, operand: UnsignedWord) -> UnsignedWord effects { write(plan) } {
+    if package_affine_plan_room(plan, at, 4) == false { return 0 }
+    plan[at] = operation
+    plan[at + 1] = operand
+    at + 4
+}
+
+record PackageAffineGhost { id: UnsignedWord, slots: UnsignedWord, current: Bool, snapshot: Bool, bound: Bool, projected: Bool }
+
+function package_affine_readonly_model_views(state: &Slice<UnsignedWord>, id: UnsignedWord)
+    -> Bool effects { read(state) } {
+    let signature = function_record(id)
+    if state[signature + 5] >= 8 or package_affine_writes(state, id) { return false }
+    let mutable rows = false
+    let mutable words = false
+    let mutable parameter: UnsignedWord = 0
+    while parameter < state[signature + 1] {
+        let ty = state[signature + 8 + parameter]
+        if slice_type(ty) {
+            let element = package_affine_slice_element(state, ty)
+            if mutable_borrow(ty) or element == 0 { return false }
+            if element == PACKAGE_AFFINE_RECORD_SEQUENCE { rows = true }
+            else if portable_store_word(element) and element != 8 { words = true };
+        } else if package_affine_scalar(ty) == false { return false };
+        parameter = parameter + 1
+    }
+    rows and words
+}
+
+function package_affine_readonly_bytes_snapshot(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, view: UnsignedWord, first: UnsignedWord, depth: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    if view == 0 or view > state[PARSER_PROOF_NODE_COUNT] or depth >= PACKAGE_AFFINE_GHOST_DEPTH { return 0 }
+    let row = proof_node_row(state, view)
+    if state[row] == PROOF_LOGIC_SEQUENCE_VIEW {
+        let slot = state[row + 1]
+        if slot >= scope.slots or scope.slots - slot < 2 or state[row + 2] != 0 or state[row + 3] != 8 { return 0 }
+        let ty = package_affine_parameter_at_slot(state, scope.id, slot)
+        if package_affine_slice_element(state, ty) != 8 or mutable_borrow(ty) { return 0 }
+        return package_affine_scalar_snapshot_view(plan, first, slot)
+    }
+    if state[row] != PROOF_LOGIC_SEQUENCE_SLICE { return 0 }
+    let base = package_affine_readonly_bytes_snapshot(state, plan, scope, state[row + 1], first, depth + 1)
+    if base == 0 { return 0 }
+    let start = package_affine_ghost(state, plan, state[row + 2], base, depth + 1, scope)
+    if start == 0 { return 0 }
+    let end = package_affine_ghost(state, plan, state[row + 3], start, depth + 1, scope)
+    return if end != 0 { package_affine_instruction(plan, end, 38, 8) } else { 0 }
+}
+
+function package_affine_ghost(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    node: UnsignedWord, first: UnsignedWord, depth: UnsignedWord, scope: &PackageAffineGhost)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    if node == 0 or node > state[PARSER_PROOF_NODE_COUNT] or depth >= PACKAGE_AFFINE_GHOST_DEPTH { return 0 }
+    let row = proof_node_row(state, node)
+    let op = state[row]
+    let a = state[row + 1]
+    let b = state[row + 2]
+    let c = state[row + 3]
+    if op == PROOF_LEX_RANK or op == PROOF_LEX_WITNESS {
+        return package_affine_lex_ghost(state, plan, row, first, depth, scope)
+    }
+    if op == PROOF_PREFIX_ALL and proof_row_prefix_mode_valid(c) {
+        return package_model_row_prefix_plan(state, plan, scope, node, first)
+    }
+    if op == PROOF_IF {
+        let matching = package_affine_ordinal_match(state, node, scope.id)
+        if matching.count != 0 {
+            return package_affine_ordinal_plan(state, plan, scope, node, first, depth, &matching)
+        }
+        if b != 0 and b <= state[PARSER_PROOF_NODE_COUNT]
+            and package_affine_owned_word_scope(state, scope.id)
+            and package_affine_model_contains_quantifier(state, c, 0) {
+            let yes = proof_node_row(state, b)
+            if state[yes] == PROOF_TRUTH and state[yes + 1] == 1 {
+                return package_affine_model_plan(state, plan, scope, node, first)
+            }
+        };
+    }
+    if op == PROOF_CAPTURE_EXTENT {
+        if scope.snapshot or a >= PROOF_CAPTURE_SLOTS { return 0 }
+        let capture = package_affine_instruction(plan, first, PACKAGE_AFFINE_CAPTURE_OBSERVE, a)
+        if capture == 0 { return 0 }
+        let expected = package_affine_ghost(state, plan, b, capture, depth + 1, scope)
+        if expected == 0 { return 0 }
+        return package_affine_instruction(plan, expected, 30, 0)
+    }
+    if op == PROOF_CAPTURE_LENGTH or op == PROOF_CAPTURE_QUOTIENT {
+        if scope.snapshot or a >= PROOF_CAPTURE_SLOTS { return 0 }
+        let end = package_affine_instruction(plan, first, PACKAGE_AFFINE_CAPTURE_OBSERVE, a)
+        if end != 0 and op == PROOF_CAPTURE_QUOTIENT { plan[first + 2] = b }
+        return end
+    }
+    if op == PROOF_OPAQUE_MODEL {
+        let context = state[function_record(scope.id) + 7]
+        if a == 0 or c == 0 or context == 0 or context modulo 2 != 0
+            or scope_binding(state[a + 1]) != scope_binding(context) {
+            return package_affine_foreign_model_assertion(state, plan, row, first, scope)
+        }
+        return package_affine_ghost(state, plan, c, first, depth + 1, scope)
+    }
+    if op == PROOF_CHAIN_OR_EMPTY and package_affine_scoped_owner_product(state, function_record(scope.id)) == false {
+        return package_affine_empty_owned_chain(state, plan, scope, row, first, depth)
+    }
+    if op == PROOF_LITERAL or op == PROOF_TRUTH {
+        let next = package_affine_instruction(plan, first, 3, a)
+        if next != 0 and op == PROOF_LITERAL and signed_integer_type(b) { plan[first + 2] = b }
+        return next
+    }
+    if op == PROOF_STABLE_FILE or op == PROOF_FILE_EXTENT {
+        return package_affine_stable_term(state, plan, scope, first, a, if op == PROOF_FILE_EXTENT { 1 } else { 0 })
+    }
+    if op == PROOF_CALL_ACCOUNTING {
+        if a != PROOF_CALL_COUNT_FLAG or package_affine_count_target(state, scope.id) == 0 { return 0 }
+        if scope.snapshot { return package_affine_instruction(plan, first, 3, 0) }
+        return package_affine_instruction(plan, first, PACKAGE_AFFINE_CALL_COUNT, 0)
+    }
+    if op == PROOF_LOCAL {
+        let slot = a modulo PROOF_ENTRY_SLOT
+        if slot >= scope.slots or package_affine_scalar(b) == false { return 0 }
+        if scope.current and a < PROOF_ENTRY_SLOT { return package_affine_instruction(plan, first, 4, slot) }
+        return package_affine_instruction(plan, first, PACKAGE_AFFINE_ARGUMENT, slot + 1)
+    }
+    if op == PROOF_BORROWED_FIELD {
+        let slot = a modulo PROOF_ENTRY_SLOT
+        let ty = package_affine_borrowed_record(state, scope.id, slot)
+        let reference = package_affine_parameter_at_slot(state, scope.id, slot)
+        let shape = package_affine_resource_borrow(state, reference, state[function_record(scope.id) + 7])
+        let width = if shape == 0 { package_affine_record_width(state, ty) } else { value_words(ty) }
+        if slot >= scope.slots or b >= width or package_affine_scalar(c) == false { return 0 }
+        let field = if shape == 0 { package_affine_record_field_type(state, ty, b, 0) }
+            else { package_affine_resource_field(state, shape, b, 1) }
+        if field != c { return 0 }
+        let mode = if scope.snapshot or a >= PROOF_ENTRY_SLOT { 2 } else { 1 }
+        return package_affine_record_term(plan, first, slot, b, mode)
+    }
+    if op == PROOF_LOGIC_FORALL or op == PROOF_LOGIC_EXISTS {
+        if package_affine_scoped_owner_product(state, function_record(scope.id))
+            or package_affine_readonly_model_views(state, scope.id) {
+            return package_affine_model_plan(state, plan, scope, node, first)
+        }
+        if package_affine_has_resource_borrow(state, scope.id) {
+            let excluded = package_affine_resource_exclusion_prefix(state, plan, scope, row, first, depth)
+            if excluded != 0 { return excluded }
+            return package_affine_model_plan(state, plan, scope, node, first)
+        };
+        if op == PROOF_LOGIC_FORALL {
+            let prefix = package_affine_scalar_prefix_claim(state, plan, scope, node, 0, first, depth)
+            if prefix != 0 { return prefix }
+            if package_affine_word_frame_slot(state, scope.id) != 0 or package_affine_owned_word_scope(state, scope.id) {
+                return package_affine_model_plan(state, plan, scope, node, first)
+            };
+            if package_affine_readonly_guarded_statement(state, node) and package_affine_readonly_word_scope(state, scope.id) {
+                return package_affine_model_plan(state, plan, scope, node, first)
+            };
+        };
+        if op == PROOF_LOGIC_FORALL and package_affine_record_storage_element(state, state[function_record(scope.id) + 2]) != 0 {
+            return package_affine_record_forall_plan(state, plan, scope, node, 0, first, depth)
+        }
+        let signature = function_record(scope.id)
+        if package_affine_owner_product(state, signature) and package_affine_allocating_owner_product(state, signature) == false {
+            let model = package_affine_model_plan(state, plan, scope, node, first)
+            if model != 0 { return model }
+        };
+        return package_affine_empty_domain_plan(state, plan, scope, a, op == PROOF_LOGIC_FORALL, first, depth)
+    }
+    if op == PROOF_LOGIC_FORALL_PROOF {
+        if package_affine_scoped_owner_product(state, function_record(scope.id)) {
+            return package_affine_scoped_forall_plan(state, plan, scope, a, b, first, depth)
+        }
+        let prefix = package_affine_scalar_prefix_intro(state, plan, scope, a, b, first, depth)
+        if prefix != 0 { return prefix }
+        return package_affine_record_forall_plan(state, plan, scope, a, b, first, depth)
+    }
+    if op == PROOF_LOGIC_INTRODUCE {
+        if package_affine_scoped_owner_product(state, function_record(scope.id)) {
+            let choice = PackageAffineScopeAction { formula: a, argument: b, first: first, depth: depth, witness: true }
+            return package_affine_scoped_witness_plan(state, plan, scope, &choice)
+        }
+        if package_affine_has_resource_borrow(state, scope.id) or package_affine_readonly_model_views(state, scope.id) {
+            return package_affine_resource_witness(state, plan, scope, a, b, first, depth)
+        }
+    }
+    if op == PROOF_LOGIC_INSTANTIATE {
+        if package_affine_scoped_owner_product(state, function_record(scope.id)) {
+            let choice = PackageAffineScopeAction { formula: a, argument: b, first: first, depth: depth, witness: false }
+            return package_affine_scoped_witness_plan(state, plan, scope, &choice)
+        }
+        if b == 0 or b > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+        let witness = proof_node_row(state, b)
+        if state[witness] != PROOF_LOGIC_WITNESS or state[witness + 2] != 0 { return 0 }
+        let scalar = package_affine_scalar_prefix_claim(state, plan, scope, a, state[witness + 1], first, depth)
+        if scalar != 0 { return scalar }
+        return package_affine_readonly_record_instance(state, plan, scope, a, state[witness + 1], first, depth)
+    }
+    if op == PROOF_LOGIC_TERM_CLAIM {
+        if package_affine_readonly_model_views(state, scope.id) {
+            return if scope.bound { package_affine_ghost(state, plan, a, first, depth + 1, scope) }
+                else { package_affine_model_plan(state, plan, scope, node, first) }
+        };
+        if package_affine_scoped_owner_product(state, function_record(scope.id)) {
+            return package_affine_model_plan(state, plan, scope, node, first)
+        }
+        if package_affine_has_resource_borrow(state, scope.id) {
+            if scope.bound or a != 0 and a <= state[PARSER_PROOF_NODE_COUNT]
+                and proof_logic_quantifier(state[proof_node_row(state, a)]) {
+                return package_affine_ghost(state, plan, a, first, depth + 1, scope)
+            }
+            return package_affine_model_plan(state, plan, scope, node, first)
+        };
+        if a != 0 and a <= state[PARSER_PROOF_NODE_COUNT]
+            and proof_logic_quantifier(state[proof_node_row(state, a)])
+            and package_affine_allocating_owner_product(state, function_record(scope.id)) {
+            return package_affine_ghost(state, plan, a, first, depth + 1, scope)
+        };
+        if (package_affine_word_frame_slot(state, scope.id) != 0 or package_affine_owned_word_scope(state, scope.id))
+            and package_affine_model_contains_quantifier(state, a, 0) {
+            return package_affine_model_plan(state, plan, scope, node, first)
+        };
+        if package_affine_word_frame_slot(state, scope.id) != 0 or package_affine_owned_word_scope(state, scope.id) {
+            let direct = package_affine_ghost(state, plan, a, first, depth + 1, scope)
+            if direct != 0 { return direct }
+            return package_affine_model_plan(state, plan, scope, node, first)
+        };
+        if package_affine_scalar_comparison(state, scope, a)
+            or package_affine_readonly_word_scope(state, scope.id) {
+            return package_affine_ghost(state, plan, a, first, depth + 1, scope)
+        }
+        if package_affine_has_record_owner(state, function_record(scope.id)) == false { return 0 }
+        let signature = function_record(scope.id)
+        if package_affine_owner_product(state, signature) and package_affine_allocating_owner_product(state, signature) == false {
+            let model = package_affine_model_plan(state, plan, scope, node, first)
+            if model != 0 { return model }
+        };
+        return package_affine_ghost(state, plan, a, first, depth + 1, scope)
+    }
+    if op == PROOF_QUANTIFIED_INDEX {
+        if scope.bound and a != 0 and a <= PROOF_LOGIC_BINDER_LIMIT
+            and package_affine_scoped_owner_product(state, function_record(scope.id)) {
+            return package_affine_instruction(plan, first, PACKAGE_AFFINE_RECORD_BINDING, a)
+        }
+        if scope.bound == false or a != 1 { return 0 }
+        return package_affine_instruction(plan, first, PACKAGE_AFFINE_RECORD_BINDING, 0)
+    }
+    if op == PROOF_LOGIC_TYPED_TERM {
+        if package_affine_has_record_owner(state, function_record(scope.id)) == false
+            and package_affine_readonly_model_views(state, scope.id) == false { return 0 }
+        let value = package_affine_ghost(state, plan, a, first, depth + 1, scope)
+        if value == 0 or portable_store_word(b) == false { return 0 }
+        return package_affine_instruction(plan, value, 36, b)
+    }
+    if op == PROOF_LOGIC_SEQUENCE_EQUAL {
+        return package_affine_model_plan(state, plan, scope, node, first)
+    }
+    if op == PROOF_LOGIC_SEQUENCE_LENGTH {
+        let view = package_affine_logical_owner_view(state, a, scope.snapshot, depth + 1)
+        if view.element == 0 {
+            return package_affine_model_view_length(state, plan, scope, a, first, depth + 1)
+        }
+        let extent = package_affine_record_owner_pair(state, plan, scope, view.slot, view.result, view.prior, first)
+        if extent == 0 {
+            return package_affine_model_view_length(state, plan, scope, a, first, depth + 1)
+        }
+        return package_affine_instruction(plan, extent, 19, 0)
+    }
+    if op == PROOF_LOGIC_SEQUENCE_READ {
+        if scope.bound and c == 8 and package_affine_readonly_model_views(state, scope.id) {
+            let view = package_affine_readonly_bytes_snapshot(state, plan, scope, a, first, depth + 1)
+            if view == 0 { return 0 }
+            let index = package_affine_ghost(state, plan, b, view, depth + 1, scope)
+            return if index != 0 { package_affine_instruction(plan, index, 17, 8) } else { 0 }
+        }
+        let scalar = package_affine_scalar_snapshot(state, scope, node)
+        if scalar.ty != 0 {
+            return package_affine_scalar_snapshot_plan(state, plan, scope, &scalar, first, depth)
+        }
+        let word = package_affine_word_frame_read(state, plan, scope, a, b, c, first, depth)
+        if word != 0 { return word }
+        let view = package_affine_logical_owner_view(state, a, scope.snapshot, depth + 1)
+        if view.element == 0 or c < PROOF_RECORD_FIELD_STRIDE { return 0 }
+        return package_affine_record_logic_read(state, plan, scope, &view, b,
+            c - PROOF_RECORD_FIELD_STRIDE, first, depth + 1)
+    }
+    if op == PROOF_RESULT_RECORD_INDEX {
+        let signature = function_record(scope.id)
+        let returned = state[signature + 2]
+        let ty = if a == 0 and package_affine_record_storage_element(state, returned) != 0 { returned }
+            else { package_affine_owner_result_type_in_scope(state, returned, a, state[signature + 7]) }
+        let element = package_affine_record_storage_element(state, ty)
+        let view = PackageAffineOwnedView { slot: a, result: true, prior: false, element: element }
+        return package_affine_record_logic_read(state, plan, scope, &view, b, c, first, depth + 1)
+    }
+    if op == PROOF_RECORD_INDEX or op == PROOF_ENTRY_RECORD_INDEX {
+        let projection = package_affine_resource_view(state, scope.id, a)
+        if projection.ty != 0 {
+            let element = package_affine_record_storage_element(state, projection.ty)
+            let field = package_affine_record_selection(state, element, c)
+            if field == 0 { return 0 }
+            let ready = package_affine_resource_view_plan(plan, &projection, first)
+            if ready == 0 { return 0 }
+            let index = package_affine_ghost(state, plan, b, ready, depth + 1, scope)
+            if index == 0 { return 0 }
+            let read_cell = package_affine_instruction(plan, index, RECORD_INDEX_LOAD, element)
+            if read_cell == 0 { return 0 }
+            let end = package_affine_instruction(plan, read_cell, PACKAGE_AFFINE_SELECT_RECORD_FIELD, field - 1)
+            if end != 0 { plan[read_cell + 2] = record_storage_width(element) };
+            return end
+        }
+        let slot = a modulo PROOF_ENTRY_SLOT
+        if slot >= scope.slots or scope.slots - slot < 2 { return 0 }
+        let slice = package_affine_parameter_at_slot(state, scope.id, slot)
+        let input = package_affine_record_storage_element(state, package_affine_owner_parameter(state, scope.id, slot))
+        let prior = op == PROOF_ENTRY_RECORD_INDEX or scope.snapshot or a >= PROOF_ENTRY_SLOT
+        let owner = if input != 0 { input }
+            else if scope.current and prior == false and package_affine_record_slice(state, slice) == 0 {
+                let parameter = package_affine_single_record_parameter(state, function_record(scope.id))
+                if parameter != 0 { parameter } else { package_affine_fresh_record_element(state, scope.id) }
+            } else { 0 }
+        if owner != 0 {
+            let view = PackageAffineOwnedView { slot: slot, result: false, prior: prior, element: owner }
+            return package_affine_record_logic_read(state, plan, scope, &view, b, c, first, depth + 1)
+        }
+        if scope.current and prior == false and package_affine_scoped_owner_product(state, function_record(scope.id)) {
+            let bits = c modulo PROOF_RECORD_FIELD_STRIDE
+            if package_affine_scalar(bits) == false { return 0 }
+            let view = package_affine_record_owner_pair(state, plan, scope, slot, false, false, first)
+            if view == 0 { return 0 }
+            let index = package_affine_ghost(state, plan, b, view, depth + 1, scope)
+            if index == 0 { return 0 }
+            let next = package_affine_instruction(plan, index, PACKAGE_AFFINE_ABSTRACT_FIELD, c / PROOF_RECORD_FIELD_STRIDE)
+            if next != 0 { plan[index + 2] = 4 * bits }
+            return next
+        }
+        let record_type = package_affine_record_slice(state, slice)
+        let field = package_affine_record_selection(state, record_type, c)
+        if field == 0 { return 0 }
+        let address = package_affine_instruction(plan, first, PACKAGE_AFFINE_ARGUMENT, slot + 1)
+        if address == 0 { return 0 }
+        let length = package_affine_instruction(plan, address, PACKAGE_AFFINE_ARGUMENT, slot + 2)
+        if length == 0 { return 0 }
+        let index = package_affine_ghost(state, plan, b, length, depth + 1, scope)
+        if index == 0 { return 0 }
+        if scope.projected or mutable_borrow(slice) {
+            let next = package_affine_instruction(plan, index, PACKAGE_AFFINE_ABSTRACT_FIELD, field - 1)
+            if next != 0 {
+                plan[index + 2] = if op == PROOF_ENTRY_RECORD_INDEX or scope.snapshot or a >= PROOF_ENTRY_SLOT { 1 } else { 0 }
+                plan[index + 3] = record_type
+            }
+            return next
+        }
+        let select = package_affine_instruction(plan, index, RECORD_INDEX_LOAD, record_type)
+        if select == 0 { return 0 }
+        let end = package_affine_instruction(plan, select, PACKAGE_AFFINE_SELECT_RECORD_FIELD, field - 1)
+        if end != 0 {
+            plan[select + 2] = record_storage_width(record_type)
+        }
+        return end
+    }
+    if op == PROOF_RESULT_INDEX {
+        let result = state[function_record(scope.id) + 2]
+        if scope.snapshot or a != 0 or storage_type(result) == false
+            or portable_store_word(c) == false or storage_element(result) != c { return 0 }
+        let address = package_affine_instruction(plan, first, PACKAGE_AFFINE_RESULT, 0)
+        if address == 0 { return 0 }
+        let length = package_affine_instruction(plan, address, PACKAGE_AFFINE_RESULT, 1)
+        if length == 0 { return 0 }
+        let index = package_affine_ghost(state, plan, b, length, depth + 1, scope)
+        if index == 0 { return 0 }
+        return package_affine_instruction(plan, index, 17, c)
+    }
+    if op == PROOF_INDEX or op == PROOF_ENTRY_INDEX {
+        let slot = a modulo PROOF_ENTRY_SLOT
+        if slot + 1 >= scope.slots { return 0 }
+        let param = package_affine_parameter_at_slot(state, scope.id, slot)
+        let declared = if storage_type(param) and scope.current == false { storage_element(param) }
+            else { package_affine_slice_slot(state, scope.id, slot) }
+        let local = scope.current and scope.snapshot == false and op == PROOF_INDEX and declared == 0
+        let length = if local and portable_store_word(c) {
+            package_affine_history_slot_plan(state, plan, scope, slot, c, first)
+        } else {
+            if portable_store_word(c) == false or declared != c { return 0 }
+            let address = package_affine_instruction(plan, first, PACKAGE_AFFINE_ARGUMENT, slot + 1)
+            if address == 0 { return 0 }
+            package_affine_instruction(plan, address, PACKAGE_AFFINE_ARGUMENT, slot + 2)
+        }
+        if length == 0 { return 0 }
+        let read = package_affine_ghost(state, plan, b, length, depth + 1, scope)
+        if read == 0 { return 0 }
+        let end = package_affine_instruction(plan, read, 17, c)
+        if end != 0 and (scope.snapshot or op == PROOF_ENTRY_INDEX or a >= PROOF_ENTRY_SLOT) { plan[read + 2] = 1 }
+        return end
+    }
+    if op == PROOF_RESULT {
+        let width = package_affine_result_width(state, scope.id)
+        if width == FILE_FAILURE or a >= width or package_affine_scalar(b) == false { return 0 }
+        return package_affine_instruction(plan, first, PACKAGE_AFFINE_RESULT, a)
+    }
+    if op == PROOF_UNCHANGED {
+        let signature = function_record(scope.id)
+        if a >= state[signature + 1] { return 0 }
+        let ty = state[signature + 8 + a]
+        if record_reference(ty) {
+            if package_affine_foreign_loan(state, ty, state[signature + 7]) { return 0 }
+            let slot = package_affine_parameter_slot(state, scope.id, a)
+            if slot < scope.slots and package_affine_private_array(state, referent_type(ty), state[signature + 7]) != 0 {
+                if scope.snapshot { return package_affine_instruction(plan, first, 3, 1) }
+                let next = package_affine_instruction(plan, first, PACKAGE_AFFINE_UNCHANGED, slot)
+                if next != 0 { plan[first + 2] = 1 }
+                return next
+            }
+            let width = package_affine_record_width(state, referent_type(ty))
+            if slot >= scope.slots or width == 0 { return 0 }
+            if scope.snapshot { return package_affine_instruction(plan, first, 3, 1) }
+            return package_affine_record_unchanged(plan, first, slot, 0, width)
+        }
+        let slot = package_affine_slice_parameter(state, scope.id, a)
+        if slot >= scope.slots { return 0 }
+        return package_affine_instruction(plan, first, PACKAGE_AFFINE_UNCHANGED, slot)
+    }
+    if op == PROOF_BYTES_EQUAL { return package_affine_window_plan(state, plan, scope, a, b, c, first, depth) }
+    if package_affine_chain_claim(op) { return package_affine_chain_plan(state, plan, scope, row, first, depth, false) }
+    if op == PROOF_ELEMENTS_RANGE {
+        if a == 0 or a > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+        let framed = package_affine_word_frame_range_plan(state, plan, scope, a, b, first, depth)
+        if framed != 0 { return framed }
+        let bytes = package_affine_window_plan(state, plan, scope, a, 0, b, first, depth)
+        return if bytes != 0 { bytes } else { package_affine_record_range_plan(state, plan, scope, a, b, first, depth) }
+    }
+    if op == PROOF_ALLOCATION_REJECTED { return package_affine_allocation_plan(state, plan, scope, a, b, first, depth) }
+    if op == PROOF_PAIR_TRANSPOSED or op == PROOF_PAIR_PERMUTED or op == PROOF_ELEMENTS_EXCEPT and c != 0 {
+        return package_affine_record_exchange_plan(state, plan, scope, row, first, depth)
+    }
+    if op == PROOF_ELEMENTS_EXCEPT and c == 0 {
+        return package_affine_native_record_frame_plan(state, plan, scope, a, b, first, depth)
+    }
+    if op == PROOF_ALLOCATION_EQUAL {
+        if package_affine_allocating_owner_product(state, function_record(scope.id))
+            or package_affine_exact_record_owner(state, function_record(scope.id)) {
+            return package_affine_product_same_plan(state, plan, scope, a, b, first, PACKAGE_AFFINE_STORAGE_PHYSICAL)
+        }
+        return package_affine_storage_alias_plan(state, plan, scope, a, b, first)
+    }
+    if op == PROOF_ELEMENTS_EQUAL {
+        if package_affine_allocating_owner_product(state, function_record(scope.id)) {
+            return package_affine_product_same_plan(state, plan, scope, a, b, first, PACKAGE_AFFINE_OWNER_SAME_ELEMENTS)
+        }
+        let bytes = package_affine_storage_same_elements(state, plan, scope, a, b, first)
+        if bytes != 0 or package_affine_owner_product(state, function_record(scope.id)) == false { return bytes }
+        return package_affine_product_same_plan(state, plan, scope, a, b, first, PACKAGE_AFFINE_OWNER_SAME_ELEMENTS)
+    }
+    if op == PROOF_BYTE_PATTERN_ABSENT { return package_pattern_plan(state, plan, scope, a, b, c, first, depth) }
+    if op == PROOF_ESCAPED_PREFIX { return package_affine_escape_plan(state, plan, scope, a, b, c, first, depth) }
+    if op == PROOF_RADIX_FOLD_PAIR { return package_affine_fold_pair_plan(state, plan, scope, a, b, c, first, depth) }
+    if op == PROOF_RADIX_FOLD { return package_affine_fold_plan(state, plan, scope, a, b, c, first, depth) }
+    if op == PROOF_RADIX_FITS {
+        let value = package_affine_ghost(state, plan, a, first, depth + 1, scope)
+        if value == 0 { return 0 }
+        let exponent = package_affine_ghost(state, plan, b, value, depth + 1, scope)
+        if exponent == 0 { return 0 }
+        return package_affine_instruction(plan, exponent, PACKAGE_AFFINE_RADIX_FITS, c)
+    }
+    if op == PROOF_COMPUTED_BYTES { return package_affine_computed_summary_plan(state, plan, scope, a, b, first, depth) }
+    if op == PROOF_BLOCK_DIGEST {
+        return package_affine_digest_plan(state, plan, scope, a, b, first, depth)
+    }
+    if op == PROOF_BLOCK_HISTORY {
+        return package_affine_history_plan(state, plan, scope, a, b, first, depth)
+    }
+    if op == PROOF_PREFIX_INSTANTIATE {
+        let prefix = proof_node_row(state, a)
+        if state[prefix] == PROOF_PREFIX_ALL and state[prefix + 3] == PROOF_PREFIX_FRAMED_RADIX {
+            return package_affine_fold_prefix_plan(state, plan, scope, state[prefix + 1], state[prefix + 2], first, depth, b)
+        }
+        if state[prefix] != PROOF_PREFIX_ALL { return 0 }
+        if package_affine_heap_projection(state[prefix + 3]) {
+            let clause = PackageAffineHeapClause { formula: a, first: first, action: PACKAGE_AFFINE_ENSURES, depth: depth, paired: false }
+            return package_affine_heap_plan(state, plan, scope, &clause, b)
+        }
+        let selected = PackageAffinePrefixSyntax { body: state[prefix + 1], bound: state[prefix + 2], mode: state[prefix + 3], witness: b }
+        return package_affine_prefix_plan(state, plan, scope, &selected, first, depth)
+    }
+    if op == PROOF_PREFIX_ALL {
+        if c == PROOF_PREFIX_ADJACENT {
+            let comparison = proof_node_row(state, a)
+            let left = proof_node_row(state, state[comparison + 1])
+            if state[left] == PROOF_LEX_RANK {
+                let clause = PackageAffineHeapClause { formula: node, first: first, action: PACKAGE_AFFINE_ENSURES, depth: depth, paired: false }
+                return package_affine_adjacent_ghost(state, plan, scope, &clause)
+            }
+        }
+        if c == PROOF_PREFIX_FRAMED_RADIX {
+            return package_affine_fold_prefix_plan(state, plan, scope, a, b, first, depth, 0)
+        }
+        let selected = PackageAffinePrefixSyntax { body: a, bound: b, mode: c, witness: 0 }
+        return package_affine_prefix_plan(state, plan, scope, &selected, first, depth)
+    }
+    if op == PROOF_OLD or op == PROOF_LOGIC_OLD {
+        let entry = PackageAffineGhost { id: scope.id, slots: scope.slots, current: false, snapshot: true, bound: scope.bound, projected: scope.projected }
+        return package_affine_ghost(state, plan, a, first, depth + 1, &entry)
+    }
+    if op != PROOF_IF and op != PROOF_IF_INTEGER and op != PROOF_BYTES_IF and op != PROOF_BYTES_AND and op != 40 and op != 41
+        and (op < 20 or op > 22) and (op < 30 or op > 35) { return 0 }
+    let left = package_affine_ghost(state, plan, a, first, depth + 1, scope)
+    if left == 0 { return 0 }
+    if op == PROOF_IF or op == PROOF_IF_INTEGER or op == PROOF_BYTES_IF {
+        let left_start = package_affine_instruction(plan, left, 9, 0)
+        if left_start == 0 { return 0 }
+        let left_end = package_affine_ghost(state, plan, b, left_start, depth + 1, scope)
+        if left_end == 0 { return 0 }
+        let right_start = package_affine_instruction(plan, left_end, 8, 0)
+        if right_start == 0 { return 0 }
+        let right_end = package_affine_ghost(state, plan, c, right_start, depth + 1, scope)
+        if right_end == 0 { return 0 }
+        plan[left + 1] = right_start
+        plan[left_end + 1] = right_end
+        return right_end
+    }
+    if op == 40 or op == 41 or op == PROOF_BYTES_AND {
+        let branch = package_affine_instruction(plan, left, 15, 0)
+        if branch == 0 { return 0 }
+        let short = if op == 41 { PACKAGE_AFFINE_OR_BRANCH } else { PACKAGE_AFFINE_AND_BRANCH }
+        let discard = package_affine_instruction(plan, branch, short, 0)
+        if discard == 0 { return 0 }
+        let right_start = package_affine_instruction(plan, discard, 6, 0)
+        if right_start == 0 { return 0 }
+        let end = package_affine_ghost(state, plan, b, right_start, depth + 1, scope)
+        if end == 0 { return 0 }
+        plan[branch + 1] = end
+        return end
+    }
+    let right = package_affine_ghost(state, plan, b, left, depth + 1, scope)
+    if right == 0 { return 0 }
+    let operation = if op == 20 { PACKAGE_AFFINE_GHOST_ADD } else if op == 21 { PACKAGE_AFFINE_GHOST_SUB }
+        else if op == 22 { PACKAGE_AFFINE_GHOST_MUL } else { op }
+    package_affine_instruction(plan, right, operation, 0)
+}
+
+// Scalar repeats and explicit arrays occupy native frame words for their
+// backing, but the proof models that backing as a view. Compact those gaps
+// before using frame addresses as indices into the logical local table.
+function package_affine_local_gaps(words: &Slice<UnsignedWord>, first: UnsignedWord, end: UnsignedWord,
+    slots: UnsignedWord, capacity: UnsignedWord, gaps: &mutable Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(words), write(gaps) } {
+    if slots <= capacity { return 0 }
+    let mutable at = first
+    let mutable last: UnsignedWord = 0
+    let mutable used: UnsignedWord = 0
+    let mutable removed: UnsignedWord = 0
+    while at < end {
+        let op = words[at]
+        if op == 16 or op == 25 {
+            let start = words[at + 1]
+            let length = words[at + 2]
+            let ty = words[at + 3]
+            if portable_store_word(ty) == false or length > NATIVE_FRAME_WORD_CAPACITY { return FILE_FAILURE }
+            let width = integer_bits(ty) / 8
+            let storage = (length * width + 7) / 8
+            if storage != 0 {
+                if used + 2 > gaps.len or start < last or start > slots or storage > slots - start { return FILE_FAILURE }
+                gaps[used] = start
+                gaps[used + 1] = storage
+                used = used + 2
+                last = start + storage
+                removed = removed + storage
+            }
+        };
+        at = at + 4
+    }
+    if slots - removed > capacity { return FILE_FAILURE }
+    used
+}
+
+function package_affine_local_slot(gaps: &Slice<UnsignedWord>, slot: UnsignedWord, width: UnsignedWord,
+    locals: UnsignedWord) -> UnsignedWord effects { read(gaps) } {
+    if width == 0 or slot >= locals or width > locals - slot { return FILE_FAILURE }
+    let mutable removed: UnsignedWord = 0
+    let mutable at: UnsignedWord = 0
+    while at < gaps.len {
+        let start = gaps[at]
+        if slot + width <= start { return slot - removed }
+        let end = start + gaps[at + 1]
+        if slot < end { return FILE_FAILURE }
+        removed = removed + gaps[at + 1]
+        at = at + 2
+    }
+    slot - removed
+}
+
+// The source clauses still reference the original typed frame slots.
+function package_affine_remap_locals(plan: &mutable Slice<UnsignedWord>, gaps: &Slice<UnsignedWord>,
+    first: UnsignedWord, end: UnsignedWord, locals: UnsignedWord) -> Bool
+    effects { read(plan), write(plan), read(gaps) } {
+    if gaps.len == 0 { return true }
+    let mutable at = first
+    while at < end {
+        if plan[at] == 4 or plan[at] == PACKAGE_AFFINE_INLINE_OWNER_VIEW and plan[at + 2] == 0 {
+            let local = package_affine_local_slot(gaps, plan[at + 1], 1, locals)
+            if local == FILE_FAILURE { return false }
+            plan[at + 1] = local
+        };
+        at = at + 4
+    }
+    true
+}
+
+function package_affine_body(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    header: UnsignedWord, end: UnsignedWord, first: UnsignedWord, id: UnsignedWord, gaps: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { host_io, read(state), read(words), read(plan), write(plan), read(gaps) } {
+    let body = header + 4
+    let result_width = package_affine_result_width(state, id)
+    let signature = function_record(id)
+    let stable = package_affine_stable_slot(state, id)
+    if stable == FILE_FAILURE { return 0 }
+    let region_result = state[signature + 2] == BYTE_REGION_TYPE
+    let inline_result = package_affine_owned_inline_result(state, id)
+    let owners = package_affine_owned_records(state, id)
+    let foreign_result = package_affine_foreign_result(state, state[signature + 2], state[signature + 7])
+    let record_owner = package_affine_has_record_owner(state, signature)
+    let allocating = package_affine_allocating_owner_product(state, signature)
+    let opaque_constructor = allocating and package_affine_constructor_signature(state, signature)
+        and package_affine_public_owner_layout(state, state[signature + 2]) == false
+    let has_storage = allocating or package_affine_storage_parameters(state, signature) != 0
+    let byte_storage = has_storage and record_owner == false
+        and package_affine_has_byte_owner(state, signature)
+    let scalar_storage = package_affine_scalar_storage(state, signature)
+    let fresh_record = if allocating { package_affine_fresh_record_element(state, id) } else { 0 }
+    let record_pair = package_affine_exact_owner_pair(state, signature)
+    let record_storage = if package_affine_exact_record_owner(state, signature) {
+        package_affine_single_record_parameter(state, signature)
+    } else { 0 }
+    if owners {
+        if region_result { return 0 }
+        let mutable param: UnsignedWord = 0
+        while param < state[signature + 1] {
+            if state[signature + 8 + param] == BYTE_REGION_TYPE { return 0 }
+            param = param + 1
+        }
+    }
+    if package_affine_plan_room(plan, first, end - body) == false { return 0 }
+    let returned = first + end - body
+    let mutable at = body
+    let mutable low: UnsignedWord = FILE_FAILURE
+    let mutable high: UnsignedWord = 0
+    let mutable foreign_body = foreign_result
+    let mutable opaque_lifetime_body = false
+    while at < end {
+        if words[at] == 7 {
+            let label = words[at + 1]
+            if label < low { low = label }
+            if label > high { high = label }
+        } else if words[at] == 10 and words[at + 1] != 0 and words[at + 1] <= state[PARSER_FUNCTION_COUNT] {
+            let lifetime = package_affine_opaque_lifetime_call(state, id, words[at + 1])
+            opaque_lifetime_body = opaque_lifetime_body or lifetime
+            foreign_body = foreign_body or lifetime
+                or package_affine_foreign_call_touch(state, words[at + 1] - 1, state[signature + 7])
+        };
+        at = at + 4
+    }
+    let slots = if low > high { 0 } else { high - low + 1 }
+    if slots > PACKAGE_AFFINE_PLAN_WORDS { return 0 }
+    let mutable labels = match workspace_words(slots) {
+        Success(values) => values, Error(_) => { return 0 },
+    }
+    defer release_storage(labels)
+    at = body
+    while at < end {
+        if words[at] == 7 { labels[words[at + 1] - low] = at }
+        at = at + 4
+    }
+    let mutable loop = package_affine_next_loop(state, words, body, end)
+    if loop.metadata == FILE_FAILURE { return 0 }
+    let has_loops = loop.metadata != 0
+    if inline_result != 0 and has_loops { return 0 }
+    let native_record_write = package_affine_has_mutable_record_slice(state, signature)
+    let typed_record_loop = record_owner and has_loops
+    let loop_bytes = typed_record_loop and package_affine_byte_owner_count(state, signature) == 1
+    let storage_effects = state[proof_function_row(state, id) + PROOF_STORAGE_EFFECTS]
+    let releases_entries = allocating and storage_effects == PROOF_STORAGE_RELEASES
+    if typed_record_loop and (state[signature + 5] != 0 and releases_entries == false
+            or package_affine_storage_parameters(state, signature) != (if loop_bytes { 2 } else { 1 })
+            or package_affine_single_record_parameter(state, signature) == 0)
+        or native_record_write and (owners or has_storage or region_result or state[signature + 5] != 0
+                or package_affine_exclusive_slice_count(state, signature) != 1) { return 0 }
+    if owners and has_loops {
+        let mutable parameter: UnsignedWord = 0
+        while parameter < state[signature + 1] {
+            if package_affine_opaque_cells(state, state[signature + 8 + parameter], state[signature + 7]) != 0 { return 0 }
+            parameter = parameter + 1
+        }
+    }
+    at = body
+    let mutable target = first
+    let mutable storage_end: UnsignedWord = 0
+    while at < end {
+        let op = if at < storage_end { 7 } else { words[at] }
+        let value = words[at + 1]
+        let mutable operand = value
+        let mutable operation = op
+        let mutable record_width: UnsignedWord = 0
+        if allocating and releases_entries == false and (op == 18 or op == INDEXED_STORE_GUARD
+                and package_affine_scoped_owner_product(state, signature) == false) { return 0 }
+        if op == 8 or op == 9 or op == 14 {
+            if value < low or value - low >= labels.len { return 0 }
+            let label = labels[value - low]
+            if label <= at and (at != loop.back or label != loop.head) { return 0 }
+            operand = first + label - body
+            if at == loop.guard {
+                operation = PACKAGE_AFFINE_LOOP_GUARD
+            } else if op != 8 and at > body and words[at - 4] == 15 {
+                operation = if op == 9 { PACKAGE_AFFINE_AND_BRANCH } else { PACKAGE_AFFINE_OR_BRANCH }
+            }
+        } else if op == 2 {
+            if value != result_width { return 0 }
+            operand = returned
+        } else if op == 13 {
+            if value != 0 or words[at + 2] != 0 or words[at + 3] != 0 { return 0 }
+        } else if op == 3 {
+            let tag = words[at + 2]
+            if words[at + 3] != 0 or tag != 0 and signed_integer_type(tag) == false { return 0 }
+        } else if op >= 20 and op <= 22 {
+            if integer_type(value) == false { return 0 }
+        } else if op == 23 or op == 24 {
+            if portable_store_word(value) == false { return 0 }
+        } else if op == 16 or op == 25 {
+            operand = words[at + 2]
+            // Explicit initializers occupy separate stack cells but create one view.
+            // Repetition evaluates just one initializer for the same typed extent.
+            let large_byte_array = op == 25 and words[at + 3] == 8 and operand <= PACKAGE_AFFINE_LOCAL_BYTE_ARRAY_LIMIT
+                and package_affine_scoped_owner_product(state, signature)
+            if op == 25 and operand > PACKAGE_AFFINE_LOCAL_LIMIT and large_byte_array == false
+                or portable_store_word(words[at + 3]) == false { return 0 }
+        } else if op == RECORD_ARRAY_LITERAL or op == RECORD_ARRAY_REPEAT {
+            let ty = words[at + 3]
+            if words[at + 2] != 1 or native_record_type(ty) == false { return 0 }
+            let mutable lane: UnsignedWord = 0
+            while lane < record_storage_width(ty) {
+                if package_affine_scalar(package_affine_record_field_type(state, ty, lane, 0)) == false { return 0 }
+                lane = lane + 1
+            }
+            operand = ty
+        } else if op == INLINE_ARRAY_COPY {
+            if inline_result == 0 or at < body + 4
+                or words[at - 4] != 16 and words[at - 4] != 25
+                or words[at - 2] != array_length(state, inline_result) or words[at - 1] != 8
+                or words[at + 2] != inline_array_bytes(state, inline_result)
+                or words[at + 3] != result_width { return 0 }
+            operand = package_affine_local_slot(gaps, value, result_width, words[header + 2])
+            if operand == FILE_FAILURE { return 0 }
+            operation = PACKAGE_AFFINE_INLINE_OWNER_INIT
+        } else if op >= BITWISE_AND and op <= SHIFT_RIGHT {
+            if portable_store_word(value) == false or words[at + 2] != 0 or words[at + 3] != 0 { return 0 }
+        } else if op == RECORD_INDEX_LOAD or op == RECORD_INDEX_STORE {
+            if native_record_type(value) == false or words[at + 2] != 0 or words[at + 3] != 0 { return 0 }
+            if op == RECORD_INDEX_STORE and allocating and releases_entries == false
+                and package_affine_scoped_owner_product(state, signature) == false {
+                // Only the store in typed initialization writes a fresh allocation.
+                if value != fresh_record or loop.metadata == 0 or state[loop.metadata + 1] == 0
+                    or at <= loop.guard or loop.back - at < 20
+                    or package_affine_record_length_store(words, at + 16, loop.guard + 4) == false { return 0 }
+                let slot = package_affine_local_slot(gaps, words[at + 17] - 1, 3, words[header + 2])
+                if slot == FILE_FAILURE { return 0 }
+                record_width = slot + 1
+            } else if op == RECORD_INDEX_STORE and package_affine_scoped_owner_product(state, signature)
+                and end - at >= 20 and package_affine_record_length_store(words, at + 16, body) {
+                let slot = package_affine_local_slot(gaps, words[at + 17] - 1, 3, words[header + 2])
+                if slot == FILE_FAILURE { return 0 }
+                record_width = slot + 1
+            }
+        } else if op == 17 or op == 18 {
+            let tag = words[at + 3]
+            if portable_store_word(value) == false or words[at + 2] != 0
+                or tag != 0 and (op != 18 or value != 8 or tag != TRACK_STORED_BYTE) { return 0 }
+        } else if op == 19 or op == INDEXED_STORE_GUARD {
+            if value != 0 or words[at + 2] != 0 or words[at + 3] != 0 { return 0 }
+        } else if op == RECORD_SLICE_VIEW {
+            if native_record_type(value) == false or words[at + 2] != 0 or words[at + 3] != 0 { return 0 }
+        } else if op == 38 {
+            if portable_store_word(value) == false or words[at + 2] != 0 or words[at + 3] != 0 { return 0 }
+        } else if op == PROOF_BORROW_INSTRUCTION {
+            if at + 4 >= end or words[at + 4] != 27 or words[at + 2] > 1 { return 0 }
+            if words[at + 3] != 0 and package_affine_private_array(state, words[at + 3], state[signature + 7]) != value {
+                return 0
+            };
+            operation = 7
+        } else if op == 27 {
+            if at == body or words[at - 4] != PROOF_BORROW_INSTRUCTION { return 0 }
+            let array = words[at - 3]
+            if array_type(array) {
+                if end - at < 8 or words[at + 4] != 3 or words[at + 6] != 0 or words[at + 7] != 0
+                    or words[at + 5] != array_length(state, array) { return 0 }
+                if words[at + 2] == 0 {
+                    if inline_result == 0 or array != inline_result or words[at - 1] != state[signature + 2]
+                        or words[at + 3] + 1 != result_width { return 0 }
+                    operand = package_affine_local_slot(gaps, value, result_width, words[header + 2])
+                    if operand == FILE_FAILURE { return 0 }
+                    operation = PACKAGE_AFFINE_INLINE_OWNER_VIEW
+                } else {
+                    if words[at + 2] != 1 or package_affine_inline_field_matches(state, id, value, array, words[at + 3], words[at - 2] != 0) == false {
+                        return 0
+                    }
+                    operand = value + 1
+                    operation = PACKAGE_AFFINE_INLINE_VIEW
+                }
+            } else if package_affine_foreign_owner(state, array, state[signature + 7]) and words[at + 2] == 0 {
+                let locals = words[header + 2]
+                let offset = words[at + 3]
+                if value > locals or offset > locals - value { return 0 }
+                operand = package_affine_local_slot(gaps, value + offset, value_words(array), locals)
+                if operand == FILE_FAILURE { return 0 }
+                record_width = array
+                operation = PACKAGE_AFFINE_BORROW_FOREIGN_FIELD
+            } else if words[at + 2] == 1 {
+                let reference = package_affine_parameter_at_slot(state, id, value)
+                let context = state[signature + 7]
+                let delegate = package_affine_delegated_loan(state, reference, context)
+                let member = package_affine_wrapper_loan_field(state, reference, words[at + 3], context)
+                if record_reference(reference) == false or (words[at - 2] != 0 and mutable_borrow(reference) == false)
+                    or package_affine_parameter_width(state, reference, context) == 0 { return 0 }
+                operand = package_affine_local_slot(gaps, value, 1, words[header + 2])
+                if operand == FILE_FAILURE { return 0 }
+                if member != 0 and member == array {
+                    operation = PACKAGE_AFFINE_PROJECT_FOREIGN_LOAN
+                    record_width = member
+                } else {
+                    if words[at + 3] != 0 or (referent_type(reference) != array and (delegate != array or words[at - 2] != 0)) { return 0 }
+                    operation = 4
+                };
+            } else {
+                if words[at + 2] != 0 or words[at + 3] != 0 { return 0 }
+                record_width = package_affine_record_width(state, words[at - 3])
+                operand = package_affine_local_slot(gaps, value, record_width, words[header + 2])
+                if operand == FILE_FAILURE { return 0 }
+                operation = PACKAGE_AFFINE_LOCAL_RECORD
+            }
+        } else if op == 28 or op == 29 {
+            if value >= MAX_AGGREGATE_WORDS or words[at + 2] != 0 or words[at + 3] != 0 { return 0 }
+        } else if op == 36 {
+            let source = words[at + 2]
+            if integer_type(value) == false or source != 0 and integer_type(source) == false or words[at + 3] != 0 { return 0 }
+        } else if op == NATIVE_NEGATE {
+            if signed_integer_type(value) == false { return 0 }
+        } else if op == NATIVE_REINTERPRET {
+            let source = words[at + 2]
+            if integer_type(value) == false or integer_type(source) == false
+                or integer_bits(value) != integer_bits(source) or words[at + 3] != 0 { return 0 }
+        } else if op == 10 {
+            let close_helper = value != 0 and has_loops == false and package_affine_closes_scoped_owner(state, signature)
+                and (package_affine_scoped_host_read_call(state, value - 1, state[signature + 7])
+                        or package_affine_mixed_owner_only(state, signature, value - 1)
+                        or package_affine_foreign_closer(state, state[signature + 7], value) != 0)
+            if stable != 0 or record_owner and close_helper == false and (package_affine_owner_product(state, signature) == false
+                    or has_loops and (value == 0 or state[function_record(value - 1) + 5] >= 8)) { return 0 }
+            operation = PACKAGE_AFFINE_CALL
+        } else if op == 37 {
+            // These SQLite adapters use scalar handles and immutable byte
+            // views. Their results supply no facts about the Truss owner.
+            let cleanup = (value == HOST_SQLITE_FINALIZE or value == HOST_SQLITE_CLOSE)
+                and has_loops == false and package_affine_closes_scoped_owner(state, signature)
+            let sqlite_lifecycle = value == HOST_SQLITE_OPEN_MEMORY or value == HOST_SQLITE_PREPARE_ONE
+                or value == HOST_SQLITE_FINALIZE or value == HOST_SQLITE_CLOSE or value == HOST_SQLITE_STEP
+                or value == HOST_SQLITE_PARAMETER_COUNT or value == HOST_SQLITE_BIND_NULL or value == HOST_SQLITE_BIND_INTEGER
+                or value == HOST_SQLITE_BIND_TEXT or value == HOST_SQLITE_BIND_BLOB or value == HOST_SQLITE_AUTOCOMMIT
+            let preserving = sqlite_lifecycle and has_loops == false and storage_effects == 0
+                and package_affine_scoped_owner_product(state, signature)
+            let sqlite_constructor = value == HOST_SQLITE_OPEN_MEMORY or value == HOST_SQLITE_OPEN_FILE
+                or value == HOST_SQLITE_CLOSE
+            if opaque_constructor and (sqlite_constructor == false or has_loops) { return 0 }
+            if (record_owner and cleanup == false and preserving == false) or native_record_write { return 0 }
+            if stable != 0 {
+                let read_at = value == HOST_FILE_READ_AT or value == HOST_LINUX_STABLE_READ_AT
+                if value == HOST_REGULAR_FILE_LENGTH or read_at {
+                    let width = if value == HOST_REGULAR_FILE_LENGTH { 8 } else { 20 }
+                    // Select the typed projection of the original bound borrow,
+                    // followed, for pread, by a formal output and local offset.
+                    if at - body < width { return 0 }
+                    let descriptor = at - width
+                    if words[descriptor] != 4 or words[descriptor + 1] != stable - 1
+                        or words[descriptor + 4] != 28 or words[descriptor + 5] != 0 { return 0 }
+                    if read_at {
+                        let output = words[at - 11]
+                        let ty = package_affine_parameter_at_slot(state, id, output)
+                        if words[at - 12] != 4 or words[at - 8] != 4 or words[at - 7] != output + 1
+                            or words[at - 4] != 4 or mutable_borrow(ty) == false
+                            or package_affine_slice_element(state, ty) != 8 { return 0 }
+                    }
+                } else if value != HOST_ERRNO_VALUE { return 0 }
+            }
+            let abi = native_host_signature(value)
+            if package_proof_host_adapter(value) == false or words[at + 2] != host_register_count(&abi)
+                or words[at + 3] != host_value_words(abi.result) { return 0 }
+            if (owners or has_loops) and (value == HOST_MEMORY_MAP or value == HOST_MEMORY_UNMAP) { return 0 }
+        } else if owned_marker(op) {
+            let scoped_owner = package_affine_scoped_owner_product(state, signature)
+            let popped = if scalar_storage == 0 and record_storage == 0 and record_pair == false and scoped_owner == false { 0 }
+                else { package_affine_storage_pop_element(words, at, end) }
+            let initialized = if scalar_storage == 0 and (byte_storage or loop_bytes) == false { 0 }
+                else { package_affine_storage_initialize_element(words, at, end) }
+            if initialized != 0 and (initialized == scalar_storage or initialized == 8 and (byte_storage or loop_bytes)) {
+                operand = package_affine_local_slot(gaps, value, 3, words[header + 2])
+                let scratch = package_affine_local_slot(gaps, words[at - 3], 1, words[header + 2])
+                if operand == FILE_FAILURE or scratch == FILE_FAILURE { return 0 }
+                operation = PACKAGE_AFFINE_STORAGE_INITIALIZE
+                record_width = scratch
+                storage_end = at + PACKAGE_AFFINE_STORAGE_INITIALIZE_WORDS
+            } else if popped != 0 and (popped == scalar_storage or popped == record_storage or (record_pair or scoped_owner) and aggregate_type(popped)) {
+                operand = package_affine_local_slot(gaps, value, 3, words[header + 2])
+                if operand == FILE_FAILURE { return 0 }
+                operation = PACKAGE_AFFINE_STORAGE_POP
+                record_width = popped
+                let width = if aggregate_type(popped) { record_storage_width(popped) } else { 1 }
+                storage_end = at + PACKAGE_AFFINE_STORAGE_POP_WORDS + 4 * width
+            } else if has_storage and words[at + 3] == 3 + OWNED_RELEASE_REQUIRED {
+                if package_affine_local_slot(gaps, value, 3, words[header + 2]) == FILE_FAILURE { return 0 }
+                operation = 7
+            } else if inline_result != 0 and words[at + 3] == result_width {
+                if package_affine_local_slot(gaps, value, result_width, words[header + 2]) == FILE_FAILURE { return 0 }
+                operation = 7
+            } else if owners or foreign_body or package_affine_owner_product(state, signature)
+                or package_affine_wrapper_signature(state, signature)
+                or package_affine_closes_scoped_owner(state, signature)
+                or byte_storage and package_affine_moving_lane(state, state[signature + 2]) != FILE_FAILURE {
+                // The typed ownership pass checked these moves. Replay tracks
+                // the corresponding owner and scalar values through the cells.
+                let flags = words[at + 3]
+                let width = flags modulo OWNED_RELEASE_REQUIRED
+                if flags >= 2 * OWNED_RELEASE_REQUIRED or width == 0 or value >= words[header + 2]
+                    or width > words[header + 2] - value { return 0 }
+                operation = 7
+            } else {
+                operand = package_affine_local_slot(gaps, value, 2, words[header + 2])
+                if operand == FILE_FAILURE or words[at + 3] != 2 + OWNED_RELEASE_REQUIRED or has_loops { return 0 }
+                operation = PACKAGE_AFFINE_REGION_MARKER
+            };
+        } else if op == PROOF_STORAGE_INSTRUCTION {
+            let metadata = words[at + 3]
+            if metadata != 0 {
+                let kind = metadata modulo 4
+                let width = metadata - kind
+                if allocating {
+                    let ty = words[at + 2]
+                    let before_loop = kind == PROOF_STORAGE_ALLOCATE and at < loop.marker
+                        and package_affine_storage_parameters(state, signature) == 0 and storage_type(ty)
+                        and (portable_store_word(storage_element(ty)) and storage_element(ty) != 8
+                                or fresh_record != 0 and storage_element(ty) == fresh_record and state[loop.metadata + 1] != 0)
+                    if has_loops and (releases_entries == false or kind != PROOF_STORAGE_RELEASE) and before_loop == false
+                        or width == 0 or width > end - at - 4
+                        or package_affine_supported_storage(state, ty) == false { return 0 }
+                    if kind == PROOF_STORAGE_ALLOCATE {
+                        operation = PACKAGE_AFFINE_ALLOCATE_OWNER
+                        operand = ty
+                    } else if kind == PROOF_STORAGE_RELEASE {
+                        operation = PACKAGE_AFFINE_RELEASE_OWNER
+                        operand = package_affine_local_slot(gaps, value, 3, words[header + 2])
+                        if operand == FILE_FAILURE { return 0 }
+                        record_width = ty
+                    } else { return 0 };
+                    storage_end = at + 4 + width
+                } else { operation = 7 }
+            } else if has_storage and package_affine_supported_storage(state, words[at + 2]) {
+                if words[at + 3] != 0 or package_affine_local_slot(gaps, value, 3, words[header + 2]) == FILE_FAILURE { return 0 }
+                operation = 7
+            } else if (opaque_lifetime_body or package_affine_wrapper_signature(state, signature))
+                and storage_type(words[at + 2]) and at >= body + 4
+                and words[at - 4] == OWNED_INIT_INSTRUCTION and words[at - 3] == value
+                and words[at - 1] == 3 + OWNED_RELEASE_REQUIRED {
+                operand = package_affine_local_slot(gaps, value, 3, words[header + 2])
+                if operand == FILE_FAILURE { return 0 }
+                operation = PACKAGE_AFFINE_FOREIGN_STORAGE_MARK
+            } else {
+                operand = package_affine_local_slot(gaps, value, 2, words[header + 2])
+                if operand == FILE_FAILURE or words[at + 2] != BYTE_REGION_TYPE
+                    or words[at + 3] != 0 or has_loops or owners { return 0 }
+                operation = PACKAGE_AFFINE_REGION_MARKER
+            };
+        } else if op == PROOF_LOOP_INSTRUCTION {
+            if at != loop.marker { return 0 }
+            operation = 8
+        } else if op == PROOF_ASSERT_INSTRUCTION {
+            if value == 0 { return 0 }
+            if loop.marker != 0 and at > loop.marker and at <= loop.back {
+                let kind = state[proof_node_row(state, value)]
+                if kind == PROOF_CAPTURE_BYTES or kind == PROOF_CAPTURE_ALIAS or kind == PROOF_ARBITRARY_BYTES
+                    or kind == PROOF_PROJECT_BYTES { return 0 }
+            }
+        } else if op == PROOF_CALL_SITE_INSTRUCTION {
+            if at + 4 >= end or words[at + 4] != 10
+                or words[at + 3] != 0 and loop.marker != 0 and at > loop.marker and at <= loop.back { return 0 }
+            operation = 7
+        } else if op == 4 or op == 5 {
+            operand = package_affine_local_slot(gaps, value, 1, words[header + 2])
+            if operand == FILE_FAILURE { return 0 }
+        } else if op != 6 and op != 7 and op != 15 and (op < 30 or op > 35) {
+            return 0
+        };
+        let next = package_affine_instruction(plan, target, operation, operand)
+        if next == 0 { return 0 }
+        if op == 2 {
+            plan[target + 2] = result_width
+            if inline_result != 0 { plan[target + 3] = PACKAGE_AFFINE_INLINE_OWNER_RETURN }
+            else if region_result { plan[target + 3] = 1 }
+            else if package_affine_supported_storage(state, state[signature + 2]) { plan[target + 3] = 2 }
+            else if package_affine_storage_tagged_result(state, state[signature + 2]) { plan[target + 3] = 3 }
+            else if foreign_result or package_affine_owner_product(state, signature)
+                or state[signature + 2] != 1 and package_affine_wrapper_signature(state, signature) {
+                plan[target + 3] = PACKAGE_AFFINE_OWNER_PRODUCT
+            }
+            else {
+                let owner = package_affine_moving_lane(state, state[signature + 2])
+                if owner != FILE_FAILURE { plan[target + 3] = PACKAGE_AFFINE_MOVING_RETURN + owner }
+            }
+        }
+        if operation == PACKAGE_AFFINE_STORAGE_INITIALIZE or operation == PACKAGE_AFFINE_RELEASE_OWNER
+            or operation == PACKAGE_AFFINE_STORAGE_POP or operation == RECORD_INDEX_STORE {
+            plan[target + 2] = record_width
+        }
+        if operation == PACKAGE_AFFINE_STORAGE_INITIALIZE { plan[target + 3] = words[at - 2] }
+        if op == 3 or op == 36 or op == NATIVE_REINTERPRET { plan[target + 2] = words[at + 2] }
+        if op == 16 or op == 25 { plan[target + 2] = words[at + 3] }
+        if operation == PACKAGE_AFFINE_INLINE_OWNER_INIT {
+            plan[target + 2] = words[at + 2]
+            plan[target + 3] = result_width
+        }
+        if operation == PACKAGE_AFFINE_PROJECT_FOREIGN_LOAN {
+            plan[target + 2] = words[at + 3]
+            plan[target + 3] = PACKAGE_AFFINE_FOREIGN_LOAN * record_width + PACKAGE_AFFINE_RECORD_MUTABLE * words[at - 2]
+        }
+        if operation == PACKAGE_AFFINE_LOCAL_RECORD or operation == PACKAGE_AFFINE_BORROW_FOREIGN_FIELD {
+            plan[target + 2] = record_width
+            plan[target + 3] = words[at - 2]
+        }
+        if at == loop.back {
+            loop = package_affine_next_loop(state, words, at + 4, end)
+            if loop.metadata == FILE_FAILURE { return 0 }
+        }
+        target = next
+        at = at + 4
+    }
+    target
+}
+
+function package_affine_signature(state: &Slice<UnsignedWord>, id: UnsignedWord)
+    -> Bool effects { read(state) } {
+    package_affine_signature_mode(state, id, false)
+}
+
+function package_affine_signature_mode(state: &Slice<UnsignedWord>, id: UnsignedWord, permit_instance: Bool)
+    -> Bool effects { read(state) } {
+    let signature = function_record(id)
+    let obligation = proof_function_row(state, id)
+    let declared_effects = state[signature + 5]
+    if state[obligation + PROOF_COUNTED_OPERATION] != 0 and package_affine_count_target(state, id) == 0 { return false }
+    if declared_effects != 0 and declared_effects != 8 or declared_effects == 8 and state[obligation + 2] != 0
+        or state[signature + 6] != 0 or permit_instance == false and state[generic_instance_row(state, id)] != 0
+        or state[obligation + 5] == 0
+        or package_affine_result_width(state, id) == FILE_FAILURE
+        or state[signature + FUNCTION_BORROW_PARAMETER] != 0 { return false }
+    let storage = package_affine_storage_parameters(state, signature)
+    if package_affine_has_record_owner(state, signature) and (package_affine_writes(state, id)
+            or declared_effects >= 8 and package_affine_owner_product(state, signature) == false
+            and package_affine_closes_scoped_owner(state, signature) == false
+            and (permit_instance == false or package_affine_record_move_shape(state, id).input == 0)) { return false }
+    let returned = state[signature + 2]
+    let legacy = storage < 2 and (storage == 0 or package_affine_has_byte_owner(state, signature)
+            or package_affine_has_record_owner(state, signature) or package_affine_scalar_storage(state, signature) != 0)
+        and ((package_affine_supported_storage(state, returned) or package_affine_storage_tagged_result(state, returned)) == false or storage == 1)
+    let product = package_affine_owner_product(state, signature) and package_affine_record_owner_count(state, signature) == 1
+        and package_affine_byte_owner_count(state, signature) <= 1 and package_affine_writes(state, id) == false
+    let supported_owner = legacy or product or package_affine_allocating_owner_product(state, signature)
+        or package_affine_exact_owner_pair(state, signature)
+    let moved = package_affine_moving_lane(state, returned)
+    if moved != FILE_FAILURE and package_affine_moving_input(state, signature) == FILE_FAILURE { return false }
+    supported_owner and package_affine_parameter_cells(state, id) != FILE_FAILURE and package_affine_parameter_slots(state, id) != FILE_FAILURE
+}
+
+// The typed field projection stores the result's cells in a temporary,
+// reloads one scalar cell and returns it directly.
+function package_affine_terminal_projection(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>,
+    id: UnsignedWord, callee: UnsignedWord, call: UnsignedWord, end: UnsignedWord)
+    -> Bool effects { read(state), read(words) } {
+    let result = state[function_record(id) + 2]
+    let called = function_record(callee)
+    let ty = state[called + 2]
+    if state[proof_function_row(state, id) + 1] != 0 or package_affine_scalar(result) == false
+        or aggregate_type(ty) == false or enum_type(state, ty) { return false }
+    let width = package_affine_value_record_width(state, ty, state[called + 7])
+    let first = call + 4
+    if width == 0 or width == FILE_FAILURE or end - first != 4 * (width + 2) { return false }
+    let highest = words[first + 1]
+    if highest + 1 < width { return false }
+    let floor = highest + 1 - width
+    let mutable i: UnsignedWord = 0
+    while i < width {
+        let store = first + 4 * i
+        if words[store] != 5 or words[store + 1] != highest - i { return false }
+        i = i + 1
+    }
+    let load = first + 4 * width
+    let slot = words[load + 1]
+    words[load] == 4 and slot >= floor and slot <= highest and words[load + 4] == 2 and words[load + 5] == 1
+        and package_affine_value_field_type(state, ty, slot - floor) == result
+}
+
+function package_affine_plan(state: &Slice<UnsignedWord>, words: &Slice<UnsignedWord>, id: UnsignedWord,
+    plan: &mutable Slice<UnsignedWord>, transfers: &Slice<UnsignedWord>) -> PackageAffinePlan
+    effects { host_io, read(state), read(words), read(plan), write(plan), read(transfers) } {
+    let invalid = PackageAffinePlan { entry_cells: 0, entry_slots: 0, symbols: 0, extent: 0 }
+    if package_affine_signature(state, id) == false { return invalid }
+    let signature = function_record(id)
+    let obligation = proof_function_row(state, id)
+    let parameters = package_affine_parameter_cells(state, id)
+    let slots = package_affine_parameter_slots(state, id)
+    let header = state[obligation + 4]
+    let end = state[obligation + 7]
+    if header > words.len or end > words.len or end <= header or end - header < 8
+        or (end - header) modulo 4 != 0 or words[header] != 1 { return invalid }
+    let mutable loop = package_affine_next_loop(state, words, header + 4, end)
+    let has_loops = loop.metadata != 0
+    if loop.metadata == FILE_FAILURE { return invalid }
+    let mutable gaps: [UnsignedWord; PACKAGE_AFFINE_LOCAL_GAP_WORDS] = [0; PACKAGE_AFFINE_LOCAL_GAP_WORDS]
+    let mutable gap_count = package_affine_local_gaps(words, header + 4, end, words[header + 2],
+        PACKAGE_AFFINE_LOCAL_LIMIT, &mutable gaps)
+    if gap_count == FILE_FAILURE and has_loops == false {
+        let capacity = if package_affine_wrapper_signature(state, signature)
+            or package_affine_scoped_owner_product(state, signature) { PACKAGE_AFFINE_NATIVE_LOCALS }
+        else { PACKAGE_AFFINE_STANDARD_NATIVE_LOCALS }
+        gap_count = package_affine_local_gaps(words, header + 4, end, words[header + 2], capacity, &mutable gaps)
+    }
+    if gap_count == FILE_FAILURE or gap_count != 0 and gaps[0] < slots { return invalid }
+    let scope = PackageAffineGhost { id: id, slots: slots, current: false, snapshot: false, bound: false, projected: false }
+    let mutable used = package_affine_tagged_entry_plan(state, plan, id)
+    if used == FILE_FAILURE { return invalid }
+    let word_frame = package_affine_word_frame_slot(state, id)
+    if word_frame != 0 {
+        used = package_affine_instruction(plan, used, PACKAGE_AFFINE_WORD_FRAME_MARK, word_frame)
+        if used == 0 { return invalid }
+    };
+    if state[obligation + PROOF_ERASED_ARGUMENT] != 0 {
+        used = package_affine_capture_entry_plan(state, plan, &scope, state[obligation + PROOF_ERASED_ARGUMENT], used)
+        if used == 0 { return invalid }
+    };
+    if state[obligation] != 0 {
+        let heap = PackageAffineHeapClause { formula: state[obligation], first: used, action: PACKAGE_AFFINE_REQUIRES, depth: 0, paired: false }
+        used = package_affine_heap_ghost(state, plan, &scope, &heap)
+        if used == 0 { return invalid }
+        used = package_affine_instruction(plan, used, PACKAGE_AFFINE_REQUIRES, 0)
+        if used == 0 { return invalid }
+    }
+    let body_start = used
+    used = package_affine_body(state, words, plan, header, end, body_start, id, &gaps[0..gap_count])
+    if used == 0 { return invalid }
+    let body_end = used
+    used = package_affine_capture_result_plan(state, plan, &scope, state[obligation + PROOF_ERASED_RESULT], used, false)
+    if used == 0 { return invalid }
+    if state[obligation + 1] != 0 {
+        let heap = PackageAffineHeapClause { formula: state[obligation + 1], first: used, action: PACKAGE_AFFINE_ENSURES, depth: 0, paired: false }
+        used = package_affine_heap_ghost(state, plan, &scope, &heap)
+        if used == 0 { return invalid }
+    } else {
+        used = package_affine_instruction(plan, used, 3, 1)
+        if used == 0 { return invalid }
+    }
+    used = package_affine_instruction(plan, used, PACKAGE_AFFINE_ENSURES, 0)
+    if used == 0 { return invalid }
+    let mutable site = body_start
+    while site < body_end {
+        if plan[site] == PACKAGE_AFFINE_CALL {
+            let target = plan[site + 1]
+            let destination = package_affine_storage_transfer_role(transfers, target)
+            if destination == 0 and package_proof_call_edge(state, state[signature + 7], target) == false { return invalid }
+            let callee = target - 1
+            let arity = package_affine_parameter_slots(state, callee)
+            let raw = header + 4 + site - body_start
+            let closed = if destination == 0 { package_affine_foreign_closer(state, state[signature + 7], target) } else { 0 }
+            if closed != 0 {
+                let declared = function_record(callee)
+                if words[raw + 2] != value_words(closed) or words[raw + 3] != 0
+                    or call_effects_allowed(state[signature + 5], state[declared + 5]) == false
+                    or state[obligation + 2] != 0 and state[proof_function_row(state, callee) + 2] == 0 { return invalid }
+                plan[site] = PACKAGE_AFFINE_RETIRE_FOREIGN_OWNER
+                plan[site + 1] = closed
+            } else if destination == PACKAGE_AFFINE_TRANSFER_RESERVE {
+                if words[raw + 2] != 5 or words[raw + 3] != 5 { return invalid }
+                plan[site] = PACKAGE_AFFINE_GENERIC_RESERVE
+                plan[site + 1] = storage_element(state[function_record(callee) + 8])
+                plan[site + 2] = 0
+                plan[site + 3] = 0
+            } else if destination != 0 {
+                let ty = state[function_record(callee) + 2]
+                if package_affine_allocating_owner_product(state, signature) == false or words[raw + 2] != 6 or words[raw + 3] != 3
+                    or package_affine_supported_storage(state, ty) == false { return invalid }
+                plan[site] = PACKAGE_AFFINE_TRANSFER_OWNER
+                plan[site + 1] = ty
+                plan[site + 2] = destination
+            } else {
+                let called = function_record(callee)
+                let opaque_lifetime = package_affine_opaque_lifetime_call(state, id, target)
+                let owner_call = if opaque_lifetime { 0 } else { package_affine_owner_call_mode(state, callee) }
+                let owner_pack = package_affine_owner_pack_shape(state, words, callee)
+                let append = package_affine_record_append_shape(state, callee)
+                let lifetime_scope = package_affine_allocating_owner_product(state, signature)
+                let scoped_owner = package_affine_scoped_owner_product(state, signature)
+                // A constructor can also lend a freshly acquired foreign resource
+                // to a checked helper before returning it with separate storage.
+                let mixed = package_affine_mixed_owner_call(state, signature, callee)
+                let isolated_owner_call = (scoped_owner or package_affine_closes_scoped_owner(state, signature)
+                        or lifetime_scope and package_affine_constructor_signature(state, signature))
+                    and mixed.valid and (mixed.local_bytes == 0 or scoped_owner)
+                    or lifetime_scope and package_affine_foreign_constructor_call(state, callee, state[signature + 7])
+                let local_bytes = if scoped_owner and mixed.valid { mixed.local_bytes } else { 0 }
+                let host_read = (scoped_owner or lifetime_scope
+                        and (package_affine_constructor_signature(state, signature)
+                                or package_affine_closes_scoped_owner(state, signature)))
+                    and package_affine_scoped_host_read_call(state, callee, state[signature + 7])
+                let record_move = package_affine_record_move_shape(state, callee)
+                let scoped_write = scoped_owner and state[called + 2] == 1
+                    and package_affine_native_record_call_write(state, called) != 0
+                let truncate = if scoped_owner { package_affine_record_truncate_type(state, callee) } else { 0 }
+                let host_word_loan = if scoped_owner and state[obligation + PROOF_STORAGE_EFFECTS] == 0 {
+                    package_affine_scoped_host_word_write_slot(state, callee, state[signature + 7])
+                } else { 0 }
+                let word_loan = if host_word_loan != 0 { host_word_loan }
+                    else if package_affine_owner_product(state, signature)
+                    and (state[called + 2] == 1 or package_affine_scalar(state[called + 2])) {
+                        package_affine_word_frame_slot(state, callee)
+                    } else { 0 }
+                let releases_entries = lifetime_scope and state[obligation + PROOF_STORAGE_EFFECTS] == PROOF_STORAGE_RELEASES
+                let scalar_append = if lifetime_scope { package_affine_scalar_append_shape(state, words, callee) }
+                    else { PackageAffineScalarAppend { input: 0, ty: 0, appended: 0, flags: 0 } }
+                let append_context = if scoped_owner { state[signature + 7] } else { 0 }
+                let scoped_append = package_affine_scoped_record_append_shape(state, callee, append_context)
+                let scoped_pair = package_affine_scoped_record_pair(state, callee, append_context)
+                if lifetime_scope and releases_entries == false and owner_call == 0 and owner_pack == false
+                    and append.word_input == 0 and scalar_append.input == 0
+                    and scoped_write == false and truncate == 0 and scoped_append.row_input == 0 and scoped_pair == false
+                    and (scoped_owner == false or record_move.input == 0)
+                    and word_loan == 0 and package_affine_owner_free_call(state, signature, called) == false
+                    and host_read == false and isolated_owner_call == false
+                    and package_affine_readonly_scalar_call(state, callee) == false { return invalid }
+                if owner_call != 0 and (lifetime_scope == false or releases_entries) { return invalid }
+                if releases_entries and host_read == false and isolated_owner_call == false and (state[called + 5] != 0
+                        or package_affine_owner_free_call(state, signature, called) == false
+                        and package_affine_readonly_scalar_call(state, callee) == false
+                        and package_affine_byte_view_write_call(state, callee) == false
+                        and (package_affine_moving_scalar(state[called + 2]) == false
+                                or package_affine_moving_input(state, called) == FILE_FAILURE
+                                or package_affine_writes(state, callee))) { return invalid }
+                if opaque_lifetime == false and package_affine_signature_mode(state, callee, true) == false
+                    or call_effects_allowed(state[signature + 5], state[function_record(callee) + 5]) == false
+                    or state[obligation + 2] != 0 and state[proof_function_row(state, callee) + 2] == 0
+                    or words[raw + 2] != arity or words[raw + 3] != package_affine_result_width(state, callee) { return invalid }
+                plan[site + 1] = used
+                plan[site + 2] = arity
+                plan[site + 3] = if target == package_affine_count_target(state, id) { 1 } else { 0 }
+                let route = if raw >= header + 8 and words[raw - 4] == PROOF_CALL_SITE_INSTRUCTION {
+                    words[raw - 1]
+                } else { 0 }
+                let callee_obligation = proof_function_row(state, callee)
+                if package_affine_owner_product(state, signature) and (route != 0
+                        or state[callee_obligation + PROOF_ERASED_ARGUMENT] != 0
+                        or state[callee_obligation + PROOF_ERASED_RESULT] != 0) { return invalid }
+                let record_input = package_affine_record_call_input(state, callee)
+                let point = if package_affine_exact_record_owner(state, signature) {
+                    package_affine_record_point_shape(state, callee)
+                } else { PackageAffineRecordPointCall { view: 0, element: 0, index: 0, fields: [0; MAX_RECORD_SEQUENCE_WORDS] } }
+                let fresh_record_write = scoped_write and state[signature + 5] == 8
+                    and package_affine_record_owner_count(state, signature) == 2
+                    and package_affine_exact_owner_pair(state, signature)
+                let call_context = PackageAffineCallContext { paired: false, word_scope: word_frame != 0,
+                    word_owner: package_affine_owned_word_scope(state, id),
+                    word_loan: word_loan, local_bytes: local_bytes, scoped_write: scoped_write, fresh_record_write: fresh_record_write,
+                    caller: state[signature + 7], opaque_lifetime: opaque_lifetime }
+                if owner_pack {
+                    used = package_affine_owner_pack_contract(state, words, plan, callee, used)
+                } else if truncate != 0 {
+                    if arity != 3 or words[raw + 3] != 3 { return invalid }
+                    plan[site] = PACKAGE_AFFINE_RECORD_TRUNCATE
+                    plan[site + 1] = truncate
+                    plan[site + 2] = 0
+                    plan[site + 3] = 0
+                } else if scoped_write {
+                    used = package_affine_call_contract_with_erased(state, plan, callee, used, route, true, false, &call_context)
+                } else if point.view != 0 {
+                    used = package_affine_record_point_contract(state, plan, callee, used, &point)
+                } else if owner_call != 0 {
+                    used = package_affine_call_contract_with_erased(state, plan, callee, used, route, true,
+                        package_affine_exact_record_owner(state, signature), &call_context)
+                } else if lifetime_scope and scalar_append.input != 0 {
+                    used = package_affine_scalar_append_contract(state, plan, callee, used, &scalar_append)
+                } else if scoped_pair {
+                    if arity != 6 or route != 0 { return invalid }
+                    used = package_affine_scoped_pair_contract(state, plan, callee, used)
+                } else if scoped_append.row_input != 0 {
+                    used = package_affine_scoped_record_append_contract(state, plan, callee, used, &scoped_append)
+                } else if package_affine_owner_product(state, signature) and append.row_input != 0 {
+                    let summary = package_affine_record_append_contract(state, plan, callee, used, &append,
+                        package_affine_exact_record_owner(state, signature))
+                    if summary != 0 { used = summary }
+                    else if package_affine_forward_candidate(state, callee) {
+                        used = package_affine_forward_contract(state, plan, callee, used)
+                    } else { return invalid }
+                } else if package_affine_owner_product(state, signature) and record_move.input != 0
+                    and (record_input == 0 or state[function_record(callee) + 5] >= 8) {
+                    used = package_affine_record_move_contract(state, plan, callee, used, &record_move,
+                        package_affine_exact_record_owner(state, signature))
+                } else if package_affine_owner_product(state, signature) and record_input != 0 {
+                    used = package_affine_record_call_contract(state, plan, callee, used, record_input)
+                } else if package_affine_owner_product(state, signature) and package_affine_forward_candidate(state, callee) {
+                    used = package_affine_forward_contract(state, plan, callee, used)
+                } else {
+                    if package_affine_owner_product(state, signature) and package_affine_owner_free_call(state, signature, called) == false
+                        and host_read == false and isolated_owner_call == false
+                        and package_affine_readonly_scalar_call(state, callee) == false
+                        and package_affine_byte_view_write_call(state, callee) == false and word_loan == 0
+                        and (package_affine_moving_call_lane(state, state[called + 2]) == FILE_FAILURE
+                                or package_affine_moving_input(state, called) == FILE_FAILURE
+                                or package_affine_writes(state, callee)) { return invalid }
+                    // This projection has no model of the opaque provider's fields.
+                    let use_guarantee = opaque_lifetime == false
+                        and (route != 0 or package_affine_terminal_projection(state, words, id, callee, raw, end) == false)
+                    used = package_affine_call_contract_with_erased(state, plan, callee, used, route, use_guarantee,
+                        package_affine_exact_record_owner(state, signature), &call_context)
+                };
+                if used == 0 { return invalid }
+            }
+        } else if plan[site] == PROOF_ASSERT_INSTRUCTION {
+            let clause = plan[site + 1]
+            let assertion_scope = PackageAffineGhost { id: id, slots: words[header + 2], current: true, snapshot: false, bound: false, projected: false }
+            plan[site] = 8
+            plan[site + 1] = used
+            let test = package_affine_assertion(state, plan, clause, used, &assertion_scope)
+            if test == 0 or package_affine_remap_locals(plan, &gaps[0..gap_count], used, test, words[header + 2]) == false {
+                return invalid
+            }
+            // Refute the false branch and retain the established premise on
+            // the true branch, just as when checking a callee requirement.
+            let required = package_affine_instruction(plan, test, PACKAGE_AFFINE_CALL_PRE, 0)
+            if required == 0 { return invalid }
+            used = package_affine_instruction(plan, required, 8, site + 4)
+            if used == 0 { return invalid }
+        } else if plan[site] == 37 and state[signature + 5] != 8 { return invalid };
+        site = site + 4
+    }
+    let loop_context = PackageAffineLoopContext { id: id, header: header, body: body_start }
+    while loop.metadata != 0 {
+        if loop.metadata == FILE_FAILURE { return invalid }
+        let start = used
+        used = package_affine_loop_plan(state, words, plan, &loop, &loop_context, start, &gaps[0..gap_count])
+        if used == 0 or package_affine_remap_locals(plan, &gaps[0..gap_count], start, used, words[header + 2]) == false {
+            return invalid
+        }
+        loop = package_affine_next_loop(state, words, loop.back + 4, end)
+    }
+    site = 0
+    let mutable fresh: UnsignedWord = 0
+    while site < used {
+        let op = plan[site]
+        if op == 17 or native_bit_operation(op) or op == PACKAGE_AFFINE_LOOP_HAVOC or op == PACKAGE_AFFINE_CALL_FIELD
+            or op == PACKAGE_AFFINE_STORAGE_POP or op == PACKAGE_AFFINE_STORAGE_HAVOC
+            or op == PACKAGE_AFFINE_CALL_RECORD_HAVOC or op == PACKAGE_AFFINE_LOOP_RECORD_HAVOC
+            or op == PACKAGE_AFFINE_CALL_COUNT_HAVOC or op == PACKAGE_AFFINE_ABSTRACT_FIELD or op == PROOF_LOGIC_FORALL
+            or op == PACKAGE_AFFINE_PREFIX and plan[site + 3] / 4 != 0
+            or op == 37 and package_affine_scalar(native_host_signature(plan[site + 1]).result) {
+            fresh = fresh + 1
+        }
+        else if op == PACKAGE_AFFINE_HEAP_ASSUME or op == PACKAGE_AFFINE_HEAP_TRANSPORT {
+            fresh = fresh + (if plan[site + 1] >= PACKAGE_AFFINE_HEAP_SLOT_BASE { 10 } else { 2 })
+        }
+        else if op == PACKAGE_AFFINE_LEX_RANK { fresh = fresh + 4 }
+        else if op == PACKAGE_AFFINE_LEX_BOUND and plan[site + 2] != 0 { fresh = fresh + 4 }
+        else if op == PACKAGE_AFFINE_RECORD_TRANSPOSED { fresh = fresh + 2 * record_storage_width(plan[site + 1]) }
+        else if op == PACKAGE_AFFINE_RECORD_SUM and plan[site + 2] != 0 { fresh = fresh + 2 }
+        else if op == PACKAGE_AFFINE_LEX_WITNESS { fresh = fresh + 10 }
+        else if op == PACKAGE_AFFINE_RECORD_CALL_RESULT or op == PACKAGE_AFFINE_ALLOCATE_OWNER { fresh = fresh + 1 }
+        else if op == PACKAGE_AFFINE_SCOPED_RECORD_APPEND { fresh = fresh + MAX_RECORD_SEQUENCE_WORDS + 4 }
+        else if op == PACKAGE_AFFINE_RECORD_PAIR_RESULT { fresh = fresh + 5 }
+        else if op == PACKAGE_AFFINE_CALL_DONE and plan[site + 1] == PACKAGE_AFFINE_SCOPED_PAIR_LAYOUT_WORDS {
+            site = site + PACKAGE_AFFINE_SCOPED_PAIR_LAYOUT_WORDS
+        }
+        else if op == RECORD_INDEX_LOAD or op == PACKAGE_AFFINE_RECORD_CALL_FRAME { fresh = fresh + record_storage_width(plan[site + 1]) }
+        else if op == PACKAGE_AFFINE_CALL_OWNER_PRODUCT {
+            let next = package_affine_owner_call_end(&plan, site)
+            if next == 0 { return invalid }
+            fresh = fresh + plan[site + 5]
+            site = next - 4
+        }
+        else if op == PACKAGE_AFFINE_RECORD_APPEND_CALL {
+            let tags = plan[site + 7]
+            let cases = if tags == 0 { 1 } else { tags }
+            fresh = fresh + plan[site + 6] + record_storage_width(storage_element(plan[site + 4]))
+            site = site + 4 + cases * PACKAGE_AFFINE_MOVING_LAYOUT_WORDS
+        }
+        else if op == PACKAGE_AFFINE_CAPTURE_PROJECT or op == PACKAGE_AFFINE_CAPTURE_CALL_ENTER or op == PACKAGE_AFFINE_CAPTURE_CALL_OUT { fresh = fresh + 1 }
+        else if op == 23 or op == 24 or op == PACKAGE_AFFINE_CAPTURE_ENTRY { fresh = fresh + 2 }
+        else if op == PACKAGE_AFFINE_MOVING_CALL or op == PACKAGE_AFFINE_RECORD_MOVING_CALL {
+            let flags = plan[site + 2]
+            let tags = if op == PACKAGE_AFFINE_RECORD_MOVING_CALL { flags modulo PACKAGE_AFFINE_RECORD_MOVE_ALLOCATION } else { flags }
+            let cases = if tags == 0 { 1 } else { tags }
+            fresh = fresh + plan[site + 3] modulo PACKAGE_AFFINE_MOVING_LAYOUT_WORDS
+            site = site + cases * PACKAGE_AFFINE_MOVING_LAYOUT_WORDS
+        };
+        site = site + 4
+    }
+    if package_affine_owner_product(state, signature)
+        or state[signature + 2] != 1 and package_affine_wrapper_signature(state, signature)
+        or package_affine_foreign_result(state, state[signature + 2], state[signature + 7]) {
+        let descriptor = used
+        used = package_affine_owner_descriptor(state, plan, state[signature + 2], descriptor, state[signature + 7])
+        if used == 0 { return invalid }
+        site = body_start
+        while site < body_end {
+            if plan[site] == 2 and plan[site + 3] == PACKAGE_AFFINE_OWNER_PRODUCT {
+                plan[site + 3] = descriptor + PACKAGE_AFFINE_OWNER_PRODUCT
+            };
+            site = site + 4
+        }
+    };
+    let stable = package_affine_stable_slot(state, id)
+    if stable == FILE_FAILURE { return invalid }
+    let symbols = parameters + fresh + (if stable != 0 { 1 } else { 0 })
+    PackageAffinePlan { entry_cells: parameters, entry_slots: slots,
+        symbols: if symbols > PACKAGE_AFFINE_MAX_SYMBOLS { PACKAGE_AFFINE_MAX_SYMBOLS } else { symbols },
+        extent: used }
+}
+
+function package_affine_model_requirements(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    scope: &PackageAffineGhost, source: UnsignedWord, first: UnsignedWord, depth: UnsignedWord)
+    -> UnsignedWord effects { read(state), read(plan), write(plan), read(scope) } {
+    if source == 0 or source > state[PARSER_PROOF_NODE_COUNT] or depth >= PACKAGE_AFFINE_GHOST_DEPTH { return 0 }
+    let row = proof_node_row(state, source)
+    if state[row] == 40 or state[row] == PROOF_BYTES_AND {
+        let left = package_affine_model_requirements(state, plan, scope, state[row + 1], first, depth + 1)
+        if left == 0 { return 0 }
+        return package_affine_model_requirements(state, plan, scope, state[row + 2], left, depth + 1)
+    }
+    let modeled = if state[row] == PROOF_LOGIC_TERM_CLAIM and package_affine_owned_word_scope(state, scope.id) {
+        package_affine_model_plan(state, plan, scope, source, first)
+    } else { 0 }
+    let proposition = if modeled != 0 { modeled } else { package_affine_ghost(state, plan, source, first, depth, scope) }
+    if proposition == 0 { return 0 }
+    package_affine_instruction(plan, proposition, PACKAGE_AFFINE_CALL_PRE, 0)
+}
+
+function package_affine_word_equality_lemma(state: &Slice<UnsignedWord>, source: UnsignedWord)
+    -> Bool effects { read(state) } {
+    if source == 0 or source > state[PARSER_PROOF_NODE_COUNT] { return false }
+    let node = proof_node_row(state, source)
+    let clause = if state[node] == PROOF_LOGIC_TERM_CLAIM { state[node + 1] } else { source }
+    if clause == 0 or clause > state[PARSER_PROOF_NODE_COUNT] { return false }
+    let comparison = proof_node_row(state, clause)
+    let a = state[comparison + 1]
+    let b = state[comparison + 2]
+    if state[comparison] != 30 or a == 0 or a > state[PARSER_PROOF_NODE_COUNT] or b == 0 or b > state[PARSER_PROOF_NODE_COUNT] {
+        return false
+    }
+    let left = proof_node_row(state, a)
+    let right = proof_node_row(state, b)
+    proof_logic_word_operator(state[left]) and state[left] == state[right] and state[left + 3] == state[right + 3]
+}
+
+function package_affine_assertion(state: &Slice<UnsignedWord>, plan: &mutable Slice<UnsignedWord>,
+    clause: UnsignedWord, first: UnsignedWord, scope: &PackageAffineGhost) -> UnsignedWord
+    effects { read(state), read(plan), write(plan), read(scope) } {
+    if clause == 0 or clause > state[PARSER_PROOF_NODE_COUNT] { return 0 }
+    let row = proof_node_row(state, clause)
+    let operation = state[row]
+    if operation == PROOF_CAPTURE_BYTES or operation == PROOF_CAPTURE_ALIAS or operation == PROOF_ARBITRARY_BYTES
+        or operation == PROOF_PROJECT_BYTES {
+        return package_affine_capture_assertion(state, plan, row, first, scope)
+    };
+    if operation != PROOF_LEMMA_APPLICATION {
+        if operation == PROOF_LOGIC_TERM_CLAIM and package_affine_owned_word_scope(state, scope.id) {
+            let closed = state[row + 1]
+            if closed != 0 and closed <= state[PARSER_PROOF_NODE_COUNT] {
+                let predicate = proof_node_row(state, closed)
+                if (state[predicate] == PROOF_IF or state[predicate] == PROOF_BYTES_IF)
+                    and package_affine_record_call_false(state, state[predicate + 3]) {
+                    let model = package_affine_model_plan(state, plan, scope, clause, first)
+                    if model != 0 { return model }
+                };
+            };
+        };
+        return package_affine_ghost(state, plan, clause, first, 0, scope)
+    }
+    if proof_lemma_reference(state, row) == 0 or proof_lemma_rank(state, row) != 0 { return 0 }
+    let requirements = state[row + 1]
+    let guarantee = state[row + 2]
+    let signature = function_record(scope.id)
+    let model = (package_affine_owner_product(state, signature) and package_affine_allocating_owner_product(state, signature) == false
+            or package_affine_readonly_word_scope(state, scope.id) and package_affine_readonly_guarded_statement(state, guarantee)
+            or package_affine_readonly_model_views(state, scope.id)
+            or package_affine_word_frame_slot(state, scope.id) != 0)
+        and proof_lemma_is_published(state, row)
+        and (package_affine_model_contains_quantifier(state, guarantee, 0) or package_affine_word_equality_lemma(state, guarantee))
+    let lexical = proof_lemma_is_published(state, row) and (package_affine_lex_bound_claim(state, guarantee)
+            or package_affine_lex_adjacent_claim(state, guarantee))
+    let mutable start = first
+    if requirements != 0 {
+        if model {
+            start = package_affine_model_requirements(state, plan, scope, requirements, start, 0)
+        } else {
+            let premise = PackageAffineHeapClause { formula: requirements, first: start,
+                action: PACKAGE_AFFINE_ENSURES, depth: 0, paired: false }
+            let checked = package_affine_heap_ghost(state, plan, scope, &premise)
+            if checked == 0 { return 0 }
+            start = package_affine_instruction(plan, checked, PACKAGE_AFFINE_CALL_PRE, 0);
+        };
+        if start == 0 { return 0 }
+    };
+    let versioned = model and package_affine_word_frame_slot(state, scope.id) != 0
+    let conclusion = PackageAffineHeapClause { formula: guarantee, first: start,
+        action: PACKAGE_AFFINE_ENSURES, depth: 0, paired: false }
+    let end = if versioned { package_affine_model_plan(state, plan, scope, guarantee, start) }
+        else if model or lexical { package_affine_ghost(state, plan, guarantee, start, 0, scope) }
+        else { package_affine_heap_ghost(state, plan, scope, &conclusion) }
+    if end == 0 or (model or lexical) == false { return end }
+    let assumed = package_affine_instruction(plan, end, PACKAGE_AFFINE_CALL_POST, 0)
+    if assumed == 0 { return 0 }
+    package_affine_instruction(plan, assumed, 3, 1)
+}

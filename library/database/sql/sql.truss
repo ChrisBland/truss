@@ -1,0 +1,166 @@
+enum SqlOpenError { SqlInvalidTarget, SqlOpenFailed }
+enum SqlChange {
+    SqlApplied(Connection), SqlInvalidState(Connection), SqlInvalidParameter(Connection),
+    SqlLimit(Connection), SqlRejected(Connection), SqlOutcomeUnknown(Connection),
+}
+enum SqlScalar { SqlNull, SqlInteger(Int64) }
+enum SqlBytes { SqlText, SqlBlob }
+enum SqlAdvance {
+    SqlStepRow(Connection), SqlStepDone(Connection), SqlStepInvalidState(Connection),
+    SqlStepNeedParameter(Connection), SqlStepCancelled(Connection), SqlStepRejected(Connection),
+    SqlStepOutcomeUnknown(Connection),
+}
+enum SqlColumn {
+    SqlColumnMissing, SqlColumnNull, SqlColumnInteger(Int64),
+    SqlColumnText(UnsignedWord), SqlColumnBlob(UnsignedWord),
+}
+
+enum SqlCancelDispatch { SqlCancelSent, SqlCancelUnavailable, SqlCancelFailed }
+
+contract Sql {
+    opaque resource type Connection
+
+    model predicate idle(connection: &Connection) { abstract }
+    model predicate binding(connection: &Connection) { abstract }
+    model predicate row_ready(connection: &Connection) { abstract }
+    model predicate complete(connection: &Connection) { abstract }
+    model predicate retired(connection: &Connection) { abstract }
+    model predicate autocommit(connection: &Connection) { abstract }
+    model predicate transaction_active(connection: &Connection) { abstract }
+    model predicate transaction_unknown(connection: &Connection) { abstract }
+
+    // The provider interprets the target. A successful open owns an idle session.
+    function open(target: &Slice<UInt8>) -> Result<Connection, SqlOpenError>
+        effects { host_io, read(target) }
+        ensures match result {
+            Success(connection) => idle(connection)
+                and autocommit(connection),
+            Error(_) => true,
+        }
+
+    // Releases any active statement and the session. A retired owner is closeable.
+    function close(connection: Connection) -> () effects { host_io }
+
+    // Prepare one statement while idle. Parameters and columns use zero-based indices.
+    function prepare(connection: Connection, sql: &Slice<UInt8>) -> SqlChange
+        effects { host_io, read(sql) }
+        ensures match result {
+            SqlApplied(next) => binding(next),
+            SqlInvalidState(_) => true,
+            SqlInvalidParameter(_) => true,
+            SqlLimit(_) => true,
+            SqlRejected(_) => true,
+            SqlOutcomeUnknown(next) => retired(next) and transaction_unknown(next),
+        }
+
+    // Returns zero when there is no active statement.
+    function parameter_count(connection: &Connection) -> UInt32 effects { read(connection) }
+        terminates
+
+    // Bind values separately from statement text. All parameters must be bound.
+    function bind_scalar(connection: Connection, index: UInt32, value: SqlScalar)
+        -> SqlChange effects { host_io }
+        ensures match result {
+            SqlApplied(next) => binding(next),
+            SqlInvalidState(_) => true,
+            SqlInvalidParameter(_) => true,
+            SqlLimit(_) => true,
+            SqlRejected(_) => true,
+            SqlOutcomeUnknown(_) => true,
+        }
+
+    // On success the driver owns a copy of the input, including empty values.
+    function bind_bytes(connection: Connection, index: UInt32, kind: SqlBytes,
+        input: &Slice<UInt8>) -> SqlChange
+        effects { host_io, read(input) }
+        ensures match result {
+            SqlApplied(next) => binding(next),
+            SqlInvalidState(_) => true,
+            SqlInvalidParameter(_) => true,
+            SqlLimit(_) => true,
+            SqlRejected(_) => true,
+            SqlOutcomeUnknown(_) => true,
+        }
+
+    // A cancellation observed before progress avoids a backend operation; true is
+    // a preflight check and makes no promise about cancellation during a host call.
+    function step(connection: Connection, cancelled: Bool) -> SqlAdvance
+        effects { host_io }
+        ensures match result {
+            SqlStepRow(next) => cancelled == false and row_ready(next),
+            SqlStepDone(next) => cancelled == false and complete(next),
+            SqlStepInvalidState(_) => true,
+            SqlStepNeedParameter(_) => true,
+            SqlStepCancelled(_) => true,
+            SqlStepRejected(_) => true,
+            SqlStepOutcomeUnknown(next) => retired(next) and transaction_unknown(next),
+        }
+
+    // Access the current row before stepping again, finishing, or closing.
+    function column(connection: &Connection, index: UInt32) -> SqlColumn effects { read(connection) }
+        requires row_ready(connection)
+        terminates
+
+    // Read a byte of a text or blob column. An absent column or offset returns None.
+    function column_byte(connection: &Connection, index: UInt32, offset: UnsignedWord) -> Option<UInt8>
+        effects { read(connection) }
+        requires row_ready(connection)
+        terminates
+
+    // End the active statement and release its bound values and row.
+    function finish(connection: Connection) -> SqlChange
+        effects { host_io }
+        ensures match result {
+            SqlApplied(next) => idle(next),
+            SqlInvalidState(_) => true,
+            SqlInvalidParameter(_) => true,
+            SqlLimit(_) => true,
+            SqlRejected(_) => true,
+            SqlOutcomeUnknown(next) => retired(next) and transaction_unknown(next),
+        }
+
+    function begin(connection: Connection) -> SqlChange
+        effects { host_io }
+        ensures match result {
+            SqlApplied(next) => idle(next) and transaction_active(next),
+            SqlInvalidState(_) => true,
+            SqlInvalidParameter(_) => true,
+            SqlLimit(_) => true,
+            SqlRejected(_) => true,
+            SqlOutcomeUnknown(next) => retired(next) and transaction_unknown(next),
+        }
+
+    // An uncertain commit cannot establish whether the database committed.
+    function commit(connection: Connection) -> SqlChange
+        effects { host_io }
+        ensures match result {
+            SqlApplied(next) => idle(next) and autocommit(next),
+            SqlInvalidState(_) => true,
+            SqlInvalidParameter(_) => true,
+            SqlLimit(_) => true,
+            SqlRejected(_) => true,
+            SqlOutcomeUnknown(next) => retired(next) and transaction_unknown(next),
+        }
+
+    function rollback(connection: Connection) -> SqlChange
+        effects { host_io }
+        ensures match result {
+            SqlApplied(next) => idle(next) and autocommit(next),
+            SqlInvalidState(_) => true,
+            SqlInvalidParameter(_) => true,
+            SqlLimit(_) => true,
+            SqlRejected(_) => true,
+            SqlOutcomeUnknown(next) => retired(next) and transaction_unknown(next),
+        }
+
+    // A nonzero result copies a session secret into the caller's buffer.
+    function copy_cancel_token(connection: &Connection, output: &mutable Slice<UInt8>) -> UnsignedWord
+        effects { read(connection), write(output) }
+        ensures result <= output.len and (if result == 0 { unchanged(output) } else { true })
+        terminates
+
+    // Pass the target used to open the session that supplied the token.
+    // Sent reports transfer only. Observe the original session for the outcome.
+    function request_cancel(target: &Slice<UInt8>, token: &Slice<UInt8>) -> SqlCancelDispatch
+        effects { host_io, read(target), read(token) }
+}

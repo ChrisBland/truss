@@ -1,0 +1,136 @@
+record CounterRead<C> { connection: C, value: UInt64 }
+
+function close_failed_counter(change: DB.SqlChange) -> UInt16
+    imports DB = Sql effects { host_io }
+{
+    match change {
+        SqlApplied(owner) => { DB.close(owner); 500 },
+        SqlInvalidState(owner) => { DB.close(owner); 500 },
+        SqlInvalidParameter(owner) => { DB.close(owner); 500 },
+        SqlLimit(owner) => { DB.close(owner); 500 },
+        SqlRejected(owner) => { DB.close(owner); 500 },
+        SqlOutcomeUnknown(owner) => { DB.close(owner); 503 },
+    }
+}
+
+function abort_counter(connection: DB.Connection, active: Bool, statement: Bool) -> UInt16
+    imports DB = Sql effects { host_io }
+{
+    if active == false {
+        DB.close(connection)
+        return 500
+    }
+    if statement == false { return close_failed_counter(DB.rollback(connection)) }
+    match DB.finish(connection) {
+        SqlApplied(owner) => close_failed_counter(DB.rollback(owner)),
+        SqlInvalidState(owner) => close_failed_counter(DB.rollback(owner)),
+        SqlInvalidParameter(owner) => close_failed_counter(DB.rollback(owner)),
+        SqlLimit(owner) => close_failed_counter(DB.rollback(owner)),
+        SqlRejected(owner) => close_failed_counter(DB.rollback(owner)),
+        SqlOutcomeUnknown(owner) => { DB.close(owner); 503 },
+    }
+}
+
+function applied(change: DB.SqlChange, active: Bool, statement: Bool) -> Result<DB.Connection, UInt16>
+    imports DB = Sql effects { host_io }
+{
+    match change {
+        SqlApplied(owner) => Success(owner),
+        SqlInvalidState(owner) => Error(abort_counter(owner, active, statement)),
+        SqlInvalidParameter(owner) => Error(abort_counter(owner, active, statement)),
+        SqlLimit(owner) => Error(abort_counter(owner, active, statement)),
+        SqlRejected(owner) => Error(abort_counter(owner, active, statement)),
+        SqlOutcomeUnknown(owner) => { DB.close(owner); Error(503) },
+    }
+}
+
+function expected_row(connection: DB.Connection) -> Result<DB.Connection, UInt16>
+    imports DB = Sql effects { host_io }
+    ensures match result { Success(owner) => DB.row_ready(owner), Error(_) => true, }
+{
+    match DB.step(connection, false) {
+        SqlStepRow(owner) => Success(owner),
+        SqlStepDone(owner) => { DB.close(owner); Error(500) },
+        SqlStepInvalidState(owner) => { DB.close(owner); Error(500) },
+        SqlStepNeedParameter(owner) => { DB.close(owner); Error(500) },
+        SqlStepCancelled(owner) => { DB.close(owner); Error(500) },
+        SqlStepRejected(owner) => { DB.close(owner); Error(500) },
+        SqlStepOutcomeUnknown(owner) => { DB.close(owner); Error(503) },
+    }
+}
+
+function expected_done(connection: DB.Connection, active: Bool) -> Result<DB.Connection, UInt16>
+    imports DB = Sql effects { host_io }
+{
+    match DB.step(connection, false) {
+        SqlStepDone(owner) => Success(owner),
+        SqlStepRow(owner) => Error(abort_counter(owner, active, true)),
+        SqlStepInvalidState(owner) => Error(abort_counter(owner, active, true)),
+        SqlStepNeedParameter(owner) => Error(abort_counter(owner, active, true)),
+        SqlStepCancelled(owner) => Error(abort_counter(owner, active, true)),
+        SqlStepRejected(owner) => Error(abort_counter(owner, active, true)),
+        SqlStepOutcomeUnknown(owner) => { DB.close(owner); Error(503) },
+    }
+}
+
+function read_counter_query(connection: DB.Connection, sql: &Slice<UInt8>) -> Result<CounterRead<DB.Connection>, UInt16>
+    imports DB = Sql effects { host_io, read(sql) }
+{
+    let prepared = try applied(DB.prepare(connection, sql), false, false)
+    let row = try expected_row(prepared)
+    let value: Int64 = match DB.column(&row, 0) {
+        SqlColumnInteger(value) => value,
+        SqlColumnMissing => -1,
+        SqlColumnNull => -1,
+        SqlColumnText(_) => -1,
+        SqlColumnBlob(_) => -1,
+    }
+    if value < 0 { DB.close(row); return Error(500) }
+    let complete = try expected_done(row, false)
+    let idle = try applied(DB.finish(complete), false, false)
+    Success(CounterRead { connection: idle, value: UInt64(value) })
+}
+
+function read_counter(connection: DB.Connection) -> Result<CounterRead<DB.Connection>, UInt16>
+    imports DB = Sql effects { host_io }
+{
+    read_counter_query(connection, &"SELECT value FROM counter")
+}
+
+function commit_counter(connection: DB.Connection) -> Result<DB.Connection, UInt16>
+    imports DB = Sql effects { host_io }
+    ensures match result {
+        Success(owner) => DB.idle(owner) and DB.autocommit(owner),
+        Error(_) => true,
+    }
+{
+    match DB.commit(connection) {
+        SqlApplied(owner) => Success(owner),
+        SqlInvalidState(owner) => Error(close_failed_counter(DB.rollback(owner))),
+        SqlInvalidParameter(owner) => Error(close_failed_counter(DB.rollback(owner))),
+        SqlLimit(owner) => Error(close_failed_counter(DB.rollback(owner))),
+        SqlRejected(owner) => Error(close_failed_counter(DB.rollback(owner))),
+        SqlOutcomeUnknown(owner) => { DB.close(owner); Error(503) },
+    }
+}
+
+function prepare_counter_update(active: DB.Connection, value: Int64) -> Result<DB.Connection, UInt16>
+    imports DB = Sql effects { host_io }
+{
+    let prepared = try applied(DB.prepare(active, &"UPDATE counter SET value = ?1"), true, false)
+    let bound = try applied(DB.bind_scalar(prepared, 0, SqlInteger(value)), true, true)
+    let complete = try expected_done(bound, true)
+    applied(DB.finish(complete), true, true)
+}
+
+function update_counter(connection: DB.Connection, value: Int64) -> Result<DB.Connection, UInt16>
+    imports DB = Sql effects { host_io }
+    ensures match result {
+        Success(owner) => DB.idle(owner) and DB.autocommit(owner),
+        Error(_) => true,
+    }
+{
+    let active = try applied(DB.begin(connection), false, false)
+    let idle = try prepare_counter_update(active, value)
+    commit_counter(idle)
+}

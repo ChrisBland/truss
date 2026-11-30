@@ -1,0 +1,192 @@
+implementation LinuxWorkers of ProcessWorkers {
+    const CAPACITY: UnsignedWord = 8
+    const INVALID_STATUS: UInt32 = 4294967295
+    const SIGNED_INT_LIMIT: UInt32 = 2147483648
+    const WORD_BASE: UnsignedWord = 4294967296
+    const EINTR: UInt32 = 4
+    const ESRCH: UInt32 = 3
+    const ECHILD: UInt32 = 10
+    const TERMINATION_SIGNALS: UInt32 = 16386
+    const GRACE_TICKS: UnsignedWord = 20
+    const TICK_MILLISECONDS: UInt32 = 25
+
+    representation Pool {
+        children: [UInt32; CAPACITY],
+        supervisor: UInt32,
+        worker: Bool,
+        error: UInt32,
+    }
+
+    external function host_fork() -> UInt32 effects { host_io } = "process_fork";
+    external function host_wait(child: UInt32, nonblocking: Bool) -> UnsignedWord
+        effects { host_io } = "process_wait";
+    external function host_terminate(child: UInt32, force: Bool) -> UInt32
+        effects { host_io } = "process_terminate";
+    external function host_identity() -> UInt32 effects { host_io } = "process_identity";
+    external function host_parent() -> UInt32 effects { host_io } = "process_parent";
+    external function host_pause(milliseconds: UInt32) -> UInt32 effects { host_io } = "linux_process_pause";
+    external function host_block_termination() -> UInt32 effects { host_io } = "process_block_termination";
+    external function host_termination_pending() -> UInt32 effects { host_io } = "process_termination_pending";
+
+    function capacity() -> UnsignedWord { CAPACITY }
+
+    function begin() -> Pool {
+        let parent = host_identity()
+        let error = if parent == 0 or parent >= SIGNED_INT_LIMIT { INVALID_STATUS }
+            else { linux_error(host_block_termination()) }
+        Pool { children: [0; CAPACITY], supervisor: parent, worker: false, error: error }
+    }
+
+    private function linux_error(status: UInt32) -> UInt32 {
+        if status == 0 { return 0 }
+        let distance = INVALID_STATUS - status
+        if distance < 4095 { distance + 1 } else { INVALID_STATUS }
+    }
+
+    function start_worker(pool: &mutable Pool) -> WorkerStart {
+        if pool.error != 0 { return SpawnFailed(pool.error) }
+        if pool.worker or pool.supervisor != host_identity() { return SpawnFailed(INVALID_STATUS) }
+        let mutable slot: UnsignedWord = 0
+        while slot < CAPACITY invariant slot <= CAPACITY {
+            if pool.children[slot] == 0 {
+                let child = host_fork()
+                if child == 0 {
+                    pool.worker = true
+                    return Child
+                }
+                if child >= SIGNED_INT_LIMIT { return SpawnFailed(linux_error(child)) }
+                pool.children[slot] = child
+                return Started
+            }
+            slot = slot + 1
+        }
+        WorkerLimit
+    }
+
+    function supervisor_alive(pool: &Pool) -> Bool {
+        pool.worker and pool.error == 0 and host_parent() == pool.supervisor
+    }
+
+    function termination_requested() -> Bool {
+        let pending = host_termination_pending()
+        pending > 0 and pending <= TERMINATION_SIGNALS
+    }
+
+    function pause(milliseconds: UInt32) -> Bool {
+        let status = linux_error(host_pause(milliseconds))
+        status == 0 or status == EINTR
+    }
+
+    private function wait_child(child: UInt32, nonblocking: Bool) -> WorkerEvent effects { host_io } {
+        while true {
+            let observed = host_wait(child, nonblocking)
+            let process = observed modulo WORD_BASE
+            if process == 0 { return Running }
+            if process == UnsignedWord(child) {
+                let status = observed / WORD_BASE
+                let signal = status modulo 128
+                if signal == 0 { return Exited(UInt8(status / 256 modulo 256)) }
+                return Exited(UInt8(128 + signal))
+            }
+            if process < UnsignedWord(SIGNED_INT_LIMIT) { return WaitFailed(INVALID_STATUS) }
+            let error = linux_error(UInt32(process))
+            if error != EINTR { return WaitFailed(error) }
+            if nonblocking { return Running }
+        }
+        WaitFailed(INVALID_STATUS)
+    }
+
+    function poll(pool: &mutable Pool) -> WorkerEvent {
+        if pool.error != 0 { return WaitFailed(pool.error) }
+        if pool.worker or pool.supervisor != host_identity() { return WaitFailed(INVALID_STATUS) }
+        let mutable slot: UnsignedWord = 0
+        while slot < CAPACITY invariant slot <= CAPACITY {
+            let child = pool.children[slot]
+            if child != 0 {
+                match wait_child(child, true) {
+                    Running => {},
+                    Exited(status) => {
+                        pool.children[slot] = 0
+                        return Exited(status)
+                    },
+                    WaitFailed(error) => {
+                        if error == ECHILD { pool.children[slot] = 0 }
+                        return WaitFailed(error)
+                    },
+                };
+            }
+            slot = slot + 1
+        }
+        Running
+    }
+
+    private function children_remain(pool: &Pool) -> Bool effects { read(pool) } {
+        let mutable slot: UnsignedWord = 0
+        while slot < CAPACITY invariant slot <= CAPACITY {
+            if pool.children[slot] != 0 { return true }
+            slot = slot + 1
+        }
+        false
+    }
+
+    private function stop_child(child: UInt32, force: Bool) -> WorkerEvent effects { host_io } {
+        // Wait first. A reaped or no-longer-owned PID cannot be signalled.
+        let state = wait_child(child, true)
+        match state {
+            Running => {},
+            Exited(status) => { return Exited(status) },
+            WaitFailed(error) => { return WaitFailed(error) },
+        };
+        let status = linux_error(host_terminate(child, force))
+        if status != 0 and status != ESRCH { return WaitFailed(status) }
+        if force { return wait_child(child, false) }
+        Running
+    }
+
+    private function stop_children(pool: &mutable Pool, force: Bool) -> Bool
+        effects { host_io, read(pool), write(pool) }
+    {
+        let mutable success = true
+        let mutable slot: UnsignedWord = 0
+        while slot < CAPACITY invariant slot <= CAPACITY {
+            let child = pool.children[slot]
+            if child != 0 {
+                match stop_child(child, force) {
+                    Running => { if force { success = false } },
+                    Exited(_) => { pool.children[slot] = 0 },
+                    WaitFailed(error) => {
+                        if error == ECHILD { pool.children[slot] = 0 }
+                        success = false
+                    },
+                };
+            }
+            slot = slot + 1
+        }
+        success
+    }
+
+    private function shutdown(pool: &mutable Pool) -> Bool effects { host_io, read(pool), write(pool) } {
+        let mutable success = stop_children(pool, false)
+        let mutable ticks: UnsignedWord = 0
+        while ticks < GRACE_TICKS and children_remain(&pool) invariant ticks <= GRACE_TICKS {
+            match poll(pool) {
+                Running => {},
+                Exited(_) => {},
+                WaitFailed(_) => { success = false },
+            };
+            if children_remain(&pool) and pause(TICK_MILLISECONDS) == false { success = false }
+            ticks = ticks + 1
+        }
+        let stopped = stop_children(pool, true)
+        stopped and success
+    }
+
+    function close(pool: Pool) -> Bool {
+        let mutable active = pool
+        let closed = if active.worker or active.error != 0 { true }
+            else if active.supervisor == host_identity() { shutdown(&mutable active) }
+            else { false }
+        consume(active);
+        closed
+    }
+}

@@ -1,0 +1,383 @@
+implementation InlineHtmlTemplate of HtmlTemplate {
+    const DATA: UInt8 = 0
+    const ATTRIBUTES: UInt8 = 1
+    const ATTRIBUTE_SLOT: UInt8 = 2
+    const ATTRIBUTE_CLOSE: UInt8 = 3
+
+    const LITERAL: UInt8 = 0
+    const SLOT: UInt8 = 1
+    const SYNTAX: UInt8 = 2
+    const CONTEXT: UInt8 = 3
+
+    private record Piece { kind: UInt8, mode: UInt8, end: UnsignedWord }
+
+    private function chunk(kind: UInt8, mode: UInt8, end: UnsignedWord) -> Piece
+        ensures result.kind == kind and result.mode == mode and result.end == end
+        terminates
+    {
+        Piece { kind: kind, mode: mode, end: end }
+    }
+
+    private function entity(output: &mutable Slice<UInt8>, at: UnsignedWord, count: UnsignedWord,
+        first: UInt8, second: UInt8, third: UInt8, fourth: UInt8) -> UnsignedWord
+        effects { write(output) }
+        requires at <= output.len and 4 <= count and count <= 6
+        ensures if result == 0 { unchanged(output) } else {
+            result == count and result <= output.len - at and output[at] == '&'
+                and output[at + 1] == first and output[at + 2] == second
+                and (if count == 4 { output[at + 3] == ';' } else {
+                    output[at + 3] == third
+                        and (if count == 5 { output[at + 4] == ';' } else {
+                            output[at + 4] == fourth and output[at + 5] == ';'
+                        })
+                })
+                and same_bytes(output, 0, old(output), 0, at)
+                and same_bytes(output, at + result, old(output), at + result, output.len - at - result)
+        }
+        terminates
+    {
+        if count > output.len - at { return 0 }
+        let end = at + count
+        proof {
+            assert same_bytes(output, 0, old(output), 0, at)
+            assert same_bytes(output, end, old(output), end, output.len - end)
+        }
+        output[at] = '&'
+        output[at + 1] = first
+        output[at + 2] = second
+        if count == 4 {
+            output[at + 3] = ';'
+            return 4
+        }
+        output[at + 3] = third
+        if count == 5 {
+            output[at + 4] = ';'
+            return 5
+        }
+        output[at + 4] = fourth
+        output[at + 5] = ';'
+        6
+    }
+
+    function escape_byte(value: UInt8, output: &mutable Slice<UInt8>, at: UnsignedWord) -> UnsignedWord {
+        if value == 0 { return 0 }
+        if value == '&' { return entity(output, at, 5, 'a', 'm', 'p', 0) }
+        if value == '<' { return entity(output, at, 4, 'l', 't', 0, 0) }
+        if value == '>' { return entity(output, at, 4, 'g', 't', 0, 0) }
+        if value == 34 { return entity(output, at, 6, 'q', 'u', 'o', 't') }
+        if value == 39 { return entity(output, at, 5, '#', '3', '9', 0) }
+        if at == output.len { return 0 }
+        let end = at + 1
+        proof {
+            assert same_bytes(output, 0, old(output), 0, at)
+            assert same_bytes(output, end, old(output), end, output.len - end)
+        }
+        output[at] = value
+        1
+    }
+
+    private function name_byte(byte: UInt8) -> Bool terminates {
+        (byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') or byte == '-'
+    }
+
+    private function name_end(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= input.len
+        ensures start <= result and result <= input.len
+        terminates
+    {
+        let mutable at = start
+        while at < input.len invariant start <= at and at <= input.len decreases input.len - at {
+            if name_byte(input[at]) == false { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function named(input: &Slice<UInt8>, name: &Slice<UInt8>) -> Bool
+        imports B = Bytes effects { read(input), read(name) }
+        terminates
+    {
+        input.len == name.len and B.starts_with(input, 0, name)
+    }
+
+    private function two_byte_tag(name: &Slice<UInt8>) -> Bool effects { read(name) }
+        requires name.len == 2
+        terminates
+    {
+        let first = name[0]
+        let second = name[1]
+        if first == 'h' { return (second >= '1' and second <= '3') or second == 'r' }
+        if second == 'l' { return first == 'u' or first == 'o' }
+        (first == 'e' and second == 'm') or (first == 'l' and second == 'i') or (first == 'b' and second == 'r')
+    }
+
+    private function ordinary_tag(name: &Slice<UInt8>) -> Bool effects { read(name) } terminates {
+        if name.len == 1 { return name[0] == 'a' or name[0] == 'p' }
+        if name.len == 2 { return two_byte_tag(name) }
+        if name.len == 3 { return named(name, &"div") }
+        if name.len == 4 { return named(name, &"main") or named(name, &"span") }
+        if name.len == 5 { return named(name, &"small") }
+        if name.len == 6 { return named(name, &"header") or named(name, &"footer") or named(name, &"strong") }
+        if name.len == 7 { return named(name, &"section") or named(name, &"article") }
+        false
+    }
+
+    private function markup(input: &Slice<UInt8>, start: UnsignedWord) -> Piece
+        effects { read(input) }
+        requires start < input.len
+        ensures result.end <= input.len and result.kind != SLOT
+            and (if result.kind == LITERAL { start < result.end } else { true })
+        terminates
+    {
+        let leading = start + 1
+        if leading == input.len { return chunk(SYNTAX, DATA, leading) }
+        let closing = input[leading] == '/'
+        let name = if closing { leading + 1 } else { leading }
+        let end = name_end(input, name)
+        if end == name or ordinary_tag(&input[name..end]) == false { return chunk(CONTEXT, DATA, name) }
+        if closing {
+            if end == input.len or input[end] != '>' { return chunk(SYNTAX, DATA, end) }
+            return chunk(LITERAL, DATA, end + 1)
+        }
+        chunk(LITERAL, ATTRIBUTES, end)
+    }
+
+    private function static_value(input: &Slice<UInt8>, start: UnsignedWord, quote: UInt8) -> Piece
+        effects { read(input) }
+        requires start <= input.len
+        ensures result.end <= input.len and result.kind != SLOT
+            and (if result.kind == LITERAL { start < result.end } else { true })
+        terminates
+    {
+        let mutable at = start
+        while at < input.len invariant start <= at and at <= input.len decreases input.len - at {
+            let byte = input[at]
+            if byte == quote { return chunk(LITERAL, ATTRIBUTES, at + 1) }
+            if byte == '{' or byte == '<' or byte == 0 { return chunk(CONTEXT, ATTRIBUTES, at) }
+            at = at + 1
+        }
+        chunk(SYNTAX, ATTRIBUTES, at)
+    }
+
+    private function has_slot_marker(input: &Slice<UInt8>, at: UnsignedWord) -> Bool
+        effects { read(input) }
+        requires at <= input.len
+        ensures if result { slot_marker(input, at) } else { true }
+        terminates
+    {
+        input.len - at >= 4 and input[at] == 123 and input[at + 1] == 123
+            and input[at + 2] == 125 and input[at + 3] == 125
+    }
+
+    private function attribute(input: &Slice<UInt8>, name: UnsignedWord) -> Piece
+        imports B = Bytes effects { read(input) }
+        requires name < input.len
+        ensures result.end <= input.len and result.kind != SLOT
+            and (if result.kind == LITERAL { name < result.end } else { true })
+        terminates
+    {
+        let end = name_end(input, name)
+        if end == name { return chunk(CONTEXT, ATTRIBUTES, name) }
+        let dynamic = named(&input[name..end], &"title") or named(&input[name..end], &"aria-label")
+        if dynamic == false and named(&input[name..end], &"class") == false and named(&input[name..end], &"role") == false {
+            return chunk(CONTEXT, ATTRIBUTES, name)
+        }
+        if input.len - end < 2 { return chunk(SYNTAX, ATTRIBUTES, end) }
+        let quote = input[end + 1]
+        if input[end] != '=' or (quote != 34 and quote != 39) { return chunk(CONTEXT, ATTRIBUTES, end) }
+        let value = end + 2
+        if input.len - value >= 5 and input[value + 4] == quote and B.starts_with(input, value, &"{{}}") {
+            if dynamic == false { return chunk(CONTEXT, ATTRIBUTES, value) }
+            return chunk(LITERAL, ATTRIBUTE_SLOT, value)
+        }
+        static_value(input, value, quote)
+    }
+
+    private function spaces(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= input.len
+        ensures start <= result and result <= input.len
+        terminates
+    {
+        let mutable at = start
+        while at < input.len invariant start <= at and at <= input.len decreases input.len - at {
+            let byte = input[at]
+            if byte != ' ' and byte != 9 and byte != 10 and byte != 13 { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function attributes(input: &Slice<UInt8>, start: UnsignedWord) -> Piece
+        effects { read(input) }
+        requires start < input.len
+        ensures result.end <= input.len and result.kind != SLOT
+            and (if result.kind == LITERAL { start < result.end } else { true })
+        terminates
+    {
+        let name = spaces(input, start)
+        if name == input.len { return chunk(SYNTAX, ATTRIBUTES, name) }
+        if input[name] == '>' { return chunk(LITERAL, DATA, name + 1) }
+        if name == start { return chunk(CONTEXT, ATTRIBUTES, name) }
+        attribute(input, name)
+    }
+
+    private function reference_byte(byte: UInt8) -> Bool terminates {
+        (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z')
+            or (byte >= '0' and byte <= '9') or byte == '#'
+    }
+
+    private function reference(input: &Slice<UInt8>, start: UnsignedWord) -> Piece
+        effects { read(input) }
+        requires start < input.len
+        ensures result.end <= input.len and result.kind != SLOT
+            and (if result.kind == LITERAL { start < result.end } else { true })
+        terminates
+    {
+        let first = start + 1
+        let mutable at = first
+        while at < input.len invariant first <= at and at <= input.len decreases input.len - at {
+            let byte = input[at]
+            if byte == ';' and at > first { return chunk(LITERAL, DATA, at + 1) }
+            if reference_byte(byte) == false { return chunk(SYNTAX, DATA, at) }
+            at = at + 1
+        }
+        chunk(SYNTAX, DATA, at)
+    }
+
+    private function data(input: &Slice<UInt8>, start: UnsignedWord) -> Piece
+        effects { read(input) }
+        requires start < input.len
+        ensures result.end <= input.len
+            and (if result.kind == LITERAL or result.kind == SLOT { start < result.end } else { true })
+            and (if result.kind == SLOT { result.end == to_natural(start) + 4 and slot_marker(input, start) and result.mode == DATA }
+                else { true })
+        terminates
+    {
+        let byte = input[start]
+        if byte == '<' { return markup(input, start) }
+        if byte == '&' { return reference(input, start) }
+        if byte == '{' {
+            if has_slot_marker(input, start) { return chunk(SLOT, DATA, start + 4) }
+            return chunk(SYNTAX, DATA, start)
+        }
+        if byte == 0 { return chunk(SYNTAX, DATA, start) }
+        let mutable at = start + 1
+        while at < input.len invariant start < at and at <= input.len decreases input.len - at {
+            let current = input[at]
+            if current == '<' or current == '&' or current == '{' or current == 0 { return chunk(LITERAL, DATA, at) }
+            at = at + 1
+        }
+        chunk(LITERAL, DATA, at)
+    }
+
+    private function next_piece(input: &Slice<UInt8>, start: UnsignedWord, mode: UInt8) -> Piece
+        effects { read(input) }
+        requires start < input.len
+        ensures result.end <= input.len
+            and (if result.kind == LITERAL or result.kind == SLOT { start < result.end } else { true })
+            and (if result.kind == SLOT { result.end == to_natural(start) + 4 and slot_marker(input, start)
+                    and (mode == DATA and result.mode == DATA or mode == ATTRIBUTE_SLOT and result.mode == ATTRIBUTE_CLOSE)
+            }
+                else { true })
+        terminates
+    {
+        if mode == DATA { return data(input, start) }
+        if mode == ATTRIBUTES { return attributes(input, start) }
+        if mode == ATTRIBUTE_SLOT {
+            if has_slot_marker(input, start) == false {
+                return chunk(SYNTAX, mode, start)
+            }
+            return chunk(SLOT, ATTRIBUTE_CLOSE, start + 4)
+        }
+        if mode == ATTRIBUTE_CLOSE and (input[start] == 34 or input[start] == 39) {
+            return chunk(LITERAL, ATTRIBUTES, start + 1)
+        }
+        chunk(SYNTAX, mode, start)
+    }
+
+    private function write_value(input: &Slice<UInt8>, output: &mutable Slice<UInt8>,
+        at: UnsignedWord, slot: UnsignedWord) -> HtmlRenderResult
+        imports U = Utf8 effects { read(input), write(output) }
+        requires at <= output.len
+        ensures match result {
+            HtmlRendered(count) => at <= count and count <= output.len,
+            HtmlBinding(index) => index == slot,
+            HtmlLimit => true,
+            HtmlSyntax(_) => false,
+            HtmlContext(_) => false,
+        }
+        terminates
+    {
+        if input.len > output.len - at { return HtmlLimit }
+        if U.validate(input).valid == false { return HtmlBinding(slot) }
+        let mutable end = at
+        let mutable offset: UnsignedWord = 0
+        while offset < input.len
+            invariant offset <= input.len and at <= end and end <= output.len decreases input.len - offset
+        {
+            let byte = input[offset]
+            if byte == 0 { return HtmlBinding(slot) }
+            let count = escape_byte(byte, &mutable output[end..output.len], 0)
+            if count == 0 { return HtmlLimit }
+            end = end + count
+            offset = offset + 1
+        }
+        HtmlRendered(end)
+    }
+
+    function render(template: &Slice<UInt8>, maximum_template: UnsignedWord, values: &Slice<UInt8>,
+        spans: &Slice<HtmlValueSpan>, output: &mutable Slice<UInt8>) -> HtmlRenderResult
+        imports B = Bytes, U = Utf8
+    {
+        if template.len > maximum_template { return HtmlLimit }
+        let valid = U.validate(template)
+        if valid.valid == false { return HtmlSyntax(valid.prefix) }
+        let mutable cursor: UnsignedWord = 0
+        let mutable written: UnsignedWord = 0
+        let mutable slot: UnsignedWord = 0
+        let mutable mode = DATA
+        while cursor < template.len
+            invariant cursor <= template.len and written <= output.len and slot <= spans.len
+            invariant 4 * to_natural(slot) <= cursor
+            invariant forall(index, slot, spans[index].end <= values.len)
+            invariant to_natural(written) + 4 * to_natural(slot) >= cursor
+            invariant if spans.len == 0 { written == cursor } else { true }
+            decreases template.len - cursor
+        {
+            let piece = next_piece(template, cursor, mode)
+            if piece.kind == LITERAL {
+                let length = piece.end - cursor
+                if length > output.len - written { return HtmlLimit }
+                if spans.len != 0 { B.copy(output, written, template, cursor, length); }
+                written = written + length
+            } else {
+                if piece.kind != SLOT {
+                    if piece.kind == CONTEXT { return HtmlContext(piece.end) }
+                    return HtmlSyntax(piece.end)
+                }
+                if slot == spans.len { return HtmlBinding(slot) }
+                let span = spans[slot]
+                if span.start > span.end or span.end > values.len { return HtmlBinding(slot) }
+                match write_value(&values[span.start..span.end], output, written, slot) {
+                    HtmlRendered(count) => { written = count },
+                    HtmlBinding(index) => { return HtmlBinding(index) },
+                    HtmlLimit => { return HtmlLimit },
+                    HtmlSyntax(_) => { return HtmlSyntax(cursor) },
+                    HtmlContext(_) => { return HtmlContext(cursor) },
+                }
+                slot = slot + 1
+            }
+            cursor = piece.end
+            mode = piece.mode
+        }
+        if mode != DATA { return HtmlSyntax(cursor) }
+        if slot != spans.len { return HtmlBinding(slot) }
+        if spans.len == 0 {
+            B.copy(output, 0, template, 0, template.len);
+            return HtmlRendered(template.len)
+        }
+        HtmlRendered(written)
+    }
+}

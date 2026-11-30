@@ -1,0 +1,237 @@
+const WEB_REPLY_BYTES: UnsignedWord = 512
+const WEB_PEER_NANOSECONDS: UInt64 = 15000000000
+const WEB_SIGNAL_NANOSECONDS: UInt64 = 5000000
+const WEB_SHUTDOWN_NANOSECONDS: UInt64 = 1000000000
+
+function service_now() -> UInt64 imports C = Clock effects { host_io } {
+    match C.monotonic_nanoseconds() {
+        Reading(now) => now,
+        ClockUnavailable => 18446744073709551615,
+    }
+}
+
+function service_request_available(input: &Slice<UInt8>) -> Bool effects { read(input) } terminates {
+    match counter_request(input, false) {
+        RequestReady(_) => true,
+        RequestRejected(_) => true,
+        RequestChunked => true,
+        RequestTruncated => true,
+        RequestEnd => false,
+        RequestHeadPending => false,
+        RequestBodyPending => false,
+    }
+}
+
+function retire_web_peer(reactor: &mutable T.Reactor, peer: &mutable WebPeer) -> ()
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor), read(peer), write(peer) }
+{
+    if peer.generation == 0 { return () }
+    let delivered = peer.pending != 0 and peer.sent == peer.pending
+    let retired = T.retire(reactor, peer.slot, peer.generation)
+    peer.generation = 0
+    if peer.status != 0 { report_web_outcome(peer.status, delivered); }
+}
+
+function advance_web_peer(reactor: &mutable T.Reactor, peer: &mutable WebPeer) -> ()
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor), read(peer), write(peer) }
+{
+    match T.advance(reactor, peer.slot, peer.generation, service_now()) {
+        TlsAuthenticated => { peer.authenticated = true },
+        TlsPending(_) => {},
+        TlsVersionRejected => { retire_web_peer(reactor, peer) },
+        TlsIdentityRejected => { retire_web_peer(reactor, peer) },
+        TlsTrustRejected => { retire_web_peer(reactor, peer) },
+        TlsAlpnRejected => { retire_web_peer(reactor, peer) },
+        TlsInvalidConfiguration => { retire_web_peer(reactor, peer) },
+        TlsHandshakeFailed => { retire_web_peer(reactor, peer) },
+        TlsHandshakeTimedOut => { retire_web_peer(reactor, peer) },
+        TlsHandshakeClosed => { retire_web_peer(reactor, peer) },
+    }
+}
+
+function ready_to_send(peer: &WebPeer) -> Bool effects { read(peer) } {
+    peer.generation != 0 and peer.pending != 0 and peer.write_blocked == false
+}
+
+function send_web_reply(reactor: &mutable T.Reactor, peer: &mutable WebPeer, output: &Slice<UInt8>)
+    -> () imports T = TlsReactor
+    effects { host_io, read(reactor), write(reactor), read(peer), write(peer), read(output) }
+{
+    let start = peer.sent
+    let end = peer.pending
+    if start >= end or end > output.len { retire_web_peer(reactor, peer); return () }
+    match T.send(reactor, peer.slot, peer.generation, &output[start..end], service_now()) {
+        TlsProgress(count) => {
+            if count == 0 or count > end - start { retire_web_peer(reactor, peer); return () }
+            peer.sent = start + count
+            peer.write_blocked = false
+            if peer.sent == end { retire_web_peer(reactor, peer); }
+        },
+        TlsWouldBlock(_) => { peer.write_blocked = true },
+        TlsIdle => { retire_web_peer(reactor, peer) },
+        TlsTransferTimedOut => { retire_web_peer(reactor, peer) },
+        TlsClosed => { retire_web_peer(reactor, peer) },
+        TlsTruncated => { retire_web_peer(reactor, peer) },
+        TlsTransferIo => { retire_web_peer(reactor, peer) },
+    }
+}
+
+function receive_web_request(reactor: &mutable T.Reactor, peer: &mutable WebPeer, input: &mutable Slice<UInt8>,
+    output: &mutable Slice<UInt8>, queue: &mutable A.AdmissionQueue) -> () imports T = TlsReactor, A = SqlAdmission
+    effects { host_io, read(reactor), write(reactor), read(peer), write(peer),
+        read(input), write(input), write(output), read(queue), write(queue) }
+{
+    let start = peer.used
+    if start >= input.len { retire_web_peer(reactor, peer); return () }
+    match T.receive(reactor, peer.slot, peer.generation, &mutable input[start..input.len], service_now()) {
+        TlsProgress(count) => {
+            if count == 0 or count > input.len - start { retire_web_peer(reactor, peer); return () }
+            let used = start + count
+            peer.used = used
+            if used == input.len or service_request_available(&input[0..used]) {
+                match plan_live_request(&input[0..used], output) {
+                    LiveImmediate(outcome) => {
+                        peer.status = outcome.status
+                        peer.pending = outcome.end
+                        if outcome.end == 0 { retire_web_peer(reactor, peer); }
+                    },
+                    LiveDatabase(replacement) => {
+                        if queue_counter_request(queue, peer, service_now(), replacement) == false {
+                            release_job_reply(reactor, peer, &input[0..input.len], output,
+                                CounterReply { status: 503, value: 0 })
+                        }
+                    },
+                };
+            }
+        },
+        TlsWouldBlock(_) => {},
+        TlsIdle => { retire_web_peer(reactor, peer) },
+        TlsTransferTimedOut => { retire_web_peer(reactor, peer) },
+        TlsClosed => { retire_web_peer(reactor, peer) },
+        TlsTruncated => { retire_web_peer(reactor, peer) },
+        TlsTransferIo => { retire_web_peer(reactor, peer) },
+    }
+}
+
+function dispatch_web_peer(reactor: &mutable T.Reactor, peer: &mutable WebPeer, input: &mutable Slice<UInt8>,
+    output: &mutable Slice<UInt8>, queue: &mutable A.AdmissionQueue, batch: T.TlsBatch) -> ()
+    imports T = TlsReactor, A = SqlAdmission effects { host_io, read(reactor), write(reactor), read(peer), write(peer),
+        read(input), write(input), read(output), write(output), read(queue), write(queue) }
+{
+    if peer.generation == 0 or T.ready(reactor, batch, peer.slot, service_now()) == false { return () }
+    if peer.authenticated == false { advance_web_peer(reactor, peer); return () }
+    if peer.write_blocked {
+        send_web_reply(reactor, peer, &output[0..output.len])
+    } else if peer.pending == 0 {
+        if peer.requested == false { receive_web_request(reactor, peer, input, output, queue) }
+        else { discard_after_request(reactor, peer) }
+    }
+}
+
+function expire_web_peer(reactor: &mutable T.Reactor, peer: &mutable WebPeer, now: UInt64) -> ()
+    imports T = TlsReactor effects { host_io, read(reactor), write(reactor), read(peer), write(peer) }
+{
+    if peer.generation != 0 and now >= peer.deadline { retire_web_peer(reactor, peer) }
+}
+
+function close_web_peers(reactor: &mutable T.Reactor, first: &mutable WebPeer, second: &mutable WebPeer, status: UInt8)
+    -> UInt8 imports T = TlsReactor effects { host_io, read(reactor), write(reactor),
+        read(first), write(first), read(second), write(second) }
+{
+    retire_web_peer(reactor, first)
+    retire_web_peer(reactor, second)
+    status
+}
+
+function serve_reactor(reactor: &mutable T.Reactor, pool: &mutable W.Pool, first_requests: &P.Endpoints, first_replies: &P.Endpoints,
+    second_requests: &P.Endpoints, second_replies: &P.Endpoints,
+    first_cancel: &P.Endpoints, second_cancel: &P.Endpoints) -> UInt8
+    imports P = Pipe, T = TlsReactor, W = ProcessWorkers, A = SqlAdmission
+    effects { host_io, read(reactor), write(reactor), read(pool), write(pool), read(first_requests), read(first_replies),
+        read(second_requests), read(second_replies), read(first_cancel), read(second_cancel) }
+{
+    let mutable first = web_peer(0)
+    let mutable second = web_peer(1)
+    let mutable queue = A.begin(1)
+    let mutable first_job = new_counter_job()
+    let mutable second_job = new_counter_job()
+    let mutable first_wire: [UInt8; COUNTER_WIRE_BYTES] = [0; COUNTER_WIRE_BYTES]
+    let mutable second_wire: [UInt8; COUNTER_WIRE_BYTES] = [0; COUNTER_WIRE_BYTES]
+    let mutable first_input: [UInt8; COUNTER_REQUEST_LIMIT] = [0; COUNTER_REQUEST_LIMIT]
+    let mutable second_input: [UInt8; COUNTER_REQUEST_LIMIT] = [0; COUNTER_REQUEST_LIMIT]
+    let mutable first_reply: [UInt8; WEB_REPLY_BYTES] = [0; WEB_REPLY_BYTES]
+    let mutable second_reply: [UInt8; WEB_REPLY_BYTES] = [0; WEB_REPLY_BYTES]
+
+    while W.termination_requested() == false {
+        match W.poll(pool) {
+            Running => {}, Exited(_) => {},
+            WaitFailed(_) => { return close_web_peers(reactor, &mutable first, &mutable second, 3) },
+        };
+        let now = service_now()
+        if now > 18446744073709551615 - WEB_PEER_NANOSECONDS {
+            return close_web_peers(reactor, &mutable first, &mutable second, 3)
+        }
+        expire_web_peer(reactor, &mutable first, now)
+        expire_web_peer(reactor, &mutable second, now)
+        remove_detached_counter(&mutable queue, &mutable first)
+        remove_detached_counter(&mutable queue, &mutable second)
+        let first_generation = attached_counter_generation(&first_job, &first, &second)
+        let first_result = advance_counter_job(&mutable first_job, first_generation,
+            &mutable first_wire, first_requests, first_replies, first_cancel)
+        deliver_counter_worker(reactor, &first_job, &mutable first, &first_input, &mutable first_reply, first_result)
+        deliver_counter_worker(reactor, &first_job, &mutable second, &second_input, &mutable second_reply, first_result)
+        if W.termination_requested() == false {
+            let second_generation = attached_counter_generation(&second_job, &first, &second)
+            let second_result = advance_counter_job(&mutable second_job, second_generation,
+                &mutable second_wire, second_requests, second_replies, second_cancel)
+            deliver_counter_worker(reactor, &second_job, &mutable first, &first_input, &mutable first_reply, second_result)
+            deliver_counter_worker(reactor, &second_job, &mutable second, &second_input, &mutable second_reply, second_result)
+        }
+        if ready_to_send(&first) { send_web_reply(reactor, &mutable first, &first_reply); }
+        if W.termination_requested() == false and ready_to_send(&second) {
+            send_web_reply(reactor, &mutable second, &second_reply);
+        }
+        if first_job.phase == CounterUnavailable and second_job.phase == CounterUnavailable
+            and first.generation == 0 and second.generation == 0 {
+            return 3
+        }
+        let first_granted = grant_counter_request(&mutable queue, &mutable first, &mutable second, &mutable first_job, now)
+        let second_granted = grant_counter_request(&mutable queue, &mutable first, &mutable second, &mutable second_job, now)
+        let first_available = first.generation == 0 and first.ticket == 0
+        let second_available = second.generation == 0 and second.ticket == 0
+        let stop = if first_granted or second_granted or ready_to_send(&first) or ready_to_send(&second) { now }
+            else { now + WEB_SIGNAL_NANOSECONDS }
+        let batch = T.wait(reactor, now, stop, first_available or second_available)
+        if batch.status == 2 or batch.status >= 4 { return close_web_peers(reactor, &mutable first, &mutable second, 3) }
+        if W.termination_requested() == false {
+            if batch.listener_ready {
+                let deadline = now + WEB_PEER_NANOSECONDS
+                if first_available { accept_web_peer(reactor, &mutable first, deadline) }
+                else if second_available { accept_web_peer(reactor, &mutable second, deadline) }
+            }
+            dispatch_web_peer(reactor, &mutable first, &mutable first_input, &mutable first_reply, &mutable queue, batch)
+            if W.termination_requested() == false {
+                dispatch_web_peer(reactor, &mutable second, &mutable second_input, &mutable second_reply, &mutable queue, batch)
+            }
+        }
+    }
+    // Close HTTPS first. The cancellation workers can still reach the
+    // database until the supervisor requests their own termination.
+    retire_web_peer(reactor, &mutable first)
+    retire_web_peer(reactor, &mutable second)
+    let started = service_now()
+    if started > 18446744073709551615 - WEB_SHUTDOWN_NANOSECONDS { return 0 }
+    let stop = started + WEB_SHUTDOWN_NANOSECONDS
+    while service_now() < stop and (counter_needs_drain(&first_job) or counter_needs_drain(&second_job)) {
+        if counter_needs_drain(&first_job) {
+            let ignored = advance_counter_job(&mutable first_job, 0, &mutable first_wire,
+                first_requests, first_replies, first_cancel)
+        }
+        if counter_needs_drain(&second_job) {
+            let ignored = advance_counter_job(&mutable second_job, 0, &mutable second_wire,
+                second_requests, second_replies, second_cancel)
+        }
+        if W.pause(5) == false { return 3 }
+    }
+    0
+}

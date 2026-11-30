@@ -1,0 +1,359 @@
+// Copyright Bret Taylor
+
+const PROOF_LEX_RANK: UnsignedWord = 77
+const PROOF_LEX_WITNESS: UnsignedWord = 78
+const PROOF_LEX_OPERANDS: UnsignedWord = 79
+const PROOF_LEX_SORT: UnsignedWord = 4
+const PROOF_LEX_ARENA_WORDS: UnsignedWord = 4
+const PROOF_LEX_ARENA_CAPACITY: UnsignedWord = 128
+const PROOF_LEX_KIND_BASE: UnsignedWord = 4294967296
+const PROOF_LEX_KIND_STRIDE: UnsignedWord = 256
+const PROOF_LEX_LANE_BASE: UnsignedWord = 65536
+
+function proof_same_lex_projection(state: &Slice<UnsignedWord>, first: UnsignedWord, second: UnsignedWord)
+    -> Bool effects { read(state) }
+{
+    if state[first] != PROOF_LEX_RANK or state[second] != PROOF_LEX_RANK { return false }
+    let a = proof_node_row(state, state[first + 3])
+    let b = proof_node_row(state, state[second + 3])
+    state[a + 1] == state[b + 1] and state[a + 2] == state[b + 2]
+}
+
+function proof_lex_field(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &Slice<UnsignedWord>,
+    row: UnsignedWord, name: &Slice<UInt8>,
+) -> UnsignedWord effects { read(input), read(tokens), read(state), read(name) } {
+    let mutable at: UnsignedWord = 0
+    while at < state[row + 5] {
+        let field = row + LAYOUT_HEADER_WORDS + 3 * at
+        if token_is(input, tokens, state[field], name) {
+            if state[field + 1] != 64 or state[field + 2] >= 8 { return 0 }
+            return state[field + 2] + 1
+        }
+        at = at + 1
+    }
+    0
+}
+
+function parse_proof_lex_rank(
+    input: &Slice<UInt8>, tokens: &Slice<UnsignedWord>, state: &mutable Slice<UnsignedWord>, witness: Bool,
+) -> ParsedProof effects { read(input), read(tokens), read(state), write(state) } {
+    if witness and state[PARSER_PROOF_ASSERT_MODE] == 0 or accept(tokens, state, '(') == false {
+        return proof_invalid(state)
+    }
+    let key_name = state[0]
+    let keys = proof_place(input, tokens, &state, key_name)
+    let key_owner = storage_type(keys.ty)
+    if keys.result_value or (sequence_type(keys.ty) == false and key_owner == false)
+        or accept(tokens, state, 1) == false or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let ty = if key_owner { storage_element(keys.ty) } else { sequence_element(&state, keys.ty) }
+    if aggregate_type(ty) == false or owned_type(&state, ty) or opaque_visible(&state, ty) == false {
+        return proof_invalid(state)
+    }
+    let type_row = aggregate_layout(&state, aggregate_id(ty))
+    if state[type_row + 6] != 0 { return proof_invalid(state) }
+    let offset = proof_lex_field(input, tokens, &state, type_row, &"offset")
+    let length = proof_lex_field(input, tokens, &state, type_row, &"length")
+    let index = proof_lex_field(input, tokens, &state, type_row, &"index")
+    if offset == 0 or length == 0 or index == 0 { return proof_invalid(state) }
+    let fields = (offset - 1) + 8 * (length - 1) + 64 * (index - 1)
+    let left = parse_proof_expression(input, tokens, state, 0)
+    if left.node == 0 or left.sort != 1 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+    let right = if witness {
+        let value = parse_proof_expression(input, tokens, state, 0)
+        if value.node == 0 or value.sort != 1 or accept(tokens, state, ',') == false { return proof_invalid(state) }
+        value.node
+    } else { 0 }
+    let arena = proof_place(input, tokens, &state, state[0])
+    let arena_bytes = if storage_type(arena.ty) { storage_element(arena.ty) }
+        else if slice_type(arena.ty) and mutable_borrow(arena.ty) == false { sequence_element(&state, arena.ty) }
+        else { 0 }
+    if arena.result_value or arena_bytes != 8 or accept(tokens, state, 1) == false { return proof_invalid(state) }
+    let matched = if witness {
+        if accept(tokens, state, ',') == false { return proof_invalid(state) }
+        let value = parse_proof_expression(input, tokens, state, 0)
+        if value.node == 0 or value.sort != 1 { return proof_invalid(state) }
+        value.node
+    } else { 0 }
+    if accept(tokens, state, ')') == false { return proof_invalid(state) }
+    let signature = state[PROOF_SIGNATURE_MODE] != 0
+    let owner = if signature { state[SCOPE_SIGNATURE_OWNER] - 1 } else { state[4] }
+    let fn_row = proof_function_row(&state, owner)
+    if state[PARSER_PROOF_MODEL_VALIDATING] == 0 {
+        let reads = fn_row + PROOF_RECORD_READS
+        if signature { state[reads] = 2 } else if state[reads] == 0 { state[reads] = 1 }
+        let bytes = fn_row + PROOF_INDEXED_READS
+        if signature { state[bytes] = 2 } else if state[bytes] == 0 { state[bytes] = 1 }
+    }
+    let descriptor = add_proof_node(state, PROOF_LEX_OPERANDS, arena.slot, fields, matched)
+    if descriptor == 0 { return proof_invalid(state) }
+    if witness {
+        let arguments = add_proof_node(state, PROOF_LEX_OPERANDS, left.node, right, descriptor)
+        if arguments == 0 { return proof_invalid(state) }
+        return ParsedProof {
+            node: add_proof_node(state, PROOF_LEX_WITNESS, keys.slot, arguments, 0), sort: PROOF_BYTES_SORT,
+        }
+    }
+    let binder = proof_prefix_binder(&state, proof_node_row(&state, left.node))
+    if binder != 0 { state[binder + 3] = PROOF_PREFIX_CURRENT }
+    ParsedProof { node: add_proof_node(state, PROOF_LEX_RANK, keys.slot, left.node, descriptor), sort: PROOF_LEX_SORT }
+}
+
+record ProofLexDescriptor { offset: UnsignedWord, length: UnsignedWord, index: UnsignedWord }
+
+function proof_lex_descriptor(
+    pointer: UnsignedWord, point: UnsignedWord, lanes: UnsignedWord, snapshot: Bool,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> ProofLexDescriptor effects { read(flow), read(engine), write(engine) } {
+    let address = proof_bytes_address(pointer, point, flow, engine, snapshot)
+    proof_lex_descriptor_at(address, lanes, flow, engine)
+}
+
+function proof_lex_descriptor_at(
+    address: SequenceAddress, lanes: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> ProofLexDescriptor effects { read(flow), read(engine), write(engine) } {
+    let offset = lanes modulo 8 * PROOF_RECORD_FIELD_STRIDE + 64
+    let length = (lanes / 8) modulo 8 * PROOF_RECORD_FIELD_STRIDE + 64
+    let index = (lanes / 64) modulo 8 * PROOF_RECORD_FIELD_STRIDE + 64
+    ProofLexDescriptor {
+        offset: proof_record_field_value(address, offset, 0, flow, engine),
+        length: proof_record_field_value(address, length, 0, flow, engine),
+        index: proof_record_field_value(address, index, 0, flow, engine),
+    }
+}
+
+function proof_lex_arena(
+    pointer: UnsignedWord, extent: UnsignedWord, snapshot: Bool, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> ProofByteWindow effects { read(flow), read(engine), write(engine) } {
+    let address = proof_bytes_address(pointer, proof_term_constant(0, engine), flow, engine, snapshot)
+    ProofByteWindow { content: address.root, start: address.index, extent: extent }
+}
+
+function proof_lex_rank_value(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, snapshot: Bool,
+) -> UnsignedWord effects { host_io, read(parser), read(flow), read(engine), write(engine) } {
+    let base = if snapshot { proof_entry_base(flow) } else { PROOF_LOCAL_BASE }
+    let keys = base + parser[row + 1]
+    let detail = proof_node_row(parser, parser[row + 3])
+    let bytes = base + parser[detail + 1]
+    let point = proof_expression(parser[row + 2], parser, flow, engine, snapshot)
+    let upper = proof_compare(32, point, flow[keys + 1], engine)
+    let bounds = if proof_term_nonnegative(point, &engine) { upper } else {
+        let lower = proof_compare(35, point, proof_term_constant(0, engine), engine)
+        proof_predicate_combine(40, lower, upper, engine)
+    }
+    if proof_establish_atomic(flow, bounds, true, engine) == false
+        and proof_establish(flow, bounds, true, engine) == false { return 0 }
+    let arena = proof_lex_arena(flow[bytes], flow[bytes + 1], snapshot, flow, engine)
+    let context = proof_lex_context(arena, parser[detail + 2], engine)
+    let address = proof_bytes_address(flow[keys], point, flow, engine, snapshot)
+    proof_lex_observe(address, context, flow, engine)
+}
+
+function proof_lex_bool_contract(node: UnsignedWord, parser: &Slice<UnsignedWord>)
+    -> UnsignedWord effects { read(parser) }
+{
+    if node == 0 { return 0 }
+    let equality = proof_node_row(parser, node)
+    if parser[equality] != 30 { return 0 }
+    let a = proof_node_row(parser, parser[equality + 1])
+    let b = proof_node_row(parser, parser[equality + 2])
+    let output = if parser[a] == PROOF_RESULT { a } else { b }
+    let comparison = if output == a { b } else { a }
+    if parser[output] != PROOF_RESULT or parser[output + 1] != 0 or parser[output + 2] != 2
+        or parser[comparison] < 30 or parser[comparison] > 35 { return 0 }
+    let left = proof_node_row(parser, parser[comparison + 1])
+    let right = proof_node_row(parser, parser[comparison + 2])
+    if parser[left] != PROOF_LEX_RANK or parser[right] != PROOF_LEX_RANK { return 0 }
+    if comparison == a { parser[equality + 1] } else { parser[equality + 2] }
+}
+
+function proof_lex_context(
+    arena: ProofByteWindow, lanes: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(engine), write(engine) } {
+    if arena.content == 0 or arena.start == 0 or arena.extent == 0 { return 0 }
+    let count = engine[PROOF_LEX_ARENAS]
+    let mutable i: UnsignedWord = 0
+    while i < count and i < PROOF_LEX_ARENA_CAPACITY {
+        let row = PROOF_LEX_ARENAS + 1 + PROOF_LEX_ARENA_WORDS * i
+        if engine[row] == arena.content and engine[row + 3] == lanes
+            and proof_term_same(engine[row + 1], arena.start, &engine)
+            and proof_term_same(engine[row + 2], arena.extent, &engine) { return i + 1 }
+        i = i + 1
+    }
+    if count >= PROOF_LEX_ARENA_CAPACITY { return proof_budget_exhausted(engine) }
+    let row = PROOF_LEX_ARENAS + 1 + PROOF_LEX_ARENA_WORDS * count
+    engine[row] = arena.content
+    engine[row + 1] = arena.start
+    engine[row + 2] = arena.extent
+    engine[row + 3] = lanes
+    engine[PROOF_LEX_ARENAS] = count + 1
+    count + 1
+}
+
+function proof_lex_observe(
+    address: SequenceAddress, context: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    if address.root == 0 or address.index == 0 or context == 0 or context > PROOF_LEX_ARENA_CAPACITY
+        or context > engine[PROOF_LEX_ARENAS] { return 0 }
+    let lane = PROOF_LEX_LANE_BASE + context
+    let content = proof_record_observation_version(address, lane, flow, engine)
+    let known = proof_lex_known_at(SequenceAddress { root: content, index: address.index }, lane, flow, &engine)
+    if known != 0 { return known }
+    let row = PROOF_LEX_ARENAS + 1 + PROOF_LEX_ARENA_WORDS * (context - 1)
+    let copied = proof_lex_copied_rank(SequenceAddress { root: content, index: address.index }, lane,
+        engine[row + 3], &engine)
+    let rank = if copied == 0 { proof_term_natural_symbol(engine) } else { copied }
+    if rank == 0 or proof_remember_sequence(content, address.index, lane, rank, engine) == false { return 0 }
+    rank
+}
+
+function proof_lex_known_at(address: SequenceAddress, lane: UnsignedWord, flow: &Slice<UnsignedWord>,
+    engine: &Slice<UnsignedWord>) -> UnsignedWord effects { read(flow), read(engine) }
+{
+    let exact = proof_observed_sequence(address.root, address.index, lane, engine)
+    if exact != 0 { return exact }
+    let count = engine[PROOF_SEQUENCE_START]
+    if count > PROOF_SEQUENCE_CAPACITY { return 0 }
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let row = PROOF_SEQUENCE_START + 1 + 4 * i
+        if engine[row] == address.root and engine[row + 2] == lane
+            and proof_lex_equal_points(address.index, engine[row + 1], flow, engine) { return engine[row + 3] }
+        i = i + 1
+    }
+    0
+}
+
+function proof_lex_equal_points(first: UnsignedWord, second: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &Slice<UnsignedWord>) -> Bool effects { read(flow), read(engine) }
+{
+    let base = proof_fact_base(flow)
+    let mutable i = flow[3]
+    while i != 0 {
+        i = i - 1
+        let fact = flow[base + i]
+        if fact / 2 != 0 {
+            let row = proof_value_predicate_row(fact / 2)
+            let kind = engine[row]
+            if (kind == 30 and fact modulo 2 == 1 or kind == 31 and fact modulo 2 == 0)
+                and proof_index_difference(engine[row + 1], first, second, engine) { return true }
+        }
+    }
+    false
+}
+
+function proof_lex_observed_descriptor(address: SequenceAddress, lanes: UnsignedWord, engine: &Slice<UnsignedWord>)
+    -> ProofLexDescriptor effects { read(engine) }
+{
+    let offset = (1 + lanes modulo 8) * PROOF_RECORD_FIELD_STRIDE + 64
+    let length = (1 + (lanes / 8) modulo 8) * PROOF_RECORD_FIELD_STRIDE + 64
+    let index = (1 + (lanes / 64) modulo 8) * PROOF_RECORD_FIELD_STRIDE + 64
+    ProofLexDescriptor {
+        offset: proof_observed_sequence(address.root, address.index, offset, engine),
+        length: proof_observed_sequence(address.root, address.index, length, engine),
+        index: proof_observed_sequence(address.root, address.index, index, engine),
+    }
+}
+
+// A rank observation alone does not need three fresh field symbols. Only
+// match copies when every descriptor field was already observed exactly.
+function proof_lex_copied_rank(address: SequenceAddress, lane: UnsignedWord, lanes: UnsignedWord,
+    engine: &Slice<UnsignedWord>) -> UnsignedWord effects { read(engine) }
+{
+    let descriptor = proof_lex_observed_descriptor(address, lanes, engine)
+    if descriptor.offset == 0 or descriptor.length == 0 or descriptor.index == 0 { return 0 }
+    let count = engine[PROOF_SEQUENCE_START]
+    if count > PROOF_SEQUENCE_CAPACITY { return 0 }
+    let mutable i: UnsignedWord = 0
+    while i < count {
+        let row = PROOF_SEQUENCE_START + 1 + 4 * i
+        if engine[row + 2] == lane {
+            let previous = SequenceAddress { root: engine[row], index: engine[row + 1] }
+            let source = proof_lex_observed_descriptor(previous, lanes, engine)
+            if proof_term_same(source.offset, descriptor.offset, engine)
+                and proof_term_same(source.length, descriptor.length, engine)
+                and proof_term_same(source.index, descriptor.index, engine) { return engine[row + 3] }
+        }
+        i = i + 1
+    }
+    0
+}
+
+function proof_lex_equate_order(
+    left_rank: UnsignedWord, right_rank: UnsignedWord, before: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    let order = proof_compare(32, left_rank, right_rank, engine)
+    let equivalence = proof_predicate_combine(30, order, before, engine)
+    proof_fact(flow, equivalence, true)
+}
+
+function proof_lex_endpoint_before(
+    left: ProofLexDescriptor, right: ProofLexDescriptor, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(engine), write(engine) } {
+    let shorter = proof_compare(32, left.length, right.length, engine)
+    let equal = proof_compare(30, left.length, right.length, engine)
+    let before = proof_compare(32, left.index, right.index, engine)
+    proof_predicate_combine(41, shorter, proof_predicate_combine(40, equal, before, engine), engine)
+}
+
+function proof_lex_witness_formula(
+    row: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>, guard: UnsignedWord,
+) -> Bool effects { host_io, read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    // This node is accepted only in assertion bodies. The check records
+    // its consequences, so the subsequent unconditional import is empty.
+    if guard != 0 {
+        let constant = proof_value_predicate_row(guard)
+        return engine[constant] == 1 and engine[constant + 1] == 1
+    }
+    let keys = PROOF_LOCAL_BASE + parser[row + 1]
+    let positions = proof_node_row(parser, parser[row + 2])
+    let detail = proof_node_row(parser, parser[positions + 3])
+    let bytes = PROOF_LOCAL_BASE + parser[detail + 1]
+    let i = proof_expression(parser[positions + 1], parser, &flow, engine, false)
+    let j = proof_expression(parser[positions + 2], parser, &flow, engine, false)
+    let cut = proof_expression(parser[detail + 3], parser, &flow, engine, false)
+    let one = proof_term_constant(1, engine)
+    let extent = flow[bytes + 1]
+    if proof_bytes_bounds(i, one, flow[keys + 1], &flow, engine) == false
+        or proof_bytes_bounds(j, one, flow[keys + 1], &flow, engine) == false { return false }
+    let left = proof_lex_descriptor(flow[keys], i, parser[detail + 2], false, &flow, engine)
+    let right = proof_lex_descriptor(flow[keys], j, parser[detail + 2], false, &flow, engine)
+    if proof_bytes_bounds(left.offset, left.length, extent, &flow, engine) == false
+        or proof_bytes_bounds(right.offset, right.length, extent, &flow, engine) == false
+        or proof_bytes_compare(35, cut, proof_term_constant(0, engine), &flow, engine) == false
+        or proof_bytes_compare(33, cut, left.length, &flow, engine) == false
+        or proof_bytes_compare(33, cut, right.length, &flow, engine) == false { return false }
+    let l = proof_bytes_address(flow[bytes], left.offset, &flow, engine, false)
+    let r = proof_bytes_address(flow[bytes], right.offset, &flow, engine, false)
+    let prefix = ProofByteRange { destination: l.root, start: l.index, source: r.root, offset: r.index,
+        length: cut, kind: PROOF_RANGE_BYTES, guard: 0 }
+    if l.root == 0 or r.root == 0 or proof_bytes_known(&prefix, &flow, engine) == false { return false }
+    let a = proof_compare(32, cut, left.length, engine)
+    let b = proof_compare(32, cut, right.length, engine)
+    let arena = proof_lex_arena(flow[bytes], extent, false, &flow, engine)
+    let context = proof_lex_context(arena, parser[detail + 2], engine)
+    let left_rank = proof_lex_observe(proof_bytes_address(flow[keys], i, &flow, engine, false), context, &flow, engine)
+    let right_rank = proof_lex_observe(proof_bytes_address(flow[keys], j, &flow, engine, false), context, &flow, engine)
+    if left_rank == 0 or right_rank == 0 { return false }
+    let endpoint = proof_establish_atomic(&flow, a, false, engine)
+        or proof_establish_atomic(&flow, b, false, engine)
+    if endpoint == false {
+        if proof_establish_atomic(&flow, a, true, engine) == false
+            or proof_establish_atomic(&flow, b, true, engine) == false { return false }
+        let l_next = proof_term_arithmetic(20, left.offset, cut, engine)
+        let r_next = proof_term_arithmetic(20, right.offset, cut, engine)
+        let lhs = proof_bytes_read(flow[bytes], l_next, 8, &flow, engine, false)
+        let rhs = proof_bytes_read(flow[bytes], r_next, 8, &flow, engine, false)
+        let distinct = proof_compare(31, lhs, rhs, engine)
+        return lhs != 0 and rhs != 0 and proof_establish(&flow, distinct, true, engine)
+            and proof_lex_equate_order(left_rank, right_rank, proof_compare(32, lhs, rhs, engine), flow, engine)
+            and proof_lex_equate_order(right_rank, left_rank, proof_compare(32, rhs, lhs, engine), flow, engine)
+    }
+    proof_lex_equate_order(left_rank, right_rank, proof_lex_endpoint_before(left, right, engine), flow, engine)
+        and proof_lex_equate_order(right_rank, left_rank, proof_lex_endpoint_before(right, left, engine), flow, engine)
+}

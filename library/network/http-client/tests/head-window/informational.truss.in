@@ -1,0 +1,218 @@
+const MAX_INFORMATIONAL: UnsignedWord = @informational_limit@
+const HeadInformational: UInt8 = 12
+
+record HeadSeries {
+    start: UnsignedWord, origin: UnsignedWord, accepted: UnsignedWord, status: UInt8, no_body: Bool,
+}
+
+record HeadClass { status: UInt8, no_body: Bool }
+
+function classify_ready_head(head: &Slice<UInt8>, wire: &Slice<UInt8>, start: UnsignedWord, end: UnsignedWord,
+    accepted: UnsignedWord) -> HeadClass imports C = HttpClient effects { read(head), read(wire) }
+    requires accepted <= MAX_INFORMATIONAL and start <= end and end <= wire.len and end - start <= head.len
+    requires same_bytes(head, 0, wire, start, end - start)
+    ensures if result.status == HeadInformational { accepted < MAX_INFORMATIONAL } else { true }
+    terminates
+{
+    let response = C.parse_response(&head[0..end - start], ClientGet)
+    if @parse_rejected@ { return HeadClass { status: @bad_parse@, no_body: false } }
+    if response.kind == @parse_admission@ {
+        let status = if accepted == MAX_INFORMATIONAL { @informational_error@ } else { HeadInformational }
+        return HeadClass { status: status, no_body: false }
+    }
+    HeadClass { status: FetchComplete, no_body: response.kind == ClientNoBody }
+}
+
+function classify_head_stop(stop: HeadRead, extent: UnsignedWord, report: UInt8, capacity: UnsignedWord) -> UInt8
+    requires stop.origin <= extent and report <= REPORT_ERROR
+    terminates
+{
+    if stop.status == ReadExhausted {
+        return report_receive_end(report_at_boundary(stop.origin, extent, report), capacity)
+    }
+    stop.status
+}
+
+function collect_final_head(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    buffer: &mutable Slice<UInt8>, window: &mutable B.BufferWindow, script: &mutable ReceiveScript,
+    head: &mutable Slice<UInt8>, start: UnsignedWord, report: UInt8)
+    -> HeadSeries imports B = BufferedBytes
+    effects { read(wire), read(widths), read(buffer), write(buffer), read(window), write(window),
+        read(script), write(script), read(head), write(head) }
+    requires window.first <= window.last and window.last <= buffer.len
+    requires start <= wire.len and script.next <= wire.len and script.part <= widths.len
+    requires report <= REPORT_ERROR
+    requires to_natural(start) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+    requires same_bytes(buffer, window.first, wire, start, window.last - window.first)
+    ensures start <= result.start and result.start <= result.origin and result.origin <= wire.len
+        and result.accepted <= MAX_INFORMATIONAL
+        and window.first <= window.last and window.last <= buffer.len
+        and script.next <= wire.len and script.part <= widths.len
+        and to_natural(result.origin) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+        and same_bytes(buffer, window.first, wire, result.origin, window.last - window.first)
+    terminates
+{
+    let mutable origin = start
+    let mutable accepted: UnsignedWord = 0
+    while true
+        invariant start <= origin and origin <= wire.len
+        invariant accepted <= MAX_INFORMATIONAL
+        invariant window.first <= window.last and window.last <= buffer.len
+        invariant script.next <= wire.len and script.part <= widths.len
+        invariant to_natural(origin) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+        invariant same_bytes(buffer, window.first, wire, origin, window.last - window.first)
+        decreases MAX_INFORMATIONAL - accepted
+    {
+        let stop = collect_head_reason(wire, widths, buffer, window, script, head, origin)
+        if stop.status != FetchComplete {
+            let status = classify_head_stop(stop, wire.len, report, buffer.len)
+            return HeadSeries { start: origin, origin: stop.origin, accepted: accepted, status: status, no_body: false }
+        }
+        let class = classify_ready_head(&head, wire, origin, stop.origin, accepted)
+        if class.status != HeadInformational {
+            return HeadSeries { start: origin, origin: stop.origin, accepted: accepted, status: class.status, no_body: class.no_body }
+        }
+        accepted = accepted + 1
+        origin = stop.origin
+    }
+    HeadSeries { start: origin, origin: origin, accepted: accepted, status: ResponseLimit, no_body: false }
+}
+
+function continue_after_no_body(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    buffer: &mutable Slice<UInt8>, window: &mutable B.BufferWindow, script: &mutable ReceiveScript,
+    head: &mutable Slice<UInt8>, first: HeadSeries, report: UInt8)
+    -> HeadSeries imports B = BufferedBytes
+    effects { read(wire), read(widths), read(buffer), write(buffer), read(window), write(window),
+        read(script), write(script), read(head), write(head) }
+    requires first.status == FetchComplete and first.no_body
+    requires window.first <= window.last and window.last <= buffer.len
+    requires first.origin <= wire.len and script.next <= wire.len and script.part <= widths.len
+    requires report <= REPORT_ERROR
+    requires to_natural(first.origin) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+    requires same_bytes(buffer, window.first, wire, first.origin, window.last - window.first)
+    ensures first.origin <= result.start and result.start <= result.origin and result.origin <= wire.len
+        and result.accepted <= MAX_INFORMATIONAL
+        and window.first <= window.last and window.last <= buffer.len
+        and script.next <= wire.len and script.part <= widths.len
+        and to_natural(result.origin) + to_natural(window.last) == to_natural(script.next) + to_natural(window.first)
+        and same_bytes(buffer, window.first, wire, result.origin, window.last - window.first)
+    terminates
+{
+    collect_final_head(wire, widths, buffer, window, script, head, first.origin, report)
+}
+
+record SeriesCase {
+    start: UnsignedWord, origin: UnsignedWord, accepted: UnsignedWord, status: UInt8, report: UInt8,
+}
+
+function head_series_case(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>, expect: SeriesCase) -> Bool
+    imports B = BufferedBytes, X = Bytes effects { read(wire), read(widths) }
+{
+    if wire.len == 0 or expect.report > REPORT_ERROR { return false }
+    let mutable buffer: [UInt8; 256] = [165; 256]
+    let mutable head: [UInt8; 32] = [25; 32]
+    let mutable window = B.filled(0)
+    let mutable script = ReceiveScript { next: 1, part: 0 }
+    let result = collect_final_head(wire, widths, &mutable buffer, &mutable window, &mutable script,
+        &mutable head, 1, expect.report)
+    if result.start != expect.start or result.origin != expect.origin or result.accepted != expect.accepted
+        or result.status != expect.status { return false }
+    if exact_terminal_suffix(&buffer, wire, &window, result.origin, script.next) == false { return false }
+    if result.status != FetchComplete { return true }
+    let used = result.origin - result.start
+    if used > head.len { return false }
+    X.matching_prefix(&head[0..used], 0, &wire[result.start..result.origin]) == used
+}
+
+function every_series_cut(wire: &Slice<UInt8>, expect: SeriesCase) -> Bool effects { read(wire) } {
+    if wire.len < 3 { return false }
+    let mutable cut: UnsignedWord = 1
+    while cut < wire.len - 1 {
+        let widths: [UnsignedWord; 2] = [cut, wire.len - 1 - cut]
+        if head_series_case(wire, &widths, expect) == false { return false }
+        cut = cut + 1
+    }
+    true
+}
+
+function check_adjacent_heads(wire: &Slice<UInt8>, widths: &Slice<UnsignedWord>,
+    first_end: UnsignedWord, second_start: UnsignedWord, second_end: UnsignedWord, prefetch: Bool) -> Bool
+    imports B = BufferedBytes, X = Bytes effects { read(wire), read(widths) }
+{
+    if wire.len == 0 { return false }
+    let mutable buffer: [UInt8; 256] = [165; 256]
+    let mutable head: [UInt8; 32] = [25; 32]
+    let mutable window = B.filled(0)
+    let mutable script = ReceiveScript { next: 1, part: 0 }
+    let first = collect_final_head(wire, widths, &mutable buffer, &mutable window, &mutable script,
+        &mutable head, 1, REPORT_EOF)
+    if first.status != FetchComplete { return false }
+    if first.no_body == false { return false }
+    let delivered = script.next
+    let suffix = exact_terminal_suffix(&buffer, wire, &window, first.origin, delivered)
+    let second = continue_after_no_body(wire, widths, &mutable buffer, &mutable window, &mutable script,
+        &mutable head, first, REPORT_EOF)
+    if first.origin != first_end or first.accepted != 2 or suffix == false { return false }
+    if prefetch and delivered <= first.origin { return false }
+    if second.status != FetchComplete or second.no_body == false or second.start != second_start
+        or second.origin != second_end or second.accepted != 1 { return false }
+    if exact_terminal_suffix(&buffer, wire, &window, second.origin, script.next) == false { return false }
+    let used = second.origin - second.start
+    if used > head.len { return false }
+    X.matching_prefix(&head[0..used], 0, &wire[second.start..second.origin]) == used
+}
+
+function check_informational_limit() -> Bool imports X = Bytes {
+    let informational = "HTTP/1.1 100 Continue\r\n\r\n"
+    let final = "HTTP/1.1 204 No Content\r\n\r\n"
+    let mutable wire: [UInt8; 256] = [0; 256]
+    let mutable accepted: UnsignedWord = 0
+    let mutable at: UnsignedWord = 1
+    while accepted < MAX_INFORMATIONAL {
+        if X.copy(&mutable wire, at, &informational, 0, informational.len).ok == false { return false }
+        at = at + informational.len
+        accepted = accepted + 1
+    }
+    let widths: [UnsignedWord; 1] = [256]
+    if X.copy(&mutable wire, at, &final, 0, final.len).ok == false { return false }
+    let end = at + final.len
+    if head_series_case(&wire[0..end], &widths,
+        SeriesCase { start: at, origin: end, accepted: accepted, status: FetchComplete, report: REPORT_EOF }) == false {
+        return false
+    }
+    if X.copy(&mutable wire, at, &informational, 0, informational.len).ok == false { return false }
+    head_series_case(&wire[0..end], &widths,
+        SeriesCase { start: at, origin: at + informational.len, accepted: accepted, status: ResponseLimit, report: REPORT_EOF })
+}
+
+function check_informational_cases() -> UInt8 {
+    let hints = "HTTP/1.1 103 Early Hints\r\n\r\n"
+    let accepted = "HTTP/1.1 100 Continue\r\n\r\n"
+    let empty = "HTTP/1.1 204 No Content\r\n\r\n"
+    let start = 1 + hints.len + accepted.len
+    let complete = "qHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\nrest"
+    if every_series_cut(&complete, SeriesCase { start: start, origin: complete.len - 4, accepted: 2,
+        status: FetchComplete, report: REPORT_EOF }) == false { return 12 }
+    let partial = "qHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 20"
+    if every_series_cut(&partial, SeriesCase { start: start, origin: partial.len, accepted: 2,
+        status: TruncatedResponse, report: REPORT_EOF }) == false { return 13 }
+    if every_series_cut(&partial, SeriesCase { start: start, origin: partial.len, accepted: 2,
+        status: ExchangeTimedOut, report: REPORT_TIMEOUT }) == false { return 14 }
+    if every_series_cut(&partial, SeriesCase { start: start, origin: partial.len, accepted: 2,
+        status: NetworkFailure, report: REPORT_ERROR }) == false { return 15 }
+    let malformed = "qHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nNOTHTTP\r\n\r\nrest"
+    if every_series_cut(&malformed, SeriesCase { start: start, origin: malformed.len - 4, accepted: 2,
+        status: InvalidResponse, report: REPORT_EOF }) == false { return 16 }
+    let pair = "qHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 No Content\r\n\r\nrest"
+    let first_end = start + empty.len
+    let mutable cut: UnsignedWord = 1
+    while cut < pair.len - 1 {
+        let widths: [UnsignedWord; 2] = [cut, pair.len - 1 - cut]
+        if check_adjacent_heads(&pair, &widths, first_end, first_end + hints.len, pair.len - 4, false) == false { return 17 }
+        cut = cut + 1
+    }
+    let prefetched: [UnsignedWord; 1] = [128]
+    if check_adjacent_heads(&pair, &prefetched, first_end, first_end + hints.len, pair.len - 4, true) == false { return 18 }
+    if check_informational_limit() == false { return 19 }
+    0
+}

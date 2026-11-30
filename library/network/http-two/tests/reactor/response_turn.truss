@@ -1,0 +1,294 @@
+const SOURCE_READ_BYTES: UnsignedWord = 23
+const MAX_SOURCE_OFFSET: UnsignedWord = 18446744073709551615
+
+record FileReadReport { status: UInt8, count: UnsignedWord, error: UInt32 }
+
+function read_report(source: &D.File, offset: UnsignedWord, output: &mutable Slice<UInt8>) -> FileReadReport
+    imports D = RootedDirectories effects { host_io, read(source), write(output) }
+    ensures result.count <= output.len
+{
+    let mutable attempts: UInt8 = 0
+    while attempts < 3 invariant attempts <= 3 {
+        match D.read_at(source, offset, output) {
+            ReadProgress(count) => { return FileReadReport { status: 0, count: count, error: 0 } },
+            ReadEnd => { return FileReadReport { status: 1, count: 0, error: 0 } },
+            ReadIdle => { return FileReadReport { status: 2, count: 0, error: 0 } },
+            ReadInterrupted => {},
+            ReadFailed(error) => { return FileReadReport { status: 5, count: 0, error: error } },
+        }
+        attempts = attempts + 1
+    }
+    FileReadReport { status: 3, count: 0, error: 0 }
+}
+
+function queue_reply(peer: &mutable Peer, output: &mutable Slice<UInt8>, stream: UInt32,
+    data: Bool, last: Bool, payload: &Slice<UInt8>) -> Turn
+    effects { read(peer), write(peer), write(output), read(payload) }
+    ensures peer.send_credit == old(peer.send_credit)
+{
+    if payload.len > 16777215 or (payload.len == 0 and (data == false or last == false)) {
+        return RetirePeer
+    }
+    let kind: UInt8 = if data { 0 } else { 1 }
+    let final_flag: UInt8 = if last { 1 } else { 0 }
+    let flags: UInt8 = if data { final_flag } else { 4 + final_flag }
+    if queue_control(peer, output, kind, flags, stream, payload) == RetirePeer { return RetirePeer }
+    peer.reserved = if data { UInt32(payload.len) } else { 0 }
+    peer.reply_end = if last {
+        if payload.len == 0 { ReplyEof } else { ReplyEnds }
+    } else { ReplyContinues }
+    peer.pending_stream = stream
+    ContinuePeer
+}
+
+function queue_source_data(peer: &mutable Peer, output: &mutable Slice<UInt8>, stream: UInt32,
+    committed: UnsignedWord, frame: O.ServerSendFrame, source: &D.File, extent: UnsignedWord) -> Turn
+    imports O = HttpTwoServerSend, A = HttpTwoResponseSource, D = RootedDirectories
+    effects { host_io, read(peer), write(peer), write(output), read(source) }
+    ensures peer.send_credit == old(peer.send_credit)
+        and (if old(peer.queued) > 0 or old(peer.closing) { unchanged(output) and unchanged(peer) } else { true })
+{
+    let grant = A.ResponseSourceRange { start: frame.start, end: frame.end }
+    match A.refill(committed, grant, extent, peer.sent, peer.queued, peer.closing) {
+        SourceWaiting => { return ContinuePeer },
+        SourceCancelled => { return ContinuePeer },
+        SourceInvalid => { return RetirePeer },
+        SourceRead => {},
+    }
+    proof { assert peer.sent == 0 and peer.queued == 0 and peer.closing == false and committed == grant.start }
+    let limit = grant.end - grant.start
+    let offered = if limit < SOURCE_READ_BYTES { limit } else { SOURCE_READ_BYTES }
+    let mutable payload: [UInt8; SOURCE_READ_BYTES] = [0; SOURCE_READ_BYTES]
+    let report = read_report(source, grant.start, &mutable payload[0..offered])
+    match A.select(grant, extent, report.status, report.count, report.error) {
+        SourcePayload(end, last) => {
+            if end <= grant.start or end - grant.start > offered { return RetirePeer }
+            queue_reply(peer, output, stream, true, last, &payload[0..end - grant.start])
+        },
+        SourceRetry => RetirePeer,
+        SourceFailed => RetirePeer,
+        SourceBadReport => RetirePeer,
+    }
+}
+
+function queue_stream_source(peer: &mutable Peer, output: &mutable Slice<UInt8>,
+    slot: &mutable ReactorSlot<O.ServerSendState, R.ServerReceiveStream>,
+    grant: A.ResponseSourceRange, source: &D.File, probing: Bool) -> Turn
+    imports O = HttpTwoServerSend, R = HttpTwoServerReceive, A = HttpTwoResponseSource, D = RootedDirectories
+    effects { host_io, read(peer), write(peer), write(output), read(slot), write(slot), read(source) }
+    requires slot.reply < REPLY_TAG_BASE
+    ensures peer.send_credit == old(peer.send_credit)
+        and slot.send.sent == old(slot.send.sent) and slot.send.credit == old(slot.send.credit)
+        and (if old(peer.queued) > 0 or old(peer.closing) {
+            unchanged(output) and unchanged(peer) and unchanged(slot)
+        } else { true })
+{
+    let committed = slot.send.sent
+    let extent = MAX_SOURCE_OFFSET
+    match A.refill(committed, grant, extent, peer.sent, peer.queued, peer.closing) {
+        SourceWaiting => { return ContinuePeer },
+        SourceCancelled => { return ContinuePeer },
+        SourceInvalid => { return RetirePeer },
+        SourceRead => {},
+    }
+    proof { assert peer.sent == 0 and peer.queued == 0 and peer.closing == false and committed == grant.start }
+    let limit = grant.end - grant.start
+    if probing and limit != 1 { return RetirePeer }
+    let offered = if limit < SOURCE_READ_BYTES { limit } else { SOURCE_READ_BYTES }
+    let mutable payload: [UInt8; SOURCE_READ_BYTES] = [0; SOURCE_READ_BYTES]
+    let report = read_report(source, grant.start, &mutable payload[0..offered])
+    match A.select_stream(grant, report.status, report.count, report.error) {
+        StreamPayload(end) => {
+            if end <= grant.start or end - grant.start > offered { return RetirePeer }
+            if probing {
+                slot.reply = retain_probe(slot.reply, payload[0])
+                return ContinuePeer
+            }
+            queue_reply(peer, output, slot.id, true, false, &payload[0..end - grant.start])
+        },
+        StreamEof => queue_reply(peer, output, slot.id, true, true, &""),
+        StreamRetry => RetirePeer,
+        StreamFailed => RetirePeer,
+        StreamBadReport => RetirePeer,
+    }
+}
+
+function payload_limit(output: &Slice<UInt8>) -> UInt32 effects { read(output) } {
+    if output.len <= 9 { return 0 }
+    let room = output.len - 9
+    if room < UnsignedWord(MAX_FRAME) { UInt32(room) } else { MAX_FRAME }
+}
+
+function queue_stream_reply(peer: &mutable Peer, output: &mutable Slice<UInt8>,
+    slot: &mutable ReactorSlot<O.ServerSendState, R.ServerReceiveStream>, source: &D.File) -> Turn
+    imports O = HttpTwoServerSend, R = HttpTwoServerReceive, A = HttpTwoResponseSource, D = RootedDirectories
+    effects { host_io, read(peer), write(peer), read(output), write(output), read(slot), write(slot), read(source) }
+{
+    let limit = payload_limit(&output[0..output.len])
+    match O.offer_stream(&slot.send, 1, reply_tag(slot.reply) >= 128, peer.send_credit, limit, true) {
+        SendWaitRequest => ContinuePeer,
+        SendWaitCredit => {
+            if slot.reply >= REPLY_TAG_BASE { return ContinuePeer }
+            // An EOF uses no flow credit. If this read produces a byte instead,
+            // keep it in the stream slot until a later DATA frame drains.
+            let grant = A.ResponseSourceRange { start: slot.send.sent, end: slot.send.sent + 1 }
+            queue_stream_source(peer, output, slot, grant, source, true)
+        },
+        SendFinished => ContinuePeer,
+        SendInvalid => RetirePeer,
+        SendFrame(frame) => {
+            if frame.data == false { return queue_reply(peer, output, slot.id, false, frame.end_stream, &[136]) }
+            if slot.reply >= REPLY_TAG_BASE {
+                if slot.reply >= REPLY_PROBE_LIMIT { return RetirePeer }
+                return queue_reply(peer, output, slot.id, true, false, &[probe_value(slot.reply)])
+            }
+            let grant = A.ResponseSourceRange { start: frame.start, end: frame.end }
+            queue_stream_source(peer, output, slot, grant, source, false)
+        },
+    }
+}
+
+function queue_response(peer: &mutable Peer, output: &mutable Slice<UInt8>,
+    slot: &ReactorSlot<O.ServerSendState, R.ServerReceiveStream>, fields: &Slice<UInt8>, body: &Slice<UInt8>,
+    file: &D.File, extent: UnsignedWord) -> Turn
+    imports O = HttpTwoServerSend, R = HttpTwoServerReceive, D = RootedDirectories
+    effects { host_io, read(peer), write(peer), read(output), write(output), read(slot), read(fields), read(body), read(file) }
+    ensures peer.send_credit == old(peer.send_credit)
+{
+    let limit = payload_limit(&output[0..output.len])
+    let sourced = reply_tag(slot.reply) modulo 128 == REPLY_LARGE
+    let length = if sourced { extent } else { body.len }
+    let source = O.ServerSendSource { fields: fields.len, body: length, suppress_body: reply_tag(slot.reply) >= 128 }
+    match O.offer(&slot.send, &source, peer.send_credit, limit, true) {
+        SendWaitRequest => ContinuePeer,
+        SendWaitCredit => ContinuePeer,
+        SendFinished => ContinuePeer,
+        SendInvalid => RetirePeer,
+        SendFrame(frame) => {
+            if frame.data == false { return queue_reply(peer, output, slot.id, false, frame.end_stream, fields) }
+            if sourced { return queue_source_data(peer, output, slot.id, slot.send.sent, frame, file, extent) }
+            if frame.start >= frame.end or frame.end > body.len { return RetirePeer }
+            queue_reply(peer, output, slot.id, true, frame.end_stream, &body[frame.start..frame.end])
+        },
+    }
+}
+
+function offer_reply(peer: &mutable Peer, output: &mutable Slice<UInt8>,
+    slot: &mutable ReactorSlot<O.ServerSendState, R.ServerReceiveStream>, source: &D.File,
+    extent: Option<UnsignedWord>) -> Turn
+    imports O = HttpTwoServerSend, R = HttpTwoServerReceive, D = RootedDirectories
+    effects { host_io, read(peer), write(peer), read(output), write(output), read(slot), write(slot), read(source) }
+{
+    if slot.id == 0 or R.ended(&slot.receive) == false { return ContinuePeer }
+    let route = reply_tag(slot.reply) modulo 128
+    if route == REPLY_FIRST { return queue_response(peer, output, &slot, &[136], &"first\n", source, 0) }
+    if route == REPLY_SECOND { return queue_response(peer, output, &slot, &[136], &"second\n", source, 0) }
+    if route == REPLY_LARGE {
+        return match extent {
+            Some(length) => queue_response(peer, output, &slot, &[136], &"", source, length),
+            None => queue_stream_reply(peer, output, slot, source),
+        }
+    }
+    if route == REPLY_EMPTY { return queue_response(peer, output, &slot, &[137], &"", source, 0) }
+    if route == REPLY_MISSING { return queue_response(peer, output, &slot, &[141], &"missing", source, 0) }
+    if route == REPLY_METHOD {
+        return queue_response(peer, output, &slot, &[8, 3, '4', '0', '5'], &"", source, 0)
+    }
+    if queue_reset(peer, output, slot.id, 7) == RetirePeer { return RetirePeer }
+    peer.pending_stream = slot.id
+    peer.reply_end = ReplyResets
+    ContinuePeer
+}
+
+function schedule_response(peer: &mutable Peer, slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>,
+    output: &mutable Slice<UInt8>, source: &D.File, extent: Option<UnsignedWord>) -> Turn
+    imports O = HttpTwoServerSend, R = HttpTwoServerReceive, D = RootedDirectories
+    effects { host_io, read(peer), write(peer), read(slots), write(slots), read(output), write(output), read(source) }
+{
+    if peer.phase != Framed or peer.queued != 0 { return ContinuePeer }
+    if slots.len != STREAM_SLOTS or peer.next_slot >= slots.len { return RetirePeer }
+    let mutable index = peer.next_slot
+    let mutable visited: UnsignedWord = 0
+    while visited < slots.len invariant visited <= slots.len and index < slots.len {
+        let mutable slot = slots[index]
+        if offer_reply(peer, output, &mutable slot, source, extent) == RetirePeer { return RetirePeer }
+        slots[index] = slot
+        let next = if index + 1 == slots.len { 0 } else { index + 1 }
+        if peer.queued != 0 {
+            peer.next_slot = next
+            return ContinuePeer
+        }
+        index = next
+        visited = visited + 1
+    }
+    ContinuePeer
+}
+
+function apply_debit(peer: &mutable Peer, remaining: UInt32) -> ()
+    effects { read(peer), write(peer) }
+    ensures peer.send_credit == remaining and peer.reserved == old(peer.reserved)
+{
+    peer.send_credit = remaining
+}
+
+function commit_eof(peer: &Peer, slot: &ReactorSlot<O.ServerSendState, R.ServerReceiveStream>) -> Bool
+    imports O = HttpTwoServerSend, R = HttpTwoServerReceive effects { read(peer), read(slot) }
+    requires peer.sent == peer.queued
+{
+    if peer.queued != 9 or slot.reply >= REPLY_TAG_BASE { return false }
+    let offset = slot.send.sent
+    let marker = O.ServerSendFrame { data: true, end_stream: true, start: offset, end: offset }
+    match O.commit(&slot.send, peer.send_credit, &marker, peer.sent) {
+        SendCommitted(next) => {
+            proof {
+                assert next.connection == peer.send_credit and next.stream.sent == offset
+                    and next.stream.credit == slot.send.credit and next.stream.phase == 2
+            };
+            true
+        },
+        SendCommitRejected => false,
+    }
+}
+
+function commit_response(peer: &mutable Peer, slots: &mutable Slice<ReactorSlot<O.ServerSendState, R.ServerReceiveStream>>)
+    -> Bool imports O = HttpTwoServerSend, R = HttpTwoServerReceive
+    effects { read(peer), write(peer), read(slots), write(slots) }
+    requires peer.sent == peer.queued and peer.queued > 0
+    ensures if result {
+        peer.pending_stream == 0 and peer.reserved == 0
+            and to_natural(peer.send_credit) + to_natural(old(peer.reserved)) == to_natural(old(peer.send_credit))
+    } else { true }
+{
+    if peer.pending_stream == 0 { return peer.reserved == 0 }
+    let index = find_slot(&slots[0..slots.len], peer.pending_stream)
+    if index >= slots.len { return false }
+    let mutable slot = slots[index]
+    if peer.reply_end == ReplyResets or peer.reply_end == ReplyEof {
+        if peer.reserved != 0 { return false }
+        if peer.reply_end == ReplyEof and commit_eof(&peer, &slot) == false { return false }
+        slots[index] = empty_slot()
+        peer.pending_stream = 0
+        peer.reply_end = ReplyContinues
+        return true
+    }
+    let count = UnsignedWord(peer.reserved)
+    let start = if count == 0 { 0 } else { slot.send.sent }
+    if peer.queued <= 9 or count > MAX_SOURCE_OFFSET - start { return false }
+    let end = if count == 0 { peer.queued - 9 } else { start + count }
+    // The output path serializes one retained response frame at a time.
+    // No cursor or prefetched byte changes until the exact frame drains.
+    let frame = O.ServerSendFrame { data: count != 0, end_stream: peer.reply_end == ReplyEnds, start: start, end: end }
+    match O.commit(&slot.send, peer.send_credit, &frame, peer.sent) {
+        SendCommitted(next) => {
+            apply_debit(peer, next.connection)
+            slot.send = next.stream
+            slot.reply = UInt32(reply_tag(slot.reply))
+            slots[index] = if frame.end_stream { empty_slot() } else { slot }
+            peer.pending_stream = 0
+            peer.reserved = 0
+            peer.reply_end = ReplyContinues
+            true
+        },
+        SendCommitRejected => false,
+    }
+}

@@ -1,0 +1,137 @@
+implementation DarwinSignal of Signal {
+    const INTERRUPT_BIT: UInt32 = 2
+    const TERMINATE_BIT: UInt32 = 16384
+    const SHUTDOWN_BITS: UInt32 = INTERRUPT_BIT + TERMINATE_BIT
+    const SIGN_BIT: UInt32 = 2147483648
+    const INVALID: UInt32 = 4294967295
+    const EINTR: UInt32 = 4
+    const MAX_WAIT_MILLISECONDS: UInt32 = 1000
+
+    representation Subscription { selected: UInt32, added: UInt32, error: UInt32 }
+
+    external function host_mask(bits: UInt32, block: Bool) -> UInt32 effects { host_io } = "signal_mask";
+    external function host_take(bits: UInt32) -> UInt32 effects { host_io } = "signal_take_pending";
+    external function host_pending() -> UInt32 effects { host_io } = "process_termination_pending";
+    external function host_pause(milliseconds: UInt32) -> UInt32 effects { host_io } = "process_pause";
+    external function last_error() -> UInt32 effects { host_io } = "host_errno";
+
+    private function signal_bit(signal: ShutdownSignal) -> UInt32 terminates {
+        match signal { Interrupt => INTERRUPT_BIT, Terminate => TERMINATE_BIT }
+    }
+
+    private function error_code(raw: UInt32) -> UInt32
+        requires raw >= SIGN_BIT
+        ensures result > 0
+        terminates
+    {
+        INVALID - raw + 1
+    }
+
+    private function call_error() -> UInt32 effects { host_io }
+        ensures result > 0
+    {
+        let error = last_error()
+        if error == 0 { INVALID } else { error }
+    }
+
+    private function wait_error(error: UInt32) -> SignalEvent
+        ensures match result {
+            SignalInterrupted => error == EINTR,
+            SignalWaitFailed(code) => code == error and error != EINTR,
+            InterruptReceived => false, TerminationReceived => false, SignalIdle => false,
+            SignalWaitInactive => false, SignalWaitLimit => false,
+        }
+        terminates
+    {
+        if error == EINTR { SignalInterrupted } else { SignalWaitFailed(error) }
+    }
+
+    function subscribe(selection: SignalSelection) -> Subscription {
+        let selected = match selection {
+            InterruptOnly => INTERRUPT_BIT, TerminateOnly => TERMINATE_BIT, BothShutdownSignals => SHUTDOWN_BITS,
+        }
+        let prior = host_mask(selected, true)
+        if prior >= SIGN_BIT {
+            return Subscription { selected: 0, added: 0, error: error_code(prior) }
+        }
+        let added = bitwise_and(selected, bitwise_xor(prior, SHUTDOWN_BITS))
+        Subscription { selected: selected, added: added, error: 0 }
+    }
+
+    function open_error(subscription: &Subscription) -> UInt32 { subscription.error }
+
+    function blocked(signal: ShutdownSignal) -> SignalBlock {
+        let prior = host_mask(0, false)
+        if prior >= SIGN_BIT { return SignalMaskFailed(error_code(prior)) }
+        if bitwise_and(prior, signal_bit(signal)) == 0 { SignalUnblocked } else { SignalBlocked }
+    }
+
+    function include(subscription: &mutable Subscription, signal: ShutdownSignal) -> SignalChange {
+        if subscription.selected == 0 { return SignalInactive }
+        let bit = signal_bit(signal)
+        if bitwise_and(subscription.selected, bit) != 0 { return SignalAlreadySelected }
+        let prior = host_mask(bit, true)
+        if prior >= SIGN_BIT { return SignalChangeFailed(error_code(prior)) }
+        if bitwise_and(prior, bit) == 0 { subscription.added = bitwise_or(subscription.added, bit) }
+        subscription.selected = bitwise_or(subscription.selected, bit)
+        SignalSelected
+    }
+
+    private function take_ready(selected: UInt32) -> SignalEvent effects { host_io }
+        ensures match result {
+            SignalWaitInactive => false, SignalWaitLimit => false,
+            InterruptReceived => true, TerminationReceived => true, SignalIdle => true,
+            SignalInterrupted => true, SignalWaitFailed(_) => true,
+        }
+    {
+        let pending = host_pending()
+        if pending >= SIGN_BIT { return SignalWaitFailed(call_error()) }
+        let ready = bitwise_and(selected, pending)
+        if ready == 0 { return SignalIdle }
+        let event = host_take(ready)
+        if event == 2 { return InterruptReceived }
+        if event == 15 { return TerminationReceived }
+        if event == 0 { return SignalIdle }
+        if event < SIGN_BIT { return SignalWaitFailed(INVALID) }
+        wait_error(error_code(event))
+    }
+
+    function wait(subscription: &Subscription, milliseconds: UInt32) -> SignalEvent {
+        if milliseconds > MAX_WAIT_MILLISECONDS { return SignalWaitLimit }
+        if subscription.selected == 0 { return SignalWaitInactive }
+        match take_ready(subscription.selected) {
+            SignalIdle => {},
+            InterruptReceived => { return InterruptReceived },
+            TerminationReceived => { return TerminationReceived },
+            SignalInterrupted => { return SignalInterrupted },
+            SignalWaitFailed(error) => { return SignalWaitFailed(error) },
+            SignalWaitInactive => { return SignalWaitFailed(INVALID) },
+            SignalWaitLimit => { return SignalWaitFailed(INVALID) },
+        };
+        if milliseconds == 0 { return SignalIdle }
+        let paused = host_pause(milliseconds)
+        if paused != 0 { return wait_error(call_error()) }
+        take_ready(subscription.selected)
+    }
+
+    private function release_bits(bits: UInt32) -> UInt32 effects { host_io } {
+        if bits == 0 { return 0 }
+        let status = host_mask(bits, false)
+        if status >= SIGN_BIT { error_code(status) } else { 0 }
+    }
+
+    function restore(subscription: &mutable Subscription) -> UInt32 {
+        if subscription.selected == 0 { return 0 }
+        let error = release_bits(subscription.added)
+        if error != 0 { return error }
+        subscription.selected = 0
+        subscription.added = 0
+        0
+    }
+
+    function close(subscription: Subscription) -> UInt32 {
+        let error = if subscription.selected != 0 { release_bits(subscription.added) } else { 0 }
+        consume(subscription)
+        error
+    }
+}

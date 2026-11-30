@@ -1,0 +1,404 @@
+record ByteKey { offset: UnsignedWord, length: UnsignedWord, index: UnsignedWord }
+record ByteKeyComparison { before: Bool, matched: UnsignedWord }
+
+contract Sort {
+    // Compare raw byte ranges. For equal byte ranges the index breaks ties.
+    function compare_byte_keys(left: ByteKey, right: ByteKey, bytes: &Slice<UInt8>) -> ByteKeyComparison
+        effects { read(bytes) }
+        requires left.offset <= bytes.len and left.length <= bytes.len - left.offset
+            and right.offset <= bytes.len and right.length <= bytes.len - right.offset
+        ensures result.matched <= left.length and result.matched <= right.length
+            and same_bytes(bytes, left.offset, bytes, right.offset, result.matched)
+            and (if result.matched < left.length and result.matched < right.length {
+                bytes[left.offset + result.matched] != bytes[right.offset + result.matched]
+                    and result.before == (bytes[left.offset + result.matched] < bytes[right.offset + result.matched])
+            } else {
+                result.before == (left.length < right.length or left.length == right.length and left.index < right.index)
+            })
+        terminates
+
+    // Use a checked first differing byte when the caller already has one.
+    function compare_byte_keys_at_difference(left: ByteKey, right: ByteKey, bytes: &Slice<UInt8>,
+        different: UInt64) -> ByteKeyComparison effects { read(bytes) }
+        requires left.offset <= bytes.len and left.length <= bytes.len - left.offset
+            and right.offset <= bytes.len and right.length <= bytes.len - right.offset
+        requires different < left.length and different < right.length
+        requires same_bytes(bytes, left.offset, bytes, right.offset, different)
+        requires bytes[left.offset + different] != bytes[right.offset + different]
+        ensures result.matched == different
+            and result.before == (bytes[left.offset + different] < bytes[right.offset + different])
+            and result.matched < left.length and result.matched < right.length
+            and same_bytes(bytes, left.offset, bytes, right.offset, result.matched)
+            and bytes[left.offset + result.matched] != bytes[right.offset + result.matched]
+            and result.before == (bytes[left.offset + result.matched] < bytes[right.offset + result.matched])
+        terminates
+
+    // Sort keys in lexicographic byte order with index as the tie-breaker.
+    // A key outside the byte arena rejects the entire input.
+    function sort_byte_keys(keys: &mutable Slice<ByteKey>, bytes: &Slice<UInt8>) -> Bool
+        effects { read(keys), write(keys), read(bytes) }
+        ensures result or unchanged(keys)
+        terminates
+
+    // Sort the half-open range and preserve the admitted index bound on the view.
+    function sort_byte_keys_range(keys: &mutable Slice<ByteKey>, bytes: &Slice<UInt8>,
+        first: UnsignedWord, end: UnsignedWord, upper: UnsignedWord) -> Bool
+        effects { read(keys), write(keys), read(bytes) }
+        requires first <= end and end <= keys.len
+        requires forall(observed, keys.len, keys[observed].index <= upper)
+        ensures forall(observed, keys.len, keys[observed].index <= upper) and (result or unchanged(keys))
+        terminates
+
+    // Follow any descriptor already in the view through the selected sort.
+    // An invalid byte span in the selected range rejects before any writes.
+    function sort_byte_keys_tracked_range(
+        keys: &mutable Slice<ByteKey>, bytes: &Slice<UInt8>,
+        first: UnsignedWord, end: UnsignedWord, upper: UnsignedWord, tracked: UnsignedWord,
+    ) -> Option<UnsignedWord> effects { read(keys), write(keys), read(bytes) }
+        requires first <= end and end <= keys.len and tracked < keys.len
+        requires forall(observed, keys.len, keys[observed].index <= upper)
+        ensures forall(observed, keys.len, keys[observed].index <= upper)
+            and (match result {
+                Some(position) => if position < keys.len {
+                    keys[position].offset == old(keys[tracked].offset)
+                        and keys[position].length == old(keys[tracked].length)
+                        and keys[position].index == old(keys[tracked].index)
+                } else { false },
+                None => unchanged(keys),
+            })
+        terminates
+
+    // On success keys are nondecreasing and the complete entry pairs are
+    // permuted together. Equal keys need not retain their relative order.
+    // The shipped provider's full pair law is checked by verify-core --sort-pairs.
+    // Different lengths reject unchanged. Zero or one pair succeeds unchanged.
+    function sort_by_word<Element>(values: &mutable Slice<Element>, keys: &mutable Slice<UnsignedWord>) -> Bool
+        effects { read(values), write(values), read(keys), write(keys) }
+        ensures result == (values.len == keys.len)
+            and (if result and keys.len > 1 { true } else { unchanged(values) and unchanged(keys) })
+        terminates
+
+    // For nondecreasing keys, return the first equal index or None if absent.
+    // A returned index is within this view and names an equal key on any input.
+    // verify-core --binary-search checks the full law of the shipped provider.
+    function binary_search_word(keys: &Slice<UnsignedWord>, key: UnsignedWord)
+        -> Option<UnsignedWord> effects { read(keys) }
+        ensures match result {
+            Some(index) => if index < keys.len { keys[index] == key } else { false },
+            None => true,
+        }
+        terminates
+
+    model predicate ordered_word_keys(keys: &Slice<UnsignedWord>) {
+        if keys.len > 0 {
+            forall(pair, keys.len - 1, keys[pair] <= keys[pair + 1])
+        } else { true }
+    }
+
+    model lemma word_prefix_below(keys: &Slice<UInt64>, key: UInt64, end: UInt64) {
+        requires 0 < end and end <= keys.len
+        requires forall(pair, keys.len - 1, keys[pair] <= keys[pair + 1])
+        requires keys[end - 1] < key
+        ensures forall(prior, end, keys[prior] < key) and forall(prior, end, keys[prior] != key)
+        decreases end
+        proof {
+            if end > 1 {
+                let shorter = end - 1
+                let position = end - 2
+                proof {
+                    assert instantiate(at, keys.len - 1, keys[at] <= keys[at + 1], position)
+                    assert keys[position] < key
+                    apply word_prefix_below(keys, key, shorter)
+                }
+            }
+        }
+    }
+
+    model lemma word_suffix_at_least(keys: &Slice<UInt64>, key: UInt64, start: UInt64) {
+        requires start < keys.len
+        requires forall(pair, keys.len - 1, keys[pair] <= keys[pair + 1])
+        requires keys[start] >= key
+        ensures forall(later, keys.len - start, keys[start + later] >= key)
+        decreases keys.len - start
+        proof {
+            if start + 1 < keys.len {
+                let next = start + 1
+                proof {
+                    assert instantiate(pair, keys.len - 1, keys[pair] <= keys[pair + 1], start)
+                    assert keys[next] >= key
+                    apply word_suffix_at_least(keys, key, next)
+                }
+            }
+        }
+    }
+
+    model lemma word_suffix_excludes(keys: &Slice<UInt64>, key: UInt64, start: UInt64) {
+        requires start <= keys.len
+        requires ordered_word_keys(keys)
+        requires if start < keys.len { keys[start] > key } else { true }
+        ensures forall(later, keys.len - start, keys[start + later] != key)
+        decreases keys.len - start
+        proof {
+            if start < keys.len and start + 1 < keys.len {
+                let next = start + 1
+                proof {
+                    assert instantiate(pair, keys.len - 1, keys[pair] <= keys[pair + 1], start)
+                    assert keys[next] > key
+                    apply word_suffix_excludes(keys, key, next)
+                }
+            }
+        }
+    }
+
+    model lemma word_boundary_at_least(keys: &Slice<UInt64>, key: UInt64, start: UInt64) {
+        requires start <= keys.len
+        requires forall(later, keys.len - start, keys[start + later] >= key)
+        ensures if start < keys.len { keys[start] >= key } else { true }
+        decreases start
+        proof {
+            if start < keys.len {
+                proof { assert instantiate(later, keys.len - start, keys[start + later] >= key, 0) }
+            }
+        }
+    }
+
+    // Search a nondecreasing view using unsigned word order.
+    function binary_search_ordered_word(keys: &Slice<UnsignedWord>, key: UnsignedWord)
+        -> Option<UnsignedWord> effects { read(keys) }
+        requires ordered_word_keys(keys)
+        ensures match result {
+            Some(found) => found < keys.len and keys[found] == key and forall(prior, found, keys[prior] < key),
+            None => forall(row, keys.len, keys[row] != key),
+        }
+        terminates
+
+    // Sort UInt64 keys into nondecreasing order while moving complete payloads
+    // with their keys. Equal keys need not keep their original order. Payload
+    // must be an unsigned scalar or a flat record of up to eight integer fields.
+    // Different lengths return false before any writes. Empty inputs succeed.
+    function sort_ordered_word_pairs<Payload>(values: &mutable Slice<Payload>, keys: &mutable Slice<UInt64>)
+        -> Bool effects { read(keys), write(keys), read(values), write(values) }
+        ensures if result {
+            permuted_pairs(keys, values) and keys.len == values.len
+                and (if keys.len > 0 {
+                    forall(pair, keys.len - 1, keys[pair] <= keys[1 + pair])
+                } else { true })
+        } else { keys.len != values.len and unchanged(keys) and unchanged(values) }
+        terminates
+
+    // Max-heap arithmetic and the lemmas used to track the sorted suffix.
+    model function left_child(parent: UInt64) -> Integer { 2 * parent + 1 }
+    model function right_child(parent: UInt64) -> Integer { 2 * parent + 2 }
+
+    model lemma heap_same_children(keys: &Slice<UInt64>, observed: UInt64, canonical: UInt64) {
+        requires 2 * to_natural(observed) + 2 < keys.len
+        ensures if 2 * to_natural(observed) == 2 * to_natural(canonical) {
+            keys[2 * observed + 1] == keys[2 * canonical + 1]
+                and keys[2 * observed + 2] == keys[2 * canonical + 2]
+        } else { true }
+        proof { assert if 2 * to_natural(observed) == 2 * to_natural(canonical) {
+            keys[2 * observed + 1] == keys[2 * canonical + 1]
+                and keys[2 * observed + 2] == keys[2 * canonical + 2]
+        } else { true } }
+    }
+
+    model lemma heap_same_left_child(keys: &Slice<UInt64>, observed: UInt64, canonical: UInt64) {
+        requires 2 * to_natural(observed) + 1 < keys.len
+        ensures if 2 * to_natural(observed) == 2 * to_natural(canonical) {
+            keys[2 * observed + 1] == keys[2 * canonical + 1]
+        } else { true }
+        proof { assert if 2 * to_natural(observed) == 2 * to_natural(canonical) {
+            keys[2 * observed + 1] == keys[2 * canonical + 1]
+        } else { true } }
+    }
+
+    model lemma left_without_root(keys: &Slice<UInt64>, original: UInt64, retained: UInt64) {
+        requires retained <= original and 2 * to_natural(original) <= keys.len
+        requires forall(parent, original, keys[parent] >= keys[left_child(parent)])
+        ensures forall(parent, retained, if parent != 0 { keys[parent] >= keys[left_child(parent)] } else { true })
+        proof { assert forall(parent, retained, if parent != 0 { keys[parent] >= keys[left_child(parent)] } else { true }) }
+    }
+
+    model lemma right_without_root(keys: &Slice<UInt64>, original: UInt64, retained: UInt64) {
+        requires retained <= original and 2 * to_natural(original) + 1 <= keys.len
+        requires forall(parent, original, keys[parent] >= keys[right_child(parent)])
+        ensures forall(parent, retained, if parent != 0 { keys[parent] >= keys[right_child(parent)] } else { true })
+        proof { assert forall(parent, retained, if parent != 0 { keys[parent] >= keys[right_child(parent)] } else { true }) }
+    }
+
+    model predicate heap_edges(keys: &Slice<UInt64>, left: UInt64, right: UInt64) {
+        forall(parent, left, keys[parent] >= keys[2 * parent + 1])
+        and forall(parent, right, keys[parent] >= keys[2 * parent + 2])
+    }
+
+    model lemma root_bounds_active(keys: &Slice<UInt64>, left: UInt64, right: UInt64, count: UInt64, live: UInt64, peak: UInt64) {
+        requires count <= keys.len and count == to_natural(left) + right + 1 and live <= count
+        requires right <= left and to_natural(left) <= to_natural(right) + 1
+        requires heap_edges(keys, left, right)
+        requires keys[0] == peak
+        ensures forall(row, live, keys[row] <= peak)
+        decreases live
+        proof {
+            if live > 1 {
+                let child = live - 1
+                let parent = (child - 1) / 2
+                proof {
+                    assert parent < child
+                    apply root_bounds_active(keys, left, right, count, child, peak)
+                    assert instantiate(row, child, keys[row] <= peak, parent)
+                }
+                let first = 2 * parent + 1
+                if child == first {
+                    proof {
+                        assert parent < left
+                        assert instantiate(row, left, keys[row] >= keys[2 * row + 1], parent)
+                        assert keys[2 * parent + 1] <= peak
+                    }
+                } else {
+                    proof {
+                        assert child == first + 1
+                        assert parent < right
+                        assert instantiate(row, right, keys[row] >= keys[2 * row + 2], parent)
+                        assert keys[2 * parent + 2] <= peak
+                    }
+                }
+            }
+        }
+    }
+
+    model lemma heap_same_point(keys: &Slice<UInt64>, row: UInt64, other: UInt64) {
+        requires row < keys.len and other < keys.len
+        ensures if row == other { keys[row] == keys[other] } else { true }
+        proof { assert if row == other { keys[row] == keys[other] } else { true } }
+    }
+
+    model lemma heap_next_same(keys: &Slice<UInt64>, row: UInt64, next: UInt64) {
+        requires to_natural(row) + 1 < keys.len and next < keys.len
+        ensures if to_natural(row) + 1 == next { keys[row + 1] == keys[next] } else { true }
+        proof { assert if to_natural(row) + 1 == next { keys[row + 1] == keys[next] } else { true } }
+    }
+
+    model lemma extend_ordered_suffix(keys: &Slice<UInt64>, slot: UInt64, suffix: UInt64) {
+        requires to_natural(slot) + 1 == suffix and suffix < keys.len
+        requires keys[slot] <= keys[slot + 1]
+        requires forall(pair, keys.len - suffix - 1, keys[suffix + pair] <= keys[(suffix + 1) + pair])
+        ensures forall(pair, keys.len - slot - 1, keys[slot + pair] <= keys[(slot + 1) + pair])
+        proof { assert forall(pair, 1, keys[slot + pair] <= keys[(slot + 1) + pair]) }
+    }
+
+    model predicate byte_key_spans(keys: &Slice<ByteKey>, bytes: &Slice<UInt8>) {
+        forall(at, keys.len, to_natural(keys[at].offset) + to_natural(keys[at].length) <= bytes.len)
+    }
+
+    model predicate byte_key_indices(keys: &Slice<ByteKey>, upper: UInt64) {
+        forall(at, keys.len, keys[at].index <= upper)
+    }
+
+    // Sort the admitted view in byte order, using the descriptor index to break ties.
+    // The keys retain their complete descriptors, including duplicate occurrences.
+    // The caller can borrow an interior view and keep the outside rows in place.
+    function sort_ordered_byte_keys(keys: &mutable Slice<ByteKey>, bytes: &Slice<UInt8>, upper: UInt64)
+        -> Bool effects { read(keys), write(keys), read(bytes) }
+        requires byte_key_indices(keys, upper) and byte_key_spans(keys, bytes)
+        ensures result and permuted_elements(keys) and byte_key_indices(keys, upper)
+            and (byte_key_spans(keys, bytes) and (if keys.len > 0 {
+                forall(at, keys.len - 1, lex_rank(keys, at, bytes) <= lex_rank(keys, 1 + at, bytes))
+            } else { true }))
+        terminates
+
+    model lemma byte_heap_same_children(keys: &Slice<ByteKey>, bytes: &Slice<UInt8>, observed: UInt64, canonical: UInt64) {
+        requires 2 * to_natural(observed) + 2 < keys.len
+        ensures if 2 * to_natural(observed) == 2 * to_natural(canonical) {
+            lex_rank(keys, 2 * observed + 1, bytes) == lex_rank(keys, 2 * canonical + 1, bytes)
+                and lex_rank(keys, 2 * observed + 2, bytes) == lex_rank(keys, 2 * canonical + 2, bytes)
+        } else { true }
+        proof { assert if 2 * to_natural(observed) == 2 * to_natural(canonical) {
+            lex_rank(keys, 2 * observed + 1, bytes) == lex_rank(keys, 2 * canonical + 1, bytes)
+                and lex_rank(keys, 2 * observed + 2, bytes) == lex_rank(keys, 2 * canonical + 2, bytes)
+        } else { true } }
+    }
+
+    model lemma byte_heap_same_left_child(keys: &Slice<ByteKey>, bytes: &Slice<UInt8>, observed: UInt64, canonical: UInt64) {
+        requires 2 * to_natural(observed) + 1 < keys.len
+        ensures if 2 * to_natural(observed) == 2 * to_natural(canonical) {
+            lex_rank(keys, 2 * observed + 1, bytes) == lex_rank(keys, 2 * canonical + 1, bytes)
+        } else { true }
+        proof { assert if 2 * to_natural(observed) == 2 * to_natural(canonical) {
+            lex_rank(keys, 2 * observed + 1, bytes) == lex_rank(keys, 2 * canonical + 1, bytes)
+        } else { true } }
+    }
+
+    model lemma byte_left_without_root(keys: &Slice<ByteKey>, bytes: &Slice<UInt8>, original: UInt64, retained: UInt64) {
+        requires retained <= original and 2 * to_natural(original) <= keys.len
+        requires forall(parent, original, lex_rank(keys, parent, bytes) >= lex_rank(keys, left_child(parent), bytes))
+        ensures forall(parent, retained, if parent != 0 { lex_rank(keys, parent, bytes) >= lex_rank(keys, left_child(parent), bytes) } else { true })
+        proof { assert forall(parent, retained, if parent != 0 { lex_rank(keys, parent, bytes) >= lex_rank(keys, left_child(parent), bytes) } else { true }) }
+    }
+
+    model lemma byte_right_without_root(keys: &Slice<ByteKey>, bytes: &Slice<UInt8>, original: UInt64, retained: UInt64) {
+        requires retained <= original and 2 * to_natural(original) + 1 <= keys.len
+        requires forall(parent, original, lex_rank(keys, parent, bytes) >= lex_rank(keys, right_child(parent), bytes))
+        ensures forall(parent, retained, if parent != 0 { lex_rank(keys, parent, bytes) >= lex_rank(keys, right_child(parent), bytes) } else { true })
+        proof { assert forall(parent, retained, if parent != 0 { lex_rank(keys, parent, bytes) >= lex_rank(keys, right_child(parent), bytes) } else { true }) }
+    }
+
+    model predicate byte_heap_edges(keys: &Slice<ByteKey>, bytes: &Slice<UInt8>, left: UInt64, right: UInt64) {
+        forall(parent, left, lex_rank(keys, parent, bytes) >= lex_rank(keys, 2 * parent + 1, bytes))
+        and forall(parent, right, lex_rank(keys, parent, bytes) >= lex_rank(keys, 2 * parent + 2, bytes))
+    }
+
+    model lemma byte_root_bounds_active(keys: &Slice<ByteKey>, bytes: &Slice<UInt8>, left: UInt64, right: UInt64, count: UInt64, live: UInt64, peak: &Slice<ByteKey>) {
+        requires count <= keys.len and count == to_natural(left) + right + 1 and live <= count
+        requires right <= left and to_natural(left) <= to_natural(right) + 1
+        requires byte_heap_edges(keys, bytes, left, right)
+        requires peak.len > 0 and lex_rank(keys, 0, bytes) == lex_rank(peak, 0, bytes)
+        ensures forall(row, live, lex_rank(keys, row, bytes) <= lex_rank(peak, 0, bytes))
+        decreases live
+        proof {
+            if live > 1 {
+                let child = live - 1
+                let parent = (child - 1) / 2
+                proof {
+                    assert parent < child
+                    apply byte_root_bounds_active(keys, bytes, left, right, count, child, peak)
+                    assert instantiate(row, child, lex_rank(keys, row, bytes) <= lex_rank(peak, 0, bytes), parent)
+                }
+                let first = 2 * parent + 1
+                if child == first {
+                    proof {
+                        assert parent < left
+                        assert instantiate(row, left, lex_rank(keys, row, bytes) >= lex_rank(keys, 2 * row + 1, bytes), parent)
+                        assert lex_rank(keys, 2 * parent + 1, bytes) <= lex_rank(peak, 0, bytes)
+                    }
+                } else {
+                    proof {
+                        assert child == first + 1
+                        assert parent < right
+                        assert instantiate(row, right, lex_rank(keys, row, bytes) >= lex_rank(keys, 2 * row + 2, bytes), parent)
+                        assert lex_rank(keys, 2 * parent + 2, bytes) <= lex_rank(peak, 0, bytes)
+                    }
+                }
+            }
+        }
+    }
+
+    model lemma byte_heap_same_point(keys: &Slice<ByteKey>, bytes: &Slice<UInt8>, row: UInt64, other: UInt64) {
+        requires row < keys.len and other < keys.len
+        ensures if row == other { lex_rank(keys, row, bytes) == lex_rank(keys, other, bytes) } else { true }
+        proof { assert if row == other { lex_rank(keys, row, bytes) == lex_rank(keys, other, bytes) } else { true } }
+    }
+
+    model lemma byte_heap_next_same(keys: &Slice<ByteKey>, bytes: &Slice<UInt8>, row: UInt64, next: UInt64) {
+        requires to_natural(row) + 1 < keys.len and next < keys.len
+        ensures if to_natural(row) + 1 == next { lex_rank(keys, row + 1, bytes) == lex_rank(keys, next, bytes) } else { true }
+        proof { assert if to_natural(row) + 1 == next { lex_rank(keys, row + 1, bytes) == lex_rank(keys, next, bytes) } else { true } }
+    }
+
+    model lemma byte_extend_ordered_suffix(keys: &Slice<ByteKey>, bytes: &Slice<UInt8>, slot: UInt64, suffix: UInt64) {
+        requires to_natural(slot) + 1 == suffix and suffix < keys.len
+        requires lex_rank(keys, slot, bytes) <= lex_rank(keys, slot + 1, bytes)
+        requires forall(pair, keys.len - suffix - 1, lex_rank(keys, suffix + pair, bytes) <= lex_rank(keys, (suffix + 1) + pair, bytes))
+        ensures forall(pair, keys.len - slot - 1, lex_rank(keys, slot + pair, bytes) <= lex_rank(keys, (slot + 1) + pair, bytes))
+        proof { assert forall(pair, 1, lex_rank(keys, slot + pair, bytes) <= lex_rank(keys, (slot + 1) + pair, bytes)) }
+    }
+}

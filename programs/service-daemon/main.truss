@@ -1,0 +1,96 @@
+// Copyright Bret Taylor
+
+function daemon_argument(index: UnsignedWord, output: &mutable Slice<UInt8>) -> UnsignedWord
+    imports P = Process effects { host_io, write(output) }
+    ensures result <= output.len
+{
+    match P.copy_argument(index, output) {
+        Present(length) => if length <= output.len { length } else { 0 },
+        Missing => 0,
+        Truncated => 0,
+    }
+}
+
+function report_daemon_status(status: UInt8) -> UInt8
+    imports L = StructuredLog, S = LogSink effects { host_io }
+    ensures result == status
+{
+    let level: L.LogLevel = if status == 0 { LogInfo } else if status == 4 { LogWarn } else { LogError }
+    let field_name = "exit_status"
+    let mutable fields: [UInt64; 6] = [0; 6]
+    L.store_field(&mutable fields, L.unsigned_field(L.LogSpan { start: 0, end: field_name.len }, UInt64(status)));
+    let mutable line: [UInt8; 128] = [0; 128]
+    match L.format(LogJson, level, &"service-daemon finished", &field_name, &fields, &mutable line) {
+        LogWritten(count) => { S.write(LogStderr, &line[0..count]); },
+        LogNoSpace(_) => {},
+        LogLimit => {},
+        LogInvalid => {},
+    }
+    status
+}
+
+function run_input_worker(endpoints: P.Endpoints, pool: W.Pool, deadline: T.Deadline) -> UInt8
+    imports P = Pipe, T = Time, W = ProcessWorkers effects { host_io }
+{
+    let mutable pipe = endpoints
+    let ready = P.close_reader(&mutable pipe) == 0
+    let written = ready and pipe_input(&pipe, deadline)
+    let pipe_closed = P.close(pipe) == 0
+    let retired = W.close(pool)
+    if written and pipe_closed and retired { 0 } else { 1 }
+}
+
+function run_worker(endpoints: P.Endpoints, directory: &Slice<UInt8>, leaf: &Slice<UInt8>, deadline: T.Deadline) -> UInt8
+    imports P = Pipe, T = Time, W = ProcessWorkers effects { host_io, read(directory), read(leaf) }
+{
+    let mutable pipe = endpoints
+    let mutable pool = W.begin()
+    let status: UInt8 = match W.start_worker(&mutable pool) {
+        Child => { return run_input_worker(pipe, pool, deadline) },
+        Started => {
+            if P.close_writer(&mutable pipe) == 0 {
+                supervise(pool, pipe, directory, leaf, deadline)
+            } else {
+                P.close(pipe);
+                W.close(pool);
+                1
+            }
+        },
+        WorkerLimit => { P.close(pipe); W.close(pool); 1 },
+        SpawnFailed(_) => { P.close(pipe); W.close(pool); 1 },
+    }
+    report_daemon_status(status)
+}
+
+function daemon(directory: &Slice<UInt8>, leaf: &Slice<UInt8>) -> UInt8
+    imports P = Pipe effects { host_io, read(directory), read(leaf) }
+{
+    if valid_directory(directory) == false or valid_leaf(leaf) == false { return report_daemon_status(2) }
+    let deadline = child_deadline()
+    if deadline.valid == false { return report_daemon_status(4) }
+    let pipe = P.open()
+    if P.open_error(&pipe) != 0 { P.close(pipe); return report_daemon_status(1) }
+    run_worker(pipe, directory, leaf, deadline.deadline)
+}
+
+function main() -> UInt8 imports A = Process, F = Files effects { host_io } {
+    let count = A.argument_count()
+    if count < 3 {
+        F.write_all_error(&"Usage: service-daemon DIRECTORY LEAF [EXECUTABLE [ARG ...]] < input\n");
+        return 2
+    }
+    let mutable directory: [UInt8; 4096] = [0; 4096]
+    let mutable leaf: [UInt8; 4096] = [0; 4096]
+    let directory_length = daemon_argument(1, &mutable directory)
+    let leaf_length = daemon_argument(2, &mutable leaf)
+    if directory_length < 2 or leaf_length < 2 { return report_daemon_status(2) }
+    if count == 3 { return daemon(&directory[0..directory_length], &leaf[0..leaf_length - 1]) }
+    let mutable executable: [UInt8; 4096] = [0; 4096]
+    let length = daemon_argument(3, &mutable executable)
+    if length < 2 { return report_daemon_status(2) }
+    let mutable arguments: [UInt8; 65536] = [0; 65536]
+    let packed = pack_exec_arguments(count, &mutable arguments)
+    if packed.valid == false { return report_daemon_status(2) }
+    exec_daemon(&directory[0..directory_length], &leaf[0..leaf_length - 1],
+        &executable[0..length], &arguments[0..packed.count])
+}

@@ -1,0 +1,761 @@
+implementation InlineRegexp of Regexp {
+    const NONE: UnsignedWord = 18446744073709551615
+    const PC_SLOT: UnsignedWord = 536870912
+    const PC_NONE: UnsignedWord = 536870911
+    const SCALAR_SLOT: UnsignedWord = 2097152
+    const WORK_WORDS: UnsignedWord = 8
+    const SEEN: UnsignedWord = 0
+    const QUEUED: UnsignedWord = 1
+    const STACK: UnsignedWord = 2
+    const PRIOR_PC: UnsignedWord = 3
+    const PRIOR_START: UnsignedWord = 4
+    const NEXT_PC: UnsignedWord = 5
+    const NEXT_START: UnsignedWord = 6
+    const ACCEPT: UInt8 = 0
+    const JUMP: UInt8 = 1
+    const SPLIT: UInt8 = 2
+    const AT_BEGIN: UInt8 = 3
+    const AT_END: UInt8 = 4
+    const ANY: UInt8 = 5
+    const RANGE: UInt8 = 6
+    const DIGIT: UInt8 = 7
+    const SPACE: UInt8 = 8
+    const NOT_RANGE: UInt8 = 9
+    const NOT_DIGIT: UInt8 = 10
+    const NOT_SPACE: UInt8 = 11
+
+    private record RegexpInstruction {
+        op: UInt8, next: UnsignedWord, alternate: UnsignedWord, lower: UInt32, upper: UInt32,
+    }
+    private record Fragment { first: UnsignedWord, tail: UnsignedWord, count: UnsignedWord }
+    private record Atom { op: UInt8, lower: UInt32, upper: UInt32, end: UnsignedWord }
+    private record Term {
+        first: UnsignedWord, tail: UnsignedWord, count: UnsignedWord,
+        end: UnsignedWord, repeatable: Bool, error: RegexpError,
+    }
+    private record Scope { branch: UnsignedWord, tail: UnsignedWord, alternatives: UnsignedWord, join: UnsignedWord }
+    private record Parser {
+        stack: UnsignedWord, offset: UnsignedWord, count: UnsignedWord,
+        branch: UnsignedWord, tail: UnsignedWord, alternatives: UnsignedWord, join: UnsignedWord,
+    }
+    private record SearchTurn {
+        valid: Bool, found: Bool, first: UnsignedWord, end: UnsignedWord, origin: UnsignedWord,
+        pending: UnsignedWord, next_count: UnsignedWord, remaining: UnsignedWord,
+    }
+
+    private record Boundary { offset: UnsignedWord, scalar: UInt32, consumes: Bool }
+
+    private function diagnostic(error: RegexpError, offset: UnsignedWord) -> RegexpDiagnostic
+        ensures result.offset == offset
+    {
+        RegexpDiagnostic { error: error, offset: offset }
+    }
+
+    private function term_failed(issue: RegexpDiagnostic) -> Term
+        ensures result.first == NONE and result.end == issue.offset
+    {
+        Term { first: NONE, tail: NONE, count: 0, end: issue.offset, repeatable: false, error: issue.error }
+    }
+
+    private function term_ready(fragment: Fragment, end: UnsignedWord, repeatable: Bool) -> Term
+        ensures result.first == fragment.first and result.tail == fragment.tail and result.count == fragment.count
+            and result.end == end and result.repeatable == repeatable
+    {
+        Term { first: fragment.first, tail: fragment.tail, count: fragment.count, end: end,
+            repeatable: repeatable, error: UnexpectedToken }
+    }
+
+    private function instruction(op: UInt8, next: UnsignedWord, alternate: UnsignedWord) -> RegexpInstruction {
+        RegexpInstruction { op: op, next: next, alternate: alternate, lower: 0, upper: 0 }
+    }
+
+    private function pack_target(target: UnsignedWord) -> UnsignedWord
+        ensures result < PC_SLOT
+    {
+        if target >= PC_NONE { return PC_NONE }
+        target
+    }
+
+    private function unpack_target(target: UnsignedWord) -> UnsignedWord {
+        if target == PC_NONE { return NONE }
+        target
+    }
+
+    private function emit(program: &mutable Slice<UnsignedWord>, index: UnsignedWord,
+        word: RegexpInstruction) -> Bool effects { write(program) }
+        ensures if result { 2 * index + 2 <= program.len } else { 2 * index + 2 > program.len }
+    {
+        if index >= program.len / 2 { return false }
+        let offset = index * 2
+        let next = pack_target(word.next)
+        let alternate = pack_target(word.alternate)
+        program[offset] = UnsignedWord(word.op) modulo 16 + 16 * (next + PC_SLOT * alternate)
+        program[offset + 1] = UnsignedWord(word.lower) modulo SCALAR_SLOT
+            + SCALAR_SLOT * (UnsignedWord(word.upper) modulo SCALAR_SLOT)
+        true
+    }
+
+    private function load(program: &Slice<UnsignedWord>, index: UnsignedWord) -> RegexpInstruction
+        effects { read(program) }
+        requires 2 * index + 2 <= program.len
+    {
+        let offset = index * 2
+        let header = program[offset]
+        let range = program[offset + 1]
+        let edges = header / 16
+        RegexpInstruction { op: UInt8(header modulo 16),
+            next: unpack_target(edges modulo PC_SLOT), alternate: unpack_target(edges / PC_SLOT modulo PC_SLOT),
+            lower: UInt32(range modulo SCALAR_SLOT), upper: UInt32(range / SCALAR_SLOT modulo SCALAR_SLOT) }
+    }
+
+    private function redirect(program: &mutable Slice<UnsignedWord>, source_index: UnsignedWord, target_index: UnsignedWord) -> Bool
+        effects { write(program) }
+    {
+        if target_index >= program.len / 2 { return false }
+        emit(program, source_index, instruction(JUMP, target_index, NONE))
+    }
+
+    private function error_fragment() -> Fragment
+        ensures result.first == NONE and result.tail == NONE and result.count == 0
+    {
+        Fragment { first: NONE, tail: NONE, count: 0 }
+    }
+
+    private function turn_branch(program: &mutable Slice<UnsignedWord>, scope: Scope,
+        used: UnsignedWord) -> Fragment effects { write(program) }
+        ensures if result.first == NONE { result.tail == NONE } else {
+            result.first < result.count and result.tail < result.count and 2 * result.count <= program.len
+        }
+    {
+        if used > (program.len / 2) { return error_fragment() }
+        let mutable next = used
+        let mutable right = Fragment { first: scope.branch, tail: scope.tail, count: used }
+        if right.first == NONE {
+            if emit(program, used, instruction(JUMP, NONE, NONE)) == false { return error_fragment() }
+            next = used + 1
+            right = Fragment { first: used, tail: used, count: next }
+        }
+        if right.first >= next or right.tail >= next { return error_fragment() }
+        if scope.alternatives == NONE { return right }
+        if scope.alternatives >= next or scope.join >= next { return error_fragment() }
+        let tail = next
+        if emit(program, tail, instruction(JUMP, NONE, NONE)) == false { return error_fragment() }
+        let first = tail + 1
+        if emit(program, first, instruction(SPLIT, scope.alternatives, right.first)) == false
+            or redirect(program, scope.join, tail) == false or redirect(program, right.tail, tail) == false {
+            return error_fragment()
+        }
+        Fragment { first: first, tail: tail, count: first + 1 }
+    }
+
+    private function escape_punctuation(byte: UInt8) -> Bool {
+        if byte < 64 {
+            return byte == '$' or (byte >= '(' and byte <= '+') or byte == '-' or byte == '.' or byte == '?'
+        }
+        (byte >= '[' and byte <= '^') or (byte >= '{' and byte <= '}')
+    }
+
+    private function escaped_literal(byte: UInt8) -> Option<UInt32> {
+        if byte == 'n' { return Some(UInt32(10)) }
+        if byte == 'r' { return Some(UInt32(13)) }
+        if byte == 't' { return Some(UInt32(9)) }
+        if escape_punctuation(byte) { Some(UInt32(byte)) } else { None }
+    }
+
+    private function escaped(pattern: &Slice<UInt8>, at: UnsignedWord) -> Result<Atom, RegexpDiagnostic> effects { read(pattern) }
+        requires at < pattern.len
+        ensures match result {
+            Success(atom) => at < atom.end and atom.end <= pattern.len,
+            Error(issue) => issue.offset <= pattern.len,
+        }
+    {
+        let offset = at + 1
+        if offset >= pattern.len { return Error(diagnostic(DanglingEscape, at)) }
+        let byte = pattern[offset]
+        let end = offset + 1
+        if byte == 'd' { return Success(Atom { op: DIGIT, lower: 0, upper: 0, end: end }) }
+        if byte == 's' { return Success(Atom { op: SPACE, lower: 0, upper: 0, end: end }) }
+        match escaped_literal(byte) {
+            Some(scalar) => Success(Atom { op: RANGE, lower: scalar, upper: scalar, end: end }),
+            None => Error(diagnostic(UnsupportedSyntax, at)),
+        }
+    }
+
+    private function scalar_atom(pattern: &Slice<UInt8>, at: UnsignedWord) -> Result<Atom, RegexpDiagnostic>
+        imports U = Utf8 effects { read(pattern) }
+        requires at < pattern.len
+        ensures match result {
+            Success(atom) => at < atom.end and atom.end <= pattern.len,
+            Error(issue) => issue.offset <= pattern.len,
+        }
+    {
+        if pattern[at] == 92 { return escaped(pattern, at) }
+        let step = U.next_scalar(pattern, at)
+        if step.valid == false { return Error(diagnostic(PatternUtf8, at)) }
+        Success(Atom { op: RANGE, lower: step.scalar, upper: step.scalar, end: step.next })
+    }
+
+    private function class_item(pattern: &Slice<UInt8>, at: UnsignedWord) -> Result<Atom, RegexpDiagnostic> effects { read(pattern) }
+        requires at < pattern.len
+        ensures match result {
+            Success(atom) => at < atom.end and atom.end <= pattern.len,
+            Error(issue) => issue.offset <= pattern.len,
+        }
+    {
+        if pattern[at] == '-' or pattern[at] == '[' { return Error(diagnostic(InvalidRange, at)) }
+        let first = match scalar_atom(pattern, at) {
+            Success(atom) => atom,
+            Error(issue) => { return Error(issue) },
+        }
+        if first.end >= pattern.len or pattern[first.end] != '-' { return Success(first) }
+        let end = first.end + 1
+        if end >= pattern.len or pattern[end] == ']' or pattern[end] == '-' or pattern[end] == '[' or first.op != RANGE {
+            return Error(diagnostic(InvalidRange, first.end))
+        }
+        match scalar_atom(pattern, end) {
+            Success(last) => {
+                if last.op != RANGE or first.lower > last.lower { return Error(diagnostic(InvalidRange, first.end)) }
+                Success(Atom { op: RANGE, lower: first.lower, upper: last.lower, end: last.end })
+            },
+            Error(issue) => Error(issue),
+        }
+    }
+
+    private function class_opcode(op: UInt8, negated: Bool) -> UInt8 {
+        if negated == false { return op }
+        if op == DIGIT { return NOT_DIGIT }
+        if op == SPACE { return NOT_SPACE }
+        NOT_RANGE
+    }
+
+    private function close_class(program: &mutable Slice<UnsignedWord>, next: UnsignedWord,
+        tail: UnsignedWord, offset: UnsignedWord, negated: Bool) -> Term
+        effects { read(program), write(program) }
+        requires offset < NONE
+        ensures result.end <= offset + 1 and (if result.first != NONE { result.end == offset + 1 } else { true })
+    {
+        if next <= tail or next > (program.len / 2) { return term_failed(diagnostic(ProgramCapacity, offset)) }
+        let first = tail + 1
+        if next == first { return term_failed(diagnostic(EmptyClass, offset)) }
+        if negated {
+            if next == (program.len / 2) { return term_failed(diagnostic(ProgramCapacity, offset)) }
+            if emit(program, next, instruction(ANY, tail, NONE)) == false {
+                return term_failed(diagnostic(ProgramCapacity, offset))
+            }
+            return term_ready(Fragment { first: first, tail: tail, count: next + 1 }, offset + 1, true)
+        }
+        let mutable last = load(&program[0..program.len], next - 1)
+        last.alternate = NONE
+        if emit(program, next - 1, last) == false { return term_failed(diagnostic(ProgramCapacity, offset)) }
+        term_ready(Fragment { first: first, tail: tail, count: next }, offset + 1, true)
+    }
+
+    private function class_members(pattern: &Slice<UInt8>, start: UnsignedWord, tail: UnsignedWord,
+        negated: Bool, program: &mutable Slice<UnsignedWord>) -> Term
+        effects { read(pattern), read(program), write(program) }
+        requires start <= pattern.len and 2 * tail + 2 <= program.len
+        ensures result.end <= pattern.len and (if result.first != NONE { start < result.end } else { true })
+    {
+        let mutable offset = start
+        let mutable next = tail + 1
+        while offset < pattern.len invariant start <= offset and offset <= pattern.len {
+            if pattern[offset] == ']' { return close_class(program, next, tail, offset, negated) }
+            let item = match class_item(pattern, offset) {
+                Success(atom) => atom,
+                Error(issue) => { return term_failed(issue) },
+            }
+            if next >= (program.len / 2) { return term_failed(diagnostic(ProgramCapacity, offset)) }
+            let op = class_opcode(item.op, negated)
+            if emit(program, next, RegexpInstruction { op: op, next: tail, alternate: next + 1,
+                lower: item.lower, upper: item.upper }) == false { return term_failed(diagnostic(ProgramCapacity, offset)) }
+            next = next + 1
+            offset = item.end
+        }
+        term_failed(diagnostic(UnclosedClass, pattern.len))
+    }
+
+    private function character_class(pattern: &Slice<UInt8>, at: UnsignedWord, used: UnsignedWord,
+        program: &mutable Slice<UnsignedWord>) -> Term
+        effects { read(pattern), read(program), write(program) }
+        requires at < pattern.len
+        ensures result.end <= pattern.len and (if result.first != NONE { at < result.end } else { true })
+    {
+        let body_start = at + 1
+        let negated = body_start < pattern.len and pattern[body_start] == '^'
+        let start = if negated and body_start < pattern.len { body_start + 1 } else { body_start }
+        if used >= (program.len / 2) { return term_failed(diagnostic(ProgramCapacity, at)) }
+        if emit(program, used, instruction(JUMP, NONE, NONE)) == false {
+            return term_failed(diagnostic(ProgramCapacity, at))
+        }
+        class_members(pattern, start, used, negated, program)
+    }
+
+    private function atom_token(pattern: &Slice<UInt8>, at: UnsignedWord) -> Result<Atom, RegexpDiagnostic>
+        effects { read(pattern) }
+        requires at < pattern.len
+        ensures match result {
+            Success(atom) => at < atom.end and atom.end <= pattern.len,
+            Error(issue) => issue.offset <= pattern.len,
+        }
+    {
+        let byte = pattern[at]
+        if byte == '*' or byte == '+' or byte == '?' { return Error(diagnostic(UnexpectedQuantifier, at)) }
+        if byte == '{' or byte == '}' { return Error(diagnostic(UnsupportedSyntax, at)) }
+        if byte == ']' { return Error(diagnostic(UnexpectedToken, at)) }
+        if byte == '.' { return Success(Atom { op: ANY, lower: 0, upper: 0, end: at + 1 }) }
+        if byte == '^' { return Success(Atom { op: AT_BEGIN, lower: 0, upper: 0, end: at + 1 }) }
+        if byte == '$' { return Success(Atom { op: AT_END, lower: 0, upper: 0, end: at + 1 }) }
+        scalar_atom(pattern, at)
+    }
+
+    private function atom(pattern: &Slice<UInt8>, at: UnsignedWord, used: UnsignedWord,
+        program: &mutable Slice<UnsignedWord>) -> Term
+        effects { read(pattern), read(program), write(program) }
+        requires at < pattern.len
+        ensures result.end <= pattern.len and (if result.first != NONE { at < result.end } else { true })
+    {
+        let item = match atom_token(pattern, at) {
+            Success(token) => token,
+            Error(issue) => { return term_failed(issue) },
+        }
+        let tail = used
+        if emit(program, tail, instruction(JUMP, NONE, NONE)) == false {
+            return term_failed(diagnostic(ProgramCapacity, at))
+        }
+        let first = tail + 1
+        if emit(program, first, RegexpInstruction { op: item.op, next: tail, alternate: NONE,
+            lower: item.lower, upper: item.upper }) == false {
+            return term_failed(diagnostic(ProgramCapacity, at))
+        }
+        term_ready(Fragment { first: first, tail: tail, count: first + 1 }, item.end, item.op != AT_BEGIN and item.op != AT_END)
+    }
+
+    private function term_quantifier(pattern: &Slice<UInt8>, term: Term,
+        program: &mutable Slice<UnsignedWord>) -> Term
+        effects { read(pattern), write(program) }
+        requires term.end <= pattern.len
+        ensures result.end <= pattern.len and (if result.first != NONE { term.end <= result.end } else { true })
+    {
+        if term.end >= pattern.len { return term }
+        let op = pattern[term.end]
+        if op != '*' and op != '+' and op != '?' { return term }
+        if term.repeatable == false { return term_failed(diagnostic(UnexpectedQuantifier, term.end)) }
+        let end = term.end + 1
+        if end < pattern.len {
+            let next = pattern[end]
+            if next == '?' or next == '+' { return term_failed(diagnostic(UnsupportedSyntax, end)) }
+        }
+        let fragment = Fragment { first: term.first, tail: term.tail, count: term.count }
+        if op == '?' {
+            let first = fragment.count
+            if emit(program, first, instruction(SPLIT, fragment.first, fragment.tail)) == false {
+                return term_failed(diagnostic(ProgramCapacity, term.end))
+            }
+            return term_ready(Fragment { first: first, tail: fragment.tail, count: first + 1 }, end, false)
+        }
+        let tail = fragment.count
+        if emit(program, tail, instruction(JUMP, NONE, NONE)) == false {
+            return term_failed(diagnostic(ProgramCapacity, term.end))
+        }
+        let split = tail + 1
+        if emit(program, split, instruction(SPLIT, fragment.first, tail)) == false
+            or redirect(program, fragment.tail, split) == false {
+            return term_failed(diagnostic(ProgramCapacity, term.end))
+        }
+        let first = if op == '*' { split } else { fragment.first }
+        term_ready(Fragment { first: first, tail: tail, count: split + 1 }, end, false)
+    }
+
+    private function read_term(pattern: &Slice<UInt8>, parser: &Parser,
+        program: &mutable Slice<UnsignedWord>) -> Term
+        effects { read(pattern), read(parser), read(program), write(program) }
+        requires parser.offset < pattern.len
+        ensures result.end <= pattern.len and (if result.first != NONE { parser.offset < result.end } else { true })
+    {
+        let at = parser.offset
+        let count = parser.count
+        let byte = pattern[at]
+        if byte == '[' { return character_class(pattern, at, count, program) }
+        if byte != ')' { return atom(pattern, at, count, program) }
+        let scope = Scope { branch: parser.branch, tail: parser.tail, alternatives: parser.alternatives, join: parser.join }
+        let ready = turn_branch(program, scope, count)
+        if ready.first == NONE { return term_failed(diagnostic(ProgramCapacity, at)) }
+        term_ready(ready, at + 1, true)
+    }
+
+    private function append_term(pattern: &Slice<UInt8>, parser: &mutable Parser,
+        program: &mutable Slice<UnsignedWord>) -> Option<RegexpDiagnostic>
+        effects { read(pattern), read(parser), write(parser), read(program), write(program) }
+        requires 2 * parser.stack <= program.len and parser.offset < pattern.len
+    {
+        let at = parser.offset
+        let limit = parser.stack
+        let closing = pattern[at] == ')'
+        if closing and program.len - 2 * limit < 4 { return Some(diagnostic(UnexpectedToken, at)) }
+        let item = read_term(pattern, &parser, &mutable program[0..(2 * limit)])
+        if item.first == NONE { return Some(diagnostic(item.error, item.end)) }
+        let term = term_quantifier(pattern, item, &mutable program[0..(2 * limit)])
+        if term.first == NONE { return Some(diagnostic(term.error, term.end)) }
+        if closing {
+            if program.len - 2 * limit < 4 { return Some(diagnostic(UnexpectedToken, at)) }
+            let branch = load(&program[0..program.len], limit)
+            let alternatives = load(&program[0..program.len], limit + 1)
+            parser.stack = limit + 2
+            parser.branch = branch.next
+            parser.tail = branch.alternate
+            parser.alternatives = alternatives.next
+            parser.join = alternatives.alternate
+        }
+        let branch = parser.branch
+        if term.first >= limit { return Some(diagnostic(ProgramCapacity, at)) }
+        if branch == NONE {
+            parser.branch = term.first
+        } else if redirect(&mutable program[0..(2 * limit)], parser.tail, term.first) == false {
+            return Some(diagnostic(ProgramCapacity, at))
+        }
+        parser.tail = term.tail
+        parser.count = term.count
+        parser.offset = term.end
+        None
+    }
+
+    private function open_group(pattern: &Slice<UInt8>, parser: &mutable Parser,
+        program: &mutable Slice<UnsignedWord>) -> Option<RegexpDiagnostic>
+        effects { read(pattern), read(parser), write(parser), write(program) }
+        requires 2 * parser.stack <= program.len and parser.offset < pattern.len
+    {
+        let at = parser.offset
+        let limit = parser.stack
+        if at + 1 < pattern.len and pattern[at + 1] == '?' { return Some(diagnostic(UnsupportedSyntax, at + 1)) }
+        if limit < 2 or parser.count > limit - 2 { return Some(diagnostic(GroupCapacity, at)) }
+        if emit(program, limit - 2, instruction(ACCEPT, parser.branch, parser.tail)) == false
+            or emit(program, limit - 1, instruction(ACCEPT, parser.alternatives, parser.join)) == false {
+            return Some(diagnostic(GroupCapacity, at))
+        }
+        parser.stack = limit - 2
+        parser.branch = NONE
+        parser.tail = NONE
+        parser.alternatives = NONE
+        parser.join = NONE
+        parser.offset = at + 1
+        None
+    }
+
+    private function end_branch(pattern: &Slice<UInt8>, parser: &mutable Parser,
+        program: &mutable Slice<UnsignedWord>) -> Option<RegexpDiagnostic>
+        effects { read(pattern), read(parser), write(parser), read(program), write(program) }
+        requires 2 * parser.stack <= program.len and parser.offset < pattern.len
+    {
+        let at = parser.offset
+        let scope = Scope { branch: parser.branch, tail: parser.tail,
+            alternatives: parser.alternatives, join: parser.join }
+        let limit = parser.stack
+        let ready = turn_branch(&mutable program[0..(2 * limit)], scope, parser.count)
+        if ready.first == NONE { return Some(diagnostic(ProgramCapacity, at)) }
+        parser.branch = NONE
+        parser.tail = NONE
+        parser.alternatives = ready.first
+        parser.join = ready.tail
+        parser.count = ready.count
+        parser.offset = at + 1
+        return None
+    }
+
+    function compile(pattern: &Slice<UInt8>, program: &mutable Slice<UnsignedWord>) -> RegexpCompile
+        imports U = Utf8
+    {
+        let valid = U.validate(pattern)
+        if valid.valid == false { return RegexpCompileFailed(diagnostic(PatternUtf8, valid.prefix)) }
+        if program.len / 2 > PC_NONE { return RegexpCompileFailed(diagnostic(ProgramCapacity, 0)) }
+        let mutable parser = Parser { stack: (program.len / 2), offset: 0, count: 0, branch: NONE, tail: NONE, alternatives: NONE, join: NONE }
+        let mutable offset: UnsignedWord = 0
+        while offset < pattern.len invariant offset <= pattern.len and 2 * parser.stack <= program.len {
+            let byte = pattern[offset]
+            parser.offset = offset
+            if byte == '(' {
+                match open_group(pattern, &mutable parser, program) {
+                    None => {},
+                    Some(issue) => {
+                        if issue.offset > pattern.len { return RegexpCompileFailed(diagnostic(UnexpectedToken, offset)) }
+                        return RegexpCompileFailed(issue)
+                    },
+                }
+            } else if byte == '|' {
+                match end_branch(pattern, &mutable parser, program) {
+                    None => {},
+                    Some(issue) => {
+                        if issue.offset > pattern.len { return RegexpCompileFailed(diagnostic(UnexpectedToken, offset)) }
+                        return RegexpCompileFailed(issue)
+                    },
+                }
+            } else {
+                match append_term(pattern, &mutable parser, program) {
+                    None => {},
+                    Some(issue) => {
+                        if issue.offset > pattern.len { return RegexpCompileFailed(diagnostic(UnexpectedToken, offset)) }
+                        return RegexpCompileFailed(issue)
+                    },
+                }
+            }
+            let next = parser.offset
+            if next <= offset or next > pattern.len or parser.stack > (program.len / 2) {
+                return RegexpCompileFailed(diagnostic(UnexpectedToken, offset))
+            }
+            offset = next
+        }
+        if parser.stack != (program.len / 2) { return RegexpCompileFailed(diagnostic(UnclosedGroup, pattern.len)) }
+        let ready = turn_branch(program, Scope { branch: parser.branch, tail: parser.tail,
+            alternatives: parser.alternatives, join: parser.join }, parser.count)
+        let count = ready.count
+        if count == 0 or count > (program.len / 2) or ready.first >= count or ready.tail >= count {
+            return RegexpCompileFailed(diagnostic(ProgramCapacity, pattern.len))
+        }
+        if emit(program, ready.tail, instruction(ACCEPT, NONE, NONE)) == false {
+            return RegexpCompileFailed(diagnostic(ProgramCapacity, pattern.len))
+        }
+        RegexpCompiled(RegexpProgram { entry: ready.first, count: count })
+    }
+
+    private function valid_edge(word: RegexpInstruction, count: UnsignedWord) -> Bool {
+        if word.op == ACCEPT { return true }
+        if word.op >= NOT_RANGE and word.op <= NOT_SPACE { return word.alternate < count }
+        if word.next >= count { return false }
+        if word.op == SPLIT { return word.alternate < count }
+        if word.op >= RANGE and word.op <= SPACE { return word.alternate == NONE or word.alternate < count }
+        word.op == JUMP or word.op == AT_BEGIN or word.op == AT_END or word.op == ANY
+    }
+
+    private function valid_program(program: &Slice<UnsignedWord>) -> Bool effects { read(program) } {
+        let mutable index: UnsignedWord = 0
+        let count = program.len / 2
+        while index < count invariant index <= count and 2 * count <= program.len {
+            let word = load(program, index)
+            if valid_edge(word, (program.len / 2)) == false { return false }
+            if (word.op == RANGE or word.op == NOT_RANGE) and
+                (word.lower > word.upper or word.upper > 1114111) { return false }
+            index = index + 1
+        }
+        true
+    }
+
+    private function work_read(scratch: &Slice<UnsignedWord>, slot: UnsignedWord,
+        field: UnsignedWord) -> UnsignedWord effects { read(scratch) }
+        requires field < WORK_WORDS and WORK_WORDS * slot + WORK_WORDS <= scratch.len
+    {
+        scratch[WORK_WORDS * slot + field]
+    }
+
+    private function work_write(scratch: &mutable Slice<UnsignedWord>, slot: UnsignedWord,
+        field: UnsignedWord, value: UnsignedWord) -> () effects { write(scratch) }
+        requires field < WORK_WORDS and WORK_WORDS * slot + WORK_WORDS <= scratch.len
+    {
+        scratch[WORK_WORDS * slot + field] = value
+    }
+
+    private function push(scratch: &mutable Slice<UnsignedWord>, top: UnsignedWord, pc: UnsignedWord)
+        -> UnsignedWord effects { read(scratch), write(scratch) }
+    {
+        let slots = scratch.len / WORK_WORDS
+        if pc >= slots or top > slots { return NONE }
+        if work_read(&scratch[0..scratch.len], pc, SEEN) != 0 { return top }
+        if top == slots { return NONE }
+        work_write(scratch, pc, SEEN, 1)
+        work_write(scratch, top, STACK, pc)
+        top + 1
+    }
+
+    private function advance(scratch: &mutable Slice<UnsignedWord>, index: UnsignedWord, pc: UnsignedWord,
+        origin: UnsignedWord) -> UnsignedWord effects { read(scratch), write(scratch) }
+    {
+        let slots = scratch.len / WORK_WORDS
+        if pc >= slots or index > slots { return NONE }
+        if work_read(&scratch[0..scratch.len], pc, QUEUED) != 0 { return index }
+        if index == slots { return NONE }
+        work_write(scratch, pc, QUEUED, 1)
+        work_write(scratch, index, NEXT_PC, pc)
+        work_write(scratch, index, NEXT_START, origin)
+        index + 1
+    }
+
+    private function member(word: RegexpInstruction, scalar: UInt32) -> Bool imports U = Unicode {
+        if word.op == SPACE or word.op == NOT_SPACE { return U.is_whitespace(scalar) }
+        if word.op == DIGIT or word.op == NOT_DIGIT {
+            return match U.category(scalar) {
+                Some(category) => category == DecimalNumber,
+                None => false,
+            }
+        }
+        word.lower <= scalar and scalar <= word.upper
+    }
+
+    private function invalid_turn() -> SearchTurn {
+        SearchTurn { valid: false, found: false, first: 0, end: 0, origin: 0, pending: 0,
+            next_count: 0, remaining: 0 }
+    }
+
+    private function queue_closure(scratch: &mutable Slice<UnsignedWord>, before: SearchTurn, pc: UnsignedWord)
+        -> SearchTurn effects { read(scratch), write(scratch) }
+    {
+        let mutable turn = before
+        let count = push(scratch, turn.pending, pc)
+        if count == NONE { return invalid_turn() }
+        turn.pending = count
+        turn
+    }
+
+    private function queue_frontier(scratch: &mutable Slice<UnsignedWord>, before: SearchTurn, pc: UnsignedWord)
+        -> SearchTurn effects { read(scratch), write(scratch) }
+    {
+        let mutable turn = before
+        let count = advance(scratch, turn.next_count, pc, turn.origin)
+        if count == NONE { return invalid_turn() }
+        turn.next_count = count
+        turn
+    }
+
+    private function visit(word: RegexpInstruction, boundary: Boundary,
+        scratch: &mutable Slice<UnsignedWord>, before: SearchTurn)
+        -> SearchTurn effects { read(scratch), write(scratch) }
+    {
+        let mutable turn = before
+        if word.op == ACCEPT {
+            let start = turn.origin
+            let end = boundary.offset
+            if turn.found == false or start < turn.first or (start == turn.first and end > turn.end) {
+                turn.found = true
+                turn.first = start
+                turn.end = end
+            }
+            return turn
+        }
+        if word.op == JUMP { return queue_closure(scratch, turn, word.next) }
+        if word.op == SPLIT {
+            turn = queue_closure(scratch, turn, word.next)
+            if turn.valid == false { return turn }
+            return queue_closure(scratch, turn, word.alternate)
+        }
+        if word.op == AT_BEGIN {
+            if boundary.offset != 0 { return turn }
+            return queue_closure(scratch, turn, word.next)
+        }
+        if word.op == AT_END {
+            if boundary.consumes { return turn }
+            return queue_closure(scratch, turn, word.next)
+        }
+        if boundary.consumes == false { return turn }
+        if word.op == ANY { return queue_frontier(scratch, turn, word.next) }
+        let matched = member(word, boundary.scalar)
+        if word.op >= NOT_RANGE {
+            if matched { return turn }
+            return queue_closure(scratch, turn, word.alternate)
+        }
+        if matched { return queue_frontier(scratch, turn, word.next) }
+        if word.alternate == NONE { return turn }
+        queue_closure(scratch, turn, word.alternate)
+    }
+
+    // A boundary visits all descendants of each older start before seeding
+    // another start. A shared seen bit then retains the earliest arrival.
+    private function closure(program: &Slice<UnsignedWord>, scratch: &mutable Slice<UnsignedWord>,
+        before: SearchTurn, boundary: Boundary, seed: UnsignedWord)
+        -> SearchTurn effects { read(program), read(scratch), write(scratch) }
+    {
+        let mutable turn = queue_closure(scratch, before, seed)
+        if turn.valid == false { return turn }
+        while turn.pending > 0 {
+            let index = turn.pending - 1
+            if index >= scratch.len / WORK_WORDS or turn.remaining == 0 { return invalid_turn() }
+            let pc = work_read(&scratch[0..scratch.len], index, STACK)
+            if pc >= (program.len / 2) { return invalid_turn() }
+            turn.pending = index
+            turn.remaining = turn.remaining - 1
+            let word = load(program, pc)
+            turn = visit(word, boundary, scratch, turn)
+            if turn.valid == false { return turn }
+        }
+        turn
+    }
+
+    private function scan_boundary(compiled: RegexpProgram, program: &Slice<UnsignedWord>,
+        scratch: &mutable Slice<UnsignedWord>, boundary: Boundary, before: SearchTurn,
+        prior_count: UnsignedWord) -> SearchTurn effects { read(program), read(scratch), write(scratch) }
+    {
+        let mutable turn = before
+        let slots = scratch.len / WORK_WORDS
+        let mutable index: UnsignedWord = 0
+        while index < slots invariant index <= slots and WORK_WORDS * slots <= scratch.len {
+            work_write(scratch, index, SEEN, 0)
+            work_write(scratch, index, QUEUED, 0)
+            index = index + 1
+        }
+        turn.remaining = slots
+        turn.next_count = 0
+        turn.pending = 0
+        index = 0
+        if prior_count > slots { return invalid_turn() }
+        while index < prior_count invariant index <= prior_count and WORK_WORDS * prior_count <= scratch.len {
+            let pc = work_read(&scratch[0..scratch.len], index, PRIOR_PC)
+            turn.origin = work_read(&scratch[0..scratch.len], index, PRIOR_START)
+            turn = closure(program, scratch, turn, boundary, pc)
+            if turn.valid == false { return turn }
+            index = index + 1
+        }
+        turn.origin = boundary.offset
+        closure(program, scratch, turn, boundary, compiled.entry)
+    }
+
+    private function shift_frontier(scratch: &mutable Slice<UnsignedWord>, count: UnsignedWord) -> Bool
+        effects { read(scratch), write(scratch) }
+    {
+        if count > scratch.len / WORK_WORDS { return false }
+        let mutable index: UnsignedWord = 0
+        while index < count invariant index <= count and WORK_WORDS * count <= scratch.len {
+            let pc = work_read(&scratch[0..scratch.len], index, NEXT_PC)
+            let start = work_read(&scratch[0..scratch.len], index, NEXT_START)
+            work_write(scratch, index, PRIOR_PC, pc)
+            work_write(scratch, index, PRIOR_START, start)
+            index = index + 1
+        }
+        true
+    }
+
+    private function search(compiled: RegexpProgram, program: &Slice<UnsignedWord>,
+        input: &Slice<UInt8>, scratch: &mutable Slice<UnsignedWord>) -> RegexpSearch
+        imports U = Utf8 effects { read(program), read(input), read(scratch), write(scratch) }
+        ensures match result {
+            RegexpMatched(span) => span.start <= span.end and span.end <= input.len,
+            RegexpInvalidUtf8(offset) => offset < input.len,
+            RegexpNoMatch => true, RegexpInvalidProgram => true, RegexpScratchCapacity => true,
+        }
+    {
+        let mutable turn = SearchTurn { valid: true, found: false, first: 0, end: 0, origin: 0, pending: 0, next_count: 0, remaining: 0 }
+        let mutable prior: UnsignedWord = 0
+        let mutable offset: UnsignedWord = 0
+        while offset < input.len invariant offset <= input.len {
+            let step = U.next_scalar(input, offset)
+            if step.valid == false { return RegexpInvalidUtf8(offset) }
+            let boundary = Boundary { offset: offset, scalar: step.scalar, consumes: true }
+            turn = scan_boundary(compiled, program, scratch, boundary, turn, prior)
+            if turn.valid == false { return RegexpInvalidProgram }
+            prior = turn.next_count
+            if shift_frontier(scratch, prior) == false { return RegexpInvalidProgram }
+            offset = step.next
+        }
+        let end = Boundary { offset: input.len, scalar: 0, consumes: false }
+        turn = scan_boundary(compiled, program, scratch, end, turn, prior)
+        if turn.valid == false { return RegexpInvalidProgram }
+        if turn.found == false { return RegexpNoMatch }
+        if turn.first > turn.end or turn.end > input.len { return RegexpInvalidProgram }
+        RegexpMatched(RegexpSpan { start: turn.first, end: turn.end })
+    }
+
+    function find(compiled: RegexpProgram, program: &Slice<UnsignedWord>, input: &Slice<UInt8>,
+        scratch: &mutable Slice<UnsignedWord>) -> RegexpSearch
+    {
+        let count = compiled.count
+        if count == 0 or count > (program.len / 2) or count > PC_NONE or compiled.entry >= count { return RegexpInvalidProgram }
+        if count > scratch.len / WORK_WORDS { return RegexpScratchCapacity }
+        if valid_program(&program[0..(2 * count)]) == false { return RegexpInvalidProgram }
+        search(compiled, &program[0..(2 * count)], input, &mutable scratch[0..(WORK_WORDS * count)])
+    }
+}

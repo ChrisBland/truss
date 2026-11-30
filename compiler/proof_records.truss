@@ -1,0 +1,463 @@
+// Copyright Bret Taylor
+
+// Symbolic record fields share the executable frame's word layout. Borrowed
+// referents use synthetic slots above the executable locals. Entry snapshots
+// keep the old values when a write replaces the live referent.
+
+function proof_record_allocate(flow: &mutable Slice<UnsignedWord>, width: UnsignedWord)
+    -> UnsignedWord effects { read(flow), write(flow) }
+{
+    let top = flow[11]
+    let reserved = flow[12]
+    if width == 0 or top > proof_frame_words(&flow) or reserved > top or width > top - reserved {
+        return 0
+    }
+    let slot = top - width
+    flow[11] = slot
+    slot + 1
+}
+
+function proof_record_slot(pointer: UnsignedWord, width: UnsignedWord, frame: UnsignedWord) -> UnsignedWord {
+    if pointer < PROOF_PLACE_BASE or width == 0 or width > frame {
+        return frame
+    }
+    let slot = pointer - PROOF_PLACE_BASE
+    if slot > frame - width { return frame }
+    slot
+}
+
+function proof_record_snapshot(
+    flow: &mutable Slice<UnsignedWord>, slot: UnsignedWord, width: UnsignedWord,
+) -> () effects { read(flow), write(flow) } {
+    let mutable offset: UnsignedWord = 0
+    while offset < width {
+        flow[proof_entry_base(&flow) + slot + offset] = flow[PROOF_LOCAL_BASE + slot + offset]
+        offset = offset + 1
+    }
+}
+
+function proof_record_seed_word(
+    bits: UnsignedWord, slot: UnsignedWord, flow: &mutable Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    let symbol = proof_term_symbol(bits, engine)
+    if symbol == 0 { return false }
+    flow[PROOF_LOCAL_BASE + slot] = symbol
+    true
+}
+
+function proof_record_seed_enum(
+    slot: UnsignedWord, width: UnsignedWord, variants: UnsignedWord, storage: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), write(flow), read(engine), write(engine) } {
+    // Tags use an ABI word, and a source enum may have more than 256 cases.
+    // The declared variant count, rather than an artificial byte width,
+    // supplies the precise bound below.
+    if variants == 0 or proof_record_seed_word(64, slot, flow, engine) == false { return false }
+    let tag = flow[PROOF_LOCAL_BASE + slot]
+    let limit = proof_term_constant(variants, engine)
+    let valid = proof_compare(32, tag, limit, engine)
+    if proof_fact(flow, valid, true) == false { return false }
+    let mutable offset: UnsignedWord = 1
+    while offset < width {
+        if bitwise_and(storage, shift_left(UnsignedWord(1), offset)) != 0 {
+            let pointer = proof_bytes_new(flow, engine)
+            if pointer == 0 { return false }
+            flow[PROOF_LOCAL_BASE + slot + offset] = pointer
+        } else if proof_record_seed_word(64, slot + offset, flow, engine) == false { return false }
+        offset = offset + 1
+    }
+    true
+}
+
+// An enum's abstract payload shares raw words across its variants. Binding
+// an owning descriptor preserves the content identity of its base word.
+// Typed storage also carries the live length and capacity bounds.
+function proof_storage_invariant(
+    slot: UnsignedWord, ty: UnsignedWord, parser: &Slice<UnsignedWord>,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let region = ty == BYTE_REGION_TYPE
+    let width: UnsignedWord = if region { 2 } else { 3 }
+    if slot > proof_frame_words(&flow) or proof_frame_words(&flow) - slot < width { return false }
+    let location = PROOF_LOCAL_BASE + slot
+    if flow[location] < PROOF_PLACE_BASE or flow[location] == PROOF_UNKNOWN_SEQUENCE {
+        let element = if region { 8 } else { storage_element(ty) }
+        let track = flow[PROOF_TRACK_ELEMENTS] != 0 or element == 8 or heap_owned_element(parser, element)
+            or flow[PROOF_TRACK_READS] != 0 and integer_type(element)
+            or flow[PROOF_TRACK_RECORDS] != 0 and record_sequence_element(parser, element)
+        let pointer = if flow[PROOF_TRACK_BYTES] != 0 and track {
+            let raw = flow[location]
+            if raw != 0 and raw < PROOF_PLACE_BASE {
+                proof_storage_origin(raw, flow, engine)
+            } else { proof_bytes_new(flow, engine) }
+        } else { PROOF_UNKNOWN_SEQUENCE }
+        if pointer == 0 { return false }
+        if pointer != PROOF_UNKNOWN_SEQUENCE {
+            let root = pointer - PROOF_BYTES_ROOT_BASE
+            if flow[proof_bytes_entry(&flow) + root] == 0 {
+                flow[proof_bytes_entry(&flow) + root] = flow[proof_bytes_current(&flow) + root]
+            }
+        }
+        flow[location] = pointer
+    }
+    if region { return true }
+    let length = flow[location + 1]
+    let capacity = flow[location + 2]
+    let limit = proof_term_constant(STORAGE_MAP_LIMIT / storage_stride(ty), engine)
+    return proof_fact(flow, proof_compare(33, length, capacity, engine), true)
+        and proof_fact(flow, proof_compare(33, capacity, limit, engine), true)
+}
+
+function proof_seed_record_leaf(
+    ty: UnsignedWord, slot: UnsignedWord, parser: &Slice<UnsignedWord>,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let width = record_field_words(parser, ty)
+    if slot > proof_frame_words(&flow) or width > proof_frame_words(&flow) - slot { return false }
+    if ty == 1 { return true }
+    if ty == BYTE_REGION_TYPE {
+        let pointer = if flow[PROOF_TRACK_BYTES] != 0 { proof_bytes_new(flow, engine) } else { PROOF_UNKNOWN_SEQUENCE }
+        if pointer == 0 { return false }
+        flow[PROOF_LOCAL_BASE + slot] = pointer
+        return proof_record_seed_word(64, slot + 1, flow, engine)
+    }
+    if storage_type(ty) {
+        flow[PROOF_LOCAL_BASE + slot] = 0
+        if proof_record_seed_word(64, slot + 1, flow, engine) == false
+            or proof_record_seed_word(64, slot + 2, flow, engine) == false { return false }
+        return proof_storage_invariant(slot, ty, parser, flow, engine)
+    }
+    if channel_endpoint(ty) {
+        return proof_record_seed_word(64, slot, flow, engine)
+            and proof_record_seed_word(64, slot + 1, flow, engine)
+    }
+    if ty == 2 { return proof_record_seed_word(1, slot, flow, engine) }
+    if mutex_type(ty) { return proof_record_seed_word(64, slot, flow, engine) }
+    if integer_type(ty) { return proof_record_seed_word(ty, slot, flow, engine) }
+    if array_type(ty) {
+        // Indexing reads typed elements through a view. Packed backing words
+        // are opaque to affine proofs and can carry arbitrary bits.
+        let mutable offset: UnsignedWord = 0
+        while offset < width {
+            if proof_record_seed_word(64, slot + offset, flow, engine) == false { return false }
+            offset = offset + 1
+        }
+        return true
+    }
+    if aggregate_type(ty) == false or width == 0 { return false }
+
+    let id = aggregate_id(ty)
+    if id >= parser[21] { return false }
+    let row = aggregate_layout(parser, id)
+    if parser[row + 3] != width or parser[row + 4] != 2 { return false }
+    let fields = parser[row + 5]
+    if parser[row + 6] == 1 { return proof_record_seed_enum(slot, width, fields, 0, flow, engine) }
+
+    false
+}
+
+// Temporarily limit the rule to the entire single-field opaque array layout.
+function proof_inline_backing_word(pointer: UnsignedWord, flow: &Slice<UnsignedWord>, snapshot: Bool)
+    -> UnsignedWord effects { read(flow) } {
+    if pointer < PROOF_PLACE_BASE or pointer - PROOF_PLACE_BASE >= proof_frame_words(flow) { return 0 }
+    let base = if snapshot { proof_entry_base(flow) } else { PROOF_LOCAL_BASE }
+    flow[base + pointer - PROOF_PLACE_BASE]
+}
+
+function proof_inline_owner_array(parser: &Slice<UnsignedWord>, ty: UnsignedWord)
+    -> UnsignedWord effects { read(parser) } {
+    if opaque_type(parser, ty) == false or nominal_resource_type(parser, ty) { return 0 }
+    let row = aggregate_layout(parser, aggregate_id(ty))
+    if parser[row + 5] != 1 or parser[row + 6] != 0 { return 0 }
+    let member = parser[row + LAYOUT_HEADER_WORDS + 1]
+    if parser[row + LAYOUT_HEADER_WORDS + 2] != 0 or array_type(member) == false
+        or sequence_element(parser, member) != 8 or array_length(parser, member) == 0 { return 0 }
+    member
+}
+
+// A packed array is read through a typed view. Its backing identity is
+// one fresh symbolic word. The remaining ABI lanes are neither affine
+// values nor references and may only be transported by record moves.
+const PROOF_UNREADABLE_PACKED_LANE: UnsignedWord = PROOF_PLACE_BASE - 1
+
+function proof_seed_opaque_inline_array(
+    ty: UnsignedWord, slot: UnsignedWord, parser: &Slice<UnsignedWord>,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let width = record_field_words(parser, ty)
+    let frame = proof_frame_words(&flow)
+    if width == 0 or slot >= frame or width > frame - slot { return false }
+    let origin = proof_term_symbol(64, engine)
+    if origin == 0 or proof_storage_origin(origin, flow, engine) == 0 { return false }
+    flow[PROOF_LOCAL_BASE + slot] = origin
+    let mutable offset: UnsignedWord = 1
+    while offset < width {
+        flow[PROOF_LOCAL_BASE + slot + offset] = PROOF_UNREADABLE_PACKED_LANE
+        offset = offset + 1
+    }
+    true
+}
+
+// Replacing one record with its children preserves their disjoint frame
+// spans, so the aggregate layout bound also bounds the pending frontier.
+function proof_seed_record_words(
+    ty: UnsignedWord, slot: UnsignedWord, parser: &Slice<UnsignedWord>,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    if flow[PROOF_TRACK_BYTES] == PROOF_TRACK_INLINE_BYTE_OWNER and proof_inline_owner_array(parser, ty) != 0 {
+        return proof_seed_opaque_inline_array(ty, slot, parser, flow, engine)
+    }
+    let mutable types: [UnsignedWord; MAX_AGGREGATE_WORDS] = [0; MAX_AGGREGATE_WORDS]
+    let mutable slots: [UnsignedWord; MAX_AGGREGATE_WORDS] = [0; MAX_AGGREGATE_WORDS]
+    types[0] = ty
+    slots[0] = slot
+    let mutable count: UnsignedWord = 1
+    while count > 0 {
+        count = count - 1
+        let current = types[count]
+        let destination = slots[count]
+        let width = record_field_words(parser, current)
+        if destination > proof_frame_words(&flow) or width > proof_frame_words(&flow) - destination { return false }
+        let aggregate = aggregate_type(current)
+        if aggregate and aggregate_id(current) >= parser[21] { return false }
+        if aggregate == false or enum_type(parser, current) {
+            if proof_seed_record_leaf(current, destination, parser, flow, engine) == false { return false }
+        } else {
+            let id = aggregate_id(current)
+            if id >= parser[21] or width == 0 or width > MAX_AGGREGATE_WORDS { return false }
+            let row = aggregate_layout(parser, id)
+            if parser[row + 3] != width or parser[row + 4] != 2 { return false }
+            let fields = parser[row + 5]
+            let mutable field: UnsignedWord = 0
+            let mutable initialized: UnsignedWord = 0
+            while field < fields {
+                let at = row + LAYOUT_HEADER_WORDS + 3 * field
+                let member = parser[at + 1]
+                let offset = parser[at + 2]
+                let words = record_field_words(parser, member)
+                if offset != initialized or words > width - initialized { return false }
+                if words == 0 and proof_seed_record_leaf(member, destination + offset, parser, flow, engine) == false { return false }
+                initialized = initialized + words
+                field = field + 1
+            }
+            if initialized == 0 and width == 1 {
+                let zero = proof_term_constant(0, engine)
+                if zero == 0 { return false }
+                flow[PROOF_LOCAL_BASE + destination] = zero
+            } else {
+                if initialized != width { return false }
+                while field > 0 {
+                    field = field - 1
+                    let at = row + LAYOUT_HEADER_WORDS + 3 * field
+                    let member = parser[at + 1]
+                    if record_field_words(parser, member) != 0 {
+                        if count >= MAX_AGGREGATE_WORDS { return false }
+                        types[count] = member
+                        slots[count] = destination + parser[at + 2]
+                        count = count + 1
+                    }
+                }
+            };
+        };
+    }
+    true
+}
+
+function proof_frame_record(
+    ty: UnsignedWord, slot: UnsignedWord, parser: &Slice<UnsignedWord>,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    if slot >= flow[12] { return false }
+    if record_reference(ty) {
+        let referent = referent_type(ty)
+        let width = value_words(referent)
+        let allocated = proof_record_allocate(flow, width)
+        if allocated == 0 { return false }
+        let destination = allocated - 1
+        let pointer = PROOF_PLACE_BASE + destination
+        flow[PROOF_LOCAL_BASE + slot] = pointer
+        flow[proof_entry_base(&flow) + slot] = pointer
+        if proof_seed_record_words(referent, destination, parser, flow, engine) == false { return false }
+        proof_record_snapshot(flow, destination, width)
+        return true
+    }
+    let width = value_words(ty)
+    if width > flow[12] - slot or proof_seed_record_words(ty, slot, parser, flow, engine) == false {
+        return false
+    }
+    proof_record_snapshot(flow, slot, width)
+    true
+}
+
+function proof_record_argument(
+    slot: UnsignedWord, caller: &Slice<UnsignedWord>, callee: &Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(caller), read(callee) } {
+    let start = callee[13]
+    if start >= proof_stack_words(&caller) or slot >= proof_stack_words(&caller) - start { return 0 }
+    caller[proof_stack_base(&caller) + start + slot]
+}
+
+function proof_bind_call_record(
+    ty: UnsignedWord, slot: UnsignedWord, caller: &Slice<UnsignedWord>,
+    callee: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(caller), read(callee), write(callee) } {
+    if record_reference(ty) == false or slot >= callee[12] { return false }
+    let width = value_words(referent_type(ty))
+    let source = proof_record_slot(proof_record_argument(slot, caller, &callee), width, proof_frame_words(caller))
+    if source == proof_frame_words(&caller) { return false }
+    let allocated = proof_record_allocate(callee, width)
+    if allocated == 0 { return false }
+    let destination = allocated - 1
+    let pointer = PROOF_PLACE_BASE + destination
+    if caller[PROOF_STABLE_FILE_PLACE] != 0 and caller[PROOF_STABLE_FILE_PLACE] == PROOF_PLACE_BASE + source {
+        if mutable_borrow(ty) or callee[PROOF_STABLE_FILE_PLACE] != 0 { return false }
+        callee[PROOF_STABLE_FILE_PLACE] = pointer
+    }
+    callee[PROOF_LOCAL_BASE + slot] = pointer
+    callee[proof_entry_base(&callee) + slot] = pointer
+    let mutable offset: UnsignedWord = 0
+    while offset < width {
+        let value = caller[PROOF_LOCAL_BASE + source + offset]
+        if value == 0 { return false }
+        callee[PROOF_LOCAL_BASE + destination + offset] = value
+        callee[proof_entry_base(&callee) + destination + offset] = value
+        offset = offset + 1
+    }
+    true
+}
+
+function proof_record_writes(parser: &Slice<UnsignedWord>, signature: UnsignedWord, parameter: UnsignedWord)
+    -> Bool effects { read(parser) }
+{
+    parser[signature + 24 + parameter] / 2 modulo 2 != 0
+}
+
+function proof_apply_call_record_effects(
+    parser: &Slice<UnsignedWord>, caller: &mutable Slice<UnsignedWord>,
+    callee: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects {
+    read(parser), read(caller), write(caller), read(callee), write(callee), read(engine), write(engine),
+} {
+    let signature = function_record(callee[7])
+    let mutable parameter: UnsignedWord = 0
+    let mutable slot: UnsignedWord = 0
+    while parameter < parser[signature + 1] {
+        let ty = parser[signature + 8 + parameter]
+        if record_reference(ty) and proof_record_writes(parser, signature, parameter) {
+            if mutable_borrow(ty) == false { return false }
+            let referent = referent_type(ty)
+            let width = value_words(referent)
+            let destination = proof_record_slot(proof_record_argument(slot, &caller, &callee), width, proof_frame_words(&caller))
+            let source = proof_record_slot(callee[PROOF_LOCAL_BASE + slot], width, proof_frame_words(&callee))
+            if destination == proof_frame_words(&caller) or source == proof_frame_words(&caller) { return false }
+            if proof_seed_record_words(referent, source, parser, callee, engine) == false { return false }
+            if caller[PROOF_TRACK_BYTES] == PROOF_TRACK_INLINE_BYTE_OWNER and proof_inline_owner_array(parser, referent) != 0
+                and proof_storage_origin(callee[PROOF_LOCAL_BASE + source], caller, engine) == 0 { return false }
+            let mutable offset: UnsignedWord = 0
+            while offset < width {
+                caller[PROOF_LOCAL_BASE + destination + offset] = callee[PROOF_LOCAL_BASE + source + offset]
+                offset = offset + 1
+            }
+        }
+        slot = slot + value_words(ty)
+        parameter = parameter + 1
+    }
+    true
+}
+
+function proof_havoc_record_parameters(
+    parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(parser), read(flow), write(flow), read(engine), write(engine) } {
+    let signature = function_record(flow[7])
+    let mutable parameter: UnsignedWord = 0
+    let mutable slot: UnsignedWord = 0
+    while parameter < parser[signature + 1] {
+        let ty = parser[signature + 8 + parameter]
+        if record_reference(ty) and proof_record_writes(parser, signature, parameter) {
+            if mutable_borrow(ty) == false { return false }
+            let referent = referent_type(ty)
+            let place = proof_record_slot(flow[PROOF_LOCAL_BASE + slot], value_words(referent), proof_frame_words(&flow))
+            if place == proof_frame_words(&flow)
+                or proof_seed_record_words(referent, place, parser, flow, engine) == false
+            { return false }
+        }
+        slot = slot + value_words(ty)
+        parameter = parameter + 1
+    }
+    true
+}
+
+const PROOF_RETURN_PADDING: UnsignedWord = 0
+const PROOF_RETURN_STORAGE_BASE: UnsignedWord = 1
+const PROOF_RETURN_OTHER_WORD: UnsignedWord = 2
+
+// A padded enum lane can use a content identity directly only when every
+// payload that occupies it gives it the type of an owning sequence base.
+function proof_return_lane_kind(parser: &Slice<UnsignedWord>, ty: UnsignedWord, lane: UnsignedWord,
+    depth: UnsignedWord) -> UnsignedWord effects { read(parser) } {
+    if lane >= value_words(ty) { return PROOF_RETURN_PADDING }
+    if depth >= 32 { return PROOF_RETURN_OTHER_WORD }
+    if storage_type(ty) or ty == BYTE_REGION_TYPE {
+        return if lane == 0 { PROOF_RETURN_STORAGE_BASE } else { PROOF_RETURN_OTHER_WORD }
+    }
+    if aggregate_type(ty) == false { return PROOF_RETURN_OTHER_WORD }
+    let row = aggregate_layout(parser, aggregate_id(ty))
+    let fields = parser[row + 5]
+    if enum_type(parser, ty) {
+        if lane == 0 { return PROOF_RETURN_OTHER_WORD }
+        let mutable kind = PROOF_RETURN_PADDING
+        let mutable tag: UnsignedWord = 0
+        while tag < fields {
+            let variant = variant_layout(row, tag)
+            let mutable start: UnsignedWord = 1
+            let mutable field: UnsignedWord = 0
+            while field < parser[variant + 1] {
+                let member = parser[variant + 2 + field]
+                let width = value_words(member)
+                if lane >= start and lane - start < width {
+                    let found = proof_return_lane_kind(parser, member, lane - start, depth + 1)
+                    if found == PROOF_RETURN_OTHER_WORD { return found }
+                    if found == PROOF_RETURN_STORAGE_BASE { kind = found }
+                }
+                start = start + width
+                field = field + 1
+            }
+            tag = tag + 1
+        }
+        return kind
+    }
+    let mutable field: UnsignedWord = 0
+    while field < fields {
+        let at = row + LAYOUT_HEADER_WORDS + 3 * field
+        let member = parser[at + 1]
+        let start = parser[at + 2]
+        if lane >= start and lane - start < value_words(member) {
+            return proof_return_lane_kind(parser, member, lane - start, depth + 1)
+        }
+        field = field + 1
+    }
+    PROOF_RETURN_OTHER_WORD
+}
+
+function proof_seed_call_result(ty: UnsignedWord, slot: UnsignedWord,
+    parser: &Slice<UnsignedWord>, flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>)
+    -> Bool effects { read(parser), read(flow), write(flow), read(engine), write(engine) }
+{
+    if engine[PROOF_PRUNE_LOGICAL_BRANCHES] < PROOF_SEARCH_TYPED_RESULTS
+        or flow[PROOF_TRACK_BYTES] == 0 or enum_type(parser, ty) == false {
+        return proof_seed_record_words(ty, slot, parser, flow, engine)
+    }
+    let width = value_words(ty)
+    let row = aggregate_layout(parser, aggregate_id(ty))
+    let mutable storage: UnsignedWord = 0
+    let mutable lane: UnsignedWord = 1
+    while lane < width {
+        let flag = shift_left(UnsignedWord(1), lane)
+        if proof_return_lane_kind(parser, ty, lane, 0) == PROOF_RETURN_STORAGE_BASE {
+            storage = bitwise_or(storage, flag)
+        }
+        lane = lane + 1
+    }
+    proof_record_seed_enum(slot, width, parser[row + 5], storage, flow, engine)
+}

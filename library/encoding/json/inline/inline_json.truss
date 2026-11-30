@@ -1,0 +1,2657 @@
+implementation InlineJson of Json {
+    const NUMBER_OFFSETS: UInt8 = 0
+    const NUMBER_INTEGER: UInt8 = 1
+    const NUMBER_FRACTION: UInt8 = 2
+    const NUMBER_EXPONENT: UInt8 = 3
+
+    const ARRAY_FIRST: UInt8 = 1
+    const ARRAY_NEXT: UInt8 = 2
+    const OBJECT_FIRST: UInt8 = 3
+    const OBJECT_VALUE: UInt8 = 4
+    const OBJECT_NEXT: UInt8 = 5
+    const EVENT_APPLIED: UInt8 = 0
+    const EVENT_DEPTH_EXCEEDED: UInt8 = 1
+    const EVENT_UNEXPECTED_CLOSE: UInt8 = 2
+    const EVENT_INVALID_NUMBER: UInt8 = 3
+    const INVALID_SCALAR: UInt32 = 1114112
+
+    function begin() -> JsonCursor {
+        JsonCursor { offset: 0, depth: 0, started: false }
+    }
+
+    private function invalid_scalar(offset: UnsignedWord) -> JsonScalar
+        ensures result.valid == false and result.next == offset and result.scalar == 0
+        terminates
+    {
+        JsonScalar { valid: false, next: offset, scalar: 0 }
+    }
+
+    function read_escaped_control(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar {
+        proof {
+            assert escaped_prefix(content, offset, offset + 2, 34, 92)
+            assert escaped_prefix(content, offset + 2, offset + 3, 34, 92)
+            assert escaped_prefix(content, offset + 3, offset + 4, 34, 92)
+            assert escaped_prefix(content, offset + 4, offset + 5, 34, 92)
+            assert escaped_prefix(content, offset + 5, offset + 6, 34, 92)
+            assert escaped_prefix(content, offset + 2, offset + 4, 34, 92)
+            assert escaped_prefix(content, offset + 4, offset + 6, 34, 92)
+            assert escaped_prefix(content, offset + 2, offset + 6, 34, 92)
+        }
+        let high = UInt32(content[offset + 4]) - 48
+        proof {
+            assert radix_fold(content, offset + 2, offset + 2, 0, 16, ascii_hex, 0)
+            assert radix_fold(content, offset + 2, offset + 3, 0, 16, ascii_hex, 0)
+            assert radix_fold(content, offset + 2, offset + 4, 0, 16, ascii_hex, 0)
+            assert radix_fold(content, offset + 2, offset + 5, 0, 16, ascii_hex, high)
+        }
+        let byte = content[offset + 5]
+        if byte <= 57 {
+            let low = hex_digit(byte)
+            let scalar = 16 * high + low
+            proof { assert radix_fold(content, offset + 2, offset + 6, 0, 16, ascii_hex, scalar) }
+            return JsonScalar { valid: true, next: offset + 6, scalar: scalar }
+        }
+        let low = hex_digit(byte)
+        let scalar = 16 * high + low
+        proof { assert radix_fold(content, offset + 2, offset + 6, 0, 16, ascii_hex, scalar) }
+        JsonScalar { valid: true, next: offset + 6, scalar: scalar }
+    }
+
+    private function hex_digit(byte: UInt8) -> UInt32
+        ensures result <= 16
+            and (if 48 <= byte and byte <= 57 { to_natural(result) == to_natural(byte) - 48 } else { true })
+            and (if 65 <= byte and byte <= 70 { to_natural(result) == to_natural(byte) - 55 } else { true })
+            and (if 97 <= byte and byte <= 102 { to_natural(result) == to_natural(byte) - 87 } else { true })
+            and (if (48 <= byte and byte <= 57) or (65 <= byte and byte <= 70) or (97 <= byte and byte <= 102) {
+                result < 16
+            } else { result == 16 })
+        terminates
+    {
+        if byte >= '0' and byte <= '9' { return UInt32(byte) - 48 }
+        if byte >= 'a' and byte <= 'f' { return UInt32(byte) - 87 }
+        if byte >= 'A' and byte <= 'F' { return UInt32(byte) - 55 }
+        16
+    }
+
+    private function append_hex(input: &Slice<UInt8>, start: UnsignedWord, at: UnsignedWord, prior: UInt32) -> UInt32
+        effects { read(input) }
+        requires start <= at and at < input.len and prior <= 4095
+        requires radix_fold(input, start, at, 0, 16, ascii_hex, prior)
+        ensures result <= 65536 and (if result < 65536 {
+            to_natural(result) <= 16 * to_natural(prior) + 15
+                and radix_fold(input, start, at + 1, 0, 16, ascii_hex, result)
+        } else { true })
+            and (if result == 65536 { true } else { input[at] >= 32 and escaped_prefix(input, at, at + 1, 34, 92) })
+        terminates
+    {
+        let byte = input[at]
+        let digit = if byte >= '0' and byte <= '9' { UInt32(byte) - 48 }
+            else { if byte >= 'A' and byte <= 'F' { UInt32(byte) - 55 }
+                else { if byte >= 'a' and byte <= 'f' { UInt32(byte) - 87 } else { 16 } } }
+        if digit == 16 { return 65536 }
+        let value = prior * 16 + digit
+        proof { assert radix_fold(input, start, at + 1, 0, 16, ascii_hex, value) }
+        value
+    }
+
+    private function append_hex_two(input: &Slice<UInt8>, start: UnsignedWord, at: UnsignedWord, prior: UInt32) -> UInt32
+        effects { read(input) }
+        requires start <= at and at + 2 <= input.len and prior <= 255
+        requires radix_fold(input, start, at, 0, 16, ascii_hex, prior)
+        ensures result <= 65536 and (if result < 65536 {
+            to_natural(result) <= 256 * to_natural(prior) + 255
+                and radix_fold(input, start, at + 2, 0, 16, ascii_hex, result)
+                and forall(index, 2, input[at + index] >= 32)
+                and escaped_prefix(input, at, at + 2, 34, 92)
+        } else { true })
+        terminates
+    {
+        let first = append_hex(input, start, at, prior)
+        if first == 65536 { return 65536 }
+        proof {
+            assert input[at] >= 32
+            assert forall(index, 1, input[at + index] >= 32)
+        }
+        let second = append_hex(input, start, at + 1, first)
+        if second == 65536 { return 65536 }
+        proof {
+            assert input[at + 1] >= 32
+            assert forall(index, 2, input[at + index] >= 32)
+        }
+        second
+    }
+
+    private function hex_word(input: &Slice<UInt8>, at: UnsignedWord) -> Option<UInt32>
+        effects { read(input) }
+        requires at + 4 <= input.len
+        ensures match result {
+            Some(value) => value <= 65535 and radix_fold(input, at, at + 4, 0, 16, ascii_hex, value)
+                and forall(index, 4, input[at + index] >= 32)
+                and escaped_prefix(input, at, at + 4, 34, 92),
+            None => true,
+        }
+        terminates
+    {
+        let first = append_hex_two(input, at, at, 0)
+        if first == 65536 { return None }
+        let second = append_hex_two(input, at, at + 2, first)
+        if second == 65536 { return None }
+        Some(second)
+    }
+
+    private function join_surrogates(high: UInt32, low: UInt32) -> UInt32
+        requires high >= 55296 and high <= 56319
+        ensures if low < 56320 or low > 57343 { result == INVALID_SCALAR } else {
+            65536 <= result and result <= 1114111
+                and to_natural(result) == 65536 + (to_natural(high) - 55296) * 1024 + to_natural(low) - 56320
+        }
+        terminates
+    {
+        if low < 56320 or low > 57343 { return INVALID_SCALAR }
+        65536 + (high - 55296) * 1024 + (low - 56320)
+    }
+
+    private function unicode_escape(input: &Slice<UInt8>, at: UnsignedWord) -> JsonScalar
+        effects { read(input) }
+        requires to_natural(at) + 2 <= input.len and input[at] == 92 and input[at + 1] == 117
+        ensures (if result.valid {
+            at < result.next and result.next <= input.len
+                and (result.next == at + 6 or result.next == at + 12)
+                and result.scalar <= 1114111 and (result.scalar < 55296 or result.scalar > 57343)
+        } else { result.next == at and result.scalar == 0 })
+            and (if result.valid {
+                    if result.next == at + 6 {
+                        radix_fold(input, at + 2, at + 6, 0, 16, ascii_hex, result.scalar)
+                    } else {
+                        result.next == at + 12 and radix_fold_pair(input, at + 2, at + 8, 4, 16, ascii_hex,
+                            1024, 55296, 56320, to_natural(result.scalar) - 65536)
+                            and (if to_natural(at) + 12 <= input.len {
+                                input[at + 6] == 92 and input[at + 7] == 117
+                            } else { false })
+                    }
+                } else { true })
+            and (if to_natural(at) + 6 > input.len { result.valid == false } else { true })
+            and forall(index, result.next - at, input[at + index] >= 32)
+            and at <= result.next and result.next <= input.len
+            and escaped_prefix(input, at, result.next, 34, 92)
+        terminates
+    {
+        if input.len - at < 6 { return invalid_scalar(at) }
+        let unit = match hex_word(input, at + 2) {
+            Some(value) => value,
+            None => { return invalid_scalar(at) },
+        }
+        proof {
+            assert escaped_prefix(input, at, at + 2, 34, 92)
+            assert escaped_prefix(input, at, at + 6, 34, 92)
+        }
+        if unit < 55296 or unit > 57343 {
+            proof { assert radix_fold(input, at + 2, at + 6, 0, 16, ascii_hex, unit) }
+            return JsonScalar { valid: true, next: at + 6, scalar: unit }
+        }
+        if unit > 56319 or input.len - at < 12 { return invalid_scalar(at) }
+        let next = at + 12
+        proof { assert next == at + 12 }
+        if input[at + 6] != '\\' or input[at + 7] != 'u' { return invalid_scalar(at) }
+        proof { assert input[at + 6] == '\\' and input[at + 7] == 'u' }
+        let low = match hex_word(input, at + 8) {
+            Some(value) => value,
+            None => { return invalid_scalar(at) },
+        }
+        proof {
+            assert escaped_prefix(input, at + 6, at + 8, 34, 92)
+            assert escaped_prefix(input, at + 6, at + 12, 34, 92)
+        }
+        let scalar = join_surrogates(unit, low)
+        if scalar == INVALID_SCALAR { return invalid_scalar(at) }
+        proof {
+            assert radix_fold(input, at + 2, at + 6, 0, 16, ascii_hex, unit)
+            assert radix_fold(input, at + 8, at + 12, 0, 16, ascii_hex, low)
+            assert to_natural(scalar) == 65536 + (to_natural(unit) - 55296) * 1024 + to_natural(low) - 56320
+        }
+        JsonScalar { valid: true, next: next, scalar: scalar }
+    }
+
+    private function escaped_quote_value(byte: UInt8) -> UInt32
+        requires byte == 34 or byte == 92
+        ensures result == byte
+        terminates
+    {
+        UInt32(byte)
+    }
+
+    function read_escaped_quote(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar {
+        JsonScalar { valid: true, next: offset + 2, scalar: escaped_quote_value(content[offset + 1]) }
+    }
+
+    function write_escaped_quote(scalar: UInt32, output: &mutable Slice<UInt8>) -> () {
+        proof { assert same_bytes(output, 2, old(output), 2, output.len - 2) }
+        store_escape_quote(UInt8(scalar), &mutable output[0..2])
+    }
+
+    private function store_escape_quote(byte: UInt8, output: &mutable Slice<UInt8>) -> ()
+        effects { write(output) }
+        requires output.len == 2
+        ensures output[0] == '\\' and output[1] == byte
+        terminates
+    {
+        output[0] = '\\'
+        output[1] = byte
+    }
+
+    private function decode_unicode_at(input: &Slice<UInt8>, at: UnsignedWord) -> JsonScalar
+        effects { read(input) }
+        requires to_natural(at) + 2 <= input.len and input[at] == 92 and input[at + 1] == 117
+        ensures (if result.valid {
+            at < result.next and result.next <= input.len
+                and (result.next == at + 6 or result.next == at + 12)
+                and result.scalar <= 1114111 and (result.scalar < 55296 or result.scalar > 57343)
+        } else { result.next == at and result.scalar == 0 })
+            and (if result.valid {
+                    if result.next == at + 6 {
+                        radix_fold(input, at + 2, at + 6, 0, 16, ascii_hex, result.scalar)
+                    } else {
+                        result.next == at + 12 and radix_fold_pair(input, at + 2, at + 8, 4, 16, ascii_hex,
+                            1024, 55296, 56320, to_natural(result.scalar) - 65536)
+                            and (if to_natural(at) + 12 <= input.len {
+                                input[at + 6] == 92 and input[at + 7] == 117
+                            } else { false })
+                    }
+                } else { true })
+            and (if to_natural(at) + 6 > input.len { result.valid == false } else { true })
+            and forall(index, result.next - at, input[at + index] >= 32)
+            and at <= result.next and result.next <= input.len
+            and escaped_prefix(input, at, result.next, 34, 92)
+        terminates
+    {
+        unicode_escape(input, at)
+    }
+
+    private function read_raw_two(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar
+        imports Text = Utf8 effects { read(content) }
+        requires offset < content.len
+        requires 194 <= content[offset] and content[offset] <= 223
+        ensures (if complete_utf8_2(content, offset) {
+            result.valid and result.next == offset + 2 and result.scalar == two_byte_value(content, offset)
+        } else { result.valid == false }) and (if result.valid {
+            offset < result.next and result.next <= content.len
+                and to_natural(result.next) <= to_natural(offset) + 4
+                and result.scalar <= 1114111 and (result.scalar < 55296 or result.scalar > 57343)
+        } else { result.next == offset and result.scalar == 0 })
+        terminates
+    {
+        let step = Text.next_scalar(content, offset)
+        JsonScalar { valid: step.valid, next: step.next, scalar: step.scalar }
+    }
+
+    private function read_raw_three(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar
+        imports Text = Utf8 effects { read(content) }
+        requires offset < content.len
+        requires 224 <= content[offset] and content[offset] <= 239
+        ensures (if complete_utf8_3(content, offset) {
+            result.valid and result.next == offset + 3 and result.scalar == three_byte_value(content, offset)
+        } else { result.valid == false }) and (if result.valid {
+            offset < result.next and result.next <= content.len
+                and to_natural(result.next) <= to_natural(offset) + 4
+                and result.scalar <= 1114111 and (result.scalar < 55296 or result.scalar > 57343)
+        } else { result.next == offset and result.scalar == 0 })
+        terminates
+    {
+        let step = Text.next_scalar(content, offset)
+        JsonScalar { valid: step.valid, next: step.next, scalar: step.scalar }
+    }
+
+    private function read_raw_four(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar
+        imports Text = Utf8 effects { read(content) }
+        requires offset < content.len
+        requires 240 <= content[offset] and content[offset] <= 244
+        ensures (if complete_utf8_4(content, offset) {
+            result.valid and result.next == offset + 4 and result.scalar == four_byte_value(content, offset)
+        } else { result.valid == false }) and (if result.valid {
+            offset < result.next and result.next <= content.len
+                and to_natural(result.next) <= to_natural(offset) + 4
+                and result.scalar <= 1114111 and (result.scalar < 55296 or result.scalar > 57343)
+        } else { result.next == offset and result.scalar == 0 })
+        terminates
+    {
+        let step = Text.next_scalar(content, offset)
+        JsonScalar { valid: step.valid, next: step.next, scalar: step.scalar }
+    }
+
+    private function read_raw(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar
+        effects { read(content) }
+        requires offset < content.len
+        requires content[offset] > 127
+        ensures (if content[offset] < 194 or content[offset] > 244 { result.valid == false } else {
+            if content[offset] <= 223 {
+                if complete_utf8_2(content, offset) {
+                    result.valid and result.next == offset + 2 and result.scalar == two_byte_value(content, offset)
+                } else { result.valid == false }
+            } else {
+                if content[offset] <= 239 {
+                    if complete_utf8_3(content, offset) {
+                    result.valid and result.next == offset + 3 and result.scalar == three_byte_value(content, offset)
+                } else { result.valid == false }
+                } else {
+                    if complete_utf8_4(content, offset) {
+                    result.valid and result.next == offset + 4 and result.scalar == four_byte_value(content, offset)
+                } else { result.valid == false }
+                }
+            }
+        }) and (if result.valid {
+            offset < result.next and result.next <= content.len
+                and to_natural(result.next) <= to_natural(offset) + 4
+                and result.scalar <= 1114111 and (result.scalar < 55296 or result.scalar > 57343)
+        } else { result.next == offset and result.scalar == 0 })
+        terminates
+    {
+        let first = content[offset]
+        if first < 194 or first > 244 { return invalid_scalar(offset) }
+        if first <= 223 { return read_raw_two(content, offset) }
+        if first <= 239 { return read_raw_three(content, offset) }
+        read_raw_four(content, offset)
+    }
+
+    private function scan_raw_scalar(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar
+        imports Text = Utf8 effects { read(content) }
+        requires offset < content.len
+        requires content[offset] > 127
+        ensures (if result.valid {
+            offset < result.next and result.next <= content.len
+                and result.scalar <= 1114111 and (result.scalar < 55296 or result.scalar > 57343)
+        } else { result.next == offset and result.scalar == 0 })
+            and forall(index, result.next - offset, content[offset + index] >= 128)
+            and escaped_prefix(content, offset, result.next, 34, 92)
+        terminates
+    {
+        let step = Text.next_scalar(content, offset)
+        proof { assert forall(index, step.next - offset, content[offset + index] >= 128) }
+        proof { assert escaped_prefix(content, offset, step.next, 34, 92) }
+        JsonScalar { valid: step.valid, next: step.next, scalar: step.scalar }
+    }
+
+    private function recognized_unicode_at(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar
+        effects { read(content) }
+        requires to_natural(offset) + 2 <= content.len and content[offset] == 92 and content[offset + 1] == 117
+        ensures ((if escaped_control(content, offset) {
+            result.valid and result.next == offset + 6 and (if content[offset + 5] <= 57 {
+                result.scalar == decimal_control_value(content, offset)
+            } else { result.scalar == letter_control_value(content, offset) })
+        } else { true })
+            and (if result.valid {
+            offset < result.next and result.next <= content.len and result.scalar <= 1114111
+                and (result.scalar < 55296 or result.scalar > 57343)
+        } else {
+            result.next == offset and result.scalar == 0
+        }))
+            and (if result.valid {
+                    if result.next == offset + 6 {
+                        radix_fold(content, offset + 2, offset + 6, 0, 16, ascii_hex, result.scalar)
+                    } else {
+                        result.next == offset + 12 and radix_fold_pair(content, offset + 2, offset + 8, 4, 16, ascii_hex,
+                            1024, 55296, 56320, to_natural(result.scalar) - 65536)
+                            and (if to_natural(offset) + 12 <= content.len {
+                                content[offset + 6] == 92 and content[offset + 7] == 117
+                            } else { false })
+                    }
+                } else { true })
+            and (if to_natural(offset) + 6 > content.len { result.valid == false } else { true })
+            and forall(index, result.next - offset, content[offset + index] >= 32)
+            and offset <= result.next and result.next <= content.len
+            and escaped_prefix(content, offset, result.next, 34, 92)
+        terminates
+    {
+        let canonical_width: UnsignedWord = 6
+        proof { assert canonical_width == 6 }
+        let remaining = content.len - offset
+        if remaining >= 6
+            and content[offset + 2] == 48 and content[offset + 3] == 48
+            and 48 <= content[offset + 4] and content[offset + 4] <= 49
+        {
+            let sixth = content[offset + 5]
+            if (48 <= sixth and sixth <= 57) or (97 <= sixth and sixth <= 102) {
+                let next = offset + canonical_width
+                let decoded = read_escaped_control(content, offset)
+                proof {
+                    assert decoded.valid
+                    assert decoded.next == next
+                    assert forall(index, 6, content[offset + index] >= 32)
+                }
+                return JsonScalar { valid: true, next: next, scalar: decoded.scalar }
+            }
+        }
+        let decoded = decode_unicode_at(content, offset)
+        decoded
+    }
+
+    private function decode_short_before_n(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar
+        effects { read(content) }
+        requires to_natural(offset) + 2 <= content.len and content[offset] == 92 and content[offset + 1] < 'n'
+        ensures (if content[offset + 1] == '/' {
+            result.valid and result.next == offset + 2 and result.scalar == 47
+        } else {
+            if content[offset + 1] == 'b' {
+                result.valid and result.next == offset + 2 and result.scalar == 8
+            } else {
+                if content[offset + 1] == 'f' {
+                    result.valid and result.next == offset + 2 and result.scalar == 12
+                } else {
+                    result.valid == false
+                }
+            }
+        }
+            ) and (if result.valid {
+                offset < result.next and result.next <= content.len and result.scalar <= 1114111
+                    and (result.scalar < 55296 or result.scalar > 57343)
+            } else { result.next == offset and result.scalar == 0 })
+            and (if result.valid { forall(index, result.next - offset, content[offset + index] >= 32) } else { true })
+            and offset <= result.next and result.next <= content.len
+            and escaped_prefix(content, offset, result.next, 34, 92)
+        terminates
+    {
+        let second = content[offset + 1]
+        if second == '/' { return JsonScalar { valid: true, next: offset + 2, scalar: 47 } }
+        if second == 'b' { return JsonScalar { valid: true, next: offset + 2, scalar: 8 } }
+        if second == 'f' { return JsonScalar { valid: true, next: offset + 2, scalar: 12 } }
+        return invalid_scalar(offset)
+    }
+
+    private function decode_short_from_n(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar
+        effects { read(content) }
+        requires to_natural(offset) + 2 <= content.len and content[offset] == 92 and content[offset + 1] >= 'n'
+        ensures (if content[offset + 1] == 'n' {
+            result.valid and result.next == offset + 2 and result.scalar == 10
+        } else {
+            if content[offset + 1] == 'r' {
+                result.valid and result.next == offset + 2 and result.scalar == 13
+            } else {
+                if content[offset + 1] == 't' {
+                    result.valid and result.next == offset + 2 and result.scalar == 9
+                } else {
+                    result.valid == false
+                }
+            }
+        }
+            ) and (if result.valid {
+                offset < result.next and result.next <= content.len and result.scalar <= 1114111
+                    and (result.scalar < 55296 or result.scalar > 57343)
+            } else { result.next == offset and result.scalar == 0 })
+            and (if result.valid { forall(index, result.next - offset, content[offset + index] >= 32) } else { true })
+            and offset <= result.next and result.next <= content.len
+            and escaped_prefix(content, offset, result.next, 34, 92)
+        terminates
+    {
+        let second = content[offset + 1]
+        if second == 'n' { return JsonScalar { valid: true, next: offset + 2, scalar: 10 } }
+        if second == 'r' { return JsonScalar { valid: true, next: offset + 2, scalar: 13 } }
+        if second == 't' { return JsonScalar { valid: true, next: offset + 2, scalar: 9 } }
+        return invalid_scalar(offset)
+    }
+
+    private function recognized_escape_at(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar
+        effects { read(content) }
+        requires offset < content.len and content[offset] == 92
+        ensures (if to_natural(offset) + 2 <= content.len {
+            if content[offset + 1] == 34 or content[offset + 1] == 92 {
+                result.valid and result.next == offset + 2 and result.scalar == content[offset + 1]
+            } else {
+                if content[offset + 1] == 117 {
+                    if escaped_control(content, offset) {
+                        result.valid and result.next == offset + 6 and (if content[offset + 5] <= 57 {
+                            result.scalar == decimal_control_value(content, offset)
+                        } else { result.scalar == letter_control_value(content, offset) })
+                    } else { true }
+                } else {
+                    if content[offset + 1] < 'n' {
+                        if content[offset + 1] == '/' {
+                            result.valid and result.next == offset + 2 and result.scalar == 47
+                        } else {
+                            if content[offset + 1] == 'b' {
+                                result.valid and result.next == offset + 2 and result.scalar == 8
+                            } else {
+                                if content[offset + 1] == 'f' {
+                                    result.valid and result.next == offset + 2 and result.scalar == 12
+                                } else {
+                                    result.valid == false
+                                }
+                            }
+                        }
+                    } else {
+                        if content[offset + 1] == 'n' {
+                            result.valid and result.next == offset + 2 and result.scalar == 10
+                        } else {
+                            if content[offset + 1] == 'r' {
+                                result.valid and result.next == offset + 2 and result.scalar == 13
+                            } else {
+                                if content[offset + 1] == 't' {
+                                    result.valid and result.next == offset + 2 and result.scalar == 9
+                                } else {
+                                    result.valid == false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else { result.valid == false })
+            and (if result.valid {
+            offset < result.next and result.next <= content.len and result.scalar <= 1114111
+                and (result.scalar < 55296 or result.scalar > 57343)
+        } else {
+            result.next == offset and result.scalar == 0
+        })
+            and (if result.valid { forall(index, result.next - offset, content[offset + index] >= 32) } else { true })
+            and offset <= result.next and result.next <= content.len
+            and escaped_prefix(content, offset, result.next, 34, 92)
+        terminates
+    {
+        let remaining = content.len - offset
+        if remaining < 2 { return invalid_scalar(offset) }
+        let second = content[offset + 1]
+        if second == 34 or second == 92 { return read_escaped_quote(content, offset) }
+        if second == 117 { return recognized_unicode_at(content, offset) }
+        if second < 'n' { return decode_short_before_n(content, offset) }
+        decode_short_from_n(content, offset)
+    }
+
+    private function read_ascii_or_escape(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar
+        effects { read(content) }
+        requires offset < content.len
+        requires content[offset] <= 127
+        ensures (if offset < content.len {
+            if content[offset] == 92 {
+                if to_natural(offset) + 2 <= content.len {
+                    if content[offset + 1] == 34 or content[offset + 1] == 92 {
+                        result.valid and result.next == offset + 2 and result.scalar == content[offset + 1]
+                    } else {
+                        if content[offset + 1] == 117 {
+                            if escaped_control(content, offset) {
+                                result.valid and result.next == offset + 6 and (if content[offset + 5] <= 57 {
+                                    result.scalar == decimal_control_value(content, offset)
+                                } else { result.scalar == letter_control_value(content, offset) })
+                            } else { true }
+                        } else {
+                            if content[offset + 1] < 'n' {
+                                if content[offset + 1] == '/' {
+                                    result.valid and result.next == offset + 2 and result.scalar == 47
+                                } else {
+                                    if content[offset + 1] == 'b' {
+                                        result.valid and result.next == offset + 2 and result.scalar == 8
+                                    } else {
+                                        if content[offset + 1] == 'f' {
+                                            result.valid and result.next == offset + 2 and result.scalar == 12
+                                        } else {
+                                            result.valid == false
+                                        }
+                                    }
+                                }
+                            } else {
+                                if content[offset + 1] == 'n' {
+                                    result.valid and result.next == offset + 2 and result.scalar == 10
+                                } else {
+                                    if content[offset + 1] == 'r' {
+                                        result.valid and result.next == offset + 2 and result.scalar == 13
+                                    } else {
+                                        if content[offset + 1] == 't' {
+                                            result.valid and result.next == offset + 2 and result.scalar == 9
+                                        } else {
+                                            result.valid == false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else { result.valid == false }
+            } else {
+                if plain_ascii(content, offset) {
+                    result.valid and result.next == offset + 1 and result.scalar == content[offset]
+                } else { result.valid == false }
+            }
+        } else { true })
+            and (if result.valid {
+            offset < result.next and result.next <= content.len and result.scalar <= 1114111
+                and (result.scalar < 55296 or result.scalar > 57343)
+        } else {
+            result.next == offset and result.scalar == 0
+        })
+            and (if result.valid { forall(index, result.next - offset, content[offset + index] >= 32) } else { true })
+            and offset <= result.next and result.next <= content.len
+            and escaped_prefix(content, offset, result.next, 34, 92)
+        terminates
+    {
+        let first = content[offset]
+        if first == 92 { return recognized_escape_at(content, offset) }
+        if first < 32 { return invalid_scalar(offset) }
+        if first == 34 { return invalid_scalar(offset) }
+        proof { assert escaped_prefix(content, offset, offset + 1, 34, 92) }
+        read_unescaped_ascii(content, offset)
+    }
+
+    function next_string_scalar(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar {
+        if offset >= content.len { return invalid_scalar(offset) }
+        if content[offset] > 127 { return read_raw(content, offset) }
+        if content[offset] == 92 {
+            if content.len - offset >= 2 {
+                if content[offset + 1] == 117 { return recognized_unicode_at(content, offset) }
+            }
+        }
+        read_ascii_or_escape(content, offset)
+    }
+
+    function read_unescaped_ascii(content: &Slice<UInt8>, offset: UnsignedWord) -> JsonScalar {
+        JsonScalar { valid: true, next: offset + 1, scalar: UInt32(content[offset]) }
+    }
+
+    function quoted_span(input: &Slice<UInt8>, start: UnsignedWord) -> Result<UnsignedWord, UnsignedWord> {
+        if start >= input.len or input[start] != '"' { return Error(start) }
+        let mutable at = start + 1
+        while at < input.len
+            invariant start < at and at <= input.len
+            invariant escaped_prefix(input, start + 1, at, 34, 92)
+            invariant forall(index, at - start - 1, input[start + 1 + index] >= 32)
+            decreases to_natural(input.len) - to_natural(at)
+        {
+            if input[at] == '"' { return Success(at + 1) }
+            let step = if input[at] <= 127 { read_ascii_or_escape(input, at) }
+                else { scan_raw_scalar(input, at) }
+            if step.valid {
+                proof {
+                    assert at < step.next
+                    assert step.next <= input.len
+                }
+                at = step.next
+            } else {
+                proof {
+                    assert step.next == at
+                    assert step.scalar == 0
+                    assert input[at] != '"'
+                }
+                return Error(at)
+            }
+        }
+        proof { assert at == input.len }
+        Error(at)
+    }
+
+    private function read_quoted_span(input: &Slice<UInt8>, start: UnsignedWord) -> Result<UnsignedWord, UnsignedWord>
+        effects { read(input) }
+        requires start <= input.len
+        ensures match result {
+            Success(end) => to_natural(start) + 2 <= end and end <= input.len
+                and input[start] == 34 and input[end - 1] == 34
+                and escaped_prefix(input, start + 1, end - 1, 34, 92)
+                and forall(i, end - start - 2, input[start + 1 + i] >= 32),
+            Error(at) => start <= at and at <= input.len,
+        }
+        terminates
+    {
+        quoted_span(input, start)
+    }
+
+    function whitespace_end(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord {
+        let mutable at = start
+        while at < input.len
+            invariant json_whitespace(input, start, at)
+            decreases to_natural(input.len) - to_natural(at)
+        {
+            let byte = input[at]
+            if byte != ' ' and byte != '\t' and byte != '\r' and byte != '\n' { return at }
+            at = at + 1
+        }
+        at
+    }
+
+    private function skip_space(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= input.len
+        ensures start <= result and result <= input.len
+        terminates
+    {
+        whitespace_end(input, start)
+    }
+
+    private function is_digit(byte: UInt8) -> Bool
+        ensures result == (byte >= '0' and byte <= '9')
+        terminates
+    {
+        byte >= '0' and byte <= '9'
+    }
+
+    private function digits_end(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= input.len
+        ensures start <= result and result <= input.len
+            and forall(index, result - start, input[start + index] >= 48)
+            and forall(index, result - start, input[start + index] <= 57)
+            and (if result < input.len { input[result] < '0' or input[result] > '9' } else { true })
+        terminates
+    {
+        let mutable at = start
+        while at < input.len
+            invariant start <= at and at <= input.len
+            invariant forall(index, at - start, input[start + index] >= 48)
+            invariant forall(index, at - start, input[start + index] <= 57)
+            decreases to_natural(input.len) - to_natural(at)
+        {
+            if is_digit(input[at]) == false {
+                proof { assert input[at] < 48 or input[at] > 57 }
+                return at
+            }
+            at = at + 1
+        }
+        at
+    }
+
+    function scan_integer_digits(input: &Slice<UInt8>, start: UnsignedWord) -> Result<UnsignedWord, UnsignedWord> {
+        if start == input.len {
+            proof { assert number_integer_error(input, start, start) }
+            return Error(start)
+        }
+        let first = input[start]
+        if is_digit(first) == false {
+            proof { assert number_integer_error(input, start, start) }
+            return Error(start)
+        }
+        let next = start + 1
+        if first == '0' {
+            if next < input.len and is_digit(input[next]) {
+                proof { assert number_integer_error(input, start, next) }
+                return Error(next)
+            }
+            proof {
+                assert forall(i, 0, input[next + i] >= 48)
+                assert forall(i, 0, input[next + i] <= 57)
+                assert number_integer(input, start, next)
+            }
+            return Success(next)
+        }
+        let end = digits_end(input, next)
+        proof { assert number_integer(input, start, end) }
+        Success(end)
+    }
+
+    function scan_fraction(input: &Slice<UInt8>, at: UnsignedWord) -> Result<UnsignedWord, UnsignedWord> {
+        match fraction_part(input, at) {
+            NoJsonFraction => Success(at),
+            JsonFractionDigits(end) => Success(end),
+            JsonMissingFractionDigit(digit) => Error(digit),
+        }
+    }
+
+    private function after_exponent_sign(input: &Slice<UInt8>, at: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires at <= input.len
+        ensures at <= result and result <= input.len
+            and (if at < input.len and (input[at] == '+' or input[at] == '-') {
+                result == at + 1
+            } else { result == at })
+        terminates
+    {
+        if at == input.len { return at }
+        let byte = input[at]
+        if byte == '+' or byte == '-' { at + 1 } else { at }
+    }
+
+    function inspect_number_exponent(input: &Slice<UInt8>, marker: UnsignedWord,
+        first: UnsignedWord, end: UnsignedWord) -> Result<Bool, UnsignedWord> {
+        if first == end {
+            if marker != end { return Error(marker) }
+            if marker == input.len { return Success(false) }
+            if input[marker] == 'e' or input[marker] == 'E' { return Error(marker) }
+            return Success(false)
+        }
+        if marker == input.len or (input[marker] != 'e' and input[marker] != 'E') { return Error(marker) }
+        let digit = after_exponent_sign(input, marker + 1)
+        if digit != first { return Error(digit) }
+        Success(true)
+    }
+
+    private function required_digits_end(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= input.len
+        ensures (result == 0 or (start < result and result <= input.len))
+            and (if start < input.len and input[start] >= '0' and input[start] <= '9' {
+                start < result
+            } else { result == 0 })
+            and (if start < result {
+                start < input.len and input[start] >= '0' and input[start] <= '9'
+                    and forall(index, result - start - 1, input[start + 1 + index] >= 48)
+                    and forall(index, result - start - 1, input[start + 1 + index] <= 57)
+                    and (if result < input.len { input[result] < 48 or input[result] > 57 } else { true })
+            } else { true })
+        terminates
+    {
+        if start == input.len { return 0 }
+        if is_digit(input[start]) == false { return 0 }
+        digits_end(input, start + 1)
+    }
+
+    function scan_exponent(input: &Slice<UInt8>, at: UnsignedWord) -> Result<JsonExponentSpan, UnsignedWord> {
+        if at == input.len or (input[at] != 'e' and input[at] != 'E') {
+            return Success(JsonExponentSpan { digit: at, end: at })
+        }
+        let digit = after_exponent_sign(input, at + 1)
+        proof {
+            assert if at + 1 < input.len and (input[at + 1] == '+' or input[at + 1] == '-') {
+                digit == at + 2
+            } else { digit == at + 1 }
+        }
+        let end = required_digits_end(input, digit)
+        if end == 0 {
+            proof {
+                assert if digit < input.len { input[digit] < 48 or input[digit] > 57 } else { digit == input.len }
+            }
+            return Error(digit)
+        }
+        proof {
+            assert digit < end and input[digit] >= '0' and input[digit] <= '9'
+            assert forall(index, end - digit - 1, input[digit + 1 + index] >= 48)
+            assert forall(index, end - digit - 1, input[digit + 1 + index] <= 57)
+            assert if end < input.len { input[end] < 48 or input[end] > 57 } else { true }
+        }
+        Success(JsonExponentSpan { digit: digit, end: end })
+    }
+
+    private function fraction_part(input: &Slice<UInt8>, at: UnsignedWord) -> JsonFractionPart
+        effects { read(input) }
+        requires at <= input.len
+        ensures match result {
+            NoJsonFraction => no_number_fraction(input, at),
+            JsonFractionDigits(end) => some_number_fraction(input, at, end),
+            JsonMissingFractionDigit(digit) => digit <= input.len and number_fraction_error(input, at, digit),
+        }
+        terminates
+    {
+        if at == input.len or input[at] != '.' { return NoJsonFraction }
+        let digit = at + 1
+        let end = required_digits_end(input, digit)
+        if end == 0 { return JsonMissingFractionDigit(digit) }
+        JsonFractionDigits(end)
+    }
+
+    private function exponent_part(input: &Slice<UInt8>, at: UnsignedWord) -> JsonExponentPart
+        effects { read(input) }
+        requires at <= input.len
+        ensures match result {
+            NoJsonExponent => no_number_exponent(input, at),
+            JsonExponentDigits(digit, end) => some_number_exponent(input, at, digit, end),
+            JsonMissingExponentDigit(digit) => number_exponent_error(input, at, digit),
+        }
+        terminates
+    {
+        if at == input.len or (input[at] != 'e' and input[at] != 'E') { return NoJsonExponent }
+        match scan_exponent(input, at) {
+            Success(span) => JsonExponentDigits(span.digit, span.end),
+            Error(failed) => JsonMissingExponentDigit(failed),
+        }
+    }
+
+    // Each query exposes one phase of the same tokenization result.
+    private function scan_number_suffix(input: &Slice<UInt8>, whole: UnsignedWord, detail: UInt8) -> JsonNumberSuffix
+        effects { read(input) }
+        requires whole <= input.len and detail <= NUMBER_EXPONENT
+        ensures match result {
+            JsonNoSuffix => (if detail == NUMBER_FRACTION { no_number_fraction(input, whole) } else { true })
+                and (if detail == NUMBER_EXPONENT { no_number_exponent(input, whole) } else { true }),
+            JsonFractionSuffix(end) => whole < end and end <= input.len
+                and (if detail == NUMBER_FRACTION { some_number_fraction(input, whole, end) } else { true })
+                and (if detail == NUMBER_EXPONENT { no_number_exponent(input, end) } else { true }),
+            JsonExponentSuffix(digit, end) => whole < digit and digit < end and end <= input.len
+                and (if detail == NUMBER_FRACTION { no_number_fraction(input, whole) } else { true })
+                and (if detail == NUMBER_EXPONENT { some_number_exponent(input, whole, digit, end) } else { true }),
+            JsonFractionExponentSuffix(fraction, digit, end) => whole < fraction and fraction < digit
+                and digit < end and end <= input.len
+                and (if detail == NUMBER_FRACTION { some_number_fraction(input, whole, fraction) } else { true })
+                and (if detail == NUMBER_EXPONENT { some_number_exponent(input, fraction, digit, end) } else { true }),
+            JsonFractionSuffixError(at) => at == whole + 1 and at <= input.len
+                and (if detail == NUMBER_FRACTION { number_fraction_error(input, whole, at) } else { true }),
+            JsonExponentSuffixError(at) => whole < at and at <= input.len and to_natural(at) <= whole + 2
+                and (if detail == NUMBER_FRACTION { no_number_fraction(input, whole) } else { true }),
+            JsonFractionExponentSuffixError(fraction, at) => whole < fraction and fraction < at
+                and at <= input.len and to_natural(at) <= fraction + 2
+                and (if detail == NUMBER_FRACTION { some_number_fraction(input, whole, fraction) } else { true }),
+        }
+        terminates
+    {
+        if whole == input.len { return JsonNoSuffix }
+        let marker = input[whole]
+        if marker == '.' {
+            let digit = whole + 1
+            let fraction = required_digits_end(input, digit)
+            if fraction == 0 { return JsonFractionSuffixError(digit) }
+            if fraction == input.len { return JsonFractionSuffix(fraction) }
+            let next = input[fraction]
+            if next != 'e' and next != 'E' { return JsonFractionSuffix(fraction) }
+            return match exponent_part(input, fraction) {
+                NoJsonExponent => {
+                    proof { assert false }
+                    JsonFractionSuffix(fraction)
+                },
+                JsonExponentDigits(exponent_digit, end) => JsonFractionExponentSuffix(fraction, exponent_digit, end),
+                JsonMissingExponentDigit(at) => JsonFractionExponentSuffixError(fraction, at),
+            }
+        }
+        if marker != 'e' and marker != 'E' { return JsonNoSuffix }
+        match exponent_part(input, whole) {
+            NoJsonExponent => {
+                proof { assert false }
+                JsonNoSuffix
+            },
+            JsonExponentDigits(digit, end) => JsonExponentSuffix(digit, end),
+            JsonMissingExponentDigit(at) => JsonExponentSuffixError(at),
+        }
+    }
+
+    private function integer_extent(input: &Slice<UInt8>, start: UnsignedWord, detail: UInt8) -> Result<UnsignedWord, UnsignedWord>
+        effects { read(input) }
+        requires start <= input.len
+        ensures match result {
+            Success(end) => start < end and end <= input.len and input[start] >= 48 and input[start] <= 57
+                and (if detail <= NUMBER_INTEGER {
+                    forall(i, end - start - 1, input[start + 1 + i] >= 48)
+                    and forall(i, end - start - 1, input[start + 1 + i] <= 57)
+                    and (if input[start] == 48 { end == start + 1 } else { true })
+                } else { true })
+                and (if detail == NUMBER_INTEGER { number_integer(input, start, end) } else { true }),
+            Error(at) => start <= at and at <= input.len and to_natural(at) <= to_natural(start) + 1
+                and (if detail == NUMBER_INTEGER { number_integer_error(input, start, at) } else { true }),
+        }
+        terminates
+    {
+        scan_integer_digits(input, start)
+    }
+
+    private function lexeme_from_digits(input: &Slice<UInt8>, start: UnsignedWord, detail: UInt8) -> JsonNumberLexeme
+        effects { read(input) }
+        requires start <= input.len and detail <= NUMBER_EXPONENT
+        ensures match result {
+            JsonAcceptedNumber(digit, whole, fraction, exponent, end) =>
+                digit == start
+                and digit < whole and whole <= fraction and fraction <= exponent and exponent <= end and end <= input.len
+                and input[digit] >= 48 and input[digit] <= 57
+                and input[start] >= 48 and input[start] <= 57
+                and (if detail <= NUMBER_INTEGER {
+                    forall(i, whole - digit - 1, input[digit + 1 + i] >= 48)
+                    and forall(i, whole - digit - 1, input[digit + 1 + i] <= 57)
+                    and (if input[digit] == 48 { whole == digit + 1 } else { true })
+                } else { true })
+                and (if detail == NUMBER_INTEGER { number_integer(input, digit, whole) } else { true })
+                and (if detail == NUMBER_FRACTION {
+                    if fraction == whole { no_number_fraction(input, whole) }
+                    else { some_number_fraction(input, whole, fraction) }
+                } else { true })
+                and (if detail == NUMBER_EXPONENT {
+                    if exponent == end { exponent == fraction and no_number_exponent(input, fraction) }
+                    else { some_number_exponent(input, fraction, exponent, end) }
+                } else { true }),
+            JsonInvalidInteger(digit, at) => digit == start
+                and digit <= at and at <= input.len and to_natural(at) <= to_natural(digit) + 1
+                and (if detail == NUMBER_INTEGER { number_integer_error(input, digit, at) } else { true }),
+            JsonInvalidFraction(digit, whole, at) => digit == start
+                and digit < whole and at == whole + 1 and at <= input.len
+                and (if detail <= NUMBER_INTEGER {
+                    forall(i, whole - digit - 1, input[digit + 1 + i] >= 48)
+                    and forall(i, whole - digit - 1, input[digit + 1 + i] <= 57)
+                    and (if input[digit] == 48 { whole == digit + 1 } else { true })
+                } else { true })
+                and (if detail == NUMBER_FRACTION { number_fraction_error(input, whole, at) } else { true }),
+            JsonInvalidExponent(digit, whole, fraction, at) =>
+                digit == start
+                and digit < whole and whole <= fraction and fraction < at and at <= input.len
+                and to_natural(at) <= to_natural(fraction) + 2
+                and (if detail <= NUMBER_INTEGER {
+                    forall(i, whole - digit - 1, input[digit + 1 + i] >= 48)
+                    and forall(i, whole - digit - 1, input[digit + 1 + i] <= 57)
+                    and (if input[digit] == 48 { whole == digit + 1 } else { true })
+                } else { true }),
+        }
+        terminates
+    {
+        let whole = match integer_extent(input, start, detail) {
+            Success(end) => end,
+            Error(at) => { return JsonInvalidInteger(start, at) },
+        }
+        match scan_number_suffix(input, whole, detail) {
+            JsonNoSuffix => JsonAcceptedNumber(start, whole, whole, whole, whole),
+            JsonFractionSuffix(fraction) => JsonAcceptedNumber(start, whole, fraction, fraction, fraction),
+            JsonExponentSuffix(exponent, end) => JsonAcceptedNumber(start, whole, whole, exponent, end),
+            JsonFractionExponentSuffix(fraction, exponent, end) =>
+                JsonAcceptedNumber(start, whole, fraction, exponent, end),
+            JsonFractionSuffixError(at) => JsonInvalidFraction(start, whole, at),
+            JsonExponentSuffixError(at) => JsonInvalidExponent(start, whole, whole, at),
+            JsonFractionExponentSuffixError(fraction, at) => JsonInvalidExponent(start, whole, fraction, at),
+        }
+    }
+
+    function number_integer_lexeme(input: &Slice<UInt8>, start: UnsignedWord) -> JsonNumberLexeme {
+        if start == input.len { return JsonInvalidInteger(start, start) }
+        let digit = if input[start] == '-' { start + 1 } else { start }
+        lexeme_from_digits(input, digit, NUMBER_INTEGER)
+    }
+
+    function number_fraction_lexeme(input: &Slice<UInt8>, start: UnsignedWord) -> JsonNumberLexeme {
+        if start == input.len { return JsonInvalidInteger(start, start) }
+        let digit = if input[start] == '-' { start + 1 } else { start }
+        lexeme_from_digits(input, digit, NUMBER_FRACTION)
+    }
+
+    function number_exponent_lexeme(input: &Slice<UInt8>, start: UnsignedWord) -> JsonNumberLexeme {
+        if start == input.len { return JsonInvalidInteger(start, start) }
+        let digit = if input[start] == '-' { start + 1 } else { start }
+        lexeme_from_digits(input, digit, NUMBER_EXPONENT)
+    }
+
+    private function number_from_digits(input: &Slice<UInt8>, digit: UnsignedWord) -> JsonNumberScan
+        effects { read(input) }
+        requires digit <= input.len
+        ensures result.integer_start == digit and result.integer_start <= result.integer_end
+            and result.integer_end <= result.fraction_end and result.fraction_end <= result.exponent_start
+            and result.exponent_start <= result.end and result.end <= input.len
+            and (if result.integer_start < result.integer_end {
+                forall(i, result.integer_end - result.integer_start - 1, input[result.integer_start + 1 + i] >= 48)
+                and forall(i, result.integer_end - result.integer_start - 1, input[result.integer_start + 1 + i] <= 57)
+                and (if input[result.integer_start] == 48 { result.integer_end == result.integer_start + 1 } else { true })
+            } else { true })
+            and match result.phase {
+                JsonNumberFound => digit < result.integer_end and input[digit] >= 48 and input[digit] <= 57,
+                JsonNumberIntegerError => to_natural(result.end) <= to_natural(digit) + 1,
+                JsonNumberFractionError => result.end == result.integer_end + 1,
+                JsonNumberExponentError => result.fraction_end < result.end and result.end == result.exponent_start
+                    and to_natural(result.end) <= to_natural(result.fraction_end) + 2,
+            }
+        terminates
+    {
+        match lexeme_from_digits(input, digit, NUMBER_OFFSETS) {
+            JsonAcceptedNumber(first, whole, fraction, exponent, end) => {
+                proof {
+                    assert first == digit
+                    assert input[digit] >= 48 and input[digit] <= 57
+                }
+                JsonNumberScan {
+                    phase: JsonNumberFound, integer_start: first, integer_end: whole,
+                    fraction_end: fraction, exponent_start: exponent, end: end,
+                }
+            },
+            JsonInvalidInteger(first, at) => JsonNumberScan {
+                phase: JsonNumberIntegerError, integer_start: first, integer_end: first,
+                fraction_end: first, exponent_start: first, end: at,
+            },
+            JsonInvalidFraction(first, whole, at) => JsonNumberScan {
+                phase: JsonNumberFractionError, integer_start: first, integer_end: whole,
+                fraction_end: whole, exponent_start: whole, end: at,
+            },
+            JsonInvalidExponent(first, whole, fraction, at) => JsonNumberScan {
+                phase: JsonNumberExponentError, integer_start: first, integer_end: whole,
+                fraction_end: fraction, exponent_start: at, end: at,
+            },
+        }
+    }
+
+    function number_prefix(input: &Slice<UInt8>, start: UnsignedWord) -> JsonNumberScan {
+        if start == input.len {
+            return JsonNumberScan {
+                phase: JsonNumberIntegerError, integer_start: start, integer_end: start,
+                fraction_end: start, exponent_start: start, end: start,
+            }
+        }
+        if input[start] == '-' { return number_from_digits(input, start + 1) }
+        number_from_digits(input, start)
+    }
+
+    private function number_end(input: &Slice<UInt8>, start: UnsignedWord) -> UnsignedWord
+        effects { read(input) }
+        requires start <= input.len
+        ensures (result == 0 or (start < result and result <= input.len))
+            and (if result != 0 and input[start] == '-' { start + 1 < result } else { true })
+            and (if to_natural(start) + 1 == input.len and input[start] == '-' {
+                result == 0
+            } else { true })
+            and (if to_natural(start) + 1 < input.len and input[start] == '-'
+                and (input[start + 1] < '0' or input[start + 1] > '9') {
+                result == 0
+            } else { true })
+        terminates
+    {
+        let scan = number_prefix(input, start)
+        match scan.phase {
+            JsonNumberFound => scan.end,
+            JsonNumberIntegerError => 0,
+            JsonNumberFractionError => 0,
+            JsonNumberExponentError => 0,
+        }
+    }
+
+    private function empty_number_extent(at: UnsignedWord) -> JsonNumberExtent
+        ensures result.integer_start == at and result.integer_end == at and result.fraction_end == at
+            and result.exponent_start == at and result.end == at
+        terminates
+    {
+        JsonNumberExtent {
+            integer_start: at, integer_end: at, fraction_end: at, exponent_start: at, end: at,
+        }
+    }
+
+    private function event(kind: JsonKind, start: UnsignedWord, end: UnsignedWord) -> JsonEventWithNumber
+        ensures result.start == start and result.end == end
+            and result.closing == false
+            and result.number.integer_start == result.start and result.number.integer_end == result.start
+            and result.number.fraction_end == result.start and result.number.exponent_start == result.start
+            and result.number.end == result.start
+        terminates
+    {
+        JsonEventWithNumber { kind: kind, start: start, end: end, closing: false, number: empty_number_extent(start) }
+    }
+
+    private function opening_delimiter(input: &Slice<UInt8>, at: UnsignedWord, array: Bool) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at < input.len
+        requires if array { input[at] == '[' } else { input[at] == '{' }
+        ensures result.start == at and result.end == at + 1 and result.closing == false
+            and (if result.start < result.end {
+                result.end <= input.len and (if input[result.start] == '"' {
+                    to_natural(result.start) + 2 <= result.end and input[result.end - 1] == '"'
+                        and forall(index, to_natural(result.end) - result.start - 2,
+                            input[result.start + 1 + index] >= 32)
+                        and escaped_prefix(input, result.start + 1, result.end - 1, 34, 92)
+                } else { true })
+            } else { true })
+            and result.number.integer_start == result.start and result.number.integer_end == result.start
+            and result.number.fraction_end == result.start and result.number.exponent_start == result.start
+            and result.number.end == result.start
+        terminates
+    {
+        let kind = if array { JsonArray } else { JsonObject }
+        JsonEventWithNumber { kind: kind, start: at, end: at + 1, closing: false, number: empty_number_extent(at) }
+    }
+
+    private function closing_delimiter(input: &Slice<UInt8>, at: UnsignedWord, array: Bool) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at < input.len
+        requires if array { input[at] == ']' } else { input[at] == '}' }
+        ensures result.start == at and result.end == at + 1 and result.closing
+            and (if result.start < result.end {
+                result.end <= input.len and (if input[result.start] == '"' {
+                    to_natural(result.start) + 2 <= result.end and input[result.end - 1] == '"'
+                        and forall(index, to_natural(result.end) - result.start - 2,
+                            input[result.start + 1 + index] >= 32)
+                        and escaped_prefix(input, result.start + 1, result.end - 1, 34, 92)
+                } else { true })
+            } else { true })
+            and result.number.integer_start == result.start and result.number.integer_end == result.start
+            and result.number.fraction_end == result.start and result.number.exponent_start == result.start
+            and result.number.end == result.start
+        terminates
+    {
+        let kind = if array { JsonArray } else { JsonObject }
+        JsonEventWithNumber { kind: kind, start: at, end: at + 1, closing: true, number: empty_number_extent(at) }
+    }
+
+    private function string_event(input: &Slice<UInt8>, at: UnsignedWord, kind: JsonKind) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at <= input.len
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end {
+            result.start == at and at < input.len and input[at] == '"' and input[result.end - 1] == '"'
+        } else { true })
+            and (if result.start < result.end {
+                result.end <= input.len and (if input[result.start] == '"' {
+                    to_natural(result.start) + 2 <= result.end and input[result.end - 1] == '"'
+                        and forall(index, to_natural(result.end) - result.start - 2,
+                            input[result.start + 1 + index] >= 32)
+                        and escaped_prefix(input, result.start + 1, result.end - 1, 34, 92)
+                } else { true })
+            } else { true })
+            and result.number.integer_start == result.start and result.number.integer_end == result.start
+            and result.number.fraction_end == result.start and result.number.exponent_start == result.start
+            and result.number.end == result.start
+        terminates
+    {
+        let end = match read_quoted_span(input, at) {
+            Success(end) => end,
+            Error(failed) => { return event(JsonMalformed, failed, failed) },
+        }
+        proof {
+            assert at < input.len
+            assert input[at] == '"'
+            assert input[end - 1] == '"'
+            assert to_natural(at) + 2 <= end
+            assert forall(index, to_natural(end) - at - 2, input[at + 1 + index] >= 32)
+        }
+        JsonEventWithNumber { kind: kind, start: at, end: end, closing: false, number: empty_number_extent(at) }
+    }
+
+    private function scan_true_literal(input: &Slice<UInt8>, at: UnsignedWord)
+        -> Result<UnsignedWord, UnsignedWord> effects { read(input) }
+        requires at < input.len and input[at] == 't'
+        ensures match result {
+            Success(end) => end == at + 4 and end <= input.len
+                and input[at + 1] == 'r' and input[at + 2] == 'u' and input[at + 3] == 'e',
+            Error(end) => true_literal_rejection(input, at, end),
+        }
+        terminates
+    {
+        let second = at + 1
+        if second == input.len or input[second] != 'r' { return Error(second) }
+        let third = second + 1
+        if third == input.len or input[third] != 'u' { return Error(third) }
+        let fourth = third + 1
+        if fourth == input.len or input[fourth] != 'e' { return Error(fourth) }
+        Success(fourth + 1)
+    }
+
+    private function scan_false_literal(input: &Slice<UInt8>, at: UnsignedWord)
+        -> Result<UnsignedWord, UnsignedWord> effects { read(input) }
+        requires at < input.len and input[at] == 'f'
+        ensures match result {
+            Success(end) => end == at + 5 and end <= input.len
+                and input[at + 1] == 'a' and input[at + 2] == 'l' and input[at + 3] == 's' and input[at + 4] == 'e',
+            Error(end) => false_literal_rejection(input, at, end),
+        }
+        terminates
+    {
+        let second = at + 1
+        if second == input.len or input[second] != 'a' { return Error(second) }
+        let third = second + 1
+        if third == input.len or input[third] != 'l' { return Error(third) }
+        let fourth = third + 1
+        if fourth == input.len or input[fourth] != 's' { return Error(fourth) }
+        let fifth = fourth + 1
+        if fifth == input.len or input[fifth] != 'e' { return Error(fifth) }
+        Success(fifth + 1)
+    }
+
+    private function scan_null_literal(input: &Slice<UInt8>, at: UnsignedWord)
+        -> Result<UnsignedWord, UnsignedWord> effects { read(input) }
+        requires at < input.len and input[at] == 'n'
+        ensures match result {
+            Success(end) => end == at + 4 and end <= input.len
+                and input[at + 1] == 'u' and input[at + 2] == 'l' and input[at + 3] == 'l',
+            Error(end) => null_literal_rejection(input, at, end),
+        }
+        terminates
+    {
+        let second = at + 1
+        if second == input.len or input[second] != 'u' { return Error(second) }
+        let third = second + 1
+        if third == input.len or input[third] != 'l' { return Error(third) }
+        let fourth = third + 1
+        if fourth == input.len or input[fourth] != 'l' { return Error(fourth) }
+        Success(fourth + 1)
+    }
+
+    function literal_prefix(input: &Slice<UInt8>, at: UnsignedWord) -> JsonLiteral {
+        if at == input.len { return InvalidLiteral(at) }
+        let first = input[at]
+        if first == 't' {
+            return match scan_true_literal(input, at) {
+                Success(end) => TrueValue(end),
+                Error(end) => InvalidLiteral(end),
+            }
+        }
+        if first == 'f' {
+            return match scan_false_literal(input, at) {
+                Success(end) => FalseValue(end),
+                Error(end) => InvalidLiteral(end),
+            }
+        }
+        if first == 'n' {
+            return match scan_null_literal(input, at) {
+                Success(end) => NullValue(end),
+                Error(end) => InvalidLiteral(end),
+            }
+        }
+        InvalidLiteral(at)
+    }
+
+    private function literal_event(input: &Slice<UInt8>, at: UnsignedWord) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at < input.len and input[at] != 34
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end { result.start == at } else { true })
+            and (if result.start < result.end {
+                if input[result.start] == '"' {
+                    to_natural(result.start) + 2 <= result.end and input[result.end - 1] == '"'
+                        and forall(index, to_natural(result.end) - result.start - 2,
+                            input[result.start + 1 + index] >= 32)
+                        and escaped_prefix(input, result.start + 1, result.end - 1, 34, 92)
+                } else { true }
+            } else { true })
+            and result.number.integer_start == result.start and result.number.integer_end == result.start
+            and result.number.fraction_end == result.start and result.number.exponent_start == result.start
+            and result.number.end == result.start
+        terminates
+    {
+        let first = input[at]
+        if first == 't' {
+            return match scan_true_literal(input, at) {
+                Success(end) => JsonEventWithNumber { kind: JsonBoolean, start: at, end: end, closing: false, number: empty_number_extent(at) },
+                Error(end) => event(JsonMalformed, end, end),
+            }
+        }
+        if first == 'f' {
+            return match scan_false_literal(input, at) {
+                Success(end) => JsonEventWithNumber { kind: JsonBoolean, start: at, end: end, closing: false, number: empty_number_extent(at) },
+                Error(end) => event(JsonMalformed, end, end),
+            }
+        }
+        if first == 'n' {
+            return match scan_null_literal(input, at) {
+                Success(end) => JsonEventWithNumber { kind: JsonNull, start: at, end: end, closing: false, number: empty_number_extent(at) },
+                Error(end) => event(JsonMalformed, end, end),
+            }
+        }
+        event(JsonMalformed, at, at)
+    }
+
+    private function number_start(byte: UInt8) -> Bool
+        ensures if byte == '-' { result } else { true }
+        terminates
+    {
+        byte == '-' or is_digit(byte)
+    }
+
+    private function event_number_exponent(input: &Slice<UInt8>, digit: UnsignedWord,
+        whole: UnsignedWord, fraction: UnsignedWord) -> Result<JsonNumberExtent, UnsignedWord>
+        effects { read(input) }
+        requires digit <= whole and whole <= fraction and fraction <= input.len
+        ensures match result {
+            Success(number) => number.integer_start == digit and number.integer_end == whole
+                and number.integer_end <= number.fraction_end and number.fraction_end <= number.exponent_start
+                and number.exponent_start <= number.end and number.end <= input.len
+                and number.fraction_end == fraction
+                and forall(i, number.end - number.exponent_start, input[number.exponent_start + i] >= 48)
+                and forall(i, number.end - number.exponent_start, input[number.exponent_start + i] <= 57),
+            Error(at) => fraction <= at and at <= input.len,
+        }
+        terminates
+    {
+        match exponent_part(input, fraction) {
+            NoJsonExponent => Success(JsonNumberExtent { integer_start: digit, integer_end: whole,
+                fraction_end: fraction, exponent_start: fraction, end: fraction }),
+            JsonExponentDigits(first, end) => {
+                proof {
+                    assert forall(i, end - first, input[first + i] >= 48)
+                    assert forall(i, end - first, input[first + i] <= 57)
+                }
+                Success(JsonNumberExtent { integer_start: digit, integer_end: whole,
+                    fraction_end: fraction, exponent_start: first, end: end })
+            },
+            JsonMissingExponentDigit(at) => Error(at),
+        }
+    }
+
+    private function event_number_fraction(input: &Slice<UInt8>, digit: UnsignedWord,
+        whole: UnsignedWord) -> Result<JsonNumberExtent, UnsignedWord>
+        effects { read(input) }
+        requires digit <= whole and whole <= input.len
+        ensures match result {
+            Success(number) => number.integer_start == digit and number.integer_end == whole
+                and number.integer_end <= number.fraction_end and number.fraction_end <= number.exponent_start
+                and number.exponent_start <= number.end and number.end <= input.len
+                and forall(i, to_natural(number.fraction_end) - number.integer_end - 1, input[number.integer_end + 1 + i] >= 48)
+                and forall(i, to_natural(number.fraction_end) - number.integer_end - 1, input[number.integer_end + 1 + i] <= 57)
+                and forall(i, number.end - number.exponent_start, input[number.exponent_start + i] >= 48)
+                and forall(i, number.end - number.exponent_start, input[number.exponent_start + i] <= 57)
+                and (if whole < number.fraction_end {
+                    to_natural(whole) + 1 < number.fraction_end and input[whole] == 46
+                } else { true }),
+            Error(at) => whole <= at and at <= input.len,
+        }
+        terminates
+    {
+        match fraction_part(input, whole) {
+            NoJsonFraction => event_number_exponent(input, digit, whole, whole),
+            JsonFractionDigits(end) => {
+                proof {
+                    assert forall(i, end - whole - 1, input[whole + 1 + i] >= 48)
+                    assert forall(i, end - whole - 1, input[whole + 1 + i] <= 57)
+                }
+                match event_number_exponent(input, digit, whole, end) {
+                    Success(number) => Success(JsonNumberExtent {
+                        integer_start: digit, integer_end: whole, fraction_end: end,
+                        exponent_start: number.exponent_start, end: number.end,
+                    }),
+                    Error(at) => Error(at),
+                }
+            },
+            JsonMissingFractionDigit(at) => Error(at),
+        }
+    }
+
+    private function event_number_digits(input: &Slice<UInt8>, digit: UnsignedWord)
+        -> Result<JsonNumberExtent, UnsignedWord> effects { read(input) }
+        requires digit <= input.len
+        ensures match result {
+            Success(number) => number.integer_start == digit and digit < number.integer_end
+                and number.integer_end <= number.fraction_end and number.fraction_end <= number.exponent_start
+                and number.exponent_start <= number.end and number.end <= input.len
+                and input[digit] >= 48 and input[digit] <= 57
+                and input[number.integer_start] >= 48 and input[number.integer_start] <= 57
+                and forall(i, number.integer_end - number.integer_start - 1, input[number.integer_start + 1 + i] >= 48)
+                and forall(i, number.integer_end - number.integer_start - 1, input[number.integer_start + 1 + i] <= 57)
+                and forall(i, to_natural(number.fraction_end) - number.integer_end - 1, input[number.integer_end + 1 + i] >= 48)
+                and forall(i, to_natural(number.fraction_end) - number.integer_end - 1, input[number.integer_end + 1 + i] <= 57)
+                and forall(i, number.end - number.exponent_start, input[number.exponent_start + i] >= 48)
+                and forall(i, number.end - number.exponent_start, input[number.exponent_start + i] <= 57)
+                and (if number.integer_end < number.fraction_end {
+                    to_natural(number.integer_end) + 1 < number.fraction_end and input[number.integer_end] == 46
+                } else { true }),
+            Error(at) => digit <= at and at <= input.len,
+        }
+        terminates
+    {
+        match scan_integer_digits(input, digit) {
+            Success(whole) => match event_number_fraction(input, digit, whole) {
+                Success(number) => Success(JsonNumberExtent {
+                    integer_start: digit, integer_end: whole, fraction_end: number.fraction_end,
+                    exponent_start: number.exponent_start, end: number.end,
+                }),
+                Error(at) => Error(at),
+            },
+            Error(at) => Error(at),
+        }
+    }
+
+    private function number_event_from_digit(input: &Slice<UInt8>, at: UnsignedWord, digit: UnsignedWord) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at < input.len and input[at] != 34 and digit <= input.len
+        requires if input[at] == '-' { digit == at + 1 and digit < input.len } else { digit == at }
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and result.closing == false
+            and (if result.start < result.end {
+                result.start == at and input[result.start] != '"'
+                    and (if input[at] == '-' { to_natural(at) + 1 < result.end } else { true })
+            } else { true })
+            and result.start <= result.number.integer_start and result.number.integer_start <= result.number.integer_end
+            and result.number.integer_end <= result.number.fraction_end
+            and result.number.fraction_end <= result.number.exponent_start
+            and result.number.exponent_start <= result.number.end and result.number.end <= result.end
+            and to_natural(result.number.integer_start) <= to_natural(result.start) + 1
+            and forall(i, result.number.integer_start - result.start, input[result.start + i] == 45)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] >= 48)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] <= 57)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] >= 48)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] <= 57)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] >= 48)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] <= 57)
+            and (if result.number.integer_end < result.number.fraction_end {
+                to_natural(result.number.integer_end) + 1 < result.number.fraction_end
+                    and input[result.number.integer_end] == 46
+            } else { true })
+        terminates
+    {
+        let lexeme = event_number_digits(input, digit)
+        let end = match lexeme {
+            Success(number) => {
+                let first = number.integer_start
+                let whole = number.integer_end
+                let end = number.end
+                proof {
+                    assert first == digit and digit < whole and whole <= end and end <= input.len
+                    assert at < end
+                    assert if input[at] == '-' { to_natural(at) + 1 < end } else { true }
+                    assert input[first] >= 48 and input[first] <= 57
+                    assert forall(i, whole - first, input[first + i] >= 48)
+                    assert forall(i, whole - first, input[first + i] <= 57)
+                }
+                if at < first {
+                    proof {
+                        assert first == at + 1
+                        assert input[at] == 45
+                        assert forall(i, first - at, input[at + i] == 45)
+                    }
+                } else {
+                    proof { assert first == at }
+                }
+                return JsonEventWithNumber {
+                    kind: JsonNumber, start: at, end: end, closing: false,
+                    number: number,
+                }
+            },
+            Error(failed) => failed,
+        }
+        proof { assert at <= end and end <= input.len }
+        JsonEventWithNumber { kind: JsonMalformed, start: end, end: end, closing: false, number: empty_number_extent(end) }
+    }
+
+    private function number_event(input: &Slice<UInt8>, at: UnsignedWord) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at < input.len and input[at] != 34
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and result.closing == false
+            and (if result.start < result.end {
+                result.start == at and input[result.start] != '"'
+                    and (if input[at] == '-' { to_natural(at) + 1 < result.end } else { true })
+            } else { true })
+            and (if to_natural(at) + 1 == input.len and input[at] == '-' {
+                result.start == input.len and result.end == input.len
+            } else { true })
+            and result.start <= result.number.integer_start and result.number.integer_start <= result.number.integer_end
+            and result.number.integer_end <= result.number.fraction_end
+            and result.number.fraction_end <= result.number.exponent_start
+            and result.number.exponent_start <= result.number.end and result.number.end <= result.end
+            and to_natural(result.number.integer_start) <= to_natural(result.start) + 1
+            and forall(i, result.number.integer_start - result.start, input[result.start + i] == 45)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] >= 48)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] <= 57)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] >= 48)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] <= 57)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] >= 48)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] <= 57)
+            and (if result.number.integer_end < result.number.fraction_end {
+                to_natural(result.number.integer_end) + 1 < result.number.fraction_end
+                    and input[result.number.integer_end] == 46
+            } else { true })
+        terminates
+    {
+        if at + 1 == input.len and input[at] == '-' {
+            return JsonEventWithNumber { kind: JsonMalformed, start: input.len, end: input.len, closing: false, number: empty_number_extent(input.len) }
+        }
+        if input[at] == '-' { return number_event_from_digit(input, at, at + 1) }
+        number_event_from_digit(input, at, at)
+    }
+
+    private function scalar_event(input: &Slice<UInt8>, at: UnsignedWord) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at < input.len
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end { result.start == at } else { true })
+            and (if result.start < result.end {
+                result.end <= input.len and (if input[result.start] == '"' {
+                    to_natural(result.start) + 2 <= result.end and input[result.end - 1] == '"'
+                        and forall(index, to_natural(result.end) - result.start - 2,
+                            input[result.start + 1 + index] >= 32)
+                        and escaped_prefix(input, result.start + 1, result.end - 1, 34, 92)
+                } else { true })
+            } else { true })
+            and (if to_natural(at) + 1 == input.len and input[at] == '-' {
+                result.start == at + 1 and result.end == at + 1 and result.closing == false
+            } else { true })
+            and result.start <= result.number.integer_start and result.number.integer_start <= result.number.integer_end
+            and result.number.integer_end <= result.number.fraction_end
+            and result.number.fraction_end <= result.number.exponent_start
+            and result.number.exponent_start <= result.number.end and result.number.end <= result.end
+            and to_natural(result.number.integer_start) <= to_natural(result.start) + 1
+            and forall(i, result.number.integer_start - result.start, input[result.start + i] == 45)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] >= 48)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] <= 57)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] >= 48)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] <= 57)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] >= 48)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] <= 57)
+            and (if result.number.integer_end < result.number.fraction_end {
+                to_natural(result.number.integer_end) + 1 < result.number.fraction_end
+                    and input[result.number.integer_end] == 46
+            } else { true })
+        terminates
+    {
+        let first = input[at]
+        if first == '"' { return string_event(input, at, JsonString) }
+        if number_start(first) { return number_event(input, at) }
+        literal_event(input, at)
+    }
+
+    private function value_event(input: &Slice<UInt8>, at: UnsignedWord) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at <= input.len
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end { result.start == at } else { true })
+            and (if result.start < result.end {
+                result.end <= input.len and (if input[result.start] == '"' {
+                    to_natural(result.start) + 2 <= result.end and input[result.end - 1] == '"'
+                        and forall(index, to_natural(result.end) - result.start - 2,
+                            input[result.start + 1 + index] >= 32)
+                        and escaped_prefix(input, result.start + 1, result.end - 1, 34, 92)
+                } else { true })
+            } else { true })
+            and (if to_natural(at) + 1 == input.len and input[at] == '-' {
+                result.start == at + 1 and result.end == at + 1 and result.closing == false
+            } else { true })
+            and result.start <= result.number.integer_start and result.number.integer_start <= result.number.integer_end
+            and result.number.integer_end <= result.number.fraction_end
+            and result.number.fraction_end <= result.number.exponent_start
+            and result.number.exponent_start <= result.number.end and result.number.end <= result.end
+            and to_natural(result.number.integer_start) <= to_natural(result.start) + 1
+            and forall(i, result.number.integer_start - result.start, input[result.start + i] == 45)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] >= 48)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] <= 57)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] >= 48)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] <= 57)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] >= 48)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] <= 57)
+            and (if result.number.integer_end < result.number.fraction_end {
+                to_natural(result.number.integer_end) + 1 < result.number.fraction_end
+                    and input[result.number.integer_end] == 46
+            } else { true })
+        terminates
+    {
+        if at == input.len { return event(JsonMalformed, at, at) }
+        let first = input[at]
+        if first == '{' { return opening_delimiter(input, at, false) }
+        if first == '[' { return opening_delimiter(input, at, true) }
+        scalar_event(input, at)
+    }
+
+    function separator_target(input: &Slice<UInt8>, at: UnsignedWord, after: UnsignedWord, byte: UInt8)
+        -> UnsignedWord {
+        whitespace_end(input, after)
+    }
+
+    private function skip_separator(input: &Slice<UInt8>, at: UnsignedWord, byte: UInt8) -> UnsignedWord
+        effects { read(input) }
+        requires at < input.len and input[at] == byte and (byte == ',' or byte == ':')
+        ensures to_natural(at) + 1 <= result and result <= input.len
+        terminates
+    {
+        let after = at + 1
+        separator_target(input, at, after, byte)
+    }
+
+    function structural_lead(frame: UInt8, byte: UInt8) -> JsonStructureLead {
+        if frame == ARRAY_FIRST {
+            if byte == ']' { return JsonArrayCloseLead }
+            return JsonValueLead
+        }
+        if frame == ARRAY_NEXT {
+            if byte == ']' { return JsonArrayCloseLead }
+            if byte == ',' { return JsonValueAfterComma }
+            return JsonInvalidLead
+        }
+        if frame == OBJECT_FIRST {
+            if byte == '}' { return JsonObjectCloseLead }
+            return JsonKeyLead
+        }
+        if frame == OBJECT_VALUE {
+            if byte == ':' { return JsonValueAfterColon }
+            return JsonInvalidLead
+        }
+        if frame == OBJECT_NEXT {
+            if byte == '}' { return JsonObjectCloseLead }
+            if byte == ',' { return JsonKeyAfterComma }
+        }
+        JsonInvalidLead
+    }
+
+    private function bad_container_byte(frame: UInt8, byte: UInt8) -> Bool
+        ensures if result {
+            if frame == 2 { byte != ']' and byte != ',' }
+            else { if frame == 4 { byte != ':' }
+                else { if frame == 5 { byte != '}' and byte != ',' } else { frame == 0 or frame > 5 } } }
+        } else { true }
+        terminates
+    {
+        structural_lead(frame, byte) == JsonInvalidLead
+    }
+
+    private function rejected_at(input: &Slice<UInt8>, at: UnsignedWord, frame: UInt8) -> Bool
+        effects { read(input) }
+        requires at <= input.len
+        ensures if result { rejected_container_lead(input, at, frame) } else { at < input.len }
+        terminates
+    {
+        if at == input.len { return true }
+        bad_container_byte(frame, input[at])
+    }
+
+    function container_head(input: &Slice<UInt8>, offset: UnsignedWord, frame: UInt8) -> Result<UnsignedWord, UnsignedWord> {
+        let at = whitespace_end(input, offset)
+        if rejected_at(input, at, frame) { return Error(at) }
+        Success(at)
+    }
+
+    private function array_event(input: &Slice<UInt8>, at: UnsignedWord, first: Bool) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at <= input.len
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end {
+                result.end <= input.len and (if input[result.start] == '"' {
+                    to_natural(result.start) + 2 <= result.end and input[result.end - 1] == '"'
+                        and forall(index, to_natural(result.end) - result.start - 2,
+                            input[result.start + 1 + index] >= 32)
+                        and escaped_prefix(input, result.start + 1, result.end - 1, 34, 92)
+                } else { true })
+            } else { true })
+            and result.start <= result.number.integer_start and result.number.integer_start <= result.number.integer_end
+            and result.number.integer_end <= result.number.fraction_end
+            and result.number.fraction_end <= result.number.exponent_start
+            and result.number.exponent_start <= result.number.end and result.number.end <= result.end
+            and to_natural(result.number.integer_start) <= to_natural(result.start) + 1
+            and forall(i, result.number.integer_start - result.start, input[result.start + i] == 45)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] >= 48)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] <= 57)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] >= 48)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] <= 57)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] >= 48)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] <= 57)
+            and (if result.number.integer_end < result.number.fraction_end {
+                to_natural(result.number.integer_end) + 1 < result.number.fraction_end
+                    and input[result.number.integer_end] == 46
+            } else { true })
+        terminates
+    {
+        if at == input.len { return event(JsonMalformed, at, at) }
+        let frame = if first { ARRAY_FIRST } else { ARRAY_NEXT }
+        let lead = structural_lead(frame, input[at])
+        if lead == JsonArrayCloseLead { return closing_delimiter(input, at, true) }
+        if lead == JsonValueLead { return value_event(input, at) }
+        if lead != JsonValueAfterComma { return event(JsonMalformed, at, at) }
+        value_event(input, skip_separator(input, at, ','))
+    }
+
+    private function key_event(input: &Slice<UInt8>, at: UnsignedWord, first: Bool) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at <= input.len
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end {
+                result.end <= input.len and (if input[result.start] == '"' {
+                    to_natural(result.start) + 2 <= result.end and input[result.end - 1] == '"'
+                        and forall(index, to_natural(result.end) - result.start - 2,
+                            input[result.start + 1 + index] >= 32)
+                        and escaped_prefix(input, result.start + 1, result.end - 1, 34, 92)
+                } else { true })
+            } else { true })
+            and result.number.integer_start == result.start and result.number.integer_end == result.start
+            and result.number.fraction_end == result.start and result.number.exponent_start == result.start
+            and result.number.end == result.start
+        terminates
+    {
+        if at == input.len { return event(JsonMalformed, at, at) }
+        let frame = if first { OBJECT_FIRST } else { OBJECT_NEXT }
+        let lead = structural_lead(frame, input[at])
+        if lead == JsonObjectCloseLead { return closing_delimiter(input, at, false) }
+        if lead == JsonKeyLead { return string_event(input, at, JsonKey) }
+        if lead != JsonKeyAfterComma { return event(JsonMalformed, at, at) }
+        string_event(input, skip_separator(input, at, ','), JsonKey)
+    }
+
+    private function member_event(input: &Slice<UInt8>, at: UnsignedWord) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at <= input.len
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end {
+                result.end <= input.len and (if input[result.start] == '"' {
+                    to_natural(result.start) + 2 <= result.end and input[result.end - 1] == '"'
+                        and forall(index, to_natural(result.end) - result.start - 2,
+                            input[result.start + 1 + index] >= 32)
+                        and escaped_prefix(input, result.start + 1, result.end - 1, 34, 92)
+                } else { true })
+            } else { true })
+            and result.start <= result.number.integer_start and result.number.integer_start <= result.number.integer_end
+            and result.number.integer_end <= result.number.fraction_end
+            and result.number.fraction_end <= result.number.exponent_start
+            and result.number.exponent_start <= result.number.end and result.number.end <= result.end
+            and to_natural(result.number.integer_start) <= to_natural(result.start) + 1
+            and forall(i, result.number.integer_start - result.start, input[result.start + i] == 45)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] >= 48)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] <= 57)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] >= 48)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] <= 57)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] >= 48)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] <= 57)
+            and (if result.number.integer_end < result.number.fraction_end {
+                to_natural(result.number.integer_end) + 1 < result.number.fraction_end
+                    and input[result.number.integer_end] == 46
+            } else { true })
+        terminates
+    {
+        if at == input.len { return event(JsonMalformed, at, at) }
+        if structural_lead(OBJECT_VALUE, input[at]) != JsonValueAfterColon { return event(JsonMalformed, at, at) }
+        value_event(input, skip_separator(input, at, ':'))
+    }
+
+    private function open_frame(first: UInt8) -> UInt8
+        ensures if first == '[' { result == ARRAY_FIRST } else {
+            if first == '{' { result == OBJECT_FIRST } else { result == 0 }
+        }
+        terminates
+    {
+        if first == '[' { return ARRAY_FIRST }
+        if first == '{' { return OBJECT_FIRST }
+        0
+    }
+
+    private function commit_token(
+        cursor: &mutable JsonCursor, stack: &mutable Slice<UInt8>,
+        before: UInt8, frame: UInt8, closing: Bool, next: UnsignedWord,
+    ) -> () effects { read(cursor), write(cursor), read(stack), write(stack) }
+        requires cursor.depth <= stack.len
+        requires if cursor.depth > 0 { stack[cursor.depth - 1] == before } else { true }
+        requires frame == 0 or cursor.depth < stack.len
+        requires closing == false or cursor.depth > 0
+        ensures cursor.depth <= stack.len and cursor.offset == next and cursor.started
+            and (if closing { to_natural(cursor.depth) + 1 == old(cursor.depth) and unchanged(stack) }
+                else { if frame == 0 { cursor.depth == old(cursor.depth) }
+                    else { cursor.depth == to_natural(old(cursor.depth)) + 1 } })
+            and (if closing { true } else {
+                if old(cursor.depth) > 0 {
+                    if before == 1 or before == 2 { stack[old(cursor.depth) - 1] == 2 }
+                    else { if before == 4 { stack[old(cursor.depth) - 1] == 5 } else { stack[old(cursor.depth) - 1] == 4 } }
+                } else { true }
+            })
+            and (if closing == false and frame != 0 { stack[old(cursor.depth)] == frame } else { true })
+            and (if closing { true } else {
+                (if old(cursor.depth) > 0 {
+                    same_bytes(stack, 0, old(stack), 0, to_natural(old(cursor.depth)) - 1)
+                } else { true })
+                and (if frame == 0 {
+                    same_bytes(stack, old(cursor.depth), old(stack), old(cursor.depth), stack.len - old(cursor.depth))
+                } else {
+                    same_bytes(stack, to_natural(old(cursor.depth)) + 1, old(stack), to_natural(old(cursor.depth)) + 1,
+                        stack.len - to_natural(old(cursor.depth)) - 1)
+                })
+            })
+        terminates
+    {
+        let depth = cursor.depth
+        if closing {
+            cursor.depth = depth - 1
+            proof { assert cursor.depth + 1 == depth }
+        } else {
+            proof {
+                assert if depth > 0 { same_bytes(stack, 0, old(stack), 0, depth - 1) } else { true }
+                assert if frame == 0 {
+                    same_bytes(stack, depth, old(stack), depth, stack.len - depth)
+                } else {
+                    same_bytes(stack, to_natural(depth) + 1, old(stack), to_natural(depth) + 1,
+                        stack.len - to_natural(depth) - 1)
+                }
+            }
+            if depth > 0 {
+                let at = depth - 1
+                let after = advance_parent_frame(&mutable stack[at..depth], before)
+                proof { assert stack[depth - 1] == after }
+            }
+            if frame != 0 {
+                stack[depth] = frame
+                cursor.depth = depth + 1
+                proof { assert stack[depth] == frame and cursor.depth == depth + 1 }
+            }
+        };
+        cursor.offset = next
+        cursor.started = true
+        proof { assert cursor.offset == next and cursor.started }
+    }
+
+    private function apply_event(
+        cursor: &mutable JsonCursor, stack: &mutable Slice<UInt8>, found: JsonEvent, frame: UInt8,
+    ) -> UInt8 effects { read(cursor), write(cursor), read(stack), write(stack) }
+        requires cursor.depth <= stack.len and cursor.offset <= found.start and found.start < found.end
+        requires found.closing == false or frame == 0
+        ensures result <= EVENT_UNEXPECTED_CLOSE
+            and (if result == EVENT_APPLIED {
+                cursor.offset == found.end and cursor.depth <= stack.len
+                    and (if found.closing {
+                        to_natural(cursor.depth) + 1 == old(cursor.depth) and unchanged(stack)
+                    } else {
+                        old(cursor.depth) <= cursor.depth and cursor.depth <= to_natural(old(cursor.depth)) + 1
+                            and (if old(cursor.depth) > 0 {
+                                same_bytes(stack, 0, old(stack), 0, to_natural(old(cursor.depth)) - 1)
+                            } else { true })
+                            and same_bytes(stack, cursor.depth, old(stack), cursor.depth, stack.len - cursor.depth)
+                    })
+            } else { unchanged(cursor) and unchanged(stack) })
+            and (if result == EVENT_APPLIED and found.closing == false
+                and to_natural(old(cursor.depth)) < cursor.depth {
+                stack[old(cursor.depth)] == frame and frame != 0
+            } else { true })
+            and (if result == EVENT_APPLIED and found.closing == false and old(cursor.depth) > 0 {
+                if old(stack[cursor.depth - 1]) == 1 or old(stack[cursor.depth - 1]) == 2 {
+                    stack[old(cursor.depth) - 1] == 2
+                } else {
+                    if old(stack[cursor.depth - 1]) == 4 { stack[old(cursor.depth) - 1] == 5 }
+                    else { stack[old(cursor.depth) - 1] == 4 }
+                }
+            } else { true })
+        terminates
+    {
+        let depth = cursor.depth
+        let closing = found.closing
+        if frame != 0 and depth == stack.len { return EVENT_DEPTH_EXCEEDED }
+        if closing and depth == 0 { return EVENT_UNEXPECTED_CLOSE }
+        if depth == 0 {
+            commit_token(cursor, stack, 0, frame, closing, found.end)
+            return EVENT_APPLIED
+        }
+        let before = stack[depth - 1]
+        proof { assert before == old(stack[cursor.depth - 1]) }
+        commit_token(cursor, stack, before, frame, closing, found.end)
+        EVENT_APPLIED
+    }
+
+    private function apply_untracked(
+        cursor: &mutable JsonCursor, stack: &mutable Slice<UInt8>, found: JsonEvent, frame: UInt8,
+    ) -> UInt8 effects { read(cursor), write(cursor), read(stack), write(stack) }
+        requires cursor.depth <= stack.len and cursor.offset <= found.start and found.start < found.end
+        requires found.closing == false or frame == 0
+        ensures result <= EVENT_UNEXPECTED_CLOSE
+            and (if result == EVENT_APPLIED {
+                cursor.offset == found.end and cursor.depth <= stack.len
+                    and (if found.closing {
+                        to_natural(cursor.depth) + 1 == old(cursor.depth) and unchanged(stack)
+                    } else {
+                        old(cursor.depth) <= cursor.depth and cursor.depth <= to_natural(old(cursor.depth)) + 1
+                            and (if old(cursor.depth) > 0 {
+                                same_bytes(stack, 0, old(stack), 0, to_natural(old(cursor.depth)) - 1)
+                            } else { true })
+                            and same_bytes(stack, cursor.depth, old(stack), cursor.depth, stack.len - cursor.depth)
+                    })
+            } else { unchanged(cursor) and unchanged(stack) })
+            and (if result == EVENT_APPLIED and found.closing == false
+                and to_natural(old(cursor.depth)) < cursor.depth {
+                stack[old(cursor.depth)] == frame and frame != 0
+            } else { true })
+        terminates
+    {
+        apply_event(cursor, stack, found, frame)
+    }
+
+    private function next_token_with_number(input: &Slice<UInt8>, at: UnsignedWord, frame: UInt8, root: Bool, started: Bool) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at <= input.len
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end {
+                result.end <= input.len and (if input[result.start] == '"' {
+                    to_natural(result.start) + 2 <= result.end and input[result.end - 1] == '"'
+                        and forall(index, to_natural(result.end) - result.start - 2,
+                            input[result.start + 1 + index] >= 32)
+                        and escaped_prefix(input, result.start + 1, result.end - 1, 34, 92)
+                } else { true })
+            } else { true })
+            and result.start <= result.number.integer_start and result.number.integer_start <= result.number.integer_end
+            and result.number.integer_end <= result.number.fraction_end
+            and result.number.fraction_end <= result.number.exponent_start
+            and result.number.exponent_start <= result.number.end and result.number.end <= result.end
+            and to_natural(result.number.integer_start) <= to_natural(result.start) + 1
+            and forall(i, result.number.integer_start - result.start, input[result.start + i] == 45)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] >= 48)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] <= 57)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] >= 48)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] <= 57)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] >= 48)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] <= 57)
+            and (if result.number.integer_end < result.number.fraction_end {
+                to_natural(result.number.integer_end) + 1 < result.number.fraction_end
+                    and input[result.number.integer_end] == 46
+            } else { true })
+        terminates
+    {
+        if root {
+            if started == false {
+                let found = value_event(input, at)
+                proof {
+                    assert if to_natural(at) + 1 == input.len and input[at] == '-' {
+                        found.start == at + 1 and found.end == at + 1 and found.closing == false
+                    } else { true }
+                }
+                return found
+            }
+            if at == input.len { return event(JsonEnd, at, at) }
+            return event(JsonMalformed, at, at)
+        }
+        if frame == ARRAY_FIRST or frame == ARRAY_NEXT {
+            return array_event(input, at, frame == ARRAY_FIRST)
+        }
+        if frame == OBJECT_VALUE { return member_event(input, at) }
+        if frame == OBJECT_FIRST or frame == OBJECT_NEXT {
+            return key_event(input, at, frame == OBJECT_FIRST)
+        }
+        event(JsonMalformed, at, at)
+    }
+
+    // The numeric reader carries the number proof through the cursor update.
+    private function next_number_token(input: &Slice<UInt8>, at: UnsignedWord, frame: UInt8, root: Bool, started: Bool) -> JsonEventWithNumber
+        effects { read(input) }
+        requires at <= input.len
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and result.start <= result.number.integer_start and result.number.integer_start <= result.number.integer_end
+            and result.number.integer_end <= result.number.fraction_end
+            and result.number.fraction_end <= result.number.exponent_start
+            and result.number.exponent_start <= result.number.end and result.number.end <= result.end
+            and to_natural(result.number.integer_start) <= to_natural(result.start) + 1
+            and forall(i, result.number.integer_start - result.start, input[result.start + i] == 45)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] >= 48)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] <= 57)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] >= 48)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] <= 57)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] >= 48)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] <= 57)
+            and (if result.number.integer_end < result.number.fraction_end {
+                to_natural(result.number.integer_end) + 1 < result.number.fraction_end
+                    and input[result.number.integer_end] == 46
+            } else { true })
+        terminates
+    {
+        next_token_with_number(input, at, frame, root, started)
+    }
+
+    private function next_token(input: &Slice<UInt8>, at: UnsignedWord, frame: UInt8, root: Bool, started: Bool) -> JsonEvent
+        effects { read(input) }
+        requires at <= input.len
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end {
+                result.end <= input.len and (if input[result.start] == '"' {
+                    to_natural(result.start) + 2 <= result.end and input[result.end - 1] == '"'
+                        and forall(index, to_natural(result.end) - result.start - 2,
+                            input[result.start + 1 + index] >= 32)
+                        and escaped_prefix(input, result.start + 1, result.end - 1, 34, 92)
+                } else { true })
+            } else { true })
+        terminates
+    {
+        let found = next_token_with_number(input, at, frame, root, started)
+        JsonEvent { kind: found.kind, start: found.start, end: found.end, closing: found.closing }
+    }
+
+    private function number_event_plain(input: &Slice<UInt8>, at: UnsignedWord) -> JsonEvent
+        effects { read(input) }
+        requires at < input.len and input[at] != 34
+        ensures at <= result.start and result.start <= result.end and result.end <= input.len
+            and result.closing == false
+            and (if result.start < result.end {
+                result.start == at and input[result.start] != '"'
+                    and (if input[at] == '-' { to_natural(at) + 1 < result.end } else { true })
+            } else { true })
+            and (if to_natural(at) + 1 == input.len and input[at] == '-' {
+                result.start == input.len and result.end == input.len
+            } else { true })
+        terminates
+    {
+        let found = number_event(input, at)
+        JsonEvent { kind: found.kind, start: found.start, end: found.end, closing: found.closing }
+    }
+
+    private function plain_event(kind: JsonKind, start: UnsignedWord, end: UnsignedWord) -> JsonEvent
+        ensures result.start == start and result.end == end
+            and result.closing == false
+        terminates
+    {
+        JsonEvent { kind: kind, start: start, end: end, closing: false }
+    }
+
+    private function next_parent(frame: UInt8) -> UInt8
+        ensures if frame == 1 or frame == 2 { result == 2 } else { if frame == 4 { result == 5 } else { result == 4 } }
+        terminates
+    {
+        if frame == ARRAY_FIRST or frame == ARRAY_NEXT { return ARRAY_NEXT }
+        if frame == OBJECT_VALUE { return OBJECT_NEXT }
+        OBJECT_VALUE
+    }
+
+    function advance_parent_frame(slot: &mutable Slice<UInt8>, before: UInt8) -> UInt8 {
+        let after = next_parent(before)
+        slot[0] = after
+        proof { assert slot[0] == after }
+        after
+    }
+
+    private function next_negative_root(input: &Slice<UInt8>, cursor: &mutable JsonCursor) -> JsonEvent
+        effects { read(input), read(cursor), write(cursor) }
+        requires cursor.depth == 0 and cursor.started == false and cursor.offset < input.len
+        requires input[cursor.offset] == '-'
+        ensures result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end {
+                cursor.offset == result.end and cursor.depth == 0 and cursor.started
+                    and input[result.start] != '"'
+            } else { unchanged(cursor) })
+            and old(cursor.offset) <= result.start and result.closing == false
+            and (if result.start < result.end { result.start == old(cursor.offset) and to_natural(old(cursor.offset)) + 1 < result.end } else { true })
+            and (if to_natural(old(cursor.offset)) + 1 == input.len {
+                result.end == old(cursor.offset) + 1
+            } else { true })
+        terminates
+    {
+        let at = cursor.offset
+        let found = number_event_plain(input, at)
+        if found.start == found.end { return found }
+        cursor.offset = found.end
+        cursor.started = true
+        found
+    }
+
+    private function commit_transition(input: &Slice<UInt8>, cursor: &mutable JsonCursor,
+        stack: &mutable Slice<UInt8>, found: JsonEvent) -> UInt8
+        effects { read(input), read(cursor), write(cursor), read(stack), write(stack) }
+        requires cursor.depth <= stack.len and cursor.offset <= found.start
+            and found.start < found.end and found.end <= input.len
+        ensures result <= EVENT_UNEXPECTED_CLOSE
+            and (if result == EVENT_APPLIED {
+                cursor.offset == found.end and cursor.depth <= stack.len
+                    and (if found.closing {
+                        to_natural(cursor.depth) + 1 == old(cursor.depth) and unchanged(stack)
+                    } else {
+                        old(cursor.depth) <= cursor.depth and cursor.depth <= to_natural(old(cursor.depth)) + 1
+                            and (if old(cursor.depth) > 0 {
+                                same_bytes(stack, 0, old(stack), 0, to_natural(old(cursor.depth)) - 1)
+                            } else { true })
+                            and same_bytes(stack, cursor.depth, old(stack), cursor.depth, stack.len - cursor.depth)
+                    })
+            } else { unchanged(cursor) and unchanged(stack) })
+            and (if result == EVENT_APPLIED and found.closing == false
+                and to_natural(old(cursor.depth)) < cursor.depth {
+                if input[found.start] == '[' { stack[old(cursor.depth)] == 1 }
+                else { input[found.start] == '{' and stack[old(cursor.depth)] == 3 }
+            } else { true })
+            and (if result == EVENT_APPLIED and found.closing == false and old(cursor.depth) > 0 {
+                if old(stack[cursor.depth - 1]) == 1 or old(stack[cursor.depth - 1]) == 2 {
+                    stack[old(cursor.depth) - 1] == 2
+                } else {
+                    if old(stack[cursor.depth - 1]) == 4 { stack[old(cursor.depth) - 1] == 5 }
+                    else { stack[old(cursor.depth) - 1] == 4 }
+                }
+            } else { true })
+        terminates
+    {
+        let opened: UInt8 = if found.closing { 0 } else { open_frame(input[found.start]) }
+        apply_event(cursor, stack, found, opened)
+    }
+
+    function next_in_container(input: &Slice<UInt8>, cursor: &mutable JsonCursor,
+        stack: &mutable Slice<UInt8>) -> JsonEvent
+    {
+        let offset = cursor.offset
+        let depth = cursor.depth
+        let at = skip_space(input, offset)
+        let frame = active_frame(&stack[0..stack.len], depth)
+        if rejected_at(input, at, frame) { return plain_event(JsonMalformed, at, at) }
+        let found = next_token(input, at, frame, false, cursor.started)
+        if found.start == found.end { return found }
+        let applied = commit_transition(input, cursor, stack, found)
+        if applied == EVENT_APPLIED { return found }
+        if applied == EVENT_DEPTH_EXCEEDED { return plain_event(JsonDepthLimit, found.start, found.start) }
+        plain_event(JsonMalformed, found.start, found.start)
+    }
+
+    private function next_transition(input: &Slice<UInt8>, cursor: &mutable JsonCursor, stack: &mutable Slice<UInt8>) -> JsonEvent
+        effects { read(input), read(cursor), write(cursor), read(stack), write(stack) }
+        ensures result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end {
+                old(cursor.offset) <= result.start and cursor.offset == result.end and cursor.depth <= stack.len
+                    and (if result.closing {
+                        to_natural(cursor.depth) + 1 == old(cursor.depth) and unchanged(stack)
+                    } else {
+                        old(cursor.depth) <= cursor.depth and cursor.depth <= to_natural(old(cursor.depth)) + 1
+                            and (if old(cursor.depth) > 0 {
+                                same_bytes(stack, 0, old(stack), 0, to_natural(old(cursor.depth)) - 1)
+                            } else { true })
+                            and same_bytes(stack, cursor.depth, old(stack), cursor.depth, stack.len - cursor.depth)
+                    })
+            } else { unchanged(cursor) and unchanged(stack) })
+            and (if result.start < result.end {
+                result.end <= input.len and (if input[result.start] == '"' {
+                    to_natural(result.start) + 2 <= result.end and input[result.end - 1] == '"'
+                        and forall(index, to_natural(result.end) - result.start - 2,
+                            input[result.start + 1 + index] >= 32)
+                        and escaped_prefix(input, result.start + 1, result.end - 1, 34, 92)
+                } else { true })
+            } else { true })
+            and (if old(cursor.offset) > input.len {
+                result.start == input.len and result.end == input.len and result.closing == false
+            } else {
+                if old(cursor.depth) > stack.len {
+                    result.start == old(cursor.offset) and result.end == old(cursor.offset) and result.closing == false
+                } else { true }
+            })
+            and (if result.start < result.end and result.closing == false
+                and to_natural(old(cursor.depth)) < cursor.depth {
+                if input[result.start] == '[' { stack[old(cursor.depth)] == 1 }
+                else { input[result.start] == '{' and stack[old(cursor.depth)] == 3 }
+            } else { true })
+        terminates
+    {
+        let offset = cursor.offset
+        if offset > input.len { return plain_event(JsonMalformed, input.len, input.len) }
+        let depth = cursor.depth
+        if depth > stack.len { return plain_event(JsonDepthLimit, offset, offset) }
+        let at = skip_space(input, offset)
+        let frame: UInt8 = if depth == 0 { 0 } else { stack[depth - 1] }
+        let found = next_token(input, at, frame, depth == 0, cursor.started)
+        if found.start == found.end { return found }
+        let opened: UInt8 = if found.closing { 0 } else { open_frame(input[found.start]) }
+        let applied = apply_untracked(cursor, stack, found, opened)
+        if applied == EVENT_APPLIED { return found }
+        if applied == EVENT_DEPTH_EXCEEDED { return plain_event(JsonDepthLimit, found.start, found.start) }
+        plain_event(JsonMalformed, found.start, found.start)
+    }
+
+    function next(input: &Slice<UInt8>, cursor: &mutable JsonCursor, stack: &mutable Slice<UInt8>) -> JsonEvent {
+        if cursor.depth > 0 { return next_transition(input, cursor, stack) }
+        let offset = cursor.offset
+        if cursor.started == false and offset < input.len {
+            if input[offset] == '-' { return next_negative_root(input, cursor) }
+        }
+        next_transition(input, cursor, stack)
+    }
+
+    private function apply_number_event(
+        cursor: &mutable JsonCursor, stack: &mutable Slice<UInt8>, found: JsonEventWithNumber, frame: UInt8,
+    ) -> UInt8 effects { read(cursor), write(cursor), read(stack), write(stack) }
+        requires cursor.depth <= stack.len and cursor.offset <= found.start and found.start < found.end
+        requires found.closing == false or frame == 0
+        ensures if result == EVENT_APPLIED { cursor.offset == found.end } else { true }
+        terminates
+    {
+        let event = JsonEvent { kind: found.kind, start: found.start, end: found.end, closing: found.closing }
+        apply_untracked(cursor, stack, event, frame)
+    }
+
+    private function apply_lexeme(input: &Slice<UInt8>, cursor: &mutable JsonCursor,
+        stack: &mutable Slice<UInt8>, found: JsonEventWithNumber) -> UInt8
+        effects { read(input), read(cursor), write(cursor), read(stack), write(stack) }
+        requires cursor.depth <= stack.len and cursor.offset <= found.start
+            and found.start < found.end and found.end <= input.len
+        ensures if result == EVENT_APPLIED { cursor.offset == found.end } else { true }
+        terminates
+    {
+        let opened: UInt8 = if found.closing { 0 } else { open_frame(input[found.start]) }
+        apply_number_event(cursor, stack, found, opened)
+    }
+
+    private function active_frame(stack: &Slice<UInt8>, depth: UnsignedWord) -> UInt8
+        effects { read(stack) }
+        requires depth <= stack.len
+        terminates
+    {
+        if depth == 0 { 0 } else { stack[depth - 1] }
+    }
+
+    private function checked_exponent_sign(input: &Slice<UInt8>, marker: UnsignedWord,
+        first: UnsignedWord, end: UnsignedWord) -> Bool
+        effects { read(input) }
+        requires marker <= first and first < end and end <= input.len
+        ensures if result { marker < first and to_natural(first) <= to_natural(marker) + 2
+                and (input[marker] == 69 or input[marker] == 101)
+                    and (if to_natural(first) == to_natural(marker) + 2 {
+                        input[marker + 1] == 43 or input[marker + 1] == 45
+                    } else { true }) } else { true }
+        terminates
+    {
+        match inspect_number_exponent(input, marker, first, end) {
+            Error(_) => false,
+            Success(present) => present,
+        }
+    }
+
+    private function apply_certified_lexeme(input: &Slice<UInt8>, cursor: &mutable JsonCursor,
+        stack: &mutable Slice<UInt8>, found: JsonEventWithNumber) -> UInt8
+        effects { read(input), read(cursor), write(cursor), read(stack), write(stack) }
+        requires cursor.depth <= stack.len and cursor.offset <= found.start and found.start < found.end
+            and found.start <= found.number.integer_start and found.number.integer_start <= found.number.integer_end
+            and found.number.integer_end <= found.number.fraction_end
+            and found.number.fraction_end <= found.number.exponent_start
+            and found.number.exponent_start <= found.number.end and found.number.end <= found.end and found.end <= input.len
+        ensures if result == EVENT_APPLIED {
+            cursor.offset == found.end
+            and (if found.number.integer_start < found.number.integer_end {
+                (if to_natural(found.number.integer_start) + 1 < found.number.integer_end {
+                    input[found.number.integer_start] > 48
+                } else { true })
+                    and (if found.number.exponent_start < found.number.end {
+                        found.number.fraction_end < found.number.exponent_start
+                            and to_natural(found.number.exponent_start) <= to_natural(found.number.fraction_end) + 2
+                            and (input[found.number.fraction_end] == 69 or input[found.number.fraction_end] == 101)
+                            and (if to_natural(found.number.exponent_start) == to_natural(found.number.fraction_end) + 2 {
+                                input[found.number.fraction_end + 1] == 43 or input[found.number.fraction_end + 1] == 45
+                            } else { true })
+                    } else { true })
+            } else { true })
+        } else { true }
+        terminates
+    {
+        let digit = found.number.integer_start
+        let whole = found.number.integer_end
+        let marker = found.number.fraction_end
+        let first = found.number.exponent_start
+        let end = found.number.end
+        if digit < whole {
+            if digit + 1 < whole and input[digit] <= 48 { return EVENT_INVALID_NUMBER }
+            if first < end and checked_exponent_sign(input, marker, first, end) == false {
+                return EVENT_INVALID_NUMBER
+            }
+        }
+        apply_lexeme(input, cursor, stack, found)
+    }
+
+    private function next_admitted_number(input: &Slice<UInt8>, cursor: &mutable JsonCursor,
+        stack: &mutable Slice<UInt8>, offset: UnsignedWord, depth: UnsignedWord) -> JsonEventWithNumber
+        effects { read(input), read(cursor), write(cursor), read(stack), write(stack) }
+        requires cursor.offset == offset and offset <= input.len
+        requires cursor.depth == depth and depth <= stack.len
+        ensures result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end { cursor.offset == result.end } else { true })
+            and result.start <= result.number.integer_start and result.number.integer_start <= result.number.integer_end
+            and result.number.integer_end <= result.number.fraction_end
+            and result.number.fraction_end <= result.number.exponent_start
+            and result.number.exponent_start <= result.number.end and result.number.end <= result.end
+            and to_natural(result.number.integer_start) <= to_natural(result.start) + 1
+            and forall(i, result.number.integer_start - result.start, input[result.start + i] == 45)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] >= 48)
+            and forall(i, result.number.integer_end - result.number.integer_start, input[result.number.integer_start + i] <= 57)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] >= 48)
+            and forall(i, to_natural(result.number.fraction_end) - result.number.integer_end - 1, input[result.number.integer_end + 1 + i] <= 57)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] >= 48)
+            and forall(i, result.number.end - result.number.exponent_start, input[result.number.exponent_start + i] <= 57)
+            and (if result.number.integer_end < result.number.fraction_end {
+                to_natural(result.number.integer_end) + 1 < result.number.fraction_end
+                    and input[result.number.integer_end] == 46
+            } else { true })
+            and (if result.number.integer_start < result.number.integer_end {
+                (if to_natural(result.number.integer_start) + 1 < result.number.integer_end {
+                    input[result.number.integer_start] > 48
+                } else { true })
+                    and (if result.number.exponent_start < result.number.end {
+                        result.number.fraction_end < result.number.exponent_start
+                            and to_natural(result.number.exponent_start) <= to_natural(result.number.fraction_end) + 2
+                            and (input[result.number.fraction_end] == 69 or input[result.number.fraction_end] == 101)
+                            and (if to_natural(result.number.exponent_start) == to_natural(result.number.fraction_end) + 2 {
+                                input[result.number.fraction_end + 1] == 43 or input[result.number.fraction_end + 1] == 45
+                            } else { true })
+                    } else { true })
+            } else { true })
+        terminates
+    {
+        let at = skip_space(input, offset)
+        let frame = active_frame(&stack[0..stack.len], depth)
+        let found = next_number_token(input, at, frame, depth == 0, cursor.started)
+        if found.start == found.end { return event(found.kind, found.start, found.start) }
+        let applied = apply_certified_lexeme(input, cursor, stack, found)
+        if applied == EVENT_APPLIED { return found }
+        if applied == EVENT_DEPTH_EXCEEDED { return event(JsonDepthLimit, found.start, found.start) }
+        event(JsonMalformed, found.start, found.start)
+    }
+
+    function next_number_extent(input: &Slice<UInt8>, cursor: &mutable JsonCursor,
+        stack: &mutable Slice<UInt8>) -> JsonEventWithNumber
+    {
+        let offset = cursor.offset
+        let depth = cursor.depth
+        let at = skip_space(input, offset)
+        let frame = active_frame(&stack[0..stack.len], depth)
+        let found = next_number_token(input, at, frame, depth == 0, cursor.started)
+        if found.start == found.end { return event(found.kind, found.start, found.start) }
+        if found.number.integer_start < found.number.integer_end {
+            let marker = found.number.fraction_end
+            let first = found.number.exponent_start
+            let end = found.number.end
+            if end != found.end { return event(JsonMalformed, found.start, found.start) }
+            if first == end and marker != end { return event(JsonMalformed, found.start, found.start) }
+            if end < input.len and is_digit(input[end]) { return event(JsonMalformed, found.start, found.start) }
+        }
+        let applied = apply_certified_lexeme(input, cursor, stack, found)
+        if applied == EVENT_APPLIED { return found }
+        if applied == EVENT_DEPTH_EXCEEDED { return event(JsonDepthLimit, found.start, found.start) }
+        event(JsonMalformed, found.start, found.start)
+    }
+
+    private function invalid_number_cursor(offset: UnsignedWord, length: UnsignedWord) -> JsonEventWithNumber
+        ensures result.start == result.end and result.end <= length
+            and result.number.integer_start == result.start and result.number.integer_end == result.start
+            and result.number.fraction_end == result.start and result.number.exponent_start == result.start
+            and result.number.end == result.start
+        terminates
+    {
+        if offset > length { return event(JsonMalformed, length, length) }
+        event(JsonDepthLimit, offset, offset)
+    }
+
+    function next_with_number(input: &Slice<UInt8>, cursor: &mutable JsonCursor, stack: &mutable Slice<UInt8>)
+        -> JsonEventWithNumber
+    {
+        let offset = cursor.offset
+        let depth = cursor.depth
+        if offset <= input.len and depth <= stack.len { return next_admitted_number(input, cursor, stack, offset, depth) }
+        invalid_number_cursor(offset, input.len)
+    }
+
+    private function next_validation_container(
+        input: &Slice<UInt8>, cursor: &mutable JsonCursor, stack: &mutable Slice<UInt8>,
+    ) -> JsonEvent effects { read(input), read(cursor), write(cursor), read(stack), write(stack) }
+        requires 0 < cursor.depth and cursor.depth <= stack.len and cursor.offset <= input.len
+        ensures result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end {
+                old(cursor.offset) <= result.start and cursor.offset == result.end and cursor.depth <= stack.len
+                    and to_natural(old(cursor.depth)) <= to_natural(cursor.depth) + 1
+                    and to_natural(cursor.depth) <= to_natural(old(cursor.depth)) + 1
+            } else { unchanged(cursor) and unchanged(stack) })
+        terminates
+    {
+        next_in_container(input, cursor, stack)
+    }
+
+    private function next_validation_span(
+        input: &Slice<UInt8>, cursor: &mutable JsonCursor, stack: &mutable Slice<UInt8>,
+    ) -> JsonEvent effects { read(input), read(cursor), write(cursor), read(stack), write(stack) }
+        requires cursor.offset <= input.len and cursor.depth <= stack.len
+        ensures result.start <= result.end and result.end <= input.len
+            and (if result.start < result.end {
+                old(cursor.offset) <= result.start and cursor.offset == result.end and cursor.depth <= stack.len
+                    and to_natural(old(cursor.depth)) <= to_natural(cursor.depth) + 1
+                    and to_natural(cursor.depth) <= to_natural(old(cursor.depth)) + 1
+            } else { unchanged(cursor) and unchanged(stack) })
+        terminates
+    {
+        if cursor.depth > 0 { return next_validation_container(input, cursor, stack) }
+        next(input, cursor, stack)
+    }
+
+    function advance_to_terminal(input: &Slice<UInt8>, initial: JsonCursor, stack: &mutable Slice<UInt8>) -> JsonHistory {
+        let mutable cursor = initial
+        // Each accepted event consumes at least one byte, including any
+        // skipped separators. The final status does not consume an event.
+        let available = input.len - initial.offset
+        let mutable remaining = available
+        while remaining > 0
+            invariant remaining <= available and calls(next_validation_span) + remaining == available
+            invariant cursor.offset <= input.len and cursor.depth <= stack.len
+            invariant to_natural(cursor.depth) + remaining <= to_natural(initial.depth) + available
+            invariant to_natural(initial.depth) + remaining <= to_natural(cursor.depth) + available
+            invariant to_natural(input.len) <= to_natural(cursor.offset) + remaining
+            decreases remaining
+        {
+            let prior = cursor
+            let found = next_validation_span(input, &mutable cursor, stack)
+            if found.start == found.end {
+                proof {
+                    assert calls(next_validation_span) == to_natural(available) - remaining + 1
+                    assert prior.offset <= input.len and prior.depth <= stack.len
+                    assert to_natural(initial.offset) + available - remaining <= prior.offset
+                    assert to_natural(initial.depth) <= to_natural(prior.depth) + available - remaining
+                    assert to_natural(prior.depth) <= to_natural(initial.depth) + available - remaining
+                }
+                return JsonHistory { terminal: found, cursor: prior, accepted: available - remaining }
+            }
+            remaining = remaining - 1
+        }
+        proof { assert cursor.offset == input.len }
+        let prior = cursor
+        let found = next_validation_span(input, &mutable cursor, stack)
+        proof {
+            assert found.start == found.end
+            assert calls(next_validation_span) == to_natural(available) + 1
+            assert prior.offset <= input.len and prior.depth <= stack.len
+            assert to_natural(initial.offset) + available <= prior.offset
+            assert to_natural(initial.depth) <= to_natural(prior.depth) + available
+            assert to_natural(prior.depth) <= to_natural(initial.depth) + available
+        }
+        JsonHistory { terminal: found, cursor: prior, accepted: available }
+    }
+
+    private function complete_root_shape(history: JsonHistory, length: UnsignedWord) -> Bool
+        ensures if result {
+            history.terminal.end == length and history.cursor.depth == 0 and history.cursor.started and history.accepted > 0
+        } else { true }
+        terminates
+    {
+        history.terminal.kind == JsonEnd and history.terminal.end == length
+            and history.cursor.depth == 0 and history.cursor.started and history.accepted > 0
+    }
+
+    private function finish_root_suffix(input: &Slice<UInt8>, history: JsonHistory) -> JsonValidatedHistory
+        effects { read(input) }
+        requires history.terminal.start == history.terminal.end and history.terminal.end <= input.len
+        requires history.cursor.offset <= input.len
+        requires history.terminal.end == input.len
+            and history.cursor.depth == 0 and history.cursor.started and history.accepted > 0
+        ensures match result {
+            JsonCompleteDocument(history, start, end) => start == history.cursor.offset
+                and history.cursor.depth == 0 and history.cursor.started and history.accepted > 0
+                and history.terminal.start == end and history.terminal.end == end
+                and end == input.len and json_whitespace(input, start, end),
+            JsonRejectedDocument(history, at, depth_limit) => at <= input.len
+                and history.terminal.start == history.terminal.end and history.terminal.end <= input.len,
+        }
+        terminates
+    {
+        let start = history.cursor.offset
+        let end = whitespace_end(input, start)
+        if end == input.len { return JsonCompleteDocument(history, start, end) }
+        JsonRejectedDocument(history, end, false)
+    }
+
+    private function finish_history(input: &Slice<UInt8>, history: JsonHistory) -> JsonValidatedHistory
+        effects { read(input) }
+        requires history.terminal.start == history.terminal.end and history.terminal.end <= input.len
+        requires history.cursor.offset <= input.len
+        ensures match result {
+            JsonCompleteDocument(history, start, end) => start == history.cursor.offset
+                and history.cursor.depth == 0 and history.cursor.started and history.accepted > 0
+                and history.terminal.start == end and history.terminal.end == end
+                and end == input.len and json_whitespace(input, start, end),
+            JsonRejectedDocument(history, at, depth_limit) => at <= input.len
+                and history.terminal.start == history.terminal.end and history.terminal.end <= input.len,
+        }
+        terminates
+    {
+        if complete_root_shape(history, input.len) { return finish_root_suffix(input, history) }
+        JsonRejectedDocument(history, history.terminal.end, history.terminal.kind == JsonDepthLimit)
+    }
+
+    function validate_history(input: &Slice<UInt8>, stack: &mutable Slice<UInt8>) -> JsonValidatedHistory {
+        let history = advance_to_terminal(input, begin(), stack)
+        finish_history(input, history)
+    }
+
+    function validate(input: &Slice<UInt8>, stack: &mutable Slice<UInt8>) -> JsonValidation {
+        if input.len == 0 { return JsonValidation { valid: false, depth_limit: false, offset: 0 } }
+        match validate_history(input, stack) {
+            JsonCompleteDocument(_, _, end) => JsonValidation { valid: true, depth_limit: false, offset: end },
+            JsonRejectedDocument(_, at, limit) => JsonValidation { valid: false, depth_limit: limit, offset: at },
+        }
+    }
+
+    private function hex_byte(nibble: UInt32) -> UInt8
+        requires nibble < 16
+        ensures if nibble < 10 { result == nibble + 48 } else { result == nibble + 87 }
+        terminates
+    {
+        if nibble < 10 { UInt8(nibble + 48) } else { UInt8(nibble + 87) }
+    }
+
+    function write_escaped_control(scalar: UInt32, output: &mutable Slice<UInt8>) -> () {
+        proof { assert same_bytes(output, 6, old(output), 6, output.len - 6) }
+        write_control_bytes(scalar, &mutable output[0..6])
+    }
+
+    private function write_control_bytes(scalar: UInt32, output: &mutable Slice<UInt8>) -> ()
+        effects { write(output) }
+        requires scalar < 32 and output.len == 6
+        ensures output[0] == '\\' and output[1] == 'u' and output[2] == '0' and output[3] == '0'
+            and 48 <= output[4] and output[4] <= 49
+            and ((48 <= output[5] and output[5] <= 57) or (97 <= output[5] and output[5] <= 102))
+            and (if output[5] <= 57 {
+                to_natural(scalar) == 16 * (to_natural(output[4]) - 48) + to_natural(output[5]) - 48
+            } else {
+                to_natural(scalar) == 16 * (to_natural(output[4]) - 48) + to_natural(output[5]) - 87
+            })
+        terminates
+    {
+        let high = scalar / 16
+        let low = scalar - 16 * high
+        output[0] = '\\'
+        output[1] = 'u'
+        output[2] = '0'
+        output[3] = '0'
+        output[4] = UInt8(48 + high)
+        output[5] = hex_byte(low)
+    }
+
+    function write_string_scalar(scalar: UInt32, output: &mutable Slice<UInt8>) -> UnsignedWord
+        imports Text = Utf8
+    {
+        if scalar < 32 {
+            if output.len < 6 { return 0 }
+            write_escaped_control(scalar, output)
+            return 6
+        }
+        if scalar == 34 or scalar == 92 {
+            if output.len < 2 { return 0 }
+            write_escaped_quote(scalar, output)
+            return 2
+        }
+        if scalar < 128 {
+            if output.len < 1 { return 0 }
+            write_unescaped_ascii(scalar, output)
+            return 1
+        }
+        if scalar > 1114111 or (scalar >= 55296 and scalar <= 57343) { return 0 }
+        if scalar < 2048 {
+            if output.len < 2 { return 0 }
+            Text.write_two(scalar, output)
+            return 2
+        }
+        if scalar < 65536 {
+            if output.len < 3 { return 0 }
+            Text.write_three(scalar, output)
+            return 3
+        }
+        if output.len < 4 { return 0 }
+        Text.write_four(scalar, output)
+        4
+    }
+
+    function write_unescaped_ascii(scalar: UInt32, output: &mutable Slice<UInt8>) -> () {
+        proof { assert same_bytes(output, 1, old(output), 1, output.len - 1) }
+        store_ascii_byte(UInt8(scalar), &mutable output[0..1])
+        proof { assert output[0] == scalar }
+        proof { assert same_bytes(output, 1, old(output), 1, output.len - 1) }
+    }
+
+    private function store_ascii_byte(byte: UInt8, output: &mutable Slice<UInt8>) -> ()
+        effects { write(output) }
+        requires output.len == 1
+        ensures output[0] == byte
+        terminates
+    {
+        output[0] = byte
+    }
+
+    function write_number(input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> UnsignedWord
+        imports B = Bytes
+    {
+        let end = number_end(input, 0)
+        if end == 0 or end != input.len or end > output.len { return 0 }
+        let copied = B.copy(output, 0, input, 0, end)
+        copied.next
+    }
+
+    private function emit_document(input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> ()
+        imports B = Bytes effects { read(input), write(output) }
+        requires input.len <= output.len
+        ensures same_bytes(output, 0, old(input), 0, input.len)
+        terminates
+    {
+        B.copy(output, 0, input, 0, input.len);
+    }
+
+    function write_document(input: &Slice<UInt8>, stack: &mutable Slice<UInt8>, output: &mutable Slice<UInt8>) -> JsonWrite
+    {
+        let checked = validate(input, stack)
+        if checked.valid == false {
+            return JsonWrite { written: 0, invalid: checked.depth_limit == false, depth_limit: checked.depth_limit }
+        }
+        if input.len == 0 { return JsonWrite { written: 0, invalid: true, depth_limit: false } }
+        if input.len > output.len { return JsonWrite { written: 0, invalid: false, depth_limit: false } }
+        emit_document(input, output)
+        JsonWrite { written: input.len, invalid: false, depth_limit: false }
+    }
+}

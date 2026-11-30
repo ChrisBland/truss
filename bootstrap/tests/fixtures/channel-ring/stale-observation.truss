@@ -1,0 +1,322 @@
+// Observation bounds describe the generations seen by the endpoints.
+// Physical guards use the corresponding in-window cursor positions.
+function head_from_observed_pending(tail: UInt64, slots: UInt64, pending: UInt64) -> UInt64
+    requires tail < slots and pending < slots
+    ensures result < slots and (if result <= tail { pending == tail - result }
+        else { pending == slots - (result - tail) })
+    terminates
+{
+    if pending <= tail { tail - pending } else { slots - (pending - tail) }
+}
+
+function tail_from_observed_pending(head: UInt64, slots: UInt64, pending: UInt64) -> UInt64
+    requires head < slots and pending < slots
+    ensures result < slots and (if head <= result { pending == result - head }
+        else { pending == slots - (head - result) })
+    terminates
+{
+    let end = slots - head
+    if pending < end { head + pending } else { pending - end }
+}
+
+function physical_send_full(tail: UInt64, slots: UInt64, observed_pending: UInt64) -> Bool
+    requires tail < slots and observed_pending < slots
+    ensures result == (observed_pending + 1 == slots)
+    terminates
+{
+    let head = head_from_observed_pending(tail, slots, observed_pending)
+    is_full(head, tail, slots, observed_pending)
+}
+
+function physical_receive_empty(head: UInt64, slots: UInt64, observed_pending: UInt64) -> Bool
+    requires head < slots and observed_pending < slots
+    ensures result == (observed_pending == 0)
+    terminates
+{
+    let tail = tail_from_observed_pending(head, slots, observed_pending)
+    is_empty(head, tail, slots, observed_pending)
+}
+
+function closed_and_drained(head: UInt64, received: UInt64, published: UInt64,
+    observed_tail: UInt64, slots: UInt64, closed_seen: Bool) -> Bool
+    requires head < slots and received <= observed_tail and observed_tail <= published
+    requires published - received < slots
+    requires if closed_seen { observed_tail == published } else { true }
+    ensures result == (closed_seen and received == published)
+    terminates
+{
+    if closed_seen == false { return false }
+    proof { assert observed_tail == published }
+    if physical_receive_empty(head, slots, observed_tail - received) {
+        proof { assert received == published }
+        return true
+    }
+    proof { assert received != published }
+    false
+}
+
+record ObservedSend {
+    published: UInt64,
+    seen_head: UInt64,
+    accepted: Bool,
+}
+
+record ObservedReceive {
+    received: UInt64,
+    seen_tail: UInt64,
+    accepted: Bool,
+}
+
+function poll_send_at_observed_head(
+    published: UInt64, actual_head: UInt64, previous_head: UInt64, observed_head: UInt64, slots: UInt64, tail: UInt64,
+) -> ObservedSend
+    requires tail < slots
+    requires previous_head <= observed_head and observed_head <= actual_head and actual_head <= published
+    requires published - previous_head < slots and published < 18446744073709551615
+    ensures result.seen_head == observed_head and result.seen_head <= actual_head and actual_head <= result.published
+        and result.published - result.seen_head < slots and result.published - actual_head < slots
+        and result.accepted == (to_natural(published) - to_natural(observed_head) + 1 < slots)
+        and (if result.accepted {
+            result.published == published + 1 and to_natural(published) - to_natural(actual_head) + 1 < slots
+        } else { result.published == published })
+    terminates
+{
+    let seen_pending = published - observed_head
+    if physical_send_full(tail, slots, seen_pending) == false {
+        return ObservedSend { published: published + 1, seen_head: observed_head, accepted: true }
+    }
+    ObservedSend { published: published, seen_head: observed_head, accepted: false }
+}
+
+function poll_receive_at_observed_tail(
+    received: UInt64, published: UInt64, previous_tail: UInt64, observed_tail: UInt64, slots: UInt64, head: UInt64,
+) -> ObservedReceive
+    requires head < slots
+    requires received <= previous_tail and previous_tail <= observed_tail and observed_tail <= published
+    requires published - received < slots
+    ensures result.seen_tail == observed_tail and result.received <= result.seen_tail and result.seen_tail <= published
+        and published - result.received < slots
+        and result.accepted == (received < observed_tail)
+        and (if result.accepted { result.received == received + 1 and received < published }
+            else { result.received == received })
+    terminates
+{
+    if physical_receive_empty(head, slots, observed_tail - received) == false {
+        return ObservedReceive { received: received + 1, seen_tail: observed_tail, accepted: true }
+    }
+    ObservedReceive { received: received, seen_tail: observed_tail, accepted: false }
+}
+
+function send_observation_step(
+    published: UInt64, received: UInt64, previous: UInt64, sampled: UInt64, slots: UInt64,
+) -> ObservedSend
+    requires previous <= sampled and sampled <= received and received <= published
+    requires published - previous < slots and published < 18446744073709551615
+    ensures result.seen_head == sampled and published <= result.published and result.published <= published + 1
+        and result.published - result.seen_head < slots
+    terminates
+{
+    let next = poll_send_at_observed_head(published, received, previous, sampled, slots, 0)
+    next
+}
+
+function receive_observation_step(
+    received: UInt64, published: UInt64, previous: UInt64, sampled: UInt64, slots: UInt64,
+) -> ObservedReceive
+    requires received <= previous and previous <= sampled and sampled <= published
+    requires published - received < slots
+    ensures result.seen_tail == sampled and received <= result.received and result.received <= result.seen_tail
+    terminates
+{
+    let next = poll_receive_at_observed_tail(received, published, previous, sampled, slots, 0)
+    next
+}
+
+record CursorSample { side: UInt8, generation: UInt64 }
+
+record ObservedHistory {
+    published: UInt64,
+    received: UInt64,
+    seen_head: UInt64,
+    seen_tail: UInt64,
+}
+
+function observed_history(samples: &Slice<CursorSample>, slots: UInt64) -> Result<ObservedHistory, UInt8>
+    effects { read(samples) }
+    requires 0 < slots
+    ensures match result {
+        Success(state) => state.seen_head <= state.received and state.received <= state.seen_tail
+            and state.seen_tail <= state.published and state.published <= samples.len
+            and state.published - state.seen_head < slots,
+        Error(_) => true,
+    }
+    terminates
+{
+    let mutable published: UInt64 = 0
+    let mutable received: UInt64 = 0
+    let mutable seen_head: UInt64 = 0
+    let mutable seen_tail: UInt64 = 0
+    let mutable cursor: UInt64 = 0
+    while cursor < samples.len
+        invariant cursor <= samples.len and published <= cursor
+        invariant seen_head <= received
+        invariant received <= seen_tail
+        invariant seen_tail <= published
+        invariant published - seen_head < slots
+        decreases samples.len - cursor
+    {
+        let sample = samples[cursor]
+        if sample.side == 0 {
+            if sample.generation < seen_head or sample.generation > received { return Error(1) }
+            let next = send_observation_step(published, received, seen_head, sample.generation, slots)
+            seen_head = next.seen_head
+            published = next.published
+        } else if sample.side == 1 {
+            if sample.generation < seen_tail or sample.generation > published { return Error(2) }
+            let next = receive_observation_step(received, published, seen_tail, sample.generation, slots)
+            seen_tail = next.seen_tail
+            received = next.received
+        };
+        cursor = cursor + 1
+    }
+    Success(ObservedHistory { published: published, received: received, seen_head: seen_head, seen_tail: seen_tail })
+}
+
+function head_sample_advance(tail: UInt64, slots: UInt64, old_gap: UInt64, new_gap: UInt64,
+    old_head: UInt64, new_head: UInt64) -> ()
+    requires tail < slots and old_head < slots and new_head < slots
+    requires new_gap <= old_gap and old_gap < slots
+    requires if old_gap <= tail { old_head == tail - old_gap } else { old_head == slots - (old_gap - tail) }
+    requires if new_gap <= tail { new_head == tail - new_gap } else { new_head == slots - (new_gap - tail) }
+    ensures if old_head <= new_head { old_gap - new_gap == new_head - old_head }
+else { old_gap - new_gap == slots - (old_head - new_head) }
+    terminates
+{
+    if old_gap <= tail {
+        proof { assert new_gap <= tail; assert old_head <= new_head; assert old_gap - new_gap == new_head - old_head }
+        return
+    }
+    if new_gap <= tail {
+        proof { assert new_head < old_head; assert old_gap - new_gap == slots - (old_head - new_head) }
+        return
+    }
+    proof { assert old_head <= new_head; assert old_gap - new_gap == new_head - old_head }
+}
+
+function tail_sample_advance(head: UInt64, slots: UInt64, old_gap: UInt64, new_gap: UInt64,
+    old_tail: UInt64, new_tail: UInt64) -> ()
+    requires head < slots and old_tail < slots and new_tail < slots
+    requires old_gap <= new_gap and new_gap < slots
+    requires if old_gap < slots - head { old_tail == head + old_gap } else { old_tail == old_gap - (slots - head) }
+    requires if new_gap < slots - head { new_tail == head + new_gap } else { new_tail == new_gap - (slots - head) }
+    ensures if old_tail <= new_tail { new_gap - old_gap == new_tail - old_tail }
+else { new_gap - old_gap == slots - (old_tail - new_tail) }
+    terminates
+{
+    if new_gap < slots - head {
+        proof { assert old_gap < slots - head; assert old_tail <= new_tail; assert new_gap - old_gap == new_tail - old_tail }
+        return
+    }
+    if old_gap < slots - head {
+        proof { assert new_tail < old_tail; assert new_gap - old_gap == slots - (old_tail - new_tail) }
+        return
+    }
+    proof { assert old_tail <= new_tail; assert new_gap - old_gap == new_tail - old_tail }
+}
+
+function stale_send_cases() -> Bool {
+    let saved = poll_send_at_observed_head(7, 6, 5, 5, 3, 1)
+    let current = poll_send_at_observed_head(7, 6, 5, 6, 3, 1)
+    saved.accepted == false and saved.published == 7 and saved.seen_head == 5
+        and current.accepted and current.published == 8 and current.seen_head == 6
+}
+
+function stale_receive_cases() -> Bool {
+    let saved = poll_receive_at_observed_tail(5, 7, 5, 5, 3, 2)
+    let current = poll_receive_at_observed_tail(5, 7, 5, 7, 3, 2)
+    saved.accepted == false and saved.received == 5 and saved.seen_tail == 5
+        and current.accepted and current.received == 6 and current.seen_tail == 7
+}
+
+function wrapped_observation_cases() -> Bool {
+    head_sample_advance(1, 3, 2, 1, 2, 0)
+    tail_sample_advance(2, 3, 0, 2, 2, 1)
+    physical_send_full(1, 3, 2) and physical_receive_empty(2, 3, 0)
+        and physical_receive_empty(2, 3, 2) == false
+}
+
+function close_cases() -> Bool {
+    closed_and_drained(0, 6, 7, 6, 3, false) == false
+        and closed_and_drained(0, 6, 7, 7, 3, true) == false
+        and closed_and_drained(1, 7, 7, 7, 3, true)
+}
+
+function finite_trace() -> Bool {
+    let samples: [CursorSample; 11] = [
+        CursorSample { side: 0, generation: 0 },
+        CursorSample { side: 1, generation: 0 },
+        CursorSample { side: 0, generation: 0 },
+        CursorSample { side: 1, generation: 1 },
+        CursorSample { side: 0, generation: 0 },
+        CursorSample { side: 1, generation: 1 },
+        CursorSample { side: 0, generation: 1 },
+        CursorSample { side: 1, generation: 3 },
+        CursorSample { side: 1, generation: 3 },
+        CursorSample { side: 0, generation: 3 },
+        CursorSample { side: 1, generation: 4 },
+    ]
+    match observed_history(&samples, 3) {
+        Success(state) => state.published == 4 and state.received == 4 and state.seen_head == 3 and state.seen_tail == 4,
+        Error(_) => false,
+    }
+}
+
+function invalid_trace() -> Bool {
+    let samples: [CursorSample; 5] = [
+        CursorSample { side: 0, generation: 0 },
+        CursorSample { side: 0, generation: 0 },
+        CursorSample { side: 1, generation: 1 },
+        CursorSample { side: 0, generation: 1 },
+        CursorSample { side: 0, generation: 0 },
+    ]
+    match observed_history(&samples, 3) {
+        Success(_) => false,
+        Error(reason) => reason == 1,
+    }
+}
+
+function at_limit() -> Bool {
+    let older: UInt64 = 18446744073709551613
+    let previous: UInt64 = 18446744073709551614
+    let latest: UInt64 = 18446744073709551615
+    let publishing = poll_send_at_observed_head(previous, previous, older, previous, 3, 2)
+    let receiving = poll_receive_at_observed_tail(previous, latest, previous, latest, 3, 2)
+    publishing.accepted and publishing.published == latest and receiving.accepted and receiving.received == latest
+}
+
+function rejects_future() -> Bool {
+    let samples: [CursorSample; 1] = [CursorSample { side: 1, generation: 1 }]
+    match observed_history(&samples, 3) {
+        Success(_) => false,
+        Error(reason) => reason == 2,
+    }
+}
+
+function zero_capacity_case() -> Bool {
+    let sending = poll_send_at_observed_head(0, 0, 0, 0, 1, 0)
+    let receiving = poll_receive_at_observed_tail(0, 0, 0, 0, 1, 0)
+    sending.accepted == false and sending.published == 0
+        and receiving.accepted == false and receiving.received == 0
+}
+
+function main() -> UInt8 {
+    if stale_send_cases() == false { return 1 }
+    if stale_receive_cases() == false { return 2 }
+    if wrapped_observation_cases() == false { return 3 }
+    if close_cases() == false { return 4 }
+    if finite_trace() == false { return 5 }
+    if invalid_trace() == false { return 6 }
+    if at_limit() == false { return 7 }
+    if rejects_future() == false { return 8 }
+    if zero_capacity_case() { 0 } else { 9 }
+}

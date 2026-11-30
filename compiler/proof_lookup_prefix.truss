@@ -1,0 +1,162 @@
+// Copyright Bret Taylor
+
+// A dependent prefix binds the source contents and view while each
+// descriptor supplies the source index for its own field comparison.
+const PROOF_LOOKUP_COMPARISON_BIAS: UnsignedWord = 256
+const PROOF_LOOKUP_CONTEXT_WORDS: UnsignedWord = 6
+const PROOF_LOOKUP_CONTEXT_CAPACITY: UnsignedWord = 128
+
+function proof_lookup_kind(kind: UnsignedWord) -> Bool {
+    kind >= PROOF_LOOKUP_COMPARISON_BIAS + 30 and kind <= PROOF_LOOKUP_COMPARISON_BIAS + 35
+}
+
+function proof_lookup_row(context: UnsignedWord, engine: &Slice<UnsignedWord>) -> UnsignedWord
+    effects { read(engine) }
+{
+    if context == 0 or context > PROOF_LOOKUP_CONTEXT_CAPACITY or context > engine[PROOF_LOOKUP_CONTEXTS] { return 0 }
+    PROOF_LOOKUP_CONTEXTS + 1 + (context - 1) * PROOF_LOOKUP_CONTEXT_WORDS
+}
+
+function proof_lookup_context(
+    source: SequenceAddress, extent: UnsignedWord, field: UnsignedWord, index_field: UnsignedWord,
+    rank_origin: UnsignedWord, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(engine), write(engine) } {
+    if source.root == 0 or source.index == 0 or extent == 0 { return 0 }
+    let count = engine[PROOF_LOOKUP_CONTEXTS]
+    let mutable i: UnsignedWord = 0
+    while i < count and i < PROOF_LOOKUP_CONTEXT_CAPACITY {
+        let row = PROOF_LOOKUP_CONTEXTS + 1 + i * PROOF_LOOKUP_CONTEXT_WORDS
+        if engine[row] == source.root and engine[row + 3] == field and engine[row + 4] == index_field
+            and proof_term_same(engine[row + 1], source.index, &engine)
+            and proof_term_same(engine[row + 2], extent, &engine)
+            and (engine[row + 5] == rank_origin or rank_origin != 0 and proof_term_same(engine[row + 5], rank_origin, &engine))
+        { return i + 1 }
+        i = i + 1
+    }
+    if count >= PROOF_LOOKUP_CONTEXT_CAPACITY { return proof_budget_exhausted(engine) }
+    let row = PROOF_LOOKUP_CONTEXTS + 1 + count * PROOF_LOOKUP_CONTEXT_WORDS
+    engine[row] = source.root
+    engine[row + 1] = source.index
+    engine[row + 2] = extent
+    engine[row + 3] = field
+    engine[row + 4] = index_field
+    engine[row + 5] = rank_origin
+    engine[PROOF_LOOKUP_CONTEXTS] = count + 1
+    count + 1
+}
+
+function proof_lookup_context_for_operand(
+    operand: UnsignedWord, rank_origin: UnsignedWord, parser: &Slice<UnsignedWord>, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(parser), read(flow), read(engine), write(engine) } {
+    let source = proof_node_row(parser, operand)
+    let index = proof_node_row(parser, parser[source + 2])
+    let result = parser[source] == PROOF_RESULT_RECORD_INDEX
+    let base = if result { proof_result_base(flow) } else { PROOF_LOCAL_BASE }
+    let slot = base + parser[source + 1]
+    let raw = flow[slot]
+    let pointer = if result and raw < PROOF_PLACE_BASE { proof_find_storage_origin(raw, &engine) } else { raw }
+    let address = proof_bytes_address(pointer, proof_term_constant(0, engine), flow, engine, false)
+    proof_lookup_context(address, flow[slot + 1], parser[source + 3], parser[index + 3], rank_origin, engine)
+}
+
+function proof_lookup_source_address(row: UnsignedWord, index: UnsignedWord, engine: &mutable Slice<UnsignedWord>)
+    -> SequenceAddress effects { read(engine), write(engine) }
+{
+    SequenceAddress { root: engine[row], index: proof_term_arithmetic(20, engine[row + 1], index, engine) }
+}
+
+function proof_lookup_observe_index(
+    context: UnsignedWord, descriptor: SequenceAddress, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    let row = proof_lookup_row(context, &engine)
+    if row == 0 { return 0 }
+    proof_record_field_value(descriptor, engine[row + 4], 0, flow, engine)
+}
+
+function proof_lookup_observed_field(
+    address: SequenceAddress, field: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    let lane = PROOF_RECORD_FIELD_STRIDE + field
+    let content = proof_record_observation_version(address, lane, flow, engine)
+    proof_observed_sequence(content, address.index, lane, &engine)
+}
+
+function proof_lookup_observed_threshold(
+    context: UnsignedWord, descriptor: SequenceAddress, flow: &Slice<UnsignedWord>,
+    engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    let row = proof_lookup_row(context, &engine)
+    if row == 0 { return 0 }
+    let index = proof_lookup_observed_field(descriptor, engine[row + 4], flow, engine)
+    if index == 0 or proof_bytes_bounds(index, proof_term_constant(1, engine), engine[row + 2], flow, engine) == false {
+        return 0
+    }
+    let source = proof_lookup_source_address(row, index, engine)
+    proof_lookup_observed_field(source, engine[row + 3], flow, engine)
+}
+
+function proof_lookup_ranked(context: UnsignedWord, engine: &Slice<UnsignedWord>) -> Bool effects { read(engine) } {
+    let row = proof_lookup_row(context, engine)
+    row != 0 and engine[row + 5] != 0
+}
+
+function proof_lookup_observed_rank(
+    context: UnsignedWord, absolute: UnsignedWord, flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> UnsignedWord effects { read(flow), read(engine), write(engine) } {
+    let row = proof_lookup_row(context, &engine)
+    if row == 0 or engine[row + 5] == 0 { return 0 }
+    let rank = proof_term_arithmetic(21, absolute, engine[row + 5], engine)
+    if proof_bytes_bounds(rank, proof_term_constant(1, engine), engine[row + 2], flow, engine) == false { return 0 }
+    let address = proof_lookup_source_address(row, rank, engine)
+    proof_lookup_observed_field(address, engine[row + 3], flow, engine)
+}
+
+function proof_lookup_uniform_window(
+    context: UnsignedWord, start: UnsignedWord, length: UnsignedWord,
+    flow: &Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(flow), read(engine), write(engine) } {
+    let row = proof_lookup_row(context, &engine)
+    if row == 0 or engine[row + 5] == 0 { return false }
+    let relative = proof_term_arithmetic(21, start, engine[row + 5], engine)
+    let source = proof_lookup_source_address(row, relative, engine)
+    let lane = PROOF_RECORD_FIELD_STRIDE + engine[row + 3]
+    let base = proof_bytes_facts(flow)
+    let mutable i = flow[base]
+    while i != 0 {
+        let fact = proof_bytes_fact(flow[base + i], &engine)
+        i = i - 1
+        if fact.kind == 30 and fact.destination == source.root and fact.source == lane
+            and (fact.guard == 0 or proof_establish_atomic(flow, fact.guard, true, engine)
+                    or proof_establish(flow, fact.guard, true, engine))
+        {
+            let offset = proof_term_arithmetic(21, source.index, fact.start, engine)
+            if proof_bytes_bounds(offset, length, fact.length, flow, engine) { return true }
+        }
+    }
+    false
+}
+
+function proof_lookup_instance(
+    range: &ProofByteRange, index: UnsignedWord, value: UnsignedWord, rank: UnsignedWord, guard: UnsignedWord,
+    flow: &mutable Slice<UnsignedWord>, engine: &mutable Slice<UnsignedWord>,
+) -> Bool effects { read(range), read(flow), write(flow), read(engine), write(engine) } {
+    let row = proof_lookup_row(range.offset, &engine)
+    if row == 0 or index == 0 or value == 0 { return false }
+    if proof_bytes_assume_bounds(index, proof_term_constant(1, engine), engine[row + 2], guard, flow, engine) == false {
+        return false
+    }
+    let address = proof_lookup_source_address(row, index, engine)
+    let selected = proof_record_field_value(address, engine[row + 3], 0, &flow, engine)
+    let expected = if engine[row + 5] != 0 {
+        if proof_bytes_assume_bounds(rank, proof_term_constant(1, engine), engine[row + 2], guard, flow, engine) == false {
+            return false
+        }
+        let fixed = proof_lookup_source_address(row, rank, engine)
+        proof_record_field_value(fixed, engine[row + 3], 0, &flow, engine)
+    } else { value }
+    let comparison = proof_compare(proof_prefix_comparison(range.kind), expected, selected, engine)
+    let instance = proof_predicate_combine(41, proof_predicate_negate(guard, engine), comparison, engine)
+    proof_fact(flow, instance, true)
+}

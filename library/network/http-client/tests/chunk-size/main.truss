@@ -1,0 +1,172 @@
+const BODY_CHUNK: UInt8 = 4
+const BODY_TRAILERS: UInt8 = 7
+const BODY_LIMIT: UInt8 = 8
+const BODY_INVALID: UInt8 = 9
+
+function prove_size_dispatch(cursor: &mutable C.ClientBodyCursor, line: &Slice<UInt8>) -> C.ClientBodyStatus
+    imports C = HttpClient, H = Http effects { read(cursor), write(cursor), read(line) }
+    ensures cursor.body_left == old(cursor.body_left) and cursor.framing_left == old(cursor.framing_left)
+        and cursor.line_used == old(cursor.line_used) and cursor.line_match == old(cursor.line_match)
+        and (match result {
+            ClientBodyProgress => if cursor.phase == BODY_TRAILERS {
+                cursor.remaining == old(cursor.remaining)
+            } else { cursor.phase == BODY_CHUNK and cursor.remaining > 0 and cursor.remaining <= cursor.body_left },
+            ClientBodyLimit => cursor.phase == BODY_LIMIT and cursor.remaining == old(cursor.remaining),
+            ClientBodyMalformed => cursor.phase == BODY_INVALID and cursor.remaining == old(cursor.remaining),
+            ClientBodyWaiting => false,
+            ClientBodyData => false,
+            ClientBodyFinished => false,
+            ClientBodyTruncated => false,
+        })
+    terminates
+{
+    let chunk = H.parse_chunk_head(line)
+    if chunk.kind == LastChunk {
+        cursor.phase = BODY_TRAILERS
+        return ClientBodyProgress
+    }
+    if chunk.kind == ChunkSizeOverflow {
+        cursor.phase = BODY_LIMIT
+        return ClientBodyLimit
+    }
+    if chunk.kind != DataChunk or chunk.length == 0 {
+        cursor.phase = BODY_INVALID
+        return ClientBodyMalformed
+    }
+    if chunk.length > cursor.body_left {
+        cursor.phase = BODY_LIMIT
+        return ClientBodyLimit
+    }
+    cursor.phase = BODY_CHUNK
+    cursor.remaining = chunk.length
+    ClientBodyProgress
+}
+
+function prove_hex_lower(byte: UInt8) -> UInt8
+    ensures result == byte or to_natural(result) == to_natural(byte) + 32
+    terminates
+{
+    if byte >= 'A' and byte <= 'Z' { byte + 32 } else { byte }
+}
+
+function prove_hex_digit(byte: UInt8) -> UInt8
+    ensures if result >= 16 { result == 16 } else {
+        (byte >= 48 and byte <= 57 and to_natural(result) == to_natural(byte) - 48)
+            or ((byte >= 65 and byte <= 70 and to_natural(result) == to_natural(byte) - 55)
+                    or (byte >= 97 and byte <= 102 and to_natural(result) == to_natural(byte) - 87))
+    }
+    terminates
+{
+    if byte >= '0' and byte <= '9' { return byte - '0' }
+    let letter = prove_hex_lower(byte)
+    if letter >= 'a' and letter <= 'f' { return letter - 'a' + 10 }
+    16
+}
+
+function read_head(input: &Slice<UInt8>) -> C.ClientResponse imports C = HttpClient effects { read(input) } {
+    let mutable head: [UInt8; 64] = [0; 64]
+    let mutable cursor = C.begin_head()
+    let received = C.append_head(&mutable head[0..64], &mutable cursor, input)
+    C.parse_response(&head[0..received.consumed], ClientGet)
+}
+
+const BODY_SIZE: UInt8 = 3
+const BODY_CR: UInt8 = 5
+const BODY_LF: UInt8 = 6
+
+function from_separator(body_budget: UnsignedWord) -> C.ClientBodyCursor imports C = HttpClient {
+    let response = read_head(&"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let mutable cursor = C.begin_body(response, body_budget, 500)
+    let mutable line: [UInt8; 8] = [0; 8]
+    let size = C.step_body(&mutable cursor, &mutable line[0..8], &"1\r\nx", false)
+    if size.consumed != 3 or size.status != ClientBodyProgress or cursor.phase != BODY_CHUNK { return cursor }
+    let data = C.step_body(&mutable cursor, &mutable line[0..8], &"x\r\n", false)
+    if data.consumed != 1 or data.payload != 1 or data.status != ClientBodyData or cursor.phase != BODY_CR {
+        return cursor
+    }
+    let cr = C.step_body(&mutable cursor, &mutable line[0..8], &"\r\n", false)
+    if cr.consumed != 1 or cr.status != ClientBodyProgress or cursor.phase != BODY_LF { return cursor }
+    C.step_body(&mutable cursor, &mutable line[0..8], &"\n", false);
+    cursor
+}
+
+function check_next_offer(wire: &Slice<UInt8>, cut: UnsignedWord, end: UnsignedWord,
+    body_budget: UnsignedWord, length: UnsignedWord, phase: UInt8, status: C.ClientBodyStatus) -> Bool
+    imports C = HttpClient effects { read(wire) }
+{
+    if cut > wire.len or end >= wire.len { return false }
+    let mutable cursor = from_separator(body_budget)
+    if cursor.phase != BODY_SIZE or cursor.remaining != 0 or cursor.body_left != body_budget - 1
+        or cursor.framing_left != 495 { return false }
+    let mutable line: [UInt8; 64] = [165; 64]
+    let first = C.step_body(&mutable cursor, &mutable line[0..64], &wire[0..cut], false)
+    if first.payload != 0 or first.consumed > end { return false }
+    if cut < end {
+        if first.consumed != cut or cursor.phase != BODY_SIZE or cursor.line_used != cut { return false }
+        if cut == 0 {
+            if first.status != ClientBodyWaiting { return false }
+        } else if first.status != ClientBodyProgress { return false };
+        let second = C.step_body(&mutable cursor, &mutable line[0..64], &wire[cut..wire.len], false)
+        if second.payload != 0 or second.consumed != end - cut or second.status != status { return false }
+    } else if first.consumed != end or first.status != status { return false };
+    cursor.phase == phase and cursor.remaining == length and cursor.body_left == body_budget - 1
+        and cursor.framing_left == 495 - end and cursor.line_used == 0 and cursor.line_match == 0
+        and wire[end] == 'n'
+}
+
+function check_cuts(wire: &Slice<UInt8>, end: UnsignedWord, budget: UnsignedWord, length: UnsignedWord,
+    phase: UInt8, status: C.ClientBodyStatus) -> Bool imports C = HttpClient effects { read(wire) }
+{
+    if wire.len >= 64 or end >= wire.len or budget == 0 { return false }
+    let mutable cut: UnsignedWord = 0
+    while cut <= wire.len {
+        if check_next_offer(wire, cut, end, budget, length, phase, status) == false { return false }
+        cut = cut + 1
+    }
+    true
+}
+
+function check_digit_alphabet() -> Bool {
+    let mutable code: UInt16 = 0
+    while code < 256 {
+        let byte = UInt8(code)
+        let actual = prove_hex_digit(byte)
+        let expected: UInt8 = if code >= 48 and code <= 57 { UInt8(code - 48) } else {
+            if code >= 65 and code <= 70 { UInt8(code - 55) } else {
+                if code >= 97 and code <= 102 { UInt8(code - 87) } else { 16 }
+            }
+        }
+        if actual != expected { return false }
+        code = code + 1
+    }
+    true
+}
+
+function check_dispatch() -> UInt8 imports C = HttpClient, H = Http {
+    let mutable cursor = from_separator(172)
+    let more = prove_size_dispatch(&mutable cursor, &"aB;x=1\r\n")
+    if more != ClientBodyProgress or cursor.phase != BODY_CHUNK or cursor.remaining != 171 { return 2 }
+    let last = prove_size_dispatch(&mutable cursor, &"0\r\n")
+    if last != ClientBodyProgress or cursor.phase != BODY_TRAILERS or cursor.remaining != 171 { return 3 }
+    let largest = H.parse_chunk_head(&"fFfFfFfFfFfFfFfF\r\n")
+    if largest.kind != DataChunk or largest.length != 18446744073709551615 { return 4 }
+    let leading_zeroes = H.parse_chunk_head(&"0000000000000000000000000fE\r\n")
+    if leading_zeroes.kind != DataChunk or leading_zeroes.length != 254 { return 5 }
+    let overflowing = H.parse_chunk_head(&"10000000000000000;ok\r\n")
+    if overflowing.kind != ChunkSizeOverflow or overflowing.length != 0 { return 13 }
+    0
+}
+
+function main() -> UInt8 {
+    if check_digit_alphabet() == false { return 1 }
+    let dispatch = check_dispatch()
+    if dispatch != 0 { return dispatch }
+    if check_cuts(&"aB ;tag=\"a\\\"b\";flag;token=v\r\nnext", 29, 172, 171, BODY_CHUNK, ClientBodyProgress) == false { return 6 }
+    if check_cuts(&"0;x=\"\"\r\nnext", 8, 1, 0, BODY_TRAILERS, ClientBodyProgress) == false { return 7 }
+    if check_cuts(&"2\r\nnext", 3, 2, 0, BODY_LIMIT, ClientBodyLimit) == false { return 8 }
+    if check_cuts(&"10000000000000000;ok\r\nnext", 22, 2, 0, BODY_LIMIT, ClientBodyLimit) == false { return 9 }
+    if check_cuts(&"10000000000000000;bad=\r\nnext", 24, 2, 0, BODY_INVALID, ClientBodyMalformed) == false { return 10 }
+    if check_cuts(&"1;foo=\r\nnext", 8, 2, 0, BODY_INVALID, ClientBodyMalformed) == false { return 11 }
+    if check_cuts(&";missing\r\nnext", 10, 2, 0, BODY_INVALID, ClientBodyMalformed) == false { return 12 }
+    0
+}

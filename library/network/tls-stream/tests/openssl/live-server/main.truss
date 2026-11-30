@@ -1,0 +1,146 @@
+function echo_path(path: &Slice<UInt8>) -> Bool imports B = Bytes effects { read(path) } terminates {
+    path.len == 5 and B.starts_with(path, 0, &"/echo")
+}
+
+function response_bytes(output: &mutable Slice<UInt8>, minor: UInt8, status: UInt16,
+    body: &Slice<UInt8>) -> UnsignedWord imports H = HttpTest
+    effects { write(output), read(body) }
+    ensures result <= output.len
+    terminates
+{
+    let mutable head: [UInt8; 160] = [0; 160]
+    let reply = H.write_response(output, &mutable head, minor, status, false, &"text/plain", body)
+    reply.end
+}
+
+function echo_reply(output: &mutable Slice<UInt8>, minor: UInt8, method: UInt8,
+    path: &Slice<UInt8>, body: &Slice<UInt8>) -> UnsignedWord
+    effects { write(output), read(path), read(body) }
+    ensures result <= output.len
+    terminates
+{
+    if method == 2 and echo_path(path) {
+        return response_bytes(output, minor, 200, body)
+    }
+    response_bytes(output, minor, 404, &"missing\n")
+}
+
+function respond(input: &Slice<UInt8>, output: &mutable Slice<UInt8>) -> UnsignedWord
+    imports H = HttpTest effects { read(input), write(output) }
+    ensures result <= output.len
+{
+    match H.read_request(input, 4096, 128, true) {
+        RequestReady(request) => echo_reply(output, request.minor, request.method,
+            &input[request.path_start..request.path_end], &input[request.head_end..request.body_end]),
+        RequestRejected(status) => response_bytes(output, 1, status, &"invalid request\n"),
+        RequestChunked => 0,
+        RequestTruncated => 0,
+        RequestEnd => 0,
+        RequestHeadPending => 0,
+        RequestBodyPending => 0,
+    }
+}
+
+function serve_request(channel: &mutable T.ChannelSession, deadline: UInt64) -> UInt8
+    imports T = TlsStream effects { host_io, read(channel), write(channel) }
+{
+    let mutable input: [UInt8; 4224] = [0; 4224]
+    let received = read_http(channel, &mutable input, deadline)
+    if received == 0 { return 8 }
+    let mutable response: [UInt8; 512] = [0; 512]
+    let count = respond(&input[0..received], &mutable response)
+    if count == 0 { return 9 }
+    if write_http(channel, &response[0..count], deadline) { 0 } else { 10 }
+}
+
+function serve_handshake(handshake: T.Handshake, deadline: UInt64) -> UInt8
+    imports T = TlsStream effects { host_io }
+{
+    let mutable pending = handshake
+    while true {
+        let ready = match T.advance(&mutable pending, clock(), deadline) {
+            TlsAuthenticated => {
+                let mutable channel = T.finish(pending)
+                let result = serve_request(&mutable channel, deadline)
+                T.close(channel)
+                return result
+            },
+            TlsPending(direction) => can_retry(T.wait_handshake(&pending, direction, 5)),
+            TlsVersionRejected => false, TlsIdentityRejected => false, TlsTrustRejected => false,
+            TlsAlpnRejected => false, TlsInvalidConfiguration => false, TlsHandshakeFailed => false,
+            TlsHandshakeTimedOut => false, TlsHandshakeClosed => false,
+        }
+        if ready == false { T.close_handshake(pending); return 7 }
+    }
+    T.close_handshake(pending)
+    7
+}
+
+function serve_listener(listener: T.Listener, deadline: UInt64) -> UInt8 imports T = TlsStream effects { host_io } {
+    let mutable owner = listener
+    while clock() < deadline {
+        let handshake = T.accept(&mutable owner, deadline)
+        let status = T.accept_status(&handshake)
+        if status == AcceptStarted {
+            T.close_listener(owner)
+            return serve_handshake(handshake, deadline)
+        }
+        T.close_handshake(handshake)
+        if status == AcceptFailed {
+            T.close_listener(owner)
+            return 6
+        }
+    }
+    T.close_listener(owner)
+    5
+}
+
+function announce(port: UInt16) -> Bool imports F = Files, N = Numbers effects { host_io } {
+    let mutable line: [UInt8; 21] = [0; 21]
+    let count = N.format_decimal(UInt64(port), &mutable line[0..20])
+    if count == 0 or count >= line.len { return false }
+    line[count] = '\n'
+    F.write_all_output(&line[0..count + 1])
+}
+
+function argument(index: UnsignedWord, output: &mutable Slice<UInt8>) -> UnsignedWord
+    imports P = Process effects { host_io, write(output) }
+    ensures result <= output.len
+{
+    match P.copy_argument(index, output) {
+        Present(count) => if count > 1 and count <= output.len { count - 1 } else { 0 },
+        Missing => 0,
+        Truncated => 0,
+    }
+}
+
+function serve_endpoint(endpoint: &Slice<UInt8>, certificate: &Slice<UInt8>, private_key: &Slice<UInt8>) -> UInt8
+    imports T = TlsStream effects { host_io, read(endpoint), read(certificate), read(private_key) }
+{
+    let start = clock()
+    if start > 18446744069709551615 { return 2 }
+    let listener = T.listen(endpoint, 0, certificate, private_key, Tls13Only, TlsHttpOne)
+    let port = T.listener_port(&listener)
+    if port == 0 or announce(port) == false {
+        T.close_listener(listener)
+        return 3
+    }
+    serve_listener(listener, start + 4000000000)
+}
+
+function main() -> UInt8 imports P = Process effects { host_io } {
+    let arguments = P.argument_count()
+    if arguments != 3 and arguments != 4 { return 2 }
+    let mutable certificate: [UInt8; 2048] = [0; 2048]
+    let mutable private_key: [UInt8; 2048] = [0; 2048]
+    let cert_length = argument(1, &mutable certificate)
+    let key_length = argument(2, &mutable private_key)
+    if cert_length == 0 or key_length == 0 { return 2 }
+    if arguments == 3 {
+        return serve_endpoint(&"127.0.0.1", &certificate[0..cert_length], &private_key[0..key_length])
+    }
+    let mutable endpoint: [UInt8; 46] = [0; 46]
+    let endpoint_length = argument(3, &mutable endpoint)
+    if endpoint_length == 0 { return 2 }
+    serve_endpoint(&endpoint[0..endpoint_length], &certificate[0..cert_length], &private_key[0..key_length])
+}

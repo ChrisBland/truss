@@ -1,0 +1,114 @@
+const SEND_HEADERS_PENDING: UInt8 = 0
+const SEND_BODY_PENDING: UInt8 = 1
+const SEND_CLOSED: UInt8 = 2
+
+record ServerSendState { credit: Int64, sent: UnsignedWord, phase: UInt8 }
+record ServerSendSource { fields: UnsignedWord, body: UnsignedWord, suppress_body: Bool }
+record ServerSendFrame { data: Bool, end_stream: Bool, start: UnsignedWord, end: UnsignedWord }
+record ServerSendAdvance { stream: ServerSendState, connection: UInt32 }
+
+enum ServerSendWindow { SendWindowChanged(ServerSendState), SendWindowOverflow, SendWindowInvalid }
+enum ServerSendOffer {
+    SendWaitRequest, SendWaitCredit, SendFinished, SendInvalid, SendFrame(ServerSendFrame),
+}
+enum ServerSendCommit { SendCommitted(ServerSendAdvance), SendCommitRejected }
+
+contract HttpTwoServerSend {
+    function begin(credit: UInt32) -> ServerSendState
+        requires credit <= 2147483647
+        ensures result.credit == credit and result.sent == 0 and result.phase == SEND_HEADERS_PENDING
+        terminates
+
+    function increase(prior: &ServerSendState, increment: UInt32) -> ServerSendWindow
+        effects { read(prior) }
+        ensures match result {
+            SendWindowChanged(next) => next.credit == prior.credit + increment
+                and next.credit >= -2147483647 and next.credit <= 2147483647
+                and next.sent == prior.sent and next.phase == prior.phase,
+            SendWindowOverflow => true,
+            SendWindowInvalid => true,
+        }
+        terminates
+
+    function adjust(prior: &ServerSendState, before: UInt32, after: UInt32) -> ServerSendWindow
+        effects { read(prior) }
+        ensures match result {
+            SendWindowChanged(next) => next.credit == prior.credit + after - before
+                and next.credit >= -2147483647 and next.credit <= 2147483647
+                and next.sent == prior.sent and next.phase == prior.phase,
+            SendWindowOverflow => true,
+            SendWindowInvalid => true,
+        }
+        terminates
+
+    // The consumer keeps the immutable HPACK fields and application body.
+    // Offers select a payload span without advancing the stream or charging credit.
+    function offer(prior: &ServerSendState, source: &ServerSendSource, connection: UInt32,
+        max_payload: UInt32, remote_closed: Bool) -> ServerSendOffer
+        effects { read(prior), read(source) }
+        ensures match result {
+            SendWaitRequest => remote_closed == false,
+            SendWaitCredit => remote_closed and prior.phase == SEND_BODY_PENDING and prior.sent < source.body
+                and (connection == 0 or prior.credit <= 0),
+            SendFinished => prior.phase == SEND_CLOSED,
+            SendInvalid => true,
+            SendFrame(frame) => remote_closed and frame.start < frame.end
+                and frame.end - frame.start <= max_payload
+                and (if frame.data {
+                    prior.phase == SEND_BODY_PENDING and frame.start == prior.sent and frame.end <= source.body
+                        and frame.end - frame.start <= connection and frame.end - frame.start <= prior.credit
+                        and frame.end_stream == (frame.end == source.body)
+                } else {
+                    prior.phase == SEND_HEADERS_PENDING and prior.sent == 0 and frame.start == 0
+                        and frame.end == source.fields and frame.end_stream == (source.suppress_body or source.body == 0)
+                }),
+        }
+        terminates
+
+    // A positive DATA offer for an unknown-length body is always provisional.
+    // The source can mark the response complete only after it observes EOF.
+    function offer_stream(prior: &ServerSendState, fields: UnsignedWord, suppress_body: Bool,
+        connection: UInt32, max_payload: UInt32, remote_closed: Bool) -> ServerSendOffer
+        effects { read(prior) }
+        ensures match result {
+            SendWaitRequest => remote_closed == false,
+            SendWaitCredit => remote_closed and prior.phase == SEND_BODY_PENDING
+                and prior.sent < 18446744073709551615 and (connection == 0 or prior.credit <= 0),
+            SendFinished => prior.phase == SEND_CLOSED,
+            SendInvalid => true,
+            SendFrame(frame) => remote_closed and frame.start < frame.end and frame.end - frame.start <= max_payload
+                and (if frame.data {
+                    prior.phase == SEND_BODY_PENDING and frame.start == prior.sent and frame.end_stream == false
+                        and frame.end - frame.start <= connection and frame.end - frame.start <= prior.credit
+                } else {
+                    prior.phase == SEND_HEADERS_PENDING and prior.sent == 0 and frame.start == 0
+                        and frame.end == fields and frame.end_stream == suppress_body
+                }),
+        }
+        terminates
+
+    // Confirm the retained offer using the cumulative accepted wire bytes of
+    // that frame. The caller binds the original offer to the stream and bytes.
+    // An observed EOF can produce a zero-payload DATA with END_STREAM.
+    function commit(prior: &ServerSendState, connection: UInt32, frame: &ServerSendFrame,
+        accepted: UnsignedWord) -> ServerSendCommit
+        effects { read(prior), read(frame) }
+        ensures match result {
+            SendCommitted(next) => frame.start <= frame.end and frame.end - frame.start <= 16777215
+                and (frame.start < frame.end or (frame.data and frame.end_stream))
+                and accepted == 9 + (frame.end - frame.start)
+                and (if frame.end_stream { next.stream.phase == SEND_CLOSED } else { next.stream.phase == SEND_BODY_PENDING })
+                and (if frame.data {
+                    prior.phase == SEND_BODY_PENDING and frame.start == prior.sent
+                        and (frame.start == frame.end
+                                or (frame.end - frame.start <= connection and frame.end - frame.start <= prior.credit))
+                        and next.stream.sent == frame.end and next.connection == connection - (frame.end - frame.start)
+                        and next.stream.credit == prior.credit - (frame.end - frame.start)
+                } else {
+                    prior.phase == SEND_HEADERS_PENDING and prior.sent == 0 and frame.start == 0 and next.stream.sent == 0
+                        and next.connection == connection and next.stream.credit == prior.credit
+                }),
+            SendCommitRejected => true,
+        }
+        terminates
+}
